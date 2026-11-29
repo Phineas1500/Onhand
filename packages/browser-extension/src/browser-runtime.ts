@@ -770,6 +770,11 @@ const VISIBLE_TEXT_TOOL_MAX_CHARS = 2400;
 // The model sees at most 8000 characters of a PDF page read (formatPdfPagesForModel).
 const PDF_READ_PREFLIGHT_MAX_PAGES = 12;
 const PDF_READ_PREFLIGHT_MAX_CHARS = 8000;
+const SOLO_HIGHLIGHT_HINT = " If this answer needs more highlights, send all the remaining ones together in your next step, as parallel calls with their notes, and then write the answer: each separate step is a full round the user waits through.";
+const PDF_PASSAGE_PREFLIGHT_MAX_PASSAGES = 5;
+const PDF_PASSAGE_PREFLIGHT_CONTEXT_CHARS = 450;
+const PDF_PASSAGE_PREFLIGHT_PASSAGE_CHARS = 900;
+const PDF_PASSAGE_PREFLIGHT_MAX_QUERY_CHARS = 600;
 const RECENT_CONTEXT_TURN_LIMIT = 4;
 const RECENT_CONTEXT_PROMPT_MAX_CHARS = 260;
 const RECENT_CONTEXT_REPLY_MAX_CHARS = 700;
@@ -985,7 +990,8 @@ const OPEN_PDF_VIEWER_SCHEMA = Type.Object({
 
 const PDF_SEARCH_SCHEMA = Type.Object({
 	...TAB_MATCH_SCHEMA,
-	query: Type.String({ description: "Exact word or phrase to search across the full extracted PDF text" }),
+	query: Type.String({ description: "Word or phrase to search across the full extracted PDF text" }),
+	alsoSearch: Type.Optional(Type.Array(Type.String(), { description: "Other wordings or related terms to search for in this same call (up to 5). Put every search you intend to make here instead of calling the tool again: each call is a full model round the user waits through." })),
 	maxMatches: Type.Optional(Type.Number({ description: "Maximum number of PDF text matches to return" })),
 	maxContextChars: Type.Optional(Type.Number({ description: "Context characters to include before and after each match" })),
 });
@@ -2271,6 +2277,16 @@ function classifyToolFailureTrace(trace: any, context: { pdf?: boolean } = {}) {
 	// turns can be counted apart from the mark budgets.
 	if ((trace?.resultDetails?.guardrail?.kind || trace?.details?.guardrail?.kind) === "turn_length_answer_now") return "turn_limit";
 	if (isGuardrailBlockedTrace(trace) || text.startsWith("guardrail blocked")) return guardFailureReason(trace);
+	// The tab shows something other than the page: the browser's own error or
+	// warning page (the site could not be reached, a certificate was refused),
+	// a bot check, or a dialog that stops scripts. The error-page wording once
+	// held the word "invalid", which filed a reader's dropped connection under
+	// "bad_args" (2026-11-28).
+	if (/browser is showing (?:its own |an? )?(?:error|not-secure)/.test(text)) return "error_page";
+	// The tab's site has not answered yet, so there was nothing to open.
+	if (/tab is still loading/.test(text)) return "tab_loading";
+	if (/bot-verification challenge/.test(text)) return "bot_wall";
+	if (/not responding to scripts/.test(text)) return "unresponsive";
 	if (/timed? ?out|timeout|took too long/.test(text)) return "timeout";
 	if (/on the page but hidden/.test(text)) return "hidden";
 	// Refusals that never reach a matcher, each for its own cause: a PDF shown
@@ -6848,17 +6864,21 @@ function deterministicPdfReviewScope(request: any) {
 		(trace: any) => trace?.state === "complete",
 	);
 	const searches = traces
-		.filter((trace: any) => trace?.toolName === "browser_pdf_search")
-		.map((trace: any) => {
+		.filter((trace: any) => trace?.toolName === "browser_pdf_search" && (trace?.args as any)?.passagesOnly !== true)
+		.flatMap((trace: any) => {
 			const details = trace?.resultDetails || {};
 			const search = details?.search || details;
-			const coverage = search?.coverage || {};
-			return {
-				query: String(search?.query || (trace?.effectiveArgs as any)?.query || (trace?.args as any)?.query || "").trim().toLowerCase(),
-				searchedPageCount: Number(coverage.searchedPageCount || 0),
-				totalPageCount: Number(coverage.totalPageCount || 0),
-				searchedAllPages: coverage.searchedAllPages === true,
-			};
+			// A call with alsoSearch holds one search per wording.
+			const entries = Array.isArray(search?.queries) && search.queries.length > 1 ? search.queries : [search];
+			return entries.map((entry: any) => {
+				const coverage = entry?.coverage || {};
+				return {
+					query: String(entry?.query || (trace?.effectiveArgs as any)?.query || (trace?.args as any)?.query || "").trim().toLowerCase(),
+					searchedPageCount: Number(coverage.searchedPageCount || 0),
+					totalPageCount: Number(coverage.totalPageCount || 0),
+					searchedAllPages: coverage.searchedAllPages === true,
+				};
+			});
 		})
 		.filter((search: any) => search.totalPageCount > 0);
 	const uniqueQueries = new Set(searches.map((search: any) => search.query).filter(Boolean));
@@ -9068,6 +9088,25 @@ function askFeatureNames(input: { entry?: unknown; learningMode?: boolean; attac
 	return names;
 }
 
+// The PDF tab the question was asked on did not load: its site has not
+// answered, or the browser put its own error page there. Onhand's open step
+// says so, and the model is told once, up front, instead of finding out by
+// opening the tab again (a reader whose VPN changed country waited through
+// two failed opens and then stopped the turn, 2026-11-28).
+function describeUnloadedPdfTab(message: unknown) {
+	const text = String(message || "");
+	if (/tab is still loading/i.test(text)) return "its site has not answered yet, so the tab is still loading";
+	if (/browser is showing (?:its own |an? )?(?:error|not-secure)/i.test(text)) return "the browser is showing its own error or warning page there instead of the PDF";
+	return "";
+}
+
+function buildUnloadedPdfTabContext(failure: any) {
+	const reason = describeUnloadedPdfTab(failure?.message);
+	if (!reason) return "";
+	const tabId = Number(failure?.tabId || 0);
+	return `The PDF tab the user is on${tabId > 0 ? ` (tabId ${tabId})` : ""} did not load: ${reason}. Onhand could not open or read it, and no tool can this turn: do not call browser_open_pdf_in_onhand_viewer, the PDF tools or the page-reading tools on it. A question about that tab ("this paper", "this page", "here") cannot be answered from other tabs: reply now, in one or two sentences and without calling tools, that the tab has not loaded and that reloading it (or checking the connection) and asking again will fix it. Read other open tabs only when the question names them or is plainly about them.`;
+}
+
 function shouldAutoOpenPdfViewerForTab(tab: any) {
 	if (typeof tab?.id !== "number") return false;
 	const url = String(tab?.url || "");
@@ -10656,10 +10695,29 @@ function formatArtifactList(artifacts: BrowserArtifact[]) {
 		.join("\n");
 }
 
+// Passages a word search found when the phrase itself is on no page.
+function formatPdfWordMatchesForModel(wordMatches: any[], maxPassages: number, maxChars: number) {
+	return wordMatches.slice(0, maxPassages).map((passage: any, index: number) => {
+		const words = Array.isArray(passage.matchedWords) && passage.matchedWords.length ? ` words found: ${truncate(passage.matchedWords.join(", "), 120)}` : "";
+		const text = truncateStructuredText(String(passage.text || passage.snippet || ""), maxChars);
+		return `${index + 1}. [p. ${passage.pageNumber || "?"}]${words}\n   ${passage.startsPage ? "" : "…"}${text}${passage.endsPage ? "" : "…"}`;
+	});
+}
+
 function formatPdfSearchForModel(details: any) {
 	const search = details.search || details || {};
+	// Several wordings searched in one call: one block each.
+	if (Array.isArray(search.queries) && search.queries.length > 1) {
+		const blocks = search.queries.map((entry: any) => formatOnePdfSearchForModel(entry, { maxMatches: 4, maxPassages: 3, passageChars: 700 }));
+		return `${blocks.join("\n\n")}\n\nThese are all the searches of this call. Mark and answer from what they found; read a page with browser_pdf_read_pages only if a passage is cut short of what you need.`;
+	}
+	return formatOnePdfSearchForModel(search, { maxMatches: 12, maxPassages: 5, passageChars: 900 });
+}
+
+function formatOnePdfSearchForModel(search: any, limits: { maxMatches: number; maxPassages: number; passageChars: number }) {
 	const query = String(search.query || "").trim();
 	const matches = Array.isArray(search.matches) ? search.matches : [];
+	const wordMatches = Array.isArray(search.wordMatches) ? search.wordMatches : [];
 	const coverage = search.coverage || {};
 	const totalMatches =
 		typeof search.totalMatchCount === "number"
@@ -10676,6 +10734,16 @@ function formatPdfSearchForModel(details: any) {
 		: "Exact-text coverage was not reported; do not describe this as a whole-document verification.";
 	if (!matches.length) {
 		const miss = `No PDF matches found${query ? ` for "${truncate(query, 120)}"` : ""}.`;
+		if (wordMatches.length) {
+			// The phrase is not in the PDF as typed, but its words are. Without
+			// these the model searched one wording after another, a round each.
+			return [
+				`${miss} ${coverageLine}`,
+				"The phrase is not in the PDF as typed. These passages hold its words (other word forms and look-alike letters count), best first:",
+				...formatPdfWordMatchesForModel(wordMatches, limits.maxPassages, limits.passageChars),
+				"They are the PDF's own text: copy exact words from them to highlight. They do not show that the exact phrase is absent for a whole-document claim.",
+			].join("\n");
+		}
 		if (search.textLayer?.likelyScanned) {
 			return [
 				miss,
@@ -10687,10 +10755,10 @@ function formatPdfSearchForModel(details: any) {
 		return [
 			miss,
 			coverageLine,
-			"This rules out only this exact wording, not synonymous wording or a concept stated elsewhere. For an absence or whole-document claim, search multiple conceptually distinct phrasings and read the governing sections plus relevant matches/cross-references before answering.",
+			"Neither the phrase nor its words in another form are in the PDF's text. This rules out only this exact wording and other forms of its words, not synonymous wording or a concept stated elsewhere. For an absence or whole-document claim, search conceptually distinct phrasings (several in one call, with alsoSearch) and read the governing sections plus relevant matches/cross-references before answering.",
 		].join(" ");
 	}
-	const lines = matches.slice(0, 12).map((match: any, index: number) => {
+	const lines = matches.slice(0, limits.maxMatches).map((match: any, index: number) => {
 		const page = match.pageNumber || "?";
 		const anchorText = truncate(match.matchedText || match.text || query || "match", 120);
 		const snippet = truncateStructuredText(match.snippet || [match.before, match.matchedText, match.after].filter(Boolean).join(" "), 420);
@@ -12715,6 +12783,11 @@ export const __browserRuntimeTest = {
 	isTransientProviderErrorForTest: isTransientProviderError,
 	isConnectionErrorForTest: isConnectionError,
 	describeConnectionErrorForTest: describeConnectionError,
+	formatPdfSearchForModelForTest: formatPdfSearchForModel,
+	soloHighlightHintForTest: soloHighlightHint,
+	assistantRoundToolCallsForTest: assistantRoundToolCalls,
+	deterministicPdfReviewScopeForTest: deterministicPdfReviewScope,
+	buildUnloadedPdfTabContextForTest: buildUnloadedPdfTabContext,
 	providerRetryDelayMsForTest: providerRetryDelayMs,
 	withModelStreamIdleTimeoutForTest: withModelStreamIdleTimeout,
 	collectResearchScaffoldingTabIdsForTest: collectResearchScaffoldingTabIds,
@@ -13335,6 +13408,26 @@ function createRecordLearningEventTool(recordLearningEvent: (event: LearningEven
 	};
 }
 
+// The tool calls one assistant message asked for: one model round.
+function assistantRoundToolCalls(message: any) {
+	const content = Array.isArray(message?.content) ? message.content : [];
+	return content
+		.filter((part: any) => part?.type === "toolCall")
+		.map((part: any) => ({ id: String(part?.id || ""), name: String(part?.name || "") }));
+}
+
+// A highlight sent alone in its model round. The prompt asks for an answer's
+// highlights together, but one measured answer placed six in six rounds
+// (2026-11-29); the reminder comes with the first of them. The round is the
+// assistant message the agent last reported (start times do not tell: the
+// highlights of one round run one after another, each taking as long as it
+// takes). A highlight that no reported round asked for gets no reminder.
+function soloHighlightHint(request: any, toolCallId: string) {
+	const round = Array.isArray(request?.roundToolCalls) ? request.roundToolCalls : [];
+	if (!round.some((call: any) => call?.id === toolCallId && call?.name === "browser_highlight_text")) return "";
+	return round.filter((call: any) => call?.name === "browser_highlight_text").length > 1 ? "" : SOLO_HIGHLIGHT_HINT;
+}
+
 function createTools(
 	host: RuntimeHost,
 	artifactHooks: RuntimeArtifactHooks,
@@ -13352,6 +13445,7 @@ function createTools(
 	runHighlightScanFallback: (effectiveParams: Record<string, unknown>, lastError: unknown) => Promise<any | null> = async () => null,
 	recordCompanionToolCall: (toolName: string, toolCallId: string, requestedArgs: unknown, effectiveArgs: unknown, result: unknown, isError: boolean) => void = () => {},
 	restoreMissingAnnotation: (effectiveParams: Record<string, unknown>) => Promise<any | null> = async () => null,
+	highlightFollowUpHint: (toolCallId: string) => string = () => "",
 ): AgentTool[] {
 	// A note passed with a highlight is added as soon as the highlight lands, in
 	// the same tool call: no extra model round trip for the annotationId, and no
@@ -13553,11 +13647,12 @@ function createTools(
 			};
 			if (commandName !== "highlight_text") return await executeCommand();
 			const highlighted = await withToolCommandTimeout(`${name} tool call`, HIGHLIGHT_TOOL_CALL_TIMEOUT_MS, executeCommand);
-			if (!companionNoteParams || (highlighted as any)?.details?.guardrail) return highlighted;
-			const noteStatus = await addCompanionNote(String(_toolCallId || name), companionNoteParams, (highlighted as any)?.details);
-			if (!noteStatus) return highlighted;
+			if ((highlighted as any)?.details?.guardrail) return highlighted;
+			const noteStatus = companionNoteParams ? await addCompanionNote(String(_toolCallId || name), companionNoteParams, (highlighted as any)?.details) : "";
+			const soloHint = highlightFollowUpHint(String(_toolCallId || name));
+			if (!noteStatus && !soloHint) return highlighted;
 			const content = Array.isArray((highlighted as any)?.content) ? (highlighted as any).content : [];
-			return { ...(highlighted as any), content: content.map((part: any, index: number) => index === 0 && part?.type === "text" ? { ...part, text: `${part.text}${noteStatus}` } : part) };
+			return { ...(highlighted as any), content: content.map((part: any, index: number) => index === 0 && part?.type === "text" ? { ...part, text: `${part.text}${noteStatus || ""}${soloHint}` } : part) };
 		},
 	});
 
@@ -13616,7 +13711,7 @@ function createTools(
 		commandTool(
 			"browser_pdf_search",
 			"Browser PDF Search",
-			"Search the full extracted text of the current Onhand PDF viewer, including pages that are not currently visible. Use this before answering PDF questions that ask where a topic is discussed.",
+			"Search the full extracted text of the current Onhand PDF viewer, including pages that are not currently visible. Use this before answering PDF questions that ask where a topic is discussed. Pass every wording you want to try in one call (query plus alsoSearch). A phrase that is not in the PDF as typed still returns the passages that hold its words, in any word form, so one call is usually enough.",
 			PDF_SEARCH_SCHEMA,
 			"pdf_search",
 		),
@@ -16154,7 +16249,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	async function runPdfHandoffPreflight(
 		params: Record<string, unknown>,
 		targetWindowId: number | undefined,
-		options: { activityId: string; failRequest?: boolean } = { activityId: "tool:preflight:browser_open_pdf_in_onhand_viewer" },
+		options: { activityId: string; failRequest?: boolean; tabId?: number } = { activityId: "tool:preflight:browser_open_pdf_in_onhand_viewer" },
 		requestHost: RuntimeHost = host,
 	) {
 		if (!activeRequest) return null;
@@ -16188,6 +16283,9 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			return result;
 		} catch (error) {
 			recordToolTraceEnd(toolName, activityId, { details: { error: (error as any)?.message || String(error) } }, true);
+			if (activeRequest) {
+				activeRequest.pdfHandoffFailure = { message: String((error as any)?.message || error || ""), tabId: Number((params as any)?.tabId || 0) || options.tabId || 0 };
+			}
 			appendActivity({
 				id: activityId,
 				kind: "tool",
@@ -16233,6 +16331,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				{
 					activityId: "tool:preflight:browser_open_pdf_in_onhand_viewer:auto",
 					failRequest: false,
+					tabId: Number(activeTab?.id || 0),
 				},
 				requestHost,
 			);
@@ -16341,15 +16440,58 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				: pageCount && lastRead >= pageCount
 				? `all ${pageCount} page${pageCount === 1 ? "" : "s"} of this PDF`
 				: `pages 1-${lastRead}${pageCount ? ` of ${pageCount}` : ""} of this PDF`;
+			// The excerpt stops short of the PDF's end: look through the rest for
+			// the question's words now, so the model starts with the likely
+			// passages instead of searching for them one wording a round.
+			const restOfPdf = pages.truncated || (pageCount > 0 && lastRead < pageCount)
+				? await runPdfPassagePreflight(prompt, tabId, lastRead, targetWindowId, requestHost)
+				: "";
 			return [
 				`Onhand already read ${coverage} in its viewer for you (a completed browser_pdf_read_pages call on tabId ${tabId}). The PDF reader notes above describe the browser's own viewer before the handoff; this is the text.`,
 				toolResultTextForModel(toolName, result),
-				"Answer and mark from this text. Call browser_pdf_search or browser_pdf_read_pages only for pages beyond it, and do that reading before your first highlight.",
-			].join("\n");
+				restOfPdf,
+				restOfPdf
+					? "Answer and mark from this text and these passages when they hold the answer. If they do not, search once with browser_pdf_search, with every wording you want to try in that one call (query plus alsoSearch), and do that reading before your first highlight."
+					: "Answer and mark from this text. Call browser_pdf_search or browser_pdf_read_pages only for pages beyond it, and do that reading before your first highlight.",
+			].filter(Boolean).join("\n");
 		} catch (error) {
 			host.log?.("PDF read preflight failed", error);
 			recordToolTraceEnd(toolName, activityId, { details: { error: (error as any)?.message || String(error) } }, true);
 			appendActivity({ id: activityId, kind: "tool", label: getToolStatusMessage(toolName), toolName, state: "error" });
+			return "";
+		}
+	}
+
+	// The passages past the up-front excerpt that share the question's words,
+	// ranked by the viewer's word search. A measured 6-question session spent
+	// 47 model calls, most of them one search or one page read each, looking
+	// for text this finds in a few milliseconds (2026-11-29).
+	async function runPdfPassagePreflight(prompt: string, tabId: number, fromPage: number, targetWindowId?: number, requestHost: RuntimeHost = host) {
+		if (!activeRequest) return "";
+		const query = truncate(ownWordsPromptText(prompt).replace(/\s+/g, " ").trim(), PDF_PASSAGE_PREFLIGHT_MAX_QUERY_CHARS);
+		if (!query) return "";
+		const toolName = "browser_pdf_search";
+		const activityId = `tool:preflight:${toolName}:passages:${tabId}`;
+		const requested = { tabId, query, passagesOnly: true, minPageNumber: fromPage, maxMatches: PDF_PASSAGE_PREFLIGHT_MAX_PASSAGES, maxContextChars: PDF_PASSAGE_PREFLIGHT_CONTEXT_CHARS };
+		const params = withTargetWindowId(requested, targetWindowId);
+		recordToolTraceStart(toolName, activityId, requested);
+		recordToolTraceEffectiveArgs(toolName, activityId, params);
+		try {
+			const result = await requestHost.runCommand("pdf_search", params);
+			recordToolTraceEnd(toolName, activityId, { details: result }, false);
+			const passages = Array.isArray(result?.search?.wordMatches) ? result.search.wordMatches : [];
+			if (!passages.length) return "";
+			const text = [
+				`Onhand also looked through the rest of this PDF (page ${fromPage} on) for the question's words. These passages hold the most of them, best first; they are the PDF's own text, and some may be beside the point:`,
+				...formatPdfWordMatchesForModel(passages, PDF_PASSAGE_PREFLIGHT_MAX_PASSAGES, PDF_PASSAGE_PREFLIGHT_PASSAGE_CHARS),
+			].join("\n");
+			// PDF text is data: text in it that is aimed at an assistant is called out, as for any page read.
+			const notice = pageInjectionNotice(text);
+			return notice ? `${text}\n\n${notice}` : text;
+		} catch (error) {
+			// The answer does not depend on this: the model can still search.
+			host.log?.("PDF passage preflight failed", error);
+			recordToolTraceEnd(toolName, activityId, { details: { error: (error as any)?.message || String(error) } }, true);
 			return "";
 		}
 	}
@@ -16923,6 +17065,10 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				break;
 			case "message_start":
 				if ((event as any).message?.role === "assistant") startAssistantDraftMessage(activeRequest);
+				break;
+			case "message_end":
+				// Reported before any of the message's tools run.
+				if ((event as any).message?.role === "assistant") activeRequest.roundToolCalls = assistantRoundToolCalls((event as any).message);
 				break;
 			case "message_update": {
 				const assistantEvent: any = (event as any).assistantMessageEvent;
@@ -19800,11 +19946,13 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 					}
 					requestContext.abortController.signal.throwIfAborted();
 					const reasoningProfile = buildReasoningProfile(requestSettings, prompt, attachments, learningMode);
-					const pdfVisualCapture = await runPdfVisualCapturePreflight(prompt, browserContextDetails, targetWindowId, pdfHandoff, preparationHost);
+					// The tab did not load, so the reads below would each wait on it and fail.
+					const unloadedPdfTabContext = pdfHandoff ? "" : buildUnloadedPdfTabContext(activeRequest.pdfHandoffFailure);
+					const pdfVisualCapture = unloadedPdfTabContext ? null : await runPdfVisualCapturePreflight(prompt, browserContextDetails, targetWindowId, pdfHandoff, preparationHost);
 					requestContext.abortController.signal.throwIfAborted();
-					const readablePage = pdfHandoff ? "" : await runReadablePagePreflight(prompt, browserContextDetails, targetWindowId, preparationHost);
+					const readablePage = pdfHandoff || unloadedPdfTabContext ? "" : await runReadablePagePreflight(prompt, browserContextDetails, targetWindowId, preparationHost);
 					requestContext.abortController.signal.throwIfAborted();
-					const pdfPagesContext = await runPdfReadPreflight(prompt, browserContextDetails, pdfHandoff, targetWindowId, preparationHost);
+					const pdfPagesContext = unloadedPdfTabContext ? "" : await runPdfReadPreflight(prompt, browserContextDetails, pdfHandoff, targetWindowId, preparationHost);
 					requestContext.abortController.signal.throwIfAborted();
 					const readablePageContext = readablePage
 						? `Onhand already read this page for you (a completed browser_extract_content call):\n${readablePage}\nMark and answer from this text. Call browser_extract_content again only to continue past this excerpt (startBlock) or to search a long page with a query, and do that reading before your first highlight: marks you place and then replace cost the user time and are removed.`
@@ -19819,7 +19967,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 					const pdfHandoffContext = pdfHandoffTabId > 0
 						? `Onhand already opened this PDF in its viewer (tabId ${pdfHandoffTabId}). Do not call browser_open_pdf_in_onhand_viewer again; use browser_pdf_search, browser_pdf_read_pages, and browser_highlight_text with tabId ${pdfHandoffTabId}.`
 						: "";
-					const browserContext = [browserContextDetails.text, pageInjectionNotice(browserContextDetails.text), pdfHandoffContext, pdfVisualCaptureContext, readablePageContext, pdfPagesContext].filter(Boolean).join("\n\n");
+					const browserContext = [browserContextDetails.text, pageInjectionNotice(browserContextDetails.text), pdfHandoffContext, unloadedPdfTabContext, pdfVisualCaptureContext, readablePageContext, pdfPagesContext].filter(Boolean).join("\n\n");
 					const priorPageContext = buildPriorExtractedPageContext(session, browserContextDetails.activeTab, prompt);
 					const existingAnchorContext = buildExistingAnchorContext(session);
 					const liveVoiceContext = rawSource === "live-voice"
@@ -19906,6 +20054,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 							},
 							(...call) => recordCompanionToolCall(session, ...call),
 							(effectiveParams) => restoreMissingSessionAnnotation(session, effectiveParams),
+							(toolCallId) => soloHighlightHint(activeRequest, toolCallId),
 						),
 						prompt,
 						attachments,
@@ -20361,7 +20510,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 					// re-highlight) still locates the passage's page.
 					if (anchorPage <= 0 && matchedText && typeof tabId === "number") {
 						try {
-							const searched = await host.runCommand("pdf_search", { query: matchedText, text: matchedText, maxMatches: 1 });
+							const searched = await host.runCommand("pdf_search", { query: matchedText, text: matchedText, maxMatches: 1, exactOnly: true });
 							const match = (searched?.search?.matches || searched?.matches || [])[0];
 							anchorPage = Number(match?.pageNumber) || 0;
 						} catch (error) {

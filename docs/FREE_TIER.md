@@ -255,7 +255,10 @@ Extension-side events:
 - `extension_updated`
 - `options_opened`
 - `settings_saved`
-- `sidepanel_opened`
+- `sidepanel_opened` (Chrome and Edge report it through the side panel's
+  own event; Firefox and Opera have none, so from 0.4.22 the panel page
+  reports itself when it loads. Before that, a Firefox or Opera install never
+  sent this event, whether or not the panel was opened)
 - `sidepanel_closed`
 - `prompt_submitted`
 - `prompt_succeeded`
@@ -356,7 +359,15 @@ like a PDF and was a web page), `pdf_load` (the viewer could not load or
 read the PDF), `expired_link` (a PDF's download link had stopped working
 and the browser held no copy of the file to open instead) and `download` (an
 address the browser saved as a file instead of opening, where the file was not
-a PDF Onhand could open). Two more name a turn's own state: `turn_limit` (the turn had
+a PDF Onhand could open). Four name a tab that shows something other than the
+page: `error_page` (the browser's own error or warning page, because the site
+could not be reached or its certificate was refused; before 0.4.22 this was
+filed under `bad_args` for an https address and `other` for an http one),
+`tab_loading` (the tab's site had not answered: the open step waits up to 20
+seconds for it, and for the next minute other calls on that tab are refused at
+once instead of each waiting out its own limit; before 0.4.22 these were
+`timeout`), `bot_wall` (a bot check) and `unresponsive` (a dialog on the page
+stops scripts). Two more name a turn's own state: `turn_limit` (the turn had
 made more than 30 model calls, so page reads and navigation were refused and
 the model was told to answer; past 40 calls the next model call goes out
 without tools) and `stale_mark` (a highlight asked for by id was no longer on

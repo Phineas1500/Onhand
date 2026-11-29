@@ -2499,18 +2499,211 @@ function foldTypesetPunctuation(value: string) {
 		.replace(/[\u2010-\u2015\u2212]/g, "-");
 }
 
+// ---- Word search ------------------------------------------------------------
+// The search above compares text as typed. A query in another word form
+// (Russian "фотодыхание" where the page has "фотодыхания"), with a Latin C
+// where the page has a Cyrillic С, or with a space where the page has a hyphen
+// found nothing, and the model tried one wording after another, one model round
+// each: 12 of the 14 rounds of one measured answer went to searching and
+// re-reading (2026-11-29). When the phrase is on no page, the search now ranks
+// the passages that hold the query's words, in any word form.
+
+// Letters that look the same in Latin and Cyrillic and are typed for each other.
+const SEARCH_LOOKALIKE_LETTERS: Record<string, string> = { "а": "a", "с": "c", "е": "e", "ё": "e", "о": "o", "р": "p", "х": "x", "у": "y" };
+const WORD_SEARCH_MAX_QUERY_WORDS = 24;
+const PDF_SEARCH_MAX_QUERIES = 6;
+
+function foldSearchWord(word: string) {
+	let folded = "";
+	for (const char of String(word || "").normalize("NFKC").toLowerCase()) folded += SEARCH_LOOKALIKE_LETTERS[char] || char;
+	return folded;
+}
+
+// The words of a text, each with where it is, so a passage can be cut from the text as written.
+function searchWordsOf(text: string) {
+	const words: Array<{ word: string; start: number; end: number }> = [];
+	for (const match of String(text || "").matchAll(/[\p{L}\p{M}\p{N}]+/gu)) {
+		words.push({ word: foldSearchWord(match[0]), start: match.index || 0, end: (match.index || 0) + match[0].length });
+	}
+	return words;
+}
+
+// 1 for the same word, 0.8 for another form of it (the same stem, a different
+// ending), 0 otherwise. Words under four letters and words with digits must be
+// the same word: C3 is not C4. In Latin script a short word that differs near
+// its end is usually another word (plant, planet; word, work), so the stem must
+// be longer there; elsewhere endings change more (вода, воды; изучал, изучение).
+function searchWordMatch(queryWord: string, textWord: string) {
+	if (queryWord === textWord) return 1;
+	const query = [...queryWord];
+	const text = [...textWord];
+	const shorter = Math.min(query.length, text.length);
+	const longer = Math.max(query.length, text.length);
+	if (shorter < 4 || /\p{N}/u.test(queryWord) || /\p{N}/u.test(textWord)) return 0;
+	let stem = 0;
+	while (stem < shorter && query[stem] === text[stem]) stem += 1;
+	const longestEnding = longer - stem;
+	const latin = /^[a-z]+$/.test(queryWord) && /^[a-z]+$/.test(textWord);
+	const stemNeeded = latin ? (stem === shorter ? 4 : 5) : longestEnding <= 2 ? 3 : 4;
+	return stem >= stemNeeded && longestEnding <= (latin ? 3 : 5) && stem * 2 >= longer ? 0.8 : 0;
+}
+
+// The passages that hold the most of the query's words, best first. A word
+// found on few pages counts for more than one found on every page, so the
+// question's ordinary words ("what", "is", the document's own subject) do not
+// decide the ranking.
+function rankPassagesByWords(
+	pages: Array<{ pageNumber: number; text: string }>,
+	query: string,
+	options: { maxPassages?: number; windowWords?: number; minPageNumber?: number; wordIndex?: Map<number, Array<{ word: string; start: number; end: number }>> } = {},
+) {
+	const maxPassages = Math.max(1, Math.min(12, Number(options.maxPassages || 5) || 5));
+	const windowWords = Math.max(10, Math.min(160, Number(options.windowWords || 90) || 90));
+	const queryWords = [...new Set(searchWordsOf(query).map((entry) => entry.word))]
+		.filter((word) => [...word].length >= 3 || /\p{N}/u.test(word))
+		.slice(0, WORD_SEARCH_MAX_QUERY_WORDS);
+	if (!queryWords.length) return { queryWords, passages: [] as any[] };
+	const matchCache = new Map<string, Array<[number, number]>>();
+	const matchesOf = (word: string) => {
+		let found = matchCache.get(word);
+		if (!found) {
+			found = [];
+			for (let index = 0; index < queryWords.length; index += 1) {
+				const weight = searchWordMatch(queryWords[index], word);
+				if (weight > 0) found.push([index, weight]);
+			}
+			matchCache.set(word, found);
+		}
+		return found;
+	};
+	// One call may search several wordings: the pages' words are split once for all of them.
+	const pageWords = pages.map((page) => {
+		let words = options.wordIndex?.get(page.pageNumber);
+		if (!words) {
+			words = searchWordsOf(page.text);
+			options.wordIndex?.set(page.pageNumber, words);
+		}
+		return { page, words };
+	});
+	const pagesWithWord = queryWords.map(() => 0);
+	for (const entry of pageWords) {
+		const seen = new Set<number>();
+		for (const word of entry.words) for (const [index] of matchesOf(word.word)) seen.add(index);
+		for (const index of seen) pagesWithWord[index] += 1;
+	}
+	const pageCount = Math.max(1, pageWords.length);
+	// Three-letter words are mostly "the", "and", "что", "как": they count for less.
+	const worthOf = queryWords.map((word, index) => (pagesWithWord[index] ? Math.log(1 + pageCount / pagesWithWord[index]) * ([...word].length <= 3 && !/\p{N}/u.test(word) ? 0.4 : 1) : 0));
+	const candidates: Array<{ pageIndex: number; first: number; last: number; score: number; matched: Map<number, { weight: number; at: number }> }> = [];
+	pageWords.forEach(({ page, words }, pageIndex) => {
+		if (options.minPageNumber && page.pageNumber < options.minPageNumber) return;
+		const hits: Array<[number, number, number]> = [];
+		for (let at = 0; at < words.length; at += 1) for (const [index, weight] of matchesOf(words[at].word)) hits.push([at, index, weight]);
+		for (let left = 0; left < hits.length; left += 1) {
+			// One window per place a query word starts a run of them.
+			if (left > 0 && hits[left - 1][0] === hits[left][0]) continue;
+			const matched = new Map<number, { weight: number; at: number }>();
+			const pairs = new Set<number>();
+			let last = hits[left][0];
+			for (let right = left; right < hits.length && hits[right][0] <= hits[left][0] + windowWords; right += 1) {
+				const [at, index, weight] = hits[right];
+				const known = matched.get(index);
+				if (!known || weight > known.weight) matched.set(index, { weight, at });
+				last = at;
+				// Two of the query's words side by side, in the query's order ("цикл Кальвина").
+				for (let next = right + 1; next < hits.length && hits[next][0] <= at + 1; next += 1) {
+					if (hits[next][0] === at + 1 && hits[next][1] === index + 1) pairs.add(index);
+				}
+			}
+			let score = 0;
+			for (const [index, entry] of matched) score += entry.weight * worthOf[index];
+			for (const index of pairs) score += 0.5 * Math.min(worthOf[index], worthOf[index + 1]);
+			candidates.push({ pageIndex, first: hits[left][0], last, score, matched });
+		}
+	});
+	candidates.sort((a, b) => b.score - a.score || b.matched.size - a.matched.size || a.pageIndex - b.pageIndex || a.first - b.first);
+	const needed = queryWords.length >= 4 ? 2 : 1;
+	const best = candidates[0]?.score || 0;
+	const chosen: typeof candidates = [];
+	for (const candidate of candidates) {
+		if (chosen.length >= maxPassages) break;
+		if (candidate.score <= 0 || candidate.score < best * 0.4 || candidate.matched.size < needed) continue;
+		// Cut the same number of words on each side of the run, and skip a passage that overlaps one already taken.
+		const { words } = pageWords[candidate.pageIndex];
+		const spare = Math.max(0, windowWords - (candidate.last - candidate.first));
+		const from = Math.max(0, candidate.first - Math.floor(spare / 2));
+		const to = Math.min(words.length - 1, candidate.last + Math.ceil(spare / 2));
+		if (chosen.some((other) => other.pageIndex === candidate.pageIndex && (other as any).from <= to && from <= (other as any).to)) continue;
+		chosen.push(Object.assign(candidate, { from, to }));
+	}
+	const passages = chosen.map((candidate) => {
+		const { page, words } = pageWords[candidate.pageIndex];
+		const { from, to } = candidate as any;
+		const matchedWords = [...candidate.matched.values()]
+			.sort((a, b) => a.at - b.at)
+			.map((entry) => page.text.slice(words[entry.at].start, words[entry.at].end));
+		return {
+			pageNumber: page.pageNumber,
+			text: normalizeText(page.text.slice(words[from].start, words[to].end)),
+			startsPage: from === 0,
+			endsPage: to === words.length - 1,
+			matchedWords: [...new Set(matchedWords)],
+			matchedWordCount: candidate.matched.size,
+			queryWordCount: queryWords.length,
+			score: Math.round(candidate.score * 100) / 100,
+		};
+	});
+	return { queryWords, passages };
+}
+
 async function pdfSearch(options: Record<string, any> = {}) {
+	const first = String(options.query || options.text || "").trim();
+	const more = Array.isArray(options.queries) ? options.queries.map((query: any) => String(query || "").trim()).filter(Boolean) : [];
+	const queries = [...new Set([first, ...more].filter(Boolean))].slice(0, PDF_SEARCH_MAX_QUERIES);
+	if (queries.length <= 1) return await pdfSearchOne({ ...options, query: queries[0] || "" });
+	// Several wordings in one call: each is searched across the whole PDF.
+	const searches: any[] = [];
+	const wordIndex = new Map();
+	for (const query of queries) {
+		searches.push(await pdfSearchOne({ ...options, query, text: undefined, wordIndex, maxMatches: Math.min(5, Number(options.maxMatches || options.limit || 5) || 5) }));
+	}
+	const sum = (key: string) => searches.reduce((total, search) => total + Number(search[key] || 0), 0);
+	return {
+		...searches[0],
+		query: queries.join(" | "),
+		matchCount: sum("totalMatchCount"),
+		totalMatchCount: sum("totalMatchCount"),
+		returnedMatchCount: sum("returnedMatchCount"),
+		truncated: searches.some((search) => search.truncated),
+		matches: searches.flatMap((search) => search.matches.map((match: any) => ({ ...match, query: search.query }))),
+		wordMatches: undefined,
+		queries: searches.map((search) => ({
+			query: search.query,
+			matchCount: search.matchCount,
+			totalMatchCount: search.totalMatchCount,
+			returnedMatchCount: search.returnedMatchCount,
+			truncated: search.truncated,
+			coverage: search.coverage,
+			matches: search.matches,
+			...(search.wordMatches ? { wordMatches: search.wordMatches } : {}),
+		})),
+	};
+}
+
+async function pdfSearchOne(options: Record<string, any> = {}) {
 	const query = String(options.query || options.text || "").trim();
 	if (!query) throw new Error("PDF search requires a non-empty query.");
 	const maxMatches = Math.max(1, Math.min(50, Number(options.maxMatches || options.limit || 8) || 8));
 	const maxContextChars = Math.max(40, Math.min(1000, Number(options.maxContextChars || 220) || 220));
 	const pages = getPdfPages();
 	const totalPageCount = Math.max(Number(pdfDocument?.numPages || 0), pages.length);
-	const normalizedQuery = foldTypesetPunctuation(normalizeText(query).toLowerCase());
+	// passagesOnly: rank passages by the query's words without looking for it as a phrase.
+	const normalizedQuery = options.passagesOnly === true ? "" : foldTypesetPunctuation(normalizeText(query).toLowerCase());
 	const matches: any[] = [];
 	const searchedPageNumbers: number[] = [];
 	const failedPageNumbers: number[] = [];
 	const matchedPageNumbers = new Set<number>();
+	const pageTexts: Array<{ pageNumber: number; text: string }> = [];
 	let totalMatchCount = 0;
 	await loadPageTexts(pages.filter((page) => isPendingPage(page)).map((page) => getPageNumber(page) || 0).filter(Boolean));
 	for (const page of pages) {
@@ -2524,6 +2717,7 @@ async function pdfSearch(options: Record<string, any> = {}) {
 			// searched even after the returned-snippet limit is reached.
 			pageText = textLayer ? pdfPageText(page) : await getPageTextContent(pageNumber);
 			searchedPageNumbers.push(pageNumber);
+			pageTexts.push({ pageNumber, text: pageText });
 		} catch {
 			failedPageNumbers.push(pageNumber);
 			continue;
@@ -2568,7 +2762,17 @@ async function pdfSearch(options: Record<string, any> = {}) {
 	}
 	const searchedAllPages = totalPageCount > 0 && searchedPageNumbers.length === totalPageCount && failedPageNumbers.length === 0;
 	const truncated = totalMatchCount > matches.length;
-	const textLayer = totalMatchCount === 0 ? await describePdfTextLayer() : null;
+	// The phrase is on no page: the passages that hold its words, in any word
+	// form. They are kept apart from the matches, which stay exact.
+	const wordMatches = totalMatchCount === 0 && options.exactOnly !== true
+		? rankPassagesByWords(pageTexts, query, {
+			maxPassages: Math.min(maxMatches, 5),
+			windowWords: Math.round((maxContextChars * 2) / 7),
+			minPageNumber: Number(options.minPageNumber) > 0 ? Number(options.minPageNumber) : undefined,
+			wordIndex: options.wordIndex instanceof Map ? options.wordIndex : undefined,
+		}).passages.map((passage) => ({ ...passage, matchKind: "words" }))
+		: [];
+	const textLayer = totalMatchCount === 0 && !wordMatches.length && options.passagesOnly !== true ? await describePdfTextLayer() : null;
 	return {
 		surface: "pdf",
 		viewer: "onhand-pdf-viewer",
@@ -2589,6 +2793,7 @@ async function pdfSearch(options: Record<string, any> = {}) {
 			matchedPageNumbers: [...matchedPageNumbers].sort((left, right) => left - right),
 		},
 		matches,
+		...(wordMatches.length ? { wordMatches } : {}),
 		...(textLayer ? { textLayer } : {}),
 	};
 }

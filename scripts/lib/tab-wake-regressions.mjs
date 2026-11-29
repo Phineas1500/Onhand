@@ -6,12 +6,12 @@ import { readFile } from "node:fs/promises";
 // run here against a fake chrome.tabs; no real browser is controlled.
 export async function runTabWakeRegressions() {
 	const source = await readFile(new URL("../../packages/browser-extension/background.js", import.meta.url), "utf8");
-	const functions = ["wakeTabForPageCommand", "waitForTabComplete"].map((name) => {
-		const match = new RegExp(`^async function ${name}\\(`, "m").exec(source);
+	const functions = ["tabNavigationIsPending", "pendingTabAddress", "tabIsStuckPending", "markTabStuckPending", "refuseStuckPendingTab", "wakeTabForPageCommand", "waitForTabComplete", "withOperationTimeout", "withTabCommand"].map((name) => {
+		const match = new RegExp(`^(?:async )?function ${name}\\(`, "m").exec(source);
 		assert.ok(match, `Missing production function ${name}`);
 		return source.slice(match.index, source.indexOf("\n}", match.index) + 2);
 	}).join("\n");
-	function harness(tab, { loadsAfterMs = 30 } = {}) {
+	function harness(tab, { loadsAfterMs = 30, stuckMinWaitMs = 4000 } = {}) {
 		const state = { ...tab };
 		const reloads = [];
 		const listeners = new Set();
@@ -27,8 +27,13 @@ export async function runTabWakeRegressions() {
 			},
 		};
 		if (state.status === "loading") finishLoading();
-		const wake = new Function("chrome", "log", "TAB_WAKE_TIMEOUT_MS", "TAB_COMPLETE_POLL_MS", `${functions}\nreturn wakeTabForPageCommand;`)(chrome, () => {}, 2000, 20);
-		return { wake, reloads };
+		const stillLoadingMessage = JSON.parse(/const TAB_STILL_LOADING_MESSAGE =\s*("(?:[^"\\]|\\.)*");/.exec(source)[1]);
+		const api = new Function(
+			"chrome", "log", "TAB_WAKE_TIMEOUT_MS", "TAB_COMPLETE_POLL_MS", "TAB_NAVIGATION_START_GRACE_MS", "TAB_STILL_LOADING_MESSAGE", "STUCK_PENDING_TAB_MEMORY_MS", "STUCK_PENDING_TAB_MIN_WAIT_MS",
+			"stuckPendingTabs", "tabCommandTaskChains", "TAB_COMMAND_TIMEOUT_MS", "wakeFrozenTab",
+			`${functions}\nreturn { wake: wakeTabForPageCommand, withTabCommand, stuckPendingTabs };`,
+		)(chrome, () => {}, 2000, 20, 0, stillLoadingMessage, 60000, stuckMinWaitMs, new Map(), new Map(), 15000, async () => true);
+		return { ...api, reloads, state };
 	}
 
 	const discarded = harness({ id: 7, status: "unloaded", discarded: true, active: false, url: "https://example.test/a" });
@@ -47,5 +52,35 @@ export async function runTabWakeRegressions() {
 	assert.equal(await loaded.wake(same), same, "a loaded tab passes straight through");
 	const slowPage = { id: 10, status: "loading", active: true, url: "https://example.test/d" };
 	assert.equal(await harness(slowPage).wake(slowPage), slowPage, "a page that is loading at its own URL is left to the page tools");
+
+	// A tab whose site has not answered: the first command waits out its
+	// limit, and the ones after it (queued behind it, or sent later) are
+	// refused at once until the site answers.
+	const waiting = { id: 11, status: "loading", active: true, url: "https://example.test/paper.pdf", pendingUrl: "https://example.test/paper.pdf" };
+	const stuck = harness(waiting, { loadsAfterMs: 60000, stuckMinWaitMs: 30 });
+	let ran = 0;
+	const hangs = () => { ran++; return new Promise(() => {}); };
+	const first = stuck.withTabCommand(11, hangs, 60);
+	const queued = stuck.withTabCommand(11, hangs, 5000);
+	await assert.rejects(first, /Timed out waiting for page command on tab 11/);
+	await assert.rejects(queued, /This tab is still loading: its site has not answered/, "a command queued behind it is refused, not run");
+	const startedAt = Date.now();
+	await assert.rejects(stuck.withTabCommand(11, hangs, 5000), /This tab is still loading/);
+	assert.ok(Date.now() - startedAt < 500, "a later command is refused at once");
+	assert.equal(ran, 1, "only the first command reached the tab");
+	assert.equal(await stuck.wake({ ...waiting }).then((tab) => tab.status), "loading", "and the wake does not wait for it again");
+	assert.equal(await stuck.withTabCommand(11, async () => "ran", 5000, { allowStuckPendingTab: true }), "ran", "a command that is not about the tab's own page still runs");
+	// The site answers: commands run again.
+	Object.assign(stuck.state, { status: "complete", pendingUrl: undefined });
+	assert.equal(await stuck.withTabCommand(11, async () => "ran", 5000), "ran");
+	assert.equal(stuck.stuckPendingTabs.size, 0);
+	// A slow command on a tab that is not waiting on a site marks nothing.
+	const fine = harness({ id: 12, status: "complete", active: true, url: "https://example.test/e" }, { stuckMinWaitMs: 30 });
+	await assert.rejects(fine.withTabCommand(12, hangs, 60), /Timed out waiting for page command/);
+	assert.equal(fine.stuckPendingTabs.size, 0);
+	// Nor does a quick failure on a tab that is mid-navigation (a link just clicked).
+	const clicked = harness({ id: 13, status: "loading", active: true, url: "https://example.test/f", pendingUrl: "https://example.test/g" }, { loadsAfterMs: 60000 });
+	await assert.rejects(clicked.withTabCommand(13, async () => { throw new Error("Request timed out"); }, 5000), /Request timed out/);
+	assert.equal(clicked.stuckPendingTabs.size, 0);
 	console.log("Discarded and still-opening tabs wake for page commands passed");
 }

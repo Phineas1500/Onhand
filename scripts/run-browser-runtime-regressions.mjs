@@ -2100,7 +2100,82 @@ async function assertSelectionFormatting() {
 	});
 	assert.match(coveredPdfSearch, /Exact-text coverage: 35\/35 PDF pages \(complete\)/);
 	assert.match(coveredPdfSearch, /rules out only this exact wording/i);
-	assert.match(coveredPdfSearch, /search multiple conceptually distinct phrasings/i);
+	assert.match(coveredPdfSearch, /search conceptually distinct phrasings \(several in one call, with alsoSearch\)/i);
+	// The phrase is on no page but its words are: the passages are shown, so
+	// the model does not search one wording after another, a round each.
+	const wordMatchPdfSearch = formatToolResultForModel("browser_pdf_search", {
+		search: {
+			query: "C4 фотосинтез",
+			matchCount: 0,
+			matches: [],
+			coverage: { searchedPageCount: 17, totalPageCount: 17, searchedAllPages: true },
+			wordMatches: [
+				{ pageNumber: 11, text: "Фотосинтез по пути С4 проводят около 7600 видов растений.", matchedWords: ["Фотосинтез", "С4"], startsPage: false, endsPage: false, matchKind: "words" },
+			],
+		},
+	});
+	assert.match(wordMatchPdfSearch, /No PDF matches found for "C4 фотосинтез"/);
+	assert.match(wordMatchPdfSearch, /These passages hold its words/);
+	assert.match(wordMatchPdfSearch, /1\. \[p\. 11\] words found: Фотосинтез, С4\n   …Фотосинтез по пути С4 проводят около 7600 видов растений\.…/);
+	assert.match(wordMatchPdfSearch, /do not show that the exact phrase is absent/);
+	assert.doesNotMatch(wordMatchPdfSearch, /conceptually distinct phrasings/);
+	// Several wordings in one call: one block each, and no invitation to search again.
+	const multiPdfSearch = formatToolResultForModel("browser_pdf_search", {
+		search: {
+			query: "фотодыхание | С4-фотосинтез",
+			matches: [],
+			queries: [
+				{ query: "фотодыхание", matchCount: 0, matches: [], coverage: { searchedPageCount: 17, totalPageCount: 17, searchedAllPages: true }, wordMatches: [{ pageNumber: 5, text: "при фотодыхании выделяется CO2", matchedWords: ["фотодыхании"], startsPage: true, endsPage: false }] },
+				{ query: "С4-фотосинтез", matchCount: 2, totalMatchCount: 2, matches: [{ pageNumber: 10, occurrence: 1, matchedText: "С4-фотосинтез", snippet: "С4-фотосинтез, или цикл Хэтча — Слэка" }], coverage: { searchedPageCount: 17, totalPageCount: 17, searchedAllPages: true } },
+			],
+		},
+	});
+	assert.match(multiPdfSearch, /No PDF matches found for "фотодыхание"[\s\S]*1\. \[p\. 5\] words found: фотодыхании\n   при фотодыхании выделяется CO2…/);
+	assert.match(multiPdfSearch, /PDF search for "С4-фотосинтез": 2 match\(es\)[\s\S]*\[p\. 10 occurrence 1\]/);
+	assert.match(multiPdfSearch, /These are all the searches of this call\./);
+	// A call that searched several wordings counts as several searches for an
+	// absence claim; the up-front passage ranking is not a search for a phrase.
+	const fullCoverage = { searchedPageCount: 35, totalPageCount: 35, searchedAllPages: true };
+	const readTrace = { state: "complete", toolName: "browser_pdf_read_pages", resultDetails: { pages: { pageNumbers: [1, 2, 3] } } };
+	const multiSearchScope = __browserRuntimeTest.deterministicPdfReviewScopeForTest({
+		toolTraces: [
+			{ state: "complete", toolName: "browser_pdf_search", args: { query: "waiting period" }, resultDetails: { search: { query: "waiting period | cooling-off", queries: [{ query: "waiting period", coverage: fullCoverage, matches: [] }, { query: "cooling-off", coverage: fullCoverage, matches: [] }] } } },
+			readTrace,
+		],
+	});
+	assert.equal(multiSearchScope?.searchCount, 2, "two wordings in one call are two searches");
+	assert.equal(multiSearchScope?.totalPageCount, 35);
+	const passageOnlyScope = __browserRuntimeTest.deterministicPdfReviewScopeForTest({
+		toolTraces: [
+			{ state: "complete", toolName: "browser_pdf_search", args: { query: "a", passagesOnly: true }, resultDetails: { search: { query: "a", coverage: fullCoverage, matches: [] } } },
+			{ state: "complete", toolName: "browser_pdf_search", args: { query: "b", passagesOnly: true }, resultDetails: { search: { query: "b", coverage: fullCoverage, matches: [] } } },
+			readTrace,
+		],
+	});
+	assert.equal(passageOnlyScope, null, "the up-front passage ranking is not a phrase search");
+	// A highlight sent alone is told to send the rest together; highlights
+	// sent together are not.
+	const roundOf = (...calls) => __browserRuntimeTest.assistantRoundToolCallsForTest({
+		role: "assistant",
+		content: [{ type: "text", text: "Marking." }, ...calls.map(([id, name]) => ({ type: "toolCall", id, name, arguments: {} }))],
+	});
+	assert.deepEqual(roundOf(["a", "browser_highlight_text"], ["n", "browser_show_note"]), [{ id: "a", name: "browser_highlight_text" }, { id: "n", name: "browser_show_note" }]);
+	assert.deepEqual(__browserRuntimeTest.assistantRoundToolCallsForTest({ role: "assistant", content: "plain text" }), []);
+	const soloRequest = { roundToolCalls: roundOf(["a", "browser_highlight_text"], ["n", "browser_show_note"]) };
+	assert.match(__browserRuntimeTest.soloHighlightHintForTest(soloRequest, "a"), /send all the remaining ones together in your next step/);
+	// Two highlights of one round run one after another, so the second can
+	// start seconds after the first: neither is alone.
+	const batchRequest = { roundToolCalls: roundOf(["a", "browser_highlight_text"], ["b", "browser_highlight_text"]) };
+	assert.equal(__browserRuntimeTest.soloHighlightHintForTest(batchRequest, "a"), "");
+	assert.equal(__browserRuntimeTest.soloHighlightHintForTest(batchRequest, "b"), "");
+	// The round is the last one reported: an earlier round's highlight does not
+	// make a later lone highlight part of a batch.
+	const laterRequest = { roundToolCalls: roundOf(["c", "browser_highlight_text"]) };
+	assert.match(__browserRuntimeTest.soloHighlightHintForTest(laterRequest, "c"), /send all the remaining ones together/);
+	// A highlight no reported round asked for (run by Onhand itself) gets none.
+	assert.equal(__browserRuntimeTest.soloHighlightHintForTest(laterRequest, "a"), "");
+	assert.equal(__browserRuntimeTest.soloHighlightHintForTest({ roundToolCalls: [] }, "missing"), "");
+	assert.equal(__browserRuntimeTest.soloHighlightHintForTest({}, "missing"), "");
 	const scopedPdfAbsenceReply = ensurePdfAbsenceReviewScopeForTest(
 		"No specific waiting period is stated for loans.",
 		{
@@ -3839,7 +3914,7 @@ async function assertPdfViewerFrameWaitsHaveTimeoutFallback() {
 	);
 	assert.match(
 		background,
-		/async function withTabCommand\(tabId, fn, timeoutMs = TAB_COMMAND_TIMEOUT_MS\) \{[\s\S]*?const scheduledTask = withOperationTimeout\(\s*previousTask\s*\.catch\(\(\) => \{\}\)\s*\.then\(\(\) => \{[\s\S]*?return wakeFrozenTab\(tabId\)\.then\(\(\) => fn\(\)\);\s*\}\),\s*timeoutMs,/,
+		/async function withTabCommand\(tabId, fn, timeoutMs = TAB_COMMAND_TIMEOUT_MS, options = \{\}\) \{[\s\S]*?const scheduledTask = withOperationTimeout\(\s*previousTask\s*\.catch\(\(\) => \{\}\)\s*\.then\(\(\) => \{[\s\S]*?return refuseStuckPendingTab\(tabId, options\)\.then\(\(\) => wakeFrozenTab\(tabId\)\)\.then\(\(\) => fn\(\)\);\s*\}\),\s*timeoutMs,/,
 		"tab command queues should time out the wait behind a prior page command (and the wake of a frozen tab), not only the command body",
 	);
 	const corpusCommandCase = background.match(/case "search_linked_pdf_corpus": \{[\s\S]*?(?=\n\t\tcase "activate_tab")/)?.[0] || "";
@@ -12812,6 +12887,13 @@ async function assertModelIntentClassifierOverridesPredicates() {
 	assert.match(runtimeSourceText, /sourceWasOpenedByThisRequest \? \{ \.\.\.backgroundParams, newTab: false, freshBackgroundSource: true \}/);
 	const backgroundSourceText = await readSourceFile(new URL("../packages/browser-extension/background.js", import.meta.url), "utf8");
 	assert.match(backgroundSourceText, /const freshBackgroundSource = args\.freshBackgroundSource === true && sourceTab\?\.active === false;/, "only an unvisited background tab skips the probes");
+	// Firefox and Opera have no sidePanel.onOpened, so an opened panel is
+	// reported when the panel page says it loaded.
+	assert.match(
+		backgroundSourceText,
+		/message\?\.type === "sidebar:native-panel-opened"[\s\S]{0,700}if \(!chrome\.sidePanel\?\.onOpened\?\.addListener\) \{\s+getOnhandBrowserRuntime\(\)\.trackEvent\("sidepanel_opened", \{ result: "ok" \}\)/,
+		"a browser without sidePanel.onOpened still reports an opened panel, once, and Chrome does not report it twice",
+	);
 	assert.match(backgroundSourceText, /const noPdfInSourceTab = freshBackgroundSource \|\| savedAddressOpen;/, "nor does the page a download link was on");
 	assert.match(backgroundSourceText, /if \(!initialSelectionHandoff && args\.disableSelectionHandoff !== true && !noPdfInSourceTab && !viewerAlreadyMounted\)/, "nor does a tab that already has Onhand's viewer");
 	assert.match(backgroundSourceText, /if \(Date\.now\(\) - startedAt < INLINE_VIEWER_PORT_GRACE_MS\) \{\s*await delay\(100\);\s*continue;/, "the runtime port gets a head start before the frame bridge");

@@ -27113,18 +27113,170 @@ async function describePdfTextLayer() {
 function foldTypesetPunctuation(value) {
   return value.replace(/[\u2018\u2019\u201B\u2032]/g, "'").replace(/[\u201C\u201D\u201F\u2033]/g, '"').replace(/[\u2010-\u2015\u2212]/g, "-");
 }
+var SEARCH_LOOKALIKE_LETTERS = { "\u0430": "a", "\u0441": "c", "\u0435": "e", "\u0451": "e", "\u043E": "o", "\u0440": "p", "\u0445": "x", "\u0443": "y" };
+var WORD_SEARCH_MAX_QUERY_WORDS = 24;
+var PDF_SEARCH_MAX_QUERIES = 6;
+function foldSearchWord(word) {
+  let folded = "";
+  for (const char of String(word || "").normalize("NFKC").toLowerCase()) folded += SEARCH_LOOKALIKE_LETTERS[char] || char;
+  return folded;
+}
+function searchWordsOf(text) {
+  const words = [];
+  for (const match of String(text || "").matchAll(/[\p{L}\p{M}\p{N}]+/gu)) {
+    words.push({ word: foldSearchWord(match[0]), start: match.index || 0, end: (match.index || 0) + match[0].length });
+  }
+  return words;
+}
+function searchWordMatch(queryWord, textWord) {
+  if (queryWord === textWord) return 1;
+  const query = [...queryWord];
+  const text = [...textWord];
+  const shorter = Math.min(query.length, text.length);
+  const longer = Math.max(query.length, text.length);
+  if (shorter < 4 || new RegExp("\\p{N}", "u").test(queryWord) || new RegExp("\\p{N}", "u").test(textWord)) return 0;
+  let stem = 0;
+  while (stem < shorter && query[stem] === text[stem]) stem += 1;
+  const longestEnding = longer - stem;
+  const latin = /^[a-z]+$/.test(queryWord) && /^[a-z]+$/.test(textWord);
+  const stemNeeded = latin ? stem === shorter ? 4 : 5 : longestEnding <= 2 ? 3 : 4;
+  return stem >= stemNeeded && longestEnding <= (latin ? 3 : 5) && stem * 2 >= longer ? 0.8 : 0;
+}
+function rankPassagesByWords(pages, query, options = {}) {
+  const maxPassages = Math.max(1, Math.min(12, Number(options.maxPassages || 5) || 5));
+  const windowWords = Math.max(10, Math.min(160, Number(options.windowWords || 90) || 90));
+  const queryWords = [...new Set(searchWordsOf(query).map((entry) => entry.word))].filter((word) => [...word].length >= 3 || new RegExp("\\p{N}", "u").test(word)).slice(0, WORD_SEARCH_MAX_QUERY_WORDS);
+  if (!queryWords.length) return { queryWords, passages: [] };
+  const matchCache = /* @__PURE__ */ new Map();
+  const matchesOf = (word) => {
+    let found = matchCache.get(word);
+    if (!found) {
+      found = [];
+      for (let index = 0; index < queryWords.length; index += 1) {
+        const weight = searchWordMatch(queryWords[index], word);
+        if (weight > 0) found.push([index, weight]);
+      }
+      matchCache.set(word, found);
+    }
+    return found;
+  };
+  const pageWords = pages.map((page) => {
+    let words = options.wordIndex?.get(page.pageNumber);
+    if (!words) {
+      words = searchWordsOf(page.text);
+      options.wordIndex?.set(page.pageNumber, words);
+    }
+    return { page, words };
+  });
+  const pagesWithWord = queryWords.map(() => 0);
+  for (const entry of pageWords) {
+    const seen = /* @__PURE__ */ new Set();
+    for (const word of entry.words) for (const [index] of matchesOf(word.word)) seen.add(index);
+    for (const index of seen) pagesWithWord[index] += 1;
+  }
+  const pageCount = Math.max(1, pageWords.length);
+  const worthOf = queryWords.map((word, index) => pagesWithWord[index] ? Math.log(1 + pageCount / pagesWithWord[index]) * ([...word].length <= 3 && !new RegExp("\\p{N}", "u").test(word) ? 0.4 : 1) : 0);
+  const candidates = [];
+  pageWords.forEach(({ page, words }, pageIndex) => {
+    if (options.minPageNumber && page.pageNumber < options.minPageNumber) return;
+    const hits = [];
+    for (let at = 0; at < words.length; at += 1) for (const [index, weight] of matchesOf(words[at].word)) hits.push([at, index, weight]);
+    for (let left = 0; left < hits.length; left += 1) {
+      if (left > 0 && hits[left - 1][0] === hits[left][0]) continue;
+      const matched = /* @__PURE__ */ new Map();
+      const pairs = /* @__PURE__ */ new Set();
+      let last = hits[left][0];
+      for (let right = left; right < hits.length && hits[right][0] <= hits[left][0] + windowWords; right += 1) {
+        const [at, index, weight] = hits[right];
+        const known = matched.get(index);
+        if (!known || weight > known.weight) matched.set(index, { weight, at });
+        last = at;
+        for (let next = right + 1; next < hits.length && hits[next][0] <= at + 1; next += 1) {
+          if (hits[next][0] === at + 1 && hits[next][1] === index + 1) pairs.add(index);
+        }
+      }
+      let score = 0;
+      for (const [index, entry] of matched) score += entry.weight * worthOf[index];
+      for (const index of pairs) score += 0.5 * Math.min(worthOf[index], worthOf[index + 1]);
+      candidates.push({ pageIndex, first: hits[left][0], last, score, matched });
+    }
+  });
+  candidates.sort((a, b) => b.score - a.score || b.matched.size - a.matched.size || a.pageIndex - b.pageIndex || a.first - b.first);
+  const needed = queryWords.length >= 4 ? 2 : 1;
+  const best = candidates[0]?.score || 0;
+  const chosen = [];
+  for (const candidate of candidates) {
+    if (chosen.length >= maxPassages) break;
+    if (candidate.score <= 0 || candidate.score < best * 0.4 || candidate.matched.size < needed) continue;
+    const { words } = pageWords[candidate.pageIndex];
+    const spare = Math.max(0, windowWords - (candidate.last - candidate.first));
+    const from = Math.max(0, candidate.first - Math.floor(spare / 2));
+    const to = Math.min(words.length - 1, candidate.last + Math.ceil(spare / 2));
+    if (chosen.some((other) => other.pageIndex === candidate.pageIndex && other.from <= to && from <= other.to)) continue;
+    chosen.push(Object.assign(candidate, { from, to }));
+  }
+  const passages = chosen.map((candidate) => {
+    const { page, words } = pageWords[candidate.pageIndex];
+    const { from, to } = candidate;
+    const matchedWords = [...candidate.matched.values()].sort((a, b) => a.at - b.at).map((entry) => page.text.slice(words[entry.at].start, words[entry.at].end));
+    return {
+      pageNumber: page.pageNumber,
+      text: normalizeText(page.text.slice(words[from].start, words[to].end)),
+      startsPage: from === 0,
+      endsPage: to === words.length - 1,
+      matchedWords: [...new Set(matchedWords)],
+      matchedWordCount: candidate.matched.size,
+      queryWordCount: queryWords.length,
+      score: Math.round(candidate.score * 100) / 100
+    };
+  });
+  return { queryWords, passages };
+}
 async function pdfSearch(options = {}) {
+  const first = String(options.query || options.text || "").trim();
+  const more = Array.isArray(options.queries) ? options.queries.map((query) => String(query || "").trim()).filter(Boolean) : [];
+  const queries = [...new Set([first, ...more].filter(Boolean))].slice(0, PDF_SEARCH_MAX_QUERIES);
+  if (queries.length <= 1) return await pdfSearchOne({ ...options, query: queries[0] || "" });
+  const searches = [];
+  const wordIndex = /* @__PURE__ */ new Map();
+  for (const query of queries) {
+    searches.push(await pdfSearchOne({ ...options, query, text: void 0, wordIndex, maxMatches: Math.min(5, Number(options.maxMatches || options.limit || 5) || 5) }));
+  }
+  const sum = (key) => searches.reduce((total, search) => total + Number(search[key] || 0), 0);
+  return {
+    ...searches[0],
+    query: queries.join(" | "),
+    matchCount: sum("totalMatchCount"),
+    totalMatchCount: sum("totalMatchCount"),
+    returnedMatchCount: sum("returnedMatchCount"),
+    truncated: searches.some((search) => search.truncated),
+    matches: searches.flatMap((search) => search.matches.map((match) => ({ ...match, query: search.query }))),
+    wordMatches: void 0,
+    queries: searches.map((search) => ({
+      query: search.query,
+      matchCount: search.matchCount,
+      totalMatchCount: search.totalMatchCount,
+      returnedMatchCount: search.returnedMatchCount,
+      truncated: search.truncated,
+      coverage: search.coverage,
+      matches: search.matches,
+      ...search.wordMatches ? { wordMatches: search.wordMatches } : {}
+    }))
+  };
+}
+async function pdfSearchOne(options = {}) {
   const query = String(options.query || options.text || "").trim();
   if (!query) throw new Error("PDF search requires a non-empty query.");
   const maxMatches = Math.max(1, Math.min(50, Number(options.maxMatches || options.limit || 8) || 8));
   const maxContextChars = Math.max(40, Math.min(1e3, Number(options.maxContextChars || 220) || 220));
   const pages = getPdfPages();
   const totalPageCount = Math.max(Number(pdfDocument?.numPages || 0), pages.length);
-  const normalizedQuery = foldTypesetPunctuation(normalizeText(query).toLowerCase());
+  const normalizedQuery = options.passagesOnly === true ? "" : foldTypesetPunctuation(normalizeText(query).toLowerCase());
   const matches = [];
   const searchedPageNumbers = [];
   const failedPageNumbers = [];
   const matchedPageNumbers = /* @__PURE__ */ new Set();
+  const pageTexts = [];
   let totalMatchCount = 0;
   await loadPageTexts(pages.filter((page) => isPendingPage(page)).map((page) => getPageNumber(page) || 0).filter(Boolean));
   for (const page of pages) {
@@ -27135,6 +27287,7 @@ async function pdfSearch(options = {}) {
     try {
       pageText = textLayer2 ? pdfPageText(page) : await getPageTextContent(pageNumber);
       searchedPageNumbers.push(pageNumber);
+      pageTexts.push({ pageNumber, text: pageText });
     } catch {
       failedPageNumbers.push(pageNumber);
       continue;
@@ -27177,7 +27330,13 @@ async function pdfSearch(options = {}) {
   }
   const searchedAllPages = totalPageCount > 0 && searchedPageNumbers.length === totalPageCount && failedPageNumbers.length === 0;
   const truncated = totalMatchCount > matches.length;
-  const textLayer = totalMatchCount === 0 ? await describePdfTextLayer() : null;
+  const wordMatches = totalMatchCount === 0 && options.exactOnly !== true ? rankPassagesByWords(pageTexts, query, {
+    maxPassages: Math.min(maxMatches, 5),
+    windowWords: Math.round(maxContextChars * 2 / 7),
+    minPageNumber: Number(options.minPageNumber) > 0 ? Number(options.minPageNumber) : void 0,
+    wordIndex: options.wordIndex instanceof Map ? options.wordIndex : void 0
+  }).passages.map((passage) => ({ ...passage, matchKind: "words" })) : [];
+  const textLayer = totalMatchCount === 0 && !wordMatches.length && options.passagesOnly !== true ? await describePdfTextLayer() : null;
   return {
     surface: "pdf",
     viewer: "onhand-pdf-viewer",
@@ -27198,6 +27357,7 @@ async function pdfSearch(options = {}) {
       matchedPageNumbers: [...matchedPageNumbers].sort((left, right) => left - right)
     },
     matches,
+    ...wordMatches.length ? { wordMatches } : {},
     ...textLayer ? { textLayer } : {}
   };
 }
