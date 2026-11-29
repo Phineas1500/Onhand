@@ -2157,25 +2157,60 @@ async function assertSelectionFormatting() {
 	// sent together are not.
 	const roundOf = (...calls) => __browserRuntimeTest.assistantRoundToolCallsForTest({
 		role: "assistant",
-		content: [{ type: "text", text: "Marking." }, ...calls.map(([id, name]) => ({ type: "toolCall", id, name, arguments: {} }))],
+		content: [{ type: "text", text: "Marking." }, ...calls.map(([id, name, args = {}]) => ({ type: "toolCall", id, name, arguments: args }))],
 	});
-	assert.deepEqual(roundOf(["a", "browser_highlight_text"], ["n", "browser_show_note"]), [{ id: "a", name: "browser_highlight_text" }, { id: "n", name: "browser_show_note" }]);
+	assert.deepEqual(roundOf(["a", "browser_highlight_text"], ["n", "browser_show_note"]), [{ id: "a", name: "browser_highlight_text", note: false }, { id: "n", name: "browser_show_note", note: false }]);
+	assert.deepEqual(roundOf(["a", "browser_highlight_text", { text: "x", note: " Why it matters. " }], ["b", "browser_highlight_text", { text: "y", note: "  " }]).map((call) => call.note), [true, false]);
 	assert.deepEqual(__browserRuntimeTest.assistantRoundToolCallsForTest({ role: "assistant", content: "plain text" }), []);
+	const hintFor = __browserRuntimeTest.highlightResultHintForTest;
 	const soloRequest = { roundToolCalls: roundOf(["a", "browser_highlight_text"], ["n", "browser_show_note"]) };
-	assert.match(__browserRuntimeTest.soloHighlightHintForTest(soloRequest, "a"), /send all the remaining ones together in your next step/);
+	assert.match(hintFor(soloRequest, "a"), /send all the remaining ones together in your next step/);
 	// Two highlights of one round run one after another, so the second can
 	// start seconds after the first: neither is alone.
 	const batchRequest = { roundToolCalls: roundOf(["a", "browser_highlight_text"], ["b", "browser_highlight_text"]) };
-	assert.equal(__browserRuntimeTest.soloHighlightHintForTest(batchRequest, "a"), "");
-	assert.equal(__browserRuntimeTest.soloHighlightHintForTest(batchRequest, "b"), "");
+	assert.equal(hintFor(batchRequest, "a"), "");
+	assert.equal(hintFor(batchRequest, "b"), "");
 	// The round is the last one reported: an earlier round's highlight does not
 	// make a later lone highlight part of a batch.
 	const laterRequest = { roundToolCalls: roundOf(["c", "browser_highlight_text"]) };
-	assert.match(__browserRuntimeTest.soloHighlightHintForTest(laterRequest, "c"), /send all the remaining ones together/);
+	assert.match(hintFor(laterRequest, "c"), /send all the remaining ones together/);
 	// A highlight no reported round asked for (run by Onhand itself) gets none.
-	assert.equal(__browserRuntimeTest.soloHighlightHintForTest(laterRequest, "a"), "");
-	assert.equal(__browserRuntimeTest.soloHighlightHintForTest({ roundToolCalls: [] }, "missing"), "");
-	assert.equal(__browserRuntimeTest.soloHighlightHintForTest({}, "missing"), "");
+	assert.equal(hintFor(laterRequest, "a"), "");
+	assert.equal(hintFor({ roundToolCalls: [] }, "missing"), "");
+	assert.equal(hintFor({}, "missing"), "");
+	// A PDF answer is sent back at the end when no note landed. The highlights
+	// say so while the model is still marking: once a round, with the first
+	// highlight of the round that lands, and in place of the "sent alone"
+	// reminder.
+	const pdfRead = { toolName: "browser_pdf_read_pages", state: "complete", resultSummary: "PDF pages 1-12" };
+	const pdfBare = () => ({ displayPrompt: "How do C3 and C4 plants differ?", toolTraces: [pdfRead], roundToolCalls: roundOf(["a", "browser_highlight_text", { text: "x" }], ["b", "browser_highlight_text", { text: "y" }]) });
+	const pdfTwoBare = pdfBare();
+	assert.match(hintFor(pdfTwoBare, "a"), /None of this answer's highlights has a note yet, and an answer from a PDF carries at least one/);
+	assert.equal(hintFor(pdfTwoBare, "b"), "", "the note reminder comes once a round");
+	// The round's first highlight failed to match (its result never asks): the
+	// next one that lands carries the reminder.
+	const firstMissed = pdfBare();
+	assert.match(hintFor(firstMissed, "b"), /call browser_show_note on the highlight that carries the explanation/);
+	assert.match(hintFor(pdfBare(), "a"), /Do not highlight a passage again to add its note/);
+	// A later round that still brings no note is told again.
+	const nextRound = { ...pdfTwoBare, roundToolCalls: roundOf(["c", "browser_highlight_text", { text: "z" }]) };
+	assert.match(hintFor(nextRound, "c"), /has a note yet/);
+	assert.doesNotMatch(hintFor({ ...pdfBare(), roundToolCalls: roundOf(["a", "browser_highlight_text", { text: "x" }]) }, "a"), /send all the remaining ones together/, "the note reminder already covers the highlights still to place");
+	// A note in the same round, in an earlier round, or a prompt that forbids
+	// page changes: nothing to say about notes.
+	assert.equal(hintFor({ ...pdfBare(), roundToolCalls: roundOf(["a", "browser_highlight_text", { text: "x", note: "Why." }], ["b", "browser_highlight_text", { text: "y" }]) }, "b"), "");
+	assert.equal(hintFor({ ...pdfBare(), roundToolCalls: roundOf(["a", "browser_highlight_text", { text: "x" }], ["b", "browser_highlight_text", { text: "y" }], ["n", "browser_show_note", { annotationId: "m1", note: "Why." }]) }, "b"), "");
+	assert.equal(hintFor({ ...pdfBare(), toolTraces: [pdfRead, { toolName: "browser_show_note", state: "complete", resultSummary: "Added note" }] }, "b"), "");
+	assert.equal(hintFor({ ...pdfBare(), displayPrompt: "How do C3 and C4 plants differ? Do not add highlights or notes." }, "b"), "");
+	assert.equal(hintFor({ ...pdfBare(), toolTraces: [] }, "b"), "", "an ordinary web page has no note rule");
+	// The same passage highlighted again returns the annotation it already
+	// has; the result says that nothing new was marked.
+	const earlierMark = { toolCallId: "a", toolName: "browser_highlight_text", state: "complete", resultSummary: 'Highlighted "x" on Paper. annotationId: mark-1.' };
+	const repeatRequest = { toolTraces: [earlierMark, { toolName: "browser_show_note", state: "complete", resultSummary: "Added note" }], roundToolCalls: roundOf(["r", "browser_highlight_text", { text: "x" }]) };
+	assert.match(hintFor(repeatRequest, "r", "mark-1"), /already highlighted for this answer, so nothing new was marked/);
+	assert.doesNotMatch(hintFor(repeatRequest, "r", "mark-1"), /send all the remaining ones together/);
+	assert.doesNotMatch(hintFor(repeatRequest, "r", "mark-2"), /already highlighted/);
+	assert.doesNotMatch(hintFor({ ...repeatRequest, roundToolCalls: roundOf(["a", "browser_highlight_text", { text: "x" }]) }, "a", "mark-1"), /already highlighted/, "a highlight is not a repeat of itself");
 	const scopedPdfAbsenceReply = ensurePdfAbsenceReviewScopeForTest(
 		"No specific waiting period is stated for loans.",
 		{
@@ -6005,6 +6040,31 @@ async function assertConstitutionPromptContract() {
 		"PDF page reads that feed an answer should require a retry when no highlight/note succeeded",
 	);
 	assert.match(buildPdfAnchorRetryPromptForTest(pdfReadWithoutAnchorsRequest, "Draft answer"), /You read PDF pages for this answer but did not leave a durable PDF source highlight/);
+	// Highlights without a note: the message asks for the note alone, names the
+	// highlights, and rules out marking or jumping again.
+	const pdfMarkedWithoutNoteRequest = {
+		...pdfReadWithoutAnchorsRequest,
+		toolTraces: [
+			...pdfReadWithoutAnchorsRequest.toolTraces,
+			{ toolName: "browser_highlight_text", state: "complete", args: { text: "Chlorophyll absorbs red and blue light and reflects green." }, resultSummary: 'Highlighted "Chlorophyll absorbs red and blue light" on Paper - https://example.test/p.pdf [tabId 41]. annotationId: onhand-pdf-a1.' },
+			{ toolName: "browser_highlight_text", state: "complete", args: { text: "Carotenoids widen the range of light a plant can use." }, resultSummary: 'Highlighted "Carotenoids widen the range" on Paper - https://example.test/p.pdf [tabId 41]. annotationId: onhand-pdf-a2.' },
+			{ toolName: "browser_highlight_text", state: "complete", args: { text: "Chlorophyll absorbs red and blue light and reflects green." }, resultSummary: 'Highlighted "Chlorophyll absorbs red and blue light" on Paper - https://example.test/p.pdf [tabId 41]. annotationId: onhand-pdf-a1.' },
+		],
+	};
+	assert.equal(shouldRequirePdfAnchorRetryForTest(pdfMarkedWithoutNoteRequest), true, "a PDF answer with highlights and no note is still sent back");
+	const noteOnlyPrompt = buildPdfAnchorRetryPromptForTest(pdfMarkedWithoutNoteRequest, "Draft answer [[cite:onhand-pdf-a1]]");
+	assert.match(noteOnlyPrompt, /^The highlights for this answer are in place, but none has a note, and an answer from a PDF carries at least one\./);
+	assert.doesNotMatch(noteOnlyPrompt, /did not leave a durable PDF source highlight/);
+	assert.match(noteOnlyPrompt, /Call browser_show_note on the highlight that carries the explanation/);
+	assert.match(noteOnlyPrompt, /under 280 characters/);
+	assert.match(noteOnlyPrompt, /- annotationId onhand-pdf-a1 \(tabId 41\): "Chlorophyll absorbs red and blue light and reflects green\."/);
+	assert.match(noteOnlyPrompt, /- annotationId onhand-pdf-a2 \(tabId 41\)/);
+	assert.equal(noteOnlyPrompt.match(/annotationId onhand-pdf-a1/g).length, 1, "a passage highlighted twice is listed once");
+	assert.match(noteOnlyPrompt, /Do not call browser_highlight_text, browser_pdf_jump_to_page or browser_scroll_to_annotation for this/);
+	assert.match(noteOnlyPrompt, /give your answer again as written below/);
+	assert.match(noteOnlyPrompt, /Your answer:\nDraft answer \[\[cite:onhand-pdf-a1\]\]/);
+	const oneMarkPrompt = buildPdfAnchorRetryPromptForTest({ ...pdfMarkedWithoutNoteRequest, toolTraces: pdfMarkedWithoutNoteRequest.toolTraces.slice(0, -2) }, "Draft answer");
+	assert.match(oneMarkPrompt, /^The highlight for this answer is in place, but it has no note/);
 		assert.match(buildPdfAnchorRetryPromptForTest(pdfReadWithoutAnchorsRequest, "Draft answer"), /browser_highlight_text/);
 		assert.match(buildPdfAnchorRetryPromptForTest(pdfReadWithoutAnchorsRequest, "Draft answer"), /browser_show_note/);
 		assert.match(buildPdfAnchorRetryPromptForTest(pdfReadWithoutAnchorsRequest, "Draft answer"), /under 280 characters/);
@@ -6588,6 +6648,28 @@ async function assertConstitutionPromptContract() {
 		shouldRequirePdfAnchorRetryForTest({ ...pdfReadWithoutAnchorsRequest, displayPrompt: "What does this mean? Do not add highlights or notes." }),
 		false,
 		"explicit no-page-change prompts should not trigger the PDF anchor retry",
+	);
+	// G18 on a PDF: a follow-up that scrolled to an earlier answer's highlight
+	// has its source marker; one that also placed a highlight of its own still
+	// owes that highlight's note.
+	const reusedPdfAnchor = { toolName: "browser_scroll_to_annotation", state: "complete", args: { annotationId: "onhand-pdf-earlier-1" }, resultSummary: "Scrolled to annotationId onhand-pdf-earlier-1." };
+	assert.equal(
+		shouldRequirePdfAnchorRetryForTest({ ...pdfReadWithoutAnchorsRequest, toolTraces: [...pdfReadWithoutAnchorsRequest.toolTraces, reusedPdfAnchor] }),
+		false,
+		"a PDF follow-up that reuses an earlier highlight should not be sent back for a new one",
+	);
+	assert.equal(
+		shouldRequirePdfAnchorRetryForTest({ ...pdfReadWithoutAnchorsRequest, toolTraces: [...pdfReadWithoutAnchorsRequest.toolTraces, { ...reusedPdfAnchor, resultSummary: "Guardrail blocked browser_scroll_to_annotation: the annotation was not found." }] }),
+		true,
+		"a scroll that a guardrail refused is not a reused highlight",
+	);
+	assert.equal(
+		shouldRequirePdfAnchorRetryForTest({
+			...pdfReadWithoutAnchorsRequest,
+			toolTraces: [...pdfReadWithoutAnchorsRequest.toolTraces, reusedPdfAnchor, { toolName: "browser_highlight_text", state: "complete", resultSummary: 'Highlighted "x". annotationId: onhand-pdf-new-2.' }],
+		}),
+		true,
+		"a new highlight placed beside a reused one still needs its note",
 	);
 	assert.equal(
 		shouldRequirePdfAnchorRetryForTest({ ...pdfReadWithoutAnchorsRequest, pdfAnchorRetry: true }),

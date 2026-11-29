@@ -88148,6 +88148,9 @@ var VISIBLE_TEXT_TOOL_MAX_CHARS = 2400;
 var PDF_READ_PREFLIGHT_MAX_PAGES = 12;
 var PDF_READ_PREFLIGHT_MAX_CHARS = 8e3;
 var SOLO_HIGHLIGHT_HINT = " If this answer needs more highlights, send all the remaining ones together in your next step, as parallel calls with their notes, and then write the answer: each separate step is a full round the user waits through.";
+var PDF_NOTE_UP_FRONT_RULE = "An answer from a PDF carries at least one note: give the highlight that carries the explanation its note in the same browser_highlight_text call (note and noteTitle). A note added afterwards costs another step.";
+var PDF_NOTE_MISSING_HINT = " None of this answer's highlights has a note yet, and an answer from a PDF carries at least one. In your next step, call browser_show_note on the highlight that carries the explanation (its annotationId is in these results), together with any highlights still to place; then write the answer. Do not highlight a passage again to add its note.";
+var REPEATED_HIGHLIGHT_HINT = " This passage was already highlighted for this answer, so nothing new was marked. Do not highlight it again; a note for it goes through browser_show_note with this annotationId.";
 var PDF_PASSAGE_PREFLIGHT_MAX_PASSAGES = 5;
 var PDF_PASSAGE_PREFLIGHT_CONTEXT_CHARS = 450;
 var PDF_PASSAGE_PREFLIGHT_PASSAGE_CHARS = 900;
@@ -88426,7 +88429,7 @@ var CAPTURE_STATE_SCHEMA = typebox_exports.Object({
 var HIGHLIGHT_TEXT_SCHEMA = typebox_exports.Object({
   ...TAB_MATCH_SCHEMA,
   text: typebox_exports.String({ description: "Exact visible or PDF-reader text to highlight on the page" }),
-  note: typebox_exports.Optional(typebox_exports.String({ description: `Optional short interpretive margin note to attach to this highlight as soon as it lands (${MARK_POLICY.noteShapePhrase}); same rules as browser_show_note. Use it instead of a separate browser_show_note call for a highlight you are placing now.` })),
+  note: typebox_exports.Optional(typebox_exports.String({ description: `Optional short interpretive margin note to attach to this highlight as soon as it lands (${MARK_POLICY.noteShapePhrase}); same rules as browser_show_note. Use it instead of a separate browser_show_note call for a highlight you are placing now. An answer from a PDF needs at least one note.` })),
   noteTitle: typebox_exports.Optional(typebox_exports.String({ description: `Title shown above the note: ${MARK_POLICY.noteTitlePhrase}, not a generic word such as "Note" or "Key point". Set it whenever note is set.` })),
   occurrence: typebox_exports.Optional(typebox_exports.Number({ description: "1-based occurrence of the match to highlight" })),
   clearExisting: typebox_exports.Optional(typebox_exports.Boolean({ description: "Clear existing Onhand highlights first. Defaults to false so follow-up source highlights accumulate." })),
@@ -91851,7 +91854,9 @@ function shouldRequirePdfAnchorRetry(request2) {
   if (!request2 || request2.aborted || request2.pdfAnchorRetry) return false;
   if (promptForbidsPageChanges(request2.displayPrompt)) return false;
   if (!hasCompletedToolTrace(request2, "browser_pdf_read_pages")) return false;
-  return !(hasCompletedToolTrace(request2, "browser_highlight_text") && hasCompletedToolTrace(request2, "browser_show_note"));
+  const marked = hasCompletedToolTrace(request2, "browser_highlight_text");
+  if (!marked && completedReusedAnchorCount(request2) > 0) return false;
+  return !(marked && hasCompletedToolTrace(request2, "browser_show_note"));
 }
 function promptAsksForVisualMechanism(prompt) {
   const text = ownWordsPromptText(prompt);
@@ -91902,6 +91907,28 @@ function buildPdfAnchorRetryPrompt(request2, assistantText) {
   const traces = Array.isArray(request2?.toolTraces) ? request2.toolTraces : [];
   const pdfTraceText = traces.filter((trace) => trace?.state === "complete" && ["browser_pdf_search", "browser_pdf_read_pages", "browser_pdf_jump_to_page"].includes(trace.toolName)).map((trace) => `${trace.toolName}:
 ${truncateStructuredText(String(trace.resultSummary || ""), 2400)}`).filter(Boolean).join("\n\n");
+  const marked = /* @__PURE__ */ new Set();
+  const marks = traces.filter(isCompletedSourceHighlightTrace).map((trace) => {
+    const annotationId = markerGateAnnotationId(trace);
+    if (!annotationId || marked.has(annotationId)) return "";
+    marked.add(annotationId);
+    const tabId = String(trace?.resultSummary || "").match(/\[tabId (\d+)\]/)?.[1];
+    const text = truncate2(String(trace?.args?.text || "").replace(/\s+/g, " ").trim(), 110);
+    return `- annotationId ${annotationId}${tabId ? ` (tabId ${tabId})` : ""}${text ? `: "${text}"` : ""}`;
+  }).filter(Boolean);
+  if (marks.length && !hasCompletedToolTrace(request2, "browser_show_note")) {
+    const one = marks.length === 1;
+    return [
+      `The highlight${one ? "" : "s"} for this answer ${one ? "is" : "are"} in place, but ${one ? "it has no note" : "none has a note"}, and an answer from a PDF carries at least one.`,
+      `Call browser_show_note on the highlight that carries the explanation: ${MARK_POLICY.noteShapePhrase}, ${MARK_POLICY.noteJobPhrase}, with a title, and not a paraphrase of the highlight. More than one note goes in the same step as parallel calls.`,
+      marks.join("\n"),
+      "Do not call browser_highlight_text, browser_pdf_jump_to_page or browser_scroll_to_annotation for this: the highlights are already on the page, and nothing needs to be marked or shown again.",
+      "After the note lands, give your answer again as written below, citing the same highlights. Do not say that you highlighted or added a note.",
+      `Original user question: ${stripVoicePromptPrefix(request2?.displayPrompt || "")}`,
+      assistantText ? `Your answer:
+${truncateStructuredText(assistantText, 3e3)}` : ""
+    ].filter(Boolean).join("\n\n");
+  }
   return [
     "You read PDF pages for this answer but did not leave a durable PDF source highlight.",
     "Before answering, call browser_pdf_jump_to_page if useful, then call browser_highlight_text with exact text copied from the PDF page/read result, then call browser_show_note with one short marginal note under 280 characters on that highlight.",
@@ -96867,7 +96894,7 @@ var __browserRuntimeTest = {
   isConnectionErrorForTest: isConnectionError2,
   describeConnectionErrorForTest: describeConnectionError,
   formatPdfSearchForModelForTest: formatPdfSearchForModel,
-  soloHighlightHintForTest: soloHighlightHint,
+  highlightResultHintForTest: highlightResultHint,
   assistantRoundToolCallsForTest: assistantRoundToolCalls,
   deterministicPdfReviewScopeForTest: deterministicPdfReviewScope,
   buildUnloadedPdfTabContextForTest: buildUnloadedPdfTabContext,
@@ -97425,12 +97452,31 @@ function createRecordLearningEventTool(recordLearningEvent) {
 }
 function assistantRoundToolCalls(message) {
   const content = Array.isArray(message?.content) ? message.content : [];
-  return content.filter((part) => part?.type === "toolCall").map((part) => ({ id: String(part?.id || ""), name: String(part?.name || "") }));
+  return content.filter((part) => part?.type === "toolCall").map((part) => ({ id: String(part?.id || ""), name: String(part?.name || ""), note: Boolean(String(part?.arguments?.note || "").trim()) }));
 }
-function soloHighlightHint(request2, toolCallId) {
+function pdfAnswerLacksNote(request2, round) {
+  if (!hasCompletedToolTrace(request2, "browser_pdf_read_pages")) return false;
+  if (promptForbidsPageChanges(request2?.displayPrompt)) return false;
+  if (hasCompletedToolTrace(request2, "browser_show_note")) return false;
+  return !round.some((call) => call?.name === "browser_show_note" || call?.name === "browser_highlight_text" && call?.note);
+}
+function highlightResultHint(request2, toolCallId, annotationId = "") {
   const round = Array.isArray(request2?.roundToolCalls) ? request2.roundToolCalls : [];
-  if (!round.some((call) => call?.id === toolCallId && call?.name === "browser_highlight_text")) return "";
-  return round.filter((call) => call?.name === "browser_highlight_text").length > 1 ? "" : SOLO_HIGHLIGHT_HINT;
+  const highlights = round.filter((call) => call?.name === "browser_highlight_text");
+  if (!highlights.some((call) => call?.id === toolCallId)) return "";
+  const hints = [];
+  const repeated = Boolean(annotationId) && (Array.isArray(request2?.toolTraces) ? request2.toolTraces : []).some((trace) => trace?.toolCallId !== toolCallId && isCompletedSourceHighlightTrace(trace) && markerGateAnnotationId(trace) === annotationId);
+  if (repeated) hints.push(REPEATED_HIGHLIGHT_HINT);
+  if (pdfAnswerLacksNote(request2, round)) {
+    const roundKey = String(round[0]?.id || "");
+    if (request2.noteReminderRound !== roundKey) {
+      request2.noteReminderRound = roundKey;
+      hints.push(PDF_NOTE_MISSING_HINT);
+    }
+  } else if (highlights.length === 1 && !repeated) {
+    hints.push(SOLO_HIGHLIGHT_HINT);
+  }
+  return hints.join("");
 }
 function createTools(host, artifactHooks, prepareCommandParams = (params) => params, recordLearningEvent = async (event) => applyLearningEvent(createEmptyLearnerState("learning"), event, { mode: "learning" }), recordEffectiveCommandParams = () => {
 }, guardCommand = () => null, runHighlightScanFallback = async () => null, recordCompanionToolCall = () => {
@@ -97607,7 +97653,7 @@ function createTools(host, artifactHooks, prepareCommandParams = (params) => par
       const highlighted = await withToolCommandTimeout(`${name} tool call`, HIGHLIGHT_TOOL_CALL_TIMEOUT_MS, executeCommand);
       if (highlighted?.details?.guardrail) return highlighted;
       const noteStatus = companionNoteParams ? await addCompanionNote(String(_toolCallId || name), companionNoteParams, highlighted?.details) : "";
-      const soloHint = highlightFollowUpHint(String(_toolCallId || name));
+      const soloHint = highlightFollowUpHint(String(_toolCallId || name), compactActionText(highlighted?.details?.annotation?.annotationId));
       if (!noteStatus && !soloHint) return highlighted;
       const content = Array.isArray(highlighted?.content) ? highlighted.content : [];
       return { ...highlighted, content: content.map((part, index) => index === 0 && part?.type === "text" ? { ...part, text: `${part.text}${noteStatus || ""}${soloHint}` } : part) };
@@ -100129,7 +100175,10 @@ function createOnhandBrowserRuntime(host) {
         `Onhand already read ${coverage} in its viewer for you (a completed browser_pdf_read_pages call on tabId ${tabId}). The PDF reader notes above describe the browser's own viewer before the handoff; this is the text.`,
         toolResultTextForModel(toolName2, result),
         restOfPdf,
-        restOfPdf ? "Answer and mark from this text and these passages when they hold the answer. If they do not, search once with browser_pdf_search, with every wording you want to try in that one call (query plus alsoSearch), and do that reading before your first highlight." : "Answer and mark from this text. Call browser_pdf_search or browser_pdf_read_pages only for pages beyond it, and do that reading before your first highlight."
+        restOfPdf ? "Answer and mark from this text and these passages when they hold the answer. If they do not, search once with browser_pdf_search, with every wording you want to try in that one call (query plus alsoSearch), and do that reading before your first highlight." : "Answer and mark from this text. Call browser_pdf_search or browser_pdf_read_pages only for pages beyond it, and do that reading before your first highlight.",
+        // The end-of-answer check requires a note on a PDF answer; said
+        // here, it arrives with the highlight instead of in a later round.
+        promptForbidsPageChanges(prompt) ? "" : PDF_NOTE_UP_FRONT_RULE
       ].filter(Boolean).join("\n");
     } catch (error2) {
       host.log?.("PDF read preflight failed", error2);
@@ -103273,7 +103322,7 @@ Mark and answer from this text. Call browser_extract_content again only to conti
               },
               (...call) => recordCompanionToolCall(session, ...call),
               (effectiveParams) => restoreMissingSessionAnnotation(session, effectiveParams),
-              (toolCallId) => soloHighlightHint(activeRequest, toolCallId)
+              (toolCallId, annotationId) => highlightResultHint(activeRequest, toolCallId, annotationId)
             ),
             prompt,
             attachments,
