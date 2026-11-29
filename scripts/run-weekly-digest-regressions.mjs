@@ -57,4 +57,38 @@ const withFeatures = buildDigest(rows, {
 }).text;
 assert.match(withFeatures, /Features used \(installs, times\):\n- used right-click Explain: 2 installs, 4 times\n- copied notes: 1 install, 1 time\n\n/);
 assert.doesNotMatch(withFeatures, /starter question|started voice/, "test devices are left out of feature use");
-console.log("Weekly digest: counts, ChromeOS split, install list, test exclusion, feature use and uninstall answers passed");
+
+// The daily "still installed" event: such an install is seen but did nothing.
+// An unpacked build's events are marked and left out with its Worker rows.
+const laterRows = [
+	...rows,
+	row({ device_hash: "ext-quiet", source: "extension", event: "extension_active", user_agent: "edge/windows", country: "MA", extension_version: "0.4.22", first_seen: "2026-10-20 08:00:00", last_seen: "2026-10-26 08:00:00" }),
+	// Asked three weeks ago, and only still installed since.
+	row({ device_hash: "ext-lapsed", source: "extension", event: "prompt_succeeded", turn_id: "turn-lapsed", user_agent: "chrome/mac", country: "TR", extension_version: "0.4.20", first_seen: "2026-10-03 08:00:00", last_seen: "2026-10-03 08:10:00" }),
+	row({ device_hash: "ext-lapsed", source: "extension", event: "extension_active", user_agent: "chrome/mac", country: "TR", extension_version: "0.4.22", first_seen: "2026-10-21 08:00:00", last_seen: "2026-10-25 08:00:00" }),
+	row({ device_hash: "ext-dev", source: "extension", event: "prompt_succeeded", turn_id: "turn-dev", dev_build: "1" }),
+	row({ device_hash: "worker-dev", source: "free-tier", event: "chat_stream_complete", turn_id: "turn-dev", events: "11" }),
+];
+const later = buildDigest(laterRows, { now }).text;
+assert.match(later, /Real installs seen this week: 4 \(new this week: 2\)/);
+assert.match(later, /Opened Onhand, set it up or asked: 2\. Only still installed: 2/);
+assert.match(later, /- 2026-10-20 NEW {2}windows {2}MA {2}0\.4\.22 {2}still installed\n/);
+assert.match(later, /- 2026-10-03 {2}mac {2}TR {2}0\.4\.20\/0\.4\.22 {2}asked \(1 questions, 0 answers\)/);
+assert.match(later, /Left out as tests: 2 installs, 18 answers\./);
+assert.match(text, /Opened Onhand, set it up or asked: 2\. Only still installed: 0/);
+assert.match(text, /Answers marked not helpful: none this week\./);
+
+// "Not helpful" reports: reasons tallied, each listed with what the turn looked like.
+const withAnswerFeedback = buildDigest(rows, {
+	now,
+	answerFeedback: [
+		{ received_at: "2026-10-24T09:00:00.000Z", reason: "marks", comment: "It highlighted the wrong paragraph.", extension_version: "0.4.22", ai_model: "gpt-6-luna", learning_mode: true, page_kind: "pdf", duration_ms: 18250, tool_failure_reasons: "highlight_text:no_match*2", activity_summary: [{ kind: "tool", tool_name: "read_page", state: "complete" }, { kind: "tool", tool_name: "highlight_text", state: "error" }], dev_build: false, country: "US" },
+		{ received_at: "2026-10-25T09:00:00.000Z", reason: "wrong", comment: "", extension_version: "", ai_model: "", learning_mode: false, page_kind: "", duration_ms: 0, tool_failure_reasons: "", activity_summary: [], dev_build: false, country: "" },
+		{ received_at: "2026-10-25T10:00:00.000Z", reason: "slow", comment: "our own test", ai_model: "gpt-6-luna", dev_build: true, country: "US" },
+	],
+}).text;
+assert.match(withAnswerFeedback, /Answers marked not helpful: 2\nReasons: highlights were off 1, wrong or made up 1\n/);
+assert.match(withAnswerFeedback, /- 2026-10-24 {2}highlights were off \(gpt-6-luna, pdf, Learning Mode, 18 s, 2 tool steps, 1 failed, highlight_text:no_match\*2, 0\.4\.22, US\): "It highlighted the wrong paragraph\."\n/);
+assert.match(withAnswerFeedback, /- 2026-10-25 {2}wrong or made up\n/);
+assert.doesNotMatch(withAnswerFeedback, /our own test/, "reports from unpacked builds are left out");
+console.log("Weekly digest: counts, ChromeOS split, install list, test exclusion, still-installed installs, feature use, answer feedback and uninstall answers passed");

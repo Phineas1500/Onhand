@@ -51,7 +51,7 @@ const API_PROVIDERS = {
 const VOICE_MODEL = "GPT-Live 1.1";
 const VOICE_PRICE = "$0.05 per connected minute, plus model usage";
 const DIAGNOSTICS_OPTIONAL_HELP =
-	"Sends only the extension version, model category, event names, coarse errors, redacted crash reports and counts. Never prompts, page content, URLs, screenshots, saved sessions, transcripts or keys.";
+	"Sends the extension version, model category, event names, coarse errors, redacted crash reports and counts, under a random ID for this install. Never prompts, page content, URLs, screenshots, saved sessions, transcripts or keys.";
 const DIAGNOSTICS_FREE_HELP =
 	"Required for Onhand Free, so Onhand can watch reliability, usage limits, costs, crashes and abuse. Still never sends prompts, page content, URLs, screenshots, saved sessions, transcripts or keys.";
 const DIAGNOSTICS_FIREFOX_HELP =

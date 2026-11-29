@@ -191,6 +191,12 @@ function initializeExtensionSurface() {
 	getOnhandBrowserRuntime()
 		.startErrorReporting()
 		.catch((error) => log("Could not start error reporting", error?.message || String(error)));
+	// Diagnostics an earlier run could not deliver, then today's "still installed" event.
+	getOnhandBrowserRuntime()
+		.sendQueuedDiagnostics()
+		.catch(() => {})
+		.then(() => trackActiveDay())
+		.catch((error) => log("Could not record the active day", error?.message || String(error)));
 	configureSidePanelActionClick();
 	configureOperaSidebarAction();
 	ensureOffscreenDocument().catch((error) => {
@@ -17211,6 +17217,22 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 			return;
 		}
 
+		if (message?.type === "sidebar:preview-answer-feedback") {
+			const result = await getOnhandBrowserRuntime().previewAnswerFeedback({ turnId: String(message.turnId || "") });
+			sendResponse({ ok: true, result });
+			return;
+		}
+
+		if (message?.type === "sidebar:submit-answer-feedback") {
+			const result = await getOnhandBrowserRuntime().submitAnswerFeedback({
+				turnId: String(message.turnId || ""),
+				reason: String(message.reason || ""),
+				comment: String(message.comment || ""),
+			});
+			sendResponse({ ok: true, result });
+			return;
+		}
+
 		if (message?.type === "sidebar:activate-action") {
 			const runtime = getOnhandBrowserRuntime();
 			const result = await runtime.activateAction(message.key, {
@@ -17326,6 +17348,29 @@ async function recordAnsweredQuestion(event) {
 	await chrome.storage.local.set({ [ONHAND_ANSWERED_QUESTIONS_KEY]: count });
 	await updateUninstallUrl();
 	return true;
+}
+
+// Once a UTC day while the browser runs with Onhand installed, diagnostics
+// (when the reader shares them) say the install is still there, and roughly
+// how many questions it has had answered. Nothing about what was asked.
+const ONHAND_ACTIVE_DAY_KEY = "onhandDiagnosticsActiveDay";
+let activeDayCheck = null;
+
+function trackActiveDay() {
+	activeDayCheck ||= (async () => {
+		const day = new Date().toISOString().slice(0, 10);
+		const stored = await chrome.storage.local.get([ONHAND_ACTIVE_DAY_KEY, ONHAND_ANSWERED_QUESTIONS_KEY]);
+		if (stored?.[ONHAND_ACTIVE_DAY_KEY] === day) return false;
+		const bucket = answeredQuestionsBucket(Number(stored?.[ONHAND_ANSWERED_QUESTIONS_KEY]) || 0);
+		const result = `answered_${bucket.replace("-", "_").replace("+", "_plus")}`;
+		const { tracked } = await getOnhandBrowserRuntime().trackEvent("extension_active", { result });
+		// Not shared today: ask again at the next start rather than marking the day.
+		if (tracked) await chrome.storage.local.set({ [ONHAND_ACTIVE_DAY_KEY]: day });
+		return Boolean(tracked);
+	})().finally(() => {
+		activeDayCheck = null;
+	});
+	return activeDayCheck;
 }
 
 // Removing a store install opens a one-question survey on useonhand.com. Its

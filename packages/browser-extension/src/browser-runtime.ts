@@ -186,6 +186,11 @@ interface UiTurn {
 	// text in the composer. Never part of reply.
 	suggestedFollowUp?: string;
 	errorReport?: RuntimeErrorReportSnapshot | null;
+	// What answered this turn and on what kind of page. Kept so a "this answer
+	// missed" report names the model that wrote it, not the one chosen since.
+	answeredWith?: { authMode: string; aiProvider: string; aiModel: string; learningMode: boolean; pageKind: "web" | "pdf" | "doc" };
+	// Set once the reader has sent that report: the reason they picked and when.
+	answerFeedback?: { reason: string; sentAt: string };
 }
 
 interface PreparationTiming {
@@ -607,7 +612,24 @@ const ONHAND_DIAGNOSTICS_EVENT_NAMES = new Set([
 	"browser_run_js_succeeded",
 	"browser_run_js_failed",
 	"feature_used",
+	// Once a day while the browser runs with Onhand installed (background.js).
+	"extension_active",
 ]);
+// Diagnostics events that did not reach the Worker wait in extension storage
+// and are sent again, for up to a day. Each keeps the id of its first try, so
+// the Worker writes it once however many copies arrive.
+const DIAGNOSTICS_QUEUE_STORAGE_KEY = "onhandDiagnosticsQueue";
+const DIAGNOSTICS_QUEUE_MAX_EVENTS = 40;
+const DIAGNOSTICS_QUEUE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const DIAGNOSTICS_MAX_TRIES = 6;
+const DIAGNOSTICS_SEND_TIMEOUT_MS = 10_000;
+// How long to leave the queue alone after a failed try, by failures in a row.
+const DIAGNOSTICS_RETRY_DELAYS_MS = [30_000, 2 * 60_000, 10 * 60_000, 30 * 60_000];
+interface QueuedDiagnosticsEvent {
+	payload: Record<string, unknown>;
+	queuedAt: number;
+	tries: number;
+}
 // Which parts of Onhand get used. A feature_used event carries one of these
 // names as its result and nothing about the page or the question.
 const ONHAND_FEATURE_NAMES = new Set([
@@ -631,7 +653,13 @@ const ONHAND_FEATURE_NAMES = new Set([
 	"rating_shown",
 	"rating_clicked",
 	"rating_snoozed",
+	"feedback_opened",
+	"feedback_sent",
 ]);
+// What a reader can say went wrong with an answer. The side panel shows the
+// choices (sidebar.js) and the Worker accepts only these.
+const ANSWER_FEEDBACK_REASONS = new Set(["wrong", "off_topic", "unclear", "marks", "slow", "other"]);
+const ANSWER_FEEDBACK_COMMENT_MAX_CHARS = 1000;
 const SUPPORTED_API_PROVIDERS: Record<
 	string,
 	{ id: string; name: string; defaultModel: string; keyLabel: string; keyPlaceholder: string; keyPrefix?: string; realtime: boolean; keyless?: boolean }
@@ -14414,7 +14442,9 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	let sentryInitialized = false;
 	let sentryDiagnosticsAllowed = false;
 	let sentryExplicitEventAllowance = 0;
-	let sentryInstallTypePromise: Promise<string> | null = null;
+	let installTypePromise: Promise<string> | null = null;
+	let diagnosticsQueueWork: Promise<unknown> = Promise.resolve();
+	let diagnosticsRetryTimer: ReturnType<typeof setTimeout> | null = null;
 
 	async function loadStore() {
 		if (storePromise) return await storePromise;
@@ -14786,12 +14816,14 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		return IS_FIREFOX_RUNTIME ? firefoxTechnicalDataGranted : sentryDiagnosticsAllowed;
 	}
 
-	function sentryInstallType() {
-		sentryInstallTypePromise ||= Promise.resolve()
+	// "development" for an unpacked build. Sentry files those events apart, and
+	// diagnostics events say so, so our own runs are not counted as readers.
+	function extensionInstallType() {
+		installTypePromise ||= Promise.resolve()
 			.then(() => host.getInstallType?.() || "")
 			.then((installType) => compactTelemetryValue(installType, 40))
 			.catch(() => "");
-		return sentryInstallTypePromise;
+		return installTypePromise;
 	}
 
 	function scrubSentryEvent(event: any) {
@@ -14860,7 +14892,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			beforeSend: async (event) => {
 				const scrubbed = scrubSentryEvent(event);
 				if (!scrubbed) return null;
-				scrubbed.environment = sentryEnvironmentFor(scrubbed.tags?.request_source, await sentryInstallType());
+				scrubbed.environment = sentryEnvironmentFor(scrubbed.tags?.request_source, await extensionInstallType());
 				return scrubbed;
 			},
 			tracesSampleRate: 0,
@@ -14995,6 +15027,54 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		};
 	}
 
+	async function findAnswerFeedbackTurn(turnId: unknown) {
+		const store = await loadStore();
+		const session = store.sessions[store.currentSessionId] as RuntimeSession;
+		const id = String(turnId || "").trim();
+		const turn = (Array.isArray(session?.turns) ? session.turns : []).find((candidate) => String(candidate?.id || "") === id) as UiTurn | undefined;
+		if (!turn) throw new Error("Could not find that answer.");
+		// A failed turn has its own report (submitErrorReport).
+		if (turn.pending || turn.error) throw new Error("Only a finished answer can be reported.");
+		return { store, session, turn };
+	}
+
+	// A "this answer missed" report. It describes the turn without its words:
+	// how long the question and the answer were, which tools ran and whether
+	// they worked, the model. The reason is one of a fixed list and the comment
+	// is whatever the reader typed. No question, answer, page text, address,
+	// or anything that names the install.
+	async function buildAnswerFeedbackReport(turn: UiTurn, reason: string, comment: unknown) {
+		const answeredWith = turn.answeredWith;
+		const reliability = summarizeToolReliability(turn.activities || [], turn.pageActions || [], turn.toolTraces || [], {
+			pdf: answeredWith?.pageKind === "pdf",
+		});
+		return {
+			reason,
+			comment: String(comment || "").trim().slice(0, ANSWER_FEEDBACK_COMMENT_MAX_CHARS),
+			extension_version: compactTelemetryValue(host.extensionVersion || chrome.runtime?.getManifest?.()?.version || "", 40),
+			runtime_revision: compactTelemetryValue(host.runtimeRevision || "", 80),
+			auth_mode: answeredWith?.authMode || "",
+			ai_provider: answeredWith?.aiProvider || "",
+			ai_model: answeredWith?.aiModel || "",
+			learning_mode: Boolean(answeredWith?.learningMode),
+			page_kind: answeredWith?.pageKind || "",
+			duration_ms: Math.max(0, Math.round(Number(turn.durationMs) || 0)),
+			question_chars: String(turn.userPrompt || "").length,
+			answer_chars: String(turn.reply || "").length,
+			action_count: Array.isArray(turn.pageActions) ? turn.pageActions.length : 0,
+			tool_failure_reasons: reliability.tool_failure_reasons,
+			activity_summary: getPublicActivities(turn.activities || [])
+				.filter((activity) => activity?.kind === "tool")
+				.slice(-16)
+				.map((activity) => ({
+					kind: "tool",
+					tool_name: compactTelemetryValue(activity?.toolName, 80),
+					state: compactTelemetryValue(activity?.state, 32),
+				})),
+			dev_build: (await extensionInstallType()) === "development",
+		};
+	}
+
 	async function ensureDiagnosticsClientId(store: any) {
 		const settings = store.settings as RuntimeSettings;
 		if (settings.diagnosticsClientId) return settings.diagnosticsClientId;
@@ -15004,10 +15084,122 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		return settings.diagnosticsClientId;
 	}
 
+	// "sent": the Worker has the event. "refused": it will never take it (an
+	// unknown event, or today's cap for this network). "retry": nothing says it
+	// arrived, which covers a dropped connection, a Worker error and a page a
+	// sign-in portal or filter served in the Worker's place.
+	async function postDiagnosticsEvent(baseUrl: string, payload: Record<string, unknown>): Promise<"sent" | "refused" | "retry"> {
+		try {
+			const response = await fetch(`${baseUrl}/telemetry`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify(payload),
+				signal: AbortSignal.timeout(DIAGNOSTICS_SEND_TIMEOUT_MS),
+			});
+			const body = response.ok ? await response.json().catch(() => null) : null;
+			if (body?.ok !== true) return "retry";
+			if (body.accepted !== false) return "sent";
+			return body.reason === "temporarily_unavailable" ? "retry" : "refused";
+		} catch {
+			return "retry";
+		}
+	}
+
+	async function readDiagnosticsQueue(): Promise<{ events: QueuedDiagnosticsEvent[]; failures: number; retryAt: number }> {
+		const stored = (await chrome.storage.local.get({ [DIAGNOSTICS_QUEUE_STORAGE_KEY]: null }))[DIAGNOSTICS_QUEUE_STORAGE_KEY];
+		const events = (Array.isArray(stored?.events) ? stored.events : []).filter(
+			(entry: any) => entry?.payload && typeof entry.payload === "object" && typeof entry.payload.event_id === "string",
+		);
+		return { events, failures: Number(stored?.failures) || 0, retryAt: Number(stored?.retryAt) || 0 };
+	}
+
+	async function writeDiagnosticsQueue(queue: { events: QueuedDiagnosticsEvent[]; failures: number; retryAt: number }) {
+		if (queue.events.length) await chrome.storage.local.set({ [DIAGNOSTICS_QUEUE_STORAGE_KEY]: queue });
+		else await chrome.storage.local.remove(DIAGNOSTICS_QUEUE_STORAGE_KEY);
+	}
+
+	// One piece of queue work at a time: an event that joins the queue while it
+	// is being sent must not be overwritten by the sender's copy.
+	function withDiagnosticsQueue<T>(work: () => Promise<T>): Promise<T> {
+		const result = diagnosticsQueueWork.then(work, work);
+		diagnosticsQueueWork = result.catch(() => {});
+		return result;
+	}
+
+	function scheduleDiagnosticsRetry(retryAt: number) {
+		if (diagnosticsRetryTimer) clearTimeout(diagnosticsRetryTimer);
+		// The service worker may be gone by then; the next event or start sends the queue.
+		diagnosticsRetryTimer = setTimeout(() => {
+			diagnosticsRetryTimer = null;
+			void sendQueuedDiagnostics().catch(() => {});
+		}, Math.max(1000, retryAt - Date.now()));
+		// Node (the regression scripts) would otherwise wait for it before exiting.
+		(diagnosticsRetryTimer as any)?.unref?.();
+	}
+
+	async function queueDiagnosticsEvent(payload: Record<string, unknown>) {
+		await withDiagnosticsQueue(async () => {
+			const queue = await readDiagnosticsQueue();
+			queue.events.push({ payload, queuedAt: Date.now(), tries: 1 });
+			// Oldest out first: a long stretch offline keeps its latest events.
+			queue.events.splice(0, Math.max(0, queue.events.length - DIAGNOSTICS_QUEUE_MAX_EVENTS));
+			if (!queue.retryAt) queue.retryAt = Date.now() + DIAGNOSTICS_RETRY_DELAYS_MS[0];
+			await writeDiagnosticsQueue(queue);
+			scheduleDiagnosticsRetry(queue.retryAt);
+		});
+	}
+
+	// Sends waiting events, oldest first, and stops at the first that fails.
+	// `connected` skips the wait after a failure: an event has just got through.
+	async function sendQueuedDiagnostics({ connected = false } = {}) {
+		return await withDiagnosticsQueue(async () => {
+			const queue = await readDiagnosticsQueue();
+			if (!queue.events.length) return { sent: 0, waiting: 0 };
+			await firefoxTechnicalDataConsentReady;
+			const store = await loadStore();
+			// Events wait only while the reader still shares diagnostics.
+			if (!diagnosticsSharingAllowed(store.settings as RuntimeSettings)) {
+				await writeDiagnosticsQueue({ events: [], failures: 0, retryAt: 0 });
+				return { sent: 0, waiting: 0 };
+			}
+			const now = Date.now();
+			queue.events = queue.events.filter((entry) => now - entry.queuedAt < DIAGNOSTICS_QUEUE_MAX_AGE_MS && entry.tries < DIAGNOSTICS_MAX_TRIES);
+			if (!connected && now < queue.retryAt) {
+				await writeDiagnosticsQueue(queue);
+				if (queue.events.length) scheduleDiagnosticsRetry(queue.retryAt);
+				return { sent: 0, waiting: queue.events.length };
+			}
+			const baseUrl = await getFreeTierBaseUrl();
+			let sent = 0;
+			while (queue.events.length) {
+				const entry = queue.events[0];
+				const outcome = await postDiagnosticsEvent(baseUrl, { ...entry.payload, attempt: entry.tries });
+				if (outcome === "retry") {
+					entry.tries += 1;
+					queue.failures += 1;
+					queue.retryAt = Date.now() + DIAGNOSTICS_RETRY_DELAYS_MS[Math.min(queue.failures, DIAGNOSTICS_RETRY_DELAYS_MS.length - 1)];
+					break;
+				}
+				queue.events.shift();
+				if (outcome === "sent") sent += 1;
+				queue.failures = 0;
+				queue.retryAt = 0;
+				// Saved after each one, so a worker stopped mid-way does not send it again.
+				await writeDiagnosticsQueue(queue);
+			}
+			await writeDiagnosticsQueue(queue);
+			if (queue.events.length) scheduleDiagnosticsRetry(queue.retryAt);
+			return { sent, waiting: queue.events.length };
+		});
+	}
+
 	async function trackExtensionEvent(eventName: string, data: Record<string, unknown> = {}) {
 		const name = compactTelemetryValue(eventName, 80);
 		if (!ONHAND_DIAGNOSTICS_EVENT_NAMES.has(name)) return false;
 		if (name === "feature_used" && !ONHAND_FEATURE_NAMES.has(String(data.result || ""))) return false;
+		// Firefox's answer on sharing technical data is read when the runtime
+		// starts; an event from the first moments (install, start) waits for it.
+		await firefoxTechnicalDataConsentReady;
 		const store = await loadStore();
 		const settings = store.settings as RuntimeSettings;
 		if (!diagnosticsSharingAllowed(settings)) return false;
@@ -15023,9 +15215,11 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			(requestSource && requestSource !== "sidebar" ? `extension-${requestSource}` : freeTierBypassActive ? "extension-free-tier-bypass" : "extension");
 		const payload = {
 			event_name: name,
+			event_id: crypto.randomUUID(),
 			client_id: clientId,
 			extension_version: compactTelemetryValue(manifest.version, 40),
 			runtime_revision: compactTelemetryValue(host.runtimeRevision || "", 80),
+			dev_build: (await extensionInstallType()) === "development",
 			data: telemetryEventData(settings, {
 				...data,
 				turn_id: currentTurnId,
@@ -15033,11 +15227,9 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				source: telemetrySource,
 			}),
 		};
-		await fetch(`${baseUrl}/telemetry`, {
-			method: "POST",
-			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify(payload),
-		}).catch(() => {});
+		const outcome = await postDiagnosticsEvent(baseUrl, payload);
+		if (outcome === "retry") await queueDiagnosticsEvent(payload).catch(() => {});
+		else if (outcome === "sent") void sendQueuedDiagnostics({ connected: true }).catch(() => {});
 		return true;
 	}
 
@@ -16490,6 +16682,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		// a missed highlight there is a different problem from one on a web page.
 		const askedOnPdf = askFeatureNames({ url: activeRequest.initialActiveUrl }).includes("ask_on_pdf") ||
 			(activeRequest.toolTraces || []).some((trace: any) => /^browser_(?:pdf_|open_pdf_)/.test(String(trace?.toolName || "")));
+		const askedOnDoc = !askedOnPdf && askFeatureNames({ url: activeRequest.initialActiveUrl }).includes("ask_on_doc");
+		const turnSettings = (activeRequest.settings || store.settings) as RuntimeSettings;
 		const toolReliability = summarizeToolReliability(publicActivities, activeRequest.pageActions || [], activeRequest.toolTraces || [], { pdf: askedOnPdf });
 		const errorReport = finalError ? buildErrorReportSnapshot(finalError, activeRequest, publicActivities) : null;
 		const startedAtMs = Date.parse(activeRequest.createdAt || "");
@@ -16515,6 +16709,13 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			...(activeRequest.modelIntentClassifierError ? { modelIntentClassifierError: activeRequest.modelIntentClassifierError } : {}),
 			...(activeRequest.preparationTiming && Object.keys(activeRequest.preparationTiming).length ? { preparationTiming: { ...activeRequest.preparationTiming } } : {}),
 			...(errorReport ? { errorReport } : {}),
+			answeredWith: {
+				authMode: compactTelemetryValue(turnSettings.authMode, 40),
+				aiProvider: compactTelemetryValue(turnSettings.aiProvider, 80),
+				aiModel: compactTelemetryValue(turnSettings.aiModel, 120),
+				learningMode: Boolean(activeRequest.learningMode ?? turnSettings.learningMode),
+				pageKind: askedOnPdf ? "pdf" : askedOnDoc ? "doc" : "web",
+			},
 		};
 		session.turns = activeRequest.priorManagedTurn
 			? session.turns.map((previous) => previous.id === requestId ? turn : previous)
@@ -18618,6 +18819,12 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			return { tracked: await trackExtensionEvent(eventName, data) };
 		},
 
+		// Called when the background starts: events an earlier run could not
+		// deliver go out now, if their wait is over.
+		async sendQueuedDiagnostics() {
+			return await sendQueuedDiagnostics();
+		},
+
 		async startErrorReporting() {
 			await firefoxTechnicalDataConsentReady;
 			const store = await loadStore();
@@ -18685,6 +18892,39 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 				artifact_count: report.artifact_count,
 			});
 			return { reportId: turn.errorReport.report_id, alreadySubmitted: false };
+		},
+
+		// The side panel shows the report first (previewAnswerFeedback) and sends
+		// it only when the reader presses Send. It goes out whether or not
+		// diagnostics are on: sending it is the reader's own act, each time.
+		async previewAnswerFeedback(request: any = {}) {
+			const { turn } = await findAnswerFeedbackTurn(request?.turnId);
+			return { report: await buildAnswerFeedbackReport(turn, "", "") };
+		},
+
+		async submitAnswerFeedback(request: any = {}) {
+			const { store, session, turn } = await findAnswerFeedbackTurn(request?.turnId);
+			if (turn.answerFeedback?.sentAt) return { sent: true, alreadySent: true };
+			const reason = String(request?.reason || "");
+			if (!ANSWER_FEEDBACK_REASONS.has(reason)) throw new Error("Choose what went wrong, then send.");
+			const report = await buildAnswerFeedbackReport(turn, reason, request?.comment);
+			const baseUrl = await getFreeTierBaseUrl();
+			const response = await fetch(`${baseUrl}/answer-feedback`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify(report),
+				signal: AbortSignal.timeout(15_000),
+			}).catch(() => null);
+			const body = response?.ok ? await response.json().catch(() => null) : null;
+			if (!body?.accepted) {
+				throw new Error(body?.reason === "rate_limited" ? "Onhand has had a lot of feedback from this network today. Try again tomorrow." : "Could not send feedback. Check your connection and try again.");
+			}
+			turn.answerFeedback = { reason, sentAt: nowIso() };
+			session.turns = session.turns.map((candidate) => (String(candidate?.id || "") === turn.id ? turn : candidate));
+			await saveStore(store, { sessions: [session] });
+			await publishState({ currentSession: buildSessionState(session), turns: session.turns });
+			void trackExtensionEvent("feature_used", { result: "feedback_sent" }).catch(() => {});
+			return { sent: true, alreadySent: false };
 		},
 
 		async getOpenAIRealtimeCredential() {
@@ -18816,6 +19056,8 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			if (!wasDiagnosticsEnabled && store.settings.diagnosticsEnabled) {
 				void trackExtensionEvent("diagnostics_enabled", { result: "ok" }).catch(() => {});
 			}
+			// Turned off: events still waiting to be sent are thrown away now.
+			if (wasDiagnosticsEnabled && !store.settings.diagnosticsEnabled) void sendQueuedDiagnostics().catch(() => {});
 			void trackExtensionEvent("settings_saved", { result: "ok" }).catch(() => {});
 			return await getPublicSettings();
 		},

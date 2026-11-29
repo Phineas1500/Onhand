@@ -16,15 +16,17 @@ async function queryUsage(env, sql) {
 	return Array.isArray(parsed.data) ? parsed.data : [];
 }
 
-// Uninstall survey answers since the start of the week, oldest first. Keys
-// sort by the time they arrived (see handleUninstallFeedback in the free-tier Worker).
-async function listUninstallFeedback(env, since) {
+// Answers a reader chose to send since the start of the week, oldest first:
+// the uninstall survey ("uninstall-feedback") and "Not helpful" on an answer
+// ("answer-feedback"). Keys sort by the time they arrived (see
+// handleUninstallFeedback and handleAnswerFeedback in the free-tier Worker).
+async function listFeedback(env, kind, since) {
 	if (!env.FREE_TIER_KV) return [];
-	const startKey = `uninstall-feedback:${since.toISOString()}`;
+	const startKey = `${kind}:${since.toISOString()}`;
 	const names = [];
 	let cursor;
 	do {
-		const page = await env.FREE_TIER_KV.list({ prefix: "uninstall-feedback:", cursor });
+		const page = await env.FREE_TIER_KV.list({ prefix: `${kind}:`, cursor });
 		names.push(...page.keys.map((key) => key.name).filter((name) => name >= startKey));
 		cursor = page.list_complete ? undefined : page.cursor;
 	} while (cursor);
@@ -50,14 +52,16 @@ function mimeMessage({ from, to, subject, text }) {
 async function sendDigest(env) {
 	const now = new Date();
 	const dataset = env.ANALYTICS_DATASET || "onhand_events";
-	const [rows, featureRows, feedback] = await Promise.all([
+	const weekStart = new Date(now.getTime() - 7 * 86_400_000);
+	const [rows, featureRows, feedback, answerFeedback] = await Promise.all([
 		queryUsage(env, digestSql(dataset)),
 		// The digest still goes out if this newer query fails.
 		queryUsage(env, featureDigestSql(dataset)).catch(() => []),
-		listUninstallFeedback(env, new Date(now.getTime() - 7 * 86_400_000)),
+		listFeedback(env, "uninstall-feedback", weekStart),
+		listFeedback(env, "answer-feedback", weekStart).catch(() => []),
 	]);
 	const testDeviceHashes = String(env.TEST_DEVICE_HASHES || "").split(",").map((hash) => hash.trim()).filter(Boolean);
-	const { subject, text } = buildDigest(rows, { now, testDeviceHashes, feedback, featureRows });
+	const { subject, text } = buildDigest(rows, { now, testDeviceHashes, feedback, answerFeedback, featureRows });
 	await env.DIGEST_EMAIL.send(new EmailMessage(env.DIGEST_FROM, env.DIGEST_TO, mimeMessage({ from: env.DIGEST_FROM, to: env.DIGEST_TO, subject, text })));
 	return subject;
 }

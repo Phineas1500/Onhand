@@ -51,13 +51,18 @@ export class DailyCostLedger {
 		}));
 	}
 
-	async increment({ day, key, cap }) {
+	// eventId names one diagnostics event. The extension sends an event again
+	// when no reply reached it, and the second copy must not be counted or
+	// written twice. Ids are kept with the day's counter and go when it does.
+	async increment({ day, key, cap, eventId = "" }) {
 		await this.initialize(day);
 		const [{ storageKey, seed }] = await this.counterSeeds([key]);
 		return await this.storage.transaction(async (txn) => {
 			const current = (await txn.get(storageKey)) ?? seed;
+			if (eventId && (await txn.get(`event:${eventId}`))) return { allowed: true, current, duplicate: true };
 			if (current >= cap) return { allowed: false, current };
 			await txn.put(storageKey, current + 1);
+			if (eventId) await txn.put(`event:${eventId}`, 1);
 			return { allowed: true, current: current + 1 };
 		});
 	}

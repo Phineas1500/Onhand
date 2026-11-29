@@ -50,6 +50,28 @@ assert.equal(usage.non_test_worker_chat_completions, 17);
 assert.equal(usage.excluded_test_worker_chat_completions, 117);
 assert.equal(usage.non_test_extension_prompt_succeeded_devices, 1);
 
+// An unpacked build of the extension marks its events, whatever its source
+// says. Its Worker rows carry no mark and are tied to it by turn and session.
+{
+	const devRows = [
+		worker("w-dev", "session_dev", "turn_dev", 40),
+		{ ...extension("e-dev", "extension", "prompt_succeeded", "session_dev", "turn_dev"), dev_build: "1" },
+		{ ...extension("e-dev", "extension", "extension_active", "", "unknown"), dev_build: 1 },
+		worker("w-store", "session_store", "turn_store", 3),
+		{ ...extension("e-store", "extension", "prompt_succeeded", "session_store", "turn_store"), dev_build: "0" },
+		// A store install that is only still there counts as a Free install.
+		{ ...extension("e-quiet", "extension", "extension_active", "", "unknown"), dev_build: 0 },
+	];
+	const devDevices = findLikelyTestDevices(devRows);
+	assert.deepEqual([...devDevices].sort(), ["e-dev", "w-dev"]);
+	const [devUsage] = summarizeUsageDevices(devRows, [], 7);
+	assert.equal(devUsage.estimated_non_test_free_tier_devices, 2);
+	assert.equal(devUsage.excluded_test_worker_chat_completions, 40);
+	const sql = usageDevicesSql({ dataset: "onhand_events", days: 7 });
+	assert.match(sql, /MAX\(double19\) AS dev_build/);
+	assert.match(sql, /'extension_active'/);
+}
+
 // Firefox chat calls logged as "other" are not a script when the install's
 // Decisions or extension calls carry the real browser.
 assert.match(usageDevicesSql({ dataset: "onhand_events", days: 7 }), /'decisions_response'/);

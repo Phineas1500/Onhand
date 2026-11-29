@@ -205,7 +205,19 @@ async function runLocalWorkerAttempt(modulePath, day) {
 		const afterEarly = await fetch(directUrl, chatBody("free-usage-fixture"));
 		assert.equal(afterEarly.status, 200, `disconnects before provider headers must release their concurrency slots: ${await afterEarly.clone().text()}`);
 		await afterEarly.text();
-		console.log("Local workerd SQLite Durable Object integration: PASS (parallel updates, idempotency, legacy import, restart persistence, RPC, cap enforcement, SSE/JSON accounting, HTTP disconnect accounting, pre-header disconnect slot release, alarm reconciliation)");
+		// A diagnostics event the extension sends twice is written once. The id is
+		// in the body, which the Worker reads early only when the request states
+		// its length; a real HTTP client does that without being told to.
+		const telemetryUrl = new URL("/v1/telemetry", await mf.unsafeGetDirectURL());
+		const telemetryEvent = (attempt) => fetch(telemetryUrl, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ event_name: "session_started", event_id: "5f0b8f52-7f4e-4f0e-9a5e-1c2d3e4f5a6b", attempt, client_id: "fixture-device", data: { source: "extension", result: "ok" } }),
+		}).then((response) => response.json());
+		assert.deepEqual(await telemetryEvent(0), { ok: true, accepted: true });
+		assert.deepEqual(await telemetryEvent(1), { ok: true, accepted: true, duplicate: true });
+		assert.equal((await eventsSoFar()).filter((event) => event === "session_started").length, 1, "a repeated diagnostics event is written once");
+		console.log("Local workerd SQLite Durable Object integration: PASS (parallel updates, idempotency, legacy import, restart persistence, RPC, cap enforcement, SSE/JSON accounting, HTTP disconnect accounting, repeated diagnostics events, pre-header disconnect slot release, alarm reconciliation)");
 	} finally {
 		await mf.dispose();
 	}

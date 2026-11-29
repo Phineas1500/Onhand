@@ -88020,8 +88020,16 @@ var ONHAND_DIAGNOSTICS_EVENT_NAMES = /* @__PURE__ */ new Set([
   "browser_run_js_started",
   "browser_run_js_succeeded",
   "browser_run_js_failed",
-  "feature_used"
+  "feature_used",
+  // Once a day while the browser runs with Onhand installed (background.js).
+  "extension_active"
 ]);
+var DIAGNOSTICS_QUEUE_STORAGE_KEY = "onhandDiagnosticsQueue";
+var DIAGNOSTICS_QUEUE_MAX_EVENTS = 40;
+var DIAGNOSTICS_QUEUE_MAX_AGE_MS = 24 * 60 * 60 * 1e3;
+var DIAGNOSTICS_MAX_TRIES = 6;
+var DIAGNOSTICS_SEND_TIMEOUT_MS = 1e4;
+var DIAGNOSTICS_RETRY_DELAYS_MS = [3e4, 2 * 6e4, 10 * 6e4, 30 * 6e4];
 var ONHAND_FEATURE_NAMES = /* @__PURE__ */ new Set([
   // How a question was asked, and on what.
   "ask_starter",
@@ -88042,8 +88050,12 @@ var ONHAND_FEATURE_NAMES = /* @__PURE__ */ new Set([
   "notes_downloaded",
   "rating_shown",
   "rating_clicked",
-  "rating_snoozed"
+  "rating_snoozed",
+  "feedback_opened",
+  "feedback_sent"
 ]);
+var ANSWER_FEEDBACK_REASONS = /* @__PURE__ */ new Set(["wrong", "off_topic", "unclear", "marks", "slow", "other"]);
+var ANSWER_FEEDBACK_COMMENT_MAX_CHARS = 1e3;
 var SUPPORTED_API_PROVIDERS = {
   [OPENAI_API_PROVIDER]: {
     id: OPENAI_API_PROVIDER,
@@ -98405,7 +98417,9 @@ function createOnhandBrowserRuntime(host) {
   let sentryInitialized = false;
   let sentryDiagnosticsAllowed = false;
   let sentryExplicitEventAllowance = 0;
-  let sentryInstallTypePromise = null;
+  let installTypePromise = null;
+  let diagnosticsQueueWork = Promise.resolve();
+  let diagnosticsRetryTimer = null;
   async function loadStore() {
     if (storePromise) return await storePromise;
     storePromise = (async () => {
@@ -98672,9 +98686,9 @@ function createOnhandBrowserRuntime(host) {
   function sentryEventsAllowed() {
     return IS_FIREFOX_RUNTIME ? firefoxTechnicalDataGranted : sentryDiagnosticsAllowed;
   }
-  function sentryInstallType() {
-    sentryInstallTypePromise ||= Promise.resolve().then(() => host.getInstallType?.() || "").then((installType) => compactTelemetryValue(installType, 40)).catch(() => "");
-    return sentryInstallTypePromise;
+  function extensionInstallType() {
+    installTypePromise ||= Promise.resolve().then(() => host.getInstallType?.() || "").then((installType) => compactTelemetryValue(installType, 40)).catch(() => "");
+    return installTypePromise;
   }
   function scrubSentryEvent(event) {
     if (!sentryEventsAllowed()) {
@@ -98740,7 +98754,7 @@ function createOnhandBrowserRuntime(host) {
       beforeSend: async (event) => {
         const scrubbed = scrubSentryEvent(event);
         if (!scrubbed) return null;
-        scrubbed.environment = sentryEnvironmentFor(scrubbed.tags?.request_source, await sentryInstallType());
+        scrubbed.environment = sentryEnvironmentFor(scrubbed.tags?.request_source, await extensionInstallType());
         return scrubbed;
       },
       tracesSampleRate: 0,
@@ -98857,6 +98871,43 @@ function createOnhandBrowserRuntime(host) {
       })).filter((activity) => activity.kind || activity.tool_name || activity.state)
     };
   }
+  async function findAnswerFeedbackTurn(turnId) {
+    const store2 = await loadStore();
+    const session = store2.sessions[store2.currentSessionId];
+    const id = String(turnId || "").trim();
+    const turn = (Array.isArray(session?.turns) ? session.turns : []).find((candidate) => String(candidate?.id || "") === id);
+    if (!turn) throw new Error("Could not find that answer.");
+    if (turn.pending || turn.error) throw new Error("Only a finished answer can be reported.");
+    return { store: store2, session, turn };
+  }
+  async function buildAnswerFeedbackReport(turn, reason, comment) {
+    const answeredWith = turn.answeredWith;
+    const reliability = summarizeToolReliability(turn.activities || [], turn.pageActions || [], turn.toolTraces || [], {
+      pdf: answeredWith?.pageKind === "pdf"
+    });
+    return {
+      reason,
+      comment: String(comment || "").trim().slice(0, ANSWER_FEEDBACK_COMMENT_MAX_CHARS),
+      extension_version: compactTelemetryValue(host.extensionVersion || chrome.runtime?.getManifest?.()?.version || "", 40),
+      runtime_revision: compactTelemetryValue(host.runtimeRevision || "", 80),
+      auth_mode: answeredWith?.authMode || "",
+      ai_provider: answeredWith?.aiProvider || "",
+      ai_model: answeredWith?.aiModel || "",
+      learning_mode: Boolean(answeredWith?.learningMode),
+      page_kind: answeredWith?.pageKind || "",
+      duration_ms: Math.max(0, Math.round(Number(turn.durationMs) || 0)),
+      question_chars: String(turn.userPrompt || "").length,
+      answer_chars: String(turn.reply || "").length,
+      action_count: Array.isArray(turn.pageActions) ? turn.pageActions.length : 0,
+      tool_failure_reasons: reliability.tool_failure_reasons,
+      activity_summary: getPublicActivities(turn.activities || []).filter((activity) => activity?.kind === "tool").slice(-16).map((activity) => ({
+        kind: "tool",
+        tool_name: compactTelemetryValue(activity?.toolName, 80),
+        state: compactTelemetryValue(activity?.state, 32)
+      })),
+      dev_build: await extensionInstallType() === "development"
+    };
+  }
   async function ensureDiagnosticsClientId(store2) {
     const settings2 = store2.settings;
     if (settings2.diagnosticsClientId) return settings2.diagnosticsClientId;
@@ -98865,10 +98916,102 @@ function createOnhandBrowserRuntime(host) {
     await saveStore(store2, {});
     return settings2.diagnosticsClientId;
   }
+  async function postDiagnosticsEvent(baseUrl, payload) {
+    try {
+      const response = await fetch(`${baseUrl}/telemetry`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(DIAGNOSTICS_SEND_TIMEOUT_MS)
+      });
+      const body = response.ok ? await response.json().catch(() => null) : null;
+      if (body?.ok !== true) return "retry";
+      if (body.accepted !== false) return "sent";
+      return body.reason === "temporarily_unavailable" ? "retry" : "refused";
+    } catch {
+      return "retry";
+    }
+  }
+  async function readDiagnosticsQueue() {
+    const stored = (await chrome.storage.local.get({ [DIAGNOSTICS_QUEUE_STORAGE_KEY]: null }))[DIAGNOSTICS_QUEUE_STORAGE_KEY];
+    const events = (Array.isArray(stored?.events) ? stored.events : []).filter(
+      (entry) => entry?.payload && typeof entry.payload === "object" && typeof entry.payload.event_id === "string"
+    );
+    return { events, failures: Number(stored?.failures) || 0, retryAt: Number(stored?.retryAt) || 0 };
+  }
+  async function writeDiagnosticsQueue(queue) {
+    if (queue.events.length) await chrome.storage.local.set({ [DIAGNOSTICS_QUEUE_STORAGE_KEY]: queue });
+    else await chrome.storage.local.remove(DIAGNOSTICS_QUEUE_STORAGE_KEY);
+  }
+  function withDiagnosticsQueue(work) {
+    const result = diagnosticsQueueWork.then(work, work);
+    diagnosticsQueueWork = result.catch(() => {
+    });
+    return result;
+  }
+  function scheduleDiagnosticsRetry(retryAt) {
+    if (diagnosticsRetryTimer) clearTimeout(diagnosticsRetryTimer);
+    diagnosticsRetryTimer = setTimeout(() => {
+      diagnosticsRetryTimer = null;
+      void sendQueuedDiagnostics().catch(() => {
+      });
+    }, Math.max(1e3, retryAt - Date.now()));
+    diagnosticsRetryTimer?.unref?.();
+  }
+  async function queueDiagnosticsEvent(payload) {
+    await withDiagnosticsQueue(async () => {
+      const queue = await readDiagnosticsQueue();
+      queue.events.push({ payload, queuedAt: Date.now(), tries: 1 });
+      queue.events.splice(0, Math.max(0, queue.events.length - DIAGNOSTICS_QUEUE_MAX_EVENTS));
+      if (!queue.retryAt) queue.retryAt = Date.now() + DIAGNOSTICS_RETRY_DELAYS_MS[0];
+      await writeDiagnosticsQueue(queue);
+      scheduleDiagnosticsRetry(queue.retryAt);
+    });
+  }
+  async function sendQueuedDiagnostics({ connected = false } = {}) {
+    return await withDiagnosticsQueue(async () => {
+      const queue = await readDiagnosticsQueue();
+      if (!queue.events.length) return { sent: 0, waiting: 0 };
+      await firefoxTechnicalDataConsentReady;
+      const store2 = await loadStore();
+      if (!diagnosticsSharingAllowed(store2.settings)) {
+        await writeDiagnosticsQueue({ events: [], failures: 0, retryAt: 0 });
+        return { sent: 0, waiting: 0 };
+      }
+      const now = Date.now();
+      queue.events = queue.events.filter((entry) => now - entry.queuedAt < DIAGNOSTICS_QUEUE_MAX_AGE_MS && entry.tries < DIAGNOSTICS_MAX_TRIES);
+      if (!connected && now < queue.retryAt) {
+        await writeDiagnosticsQueue(queue);
+        if (queue.events.length) scheduleDiagnosticsRetry(queue.retryAt);
+        return { sent: 0, waiting: queue.events.length };
+      }
+      const baseUrl = await getFreeTierBaseUrl();
+      let sent = 0;
+      while (queue.events.length) {
+        const entry = queue.events[0];
+        const outcome = await postDiagnosticsEvent(baseUrl, { ...entry.payload, attempt: entry.tries });
+        if (outcome === "retry") {
+          entry.tries += 1;
+          queue.failures += 1;
+          queue.retryAt = Date.now() + DIAGNOSTICS_RETRY_DELAYS_MS[Math.min(queue.failures, DIAGNOSTICS_RETRY_DELAYS_MS.length - 1)];
+          break;
+        }
+        queue.events.shift();
+        if (outcome === "sent") sent += 1;
+        queue.failures = 0;
+        queue.retryAt = 0;
+        await writeDiagnosticsQueue(queue);
+      }
+      await writeDiagnosticsQueue(queue);
+      if (queue.events.length) scheduleDiagnosticsRetry(queue.retryAt);
+      return { sent, waiting: queue.events.length };
+    });
+  }
   async function trackExtensionEvent(eventName, data = {}) {
     const name = compactTelemetryValue(eventName, 80);
     if (!ONHAND_DIAGNOSTICS_EVENT_NAMES.has(name)) return false;
     if (name === "feature_used" && !ONHAND_FEATURE_NAMES.has(String(data.result || ""))) return false;
+    await firefoxTechnicalDataConsentReady;
     const store2 = await loadStore();
     const settings2 = store2.settings;
     if (!diagnosticsSharingAllowed(settings2)) return false;
@@ -98882,9 +99025,11 @@ function createOnhandBrowserRuntime(host) {
     const telemetrySource = data.source || (requestSource && requestSource !== "sidebar" ? `extension-${requestSource}` : freeTierBypassActive ? "extension-free-tier-bypass" : "extension");
     const payload = {
       event_name: name,
+      event_id: crypto.randomUUID(),
       client_id: clientId,
       extension_version: compactTelemetryValue(manifest.version, 40),
       runtime_revision: compactTelemetryValue(host.runtimeRevision || "", 80),
+      dev_build: await extensionInstallType() === "development",
       data: telemetryEventData(settings2, {
         ...data,
         turn_id: currentTurnId,
@@ -98892,11 +99037,10 @@ function createOnhandBrowserRuntime(host) {
         source: telemetrySource
       })
     };
-    await fetch(`${baseUrl}/telemetry`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
-    }).catch(() => {
+    const outcome = await postDiagnosticsEvent(baseUrl, payload);
+    if (outcome === "retry") await queueDiagnosticsEvent(payload).catch(() => {
+    });
+    else if (outcome === "sent") void sendQueuedDiagnostics({ connected: true }).catch(() => {
     });
     return true;
   }
@@ -100211,6 +100355,8 @@ function createOnhandBrowserRuntime(host) {
     await autoPersistReviewSnapshot(session, activeRequest, finalError);
     const publicActivities = finalizePublicActivities(uiState?.activities || [], finalError);
     const askedOnPdf = askFeatureNames({ url: activeRequest.initialActiveUrl }).includes("ask_on_pdf") || (activeRequest.toolTraces || []).some((trace) => /^browser_(?:pdf_|open_pdf_)/.test(String(trace?.toolName || "")));
+    const askedOnDoc = !askedOnPdf && askFeatureNames({ url: activeRequest.initialActiveUrl }).includes("ask_on_doc");
+    const turnSettings = activeRequest.settings || store.settings;
     const toolReliability = summarizeToolReliability(publicActivities, activeRequest.pageActions || [], activeRequest.toolTraces || [], { pdf: askedOnPdf });
     const errorReport = finalError ? buildErrorReportSnapshot(finalError, activeRequest, publicActivities) : null;
     const startedAtMs = Date.parse(activeRequest.createdAt || "");
@@ -100236,7 +100382,14 @@ function createOnhandBrowserRuntime(host) {
       ...activeRequest.modelIntentClassification ? { modelIntentClassification: activeRequest.modelIntentClassification } : {},
       ...activeRequest.modelIntentClassifierError ? { modelIntentClassifierError: activeRequest.modelIntentClassifierError } : {},
       ...activeRequest.preparationTiming && Object.keys(activeRequest.preparationTiming).length ? { preparationTiming: { ...activeRequest.preparationTiming } } : {},
-      ...errorReport ? { errorReport } : {}
+      ...errorReport ? { errorReport } : {},
+      answeredWith: {
+        authMode: compactTelemetryValue(turnSettings.authMode, 40),
+        aiProvider: compactTelemetryValue(turnSettings.aiProvider, 80),
+        aiModel: compactTelemetryValue(turnSettings.aiModel, 120),
+        learningMode: Boolean(activeRequest.learningMode ?? turnSettings.learningMode),
+        pageKind: askedOnPdf ? "pdf" : askedOnDoc ? "doc" : "web"
+      }
     };
     session.turns = activeRequest.priorManagedTurn ? session.turns.map((previous) => previous.id === requestId ? turn : previous) : [...session.turns || [], turn];
     session.messages = createStoredConversationMessages(session.turns);
@@ -102094,6 +102247,11 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
     async trackEvent(eventName, data = {}) {
       return { tracked: await trackExtensionEvent(eventName, data) };
     },
+    // Called when the background starts: events an earlier run could not
+    // deliver go out now, if their wait is over.
+    async sendQueuedDiagnostics() {
+      return await sendQueuedDiagnostics();
+    },
     async startErrorReporting() {
       await firefoxTechnicalDataConsentReady;
       const store2 = await loadStore();
@@ -102159,6 +102317,38 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
         artifact_count: report.artifact_count
       });
       return { reportId: turn.errorReport.report_id, alreadySubmitted: false };
+    },
+    // The side panel shows the report first (previewAnswerFeedback) and sends
+    // it only when the reader presses Send. It goes out whether or not
+    // diagnostics are on: sending it is the reader's own act, each time.
+    async previewAnswerFeedback(request2 = {}) {
+      const { turn } = await findAnswerFeedbackTurn(request2?.turnId);
+      return { report: await buildAnswerFeedbackReport(turn, "", "") };
+    },
+    async submitAnswerFeedback(request2 = {}) {
+      const { store: store2, session, turn } = await findAnswerFeedbackTurn(request2?.turnId);
+      if (turn.answerFeedback?.sentAt) return { sent: true, alreadySent: true };
+      const reason = String(request2?.reason || "");
+      if (!ANSWER_FEEDBACK_REASONS.has(reason)) throw new Error("Choose what went wrong, then send.");
+      const report = await buildAnswerFeedbackReport(turn, reason, request2?.comment);
+      const baseUrl = await getFreeTierBaseUrl();
+      const response = await fetch(`${baseUrl}/answer-feedback`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(report),
+        signal: AbortSignal.timeout(15e3)
+      }).catch(() => null);
+      const body = response?.ok ? await response.json().catch(() => null) : null;
+      if (!body?.accepted) {
+        throw new Error(body?.reason === "rate_limited" ? "Onhand has had a lot of feedback from this network today. Try again tomorrow." : "Could not send feedback. Check your connection and try again.");
+      }
+      turn.answerFeedback = { reason, sentAt: nowIso() };
+      session.turns = session.turns.map((candidate) => String(candidate?.id || "") === turn.id ? turn : candidate);
+      await saveStore(store2, { sessions: [session] });
+      await publishState({ currentSession: buildSessionState(session), turns: session.turns });
+      void trackExtensionEvent("feature_used", { result: "feedback_sent" }).catch(() => {
+      });
+      return { sent: true, alreadySent: false };
     },
     async getOpenAIRealtimeCredential() {
       const store2 = await loadStore();
@@ -102273,6 +102463,8 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
         void trackExtensionEvent("diagnostics_enabled", { result: "ok" }).catch(() => {
         });
       }
+      if (wasDiagnosticsEnabled && !store2.settings.diagnosticsEnabled) void sendQueuedDiagnostics().catch(() => {
+      });
       void trackExtensionEvent("settings_saved", { result: "ok" }).catch(() => {
       });
       return await getPublicSettings();

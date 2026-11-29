@@ -204,11 +204,16 @@ Disclose collection/handling of:
 - Personal communications: only when the user chooses to run Onhand on
   webmail, chat, messaging, or similar pages.
 - Location: request IP address for short-lived Onhand Free, diagnostics,
-  and explicit error-report rate limits, plus aggregate country/Cloudflare
-  data center metadata for operations.
+  explicit error-report and answer-feedback rate limits, plus aggregate
+  country/Cloudflare data center metadata for operations.
 - User activity: user prompts, learning-mode responses, extension
   actions, tool activity names/states, diagnostics event names, and
-  aggregate counts.
+  aggregate counts. Diagnostics events carry random identifiers made on
+  the device (install, session, question and event; the install
+  identifier is stored only as a hash) and include a once-a-day event
+  saying Onhand is still installed. "Not helpful" answer feedback is sent
+  only when the user presses Send: a fixed reason, an optional note, and a
+  description of the turn without its text or any identifier.
 - Web history: titles and URLs of eligible open tabs, indexed locally for
   the workspace scan that finds clearly related sources; unrelated tabs
   are not read merely because they are open.
@@ -228,6 +233,6 @@ Data use certifications:
 - In direct-provider modes, request content is sent to the provider the
   user selected. In Onhand Free mode, request content goes through
   Onhand's hosted Cloudflare Worker to OpenAI's API.
-- Anonymous diagnostics, Sentry crash events, and explicit error reports
-  exclude prompts, page content, URLs, page titles, screenshots, saved
-  sessions, transcripts, and keys.
+- Anonymous diagnostics, Sentry crash events, explicit error reports and
+  answer feedback exclude prompts, page content, URLs, page titles,
+  screenshots, saved sessions, transcripts, and keys.

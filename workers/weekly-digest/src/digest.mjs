@@ -36,6 +36,8 @@ const FEATURE_LABELS = {
 	rating_shown: "saw the rating prompt",
 	rating_clicked: "clicked Rate Onhand",
 	rating_snoozed: "clicked Not now on the rating prompt",
+	feedback_opened: "opened Not helpful on an answer",
+	feedback_sent: "sent Not helpful feedback",
 };
 
 function featureLines(features) {
@@ -68,7 +70,48 @@ function activity(install) {
 	if (install.events.has("sidepanel_opened")) steps.push("opened the panel");
 	if (install.events.has("register_success")) steps.push("registered");
 	if (install.questions || install.answers) steps.push("asked");
+	if (!steps.length && install.events.has("extension_active")) return "still installed";
 	return steps.join(", ") || "seen";
+}
+
+// "Not helpful" reports readers sent on answers (handleAnswerFeedback in the
+// free-tier Worker). They carry no install, so they cannot be matched to the
+// installs above; reports from unpacked builds are ours and are left out.
+const ANSWER_FEEDBACK_REASON_LABELS = {
+	wrong: "wrong or made up",
+	off_topic: "didn't answer the question",
+	unclear: "hard to follow",
+	marks: "highlights were off",
+	slow: "too slow",
+	other: "something else",
+};
+
+function answerFeedbackLines(reports) {
+	const real = reports.filter((report) => !report.dev_build);
+	if (!real.length) return ["Answers marked not helpful: none this week.", ""];
+	const counts = new Map();
+	for (const report of real) counts.set(report.reason, (counts.get(report.reason) || 0) + 1);
+	const lines = [
+		`Answers marked not helpful: ${real.length}`,
+		`Reasons: ${[...counts].sort((a, b) => b[1] - a[1]).map(([reason, count]) => `${ANSWER_FEEDBACK_REASON_LABELS[reason] || reason} ${count}`).join(", ")}`,
+	];
+	for (const report of real) {
+		const tools = Array.isArray(report.activity_summary) ? report.activity_summary : [];
+		const failed = tools.filter((tool) => tool.state === "error").length;
+		const details = [
+			report.ai_model,
+			report.page_kind,
+			report.learning_mode ? "Learning Mode" : "",
+			report.duration_ms ? `${Math.round(report.duration_ms / 1000)} s` : "",
+			tools.length ? `${tools.length} tool ${tools.length === 1 ? "step" : "steps"}${failed ? `, ${failed} failed` : ""}` : "",
+			report.tool_failure_reasons,
+			report.extension_version,
+			report.country,
+		].filter(Boolean).join(", ");
+		lines.push(`- ${String(report.received_at || "").slice(0, 10)}  ${ANSWER_FEEDBACK_REASON_LABELS[report.reason] || report.reason}${details ? ` (${details})` : ""}${report.comment ? `: "${report.comment}"` : ""}`);
+	}
+	lines.push("");
+	return lines;
 }
 
 // Answers from the uninstall survey (website/uninstalled.html).
@@ -101,19 +144,21 @@ function feedbackLines(feedback) {
 	return lines;
 }
 
-export function buildDigest(rows, { now = new Date(), testDeviceHashes = [], feedback = [], featureRows = [] } = {}) {
+export function buildDigest(rows, { now = new Date(), testDeviceHashes = [], feedback = [], answerFeedback = [], featureRows = [] } = {}) {
 	const { installs, testInstalls, testAnswers } = summarizeRealInstalls(rows, testDeviceHashes);
 	const weekStart = now.getTime() - 7 * DAY_MS;
 	const day = (time) => new Date(time).toISOString().slice(0, 10);
 	const active = installs.filter((install) => parseTimestamp(install.lastSeen) >= weekStart);
 	const fresh = new Set(installs.filter((install) => parseTimestamp(install.firstSeen) >= weekStart));
 	const answered = active.filter((install) => install.answers > 0 || install.questions > 0);
+	const used = active.filter((install) => parseTimestamp(install.lastUsed) >= weekStart);
 	const chromeos = active.filter((install) => install.os.has("chromeos"));
 	const subject = `Onhand Free, ${day(weekStart)} to ${day(now.getTime())}: ${fresh.size} new, ${answered.length} asked`;
 	const lines = [
 		`Onhand Free, ${day(weekStart)} to ${day(now.getTime())} (UTC)`,
 		"",
 		`Real installs seen this week: ${active.length} (new this week: ${fresh.size})`,
+		`Opened Onhand, set it up or asked: ${used.length}. Only still installed: ${active.length - used.length}`,
 		`Asked at least one question: ${answered.length} (answers: ${active.reduce((sum, install) => sum + install.answers, 0)}, questions: ${active.reduce((sum, install) => sum + install.questions, 0)})`,
 		`On ChromeOS: ${chromeos.length} seen, ${chromeos.filter((install) => answered.includes(install)).length} asked`,
 		"",
@@ -135,11 +180,13 @@ export function buildDigest(rows, { now = new Date(), testDeviceHashes = [], fee
 		lines.push("");
 	}
 	lines.push(...featureLines(summarizeFeatureUse(featureRows, findLikelyTestDevices(rows, testDeviceHashes))));
+	lines.push(...answerFeedbackLines(answerFeedback));
 	lines.push(...feedbackLines(feedback));
 	lines.push(
 		`Left out as tests: ${testInstalls} installs, ${testAnswers} answers.`,
 		"",
 		"OS is known for events since 2026-10-18; older ones show \"unknown OS\". Installs that never pick Onhand Free, or whose network blocks it, don't appear here: compare with installs in the Chrome Web Store dashboard.",
+		"\"Only still installed\" counts the once-a-day event Onhand 0.4.22 and later send while the browser runs, and automatic updates. Older versions are seen only when they do something.",
 		"Full report: npm run ops:free-tier -- --days=7",
 	);
 	return { subject, text: lines.join("\n") };

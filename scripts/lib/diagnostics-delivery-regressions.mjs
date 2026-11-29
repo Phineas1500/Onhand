@@ -1,0 +1,341 @@
+// Diagnostics delivery: each event has its own id and says whether the build
+// is an unpacked one; an event that did not arrive waits in storage and is
+// sent again, for a bounded time, and never after sharing is turned off.
+// Also the once-a-day "still installed" event and the "this answer missed"
+// report.
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+
+const TELEMETRY_URL = "https://free.test/v1/telemetry";
+const FEEDBACK_URL = "https://free.test/v1/answer-feedback";
+const QUEUE_KEY = "onhandDiagnosticsQueue";
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const accepted = () => Response.json({ ok: true, accepted: true }, { status: 202 });
+
+export async function runDiagnosticsDeliveryRegressions({ installChromeStorageStub, createReplayHost }) {
+	installChromeStorageStub();
+	const { createOnhandBrowserRuntime } = await import("../../packages/browser-extension/onhand-runtime.bundle.js");
+	const storage = globalThis.chrome.storage.local;
+	const data = storage.data;
+	const originalFetch = globalThis.fetch;
+	const originalNow = Date.now;
+	let now = Date.parse("2026-11-24T12:00:00Z");
+	Date.now = () => now;
+	data.onhandFreeTierBaseUrl = "https://free.test/v1";
+	const baseSettings = data.onhandBrowserRuntime.settings;
+	const share = (enabled) => { data.onhandBrowserRuntime.settings = { ...data.onhandBrowserRuntime.settings, diagnosticsEnabled: enabled }; };
+	const queue = () => data[QUEUE_KEY];
+	const sent = [];
+	// What the "Worker" does with the next requests; the last entry repeats.
+	let answers = [accepted];
+	globalThis.fetch = async (url, init = {}) => {
+		if (String(url) !== TELEMETRY_URL) throw new Error(`unexpected request to ${url}`);
+		sent.push(JSON.parse(String(init.body || "{}")));
+		assert.ok(init.signal instanceof AbortSignal, "a try that hangs is given up on");
+		const answer = answers.length > 1 ? answers.shift() : answers[0];
+		return answer();
+	};
+	const newRuntime = (host = {}) => createOnhandBrowserRuntime({ ...createReplayHost(), ...host });
+	const settle = async () => { for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
+	const offline = () => { throw new TypeError("Failed to fetch"); };
+	try {
+		share(true);
+		let runtime = newRuntime();
+
+		// An event that arrives: its own id, no earlier tries, nothing kept.
+		assert.deepEqual(await runtime.trackEvent("session_started", { result: "ok" }), { tracked: true });
+		await settle();
+		assert.equal(sent.length, 1);
+		assert.match(sent[0].event_id, UUID);
+		assert.equal(sent[0].dev_build, false);
+		assert.equal(Object.hasOwn(sent[0], "attempt"), false);
+		assert.equal(queue(), undefined);
+		await runtime.trackEvent("session_started", { result: "ok" });
+		assert.notEqual(sent[1].event_id, sent[0].event_id, "every event has its own id");
+
+		// An unpacked build says so.
+		sent.length = 0;
+		const devRuntime = newRuntime({ getInstallType: async () => "development" });
+		await devRuntime.trackEvent("session_started", { result: "ok" });
+		assert.equal(sent[0].dev_build, true);
+		const storeRuntime = newRuntime({ getInstallType: async () => "normal" });
+		await storeRuntime.trackEvent("session_started", { result: "ok" });
+		assert.equal(sent[1].dev_build, false);
+
+		// What the Worker refuses for good is not kept. Everything else that is
+		// not a plain "accepted" waits: no connection, a Worker error, a Worker
+		// that says "not now", and a page served in the Worker's place.
+		for (const [label, answer, waits] of [
+			["refused", () => Response.json({ ok: true, accepted: false }, { status: 202 }), false],
+			["no connection", offline, true],
+			["Worker error", () => new Response("upstream error", { status: 502 }), true],
+			["not now", () => Response.json({ ok: true, accepted: false, reason: "temporarily_unavailable" }, { status: 202 }), true],
+			["sign-in portal page", () => new Response("<html>Sign in to the network</html>", { status: 200, headers: { "Content-Type": "text/html" } }), true],
+			["blocked by a filter", () => new Response("Blocked", { status: 403 }), true],
+		]) {
+			sent.length = 0;
+			delete data[QUEUE_KEY];
+			answers = [answer];
+			runtime = newRuntime();
+			assert.deepEqual(await runtime.trackEvent("session_started", { result: "ok" }), { tracked: true }, label);
+			await settle();
+			assert.equal(sent.length, 1, `${label}: one try`);
+			assert.equal(queue()?.events.length || 0, waits ? 1 : 0, `${label}: ${waits ? "waits" : "dropped"}`);
+			if (waits) {
+				assert.equal(queue().events[0].payload.event_id, sent[0].event_id, "the waiting copy keeps the id");
+				assert.equal(queue().events[0].tries, 1);
+				assert.equal(queue().retryAt, now + 30_000);
+			}
+		}
+
+		// The next event that gets through takes the waiting ones with it, each
+		// with its first id and its count of earlier tries.
+		sent.length = 0;
+		delete data[QUEUE_KEY];
+		answers = [offline];
+		runtime = newRuntime();
+		await runtime.trackEvent("prompt_submitted", { result: "started" });
+		await runtime.trackEvent("prompt_succeeded", { result: "ok" });
+		const [firstId, secondId] = sent.map((event) => event.event_id);
+		assert.deepEqual(queue().events.map((entry) => entry.payload.event_id), [firstId, secondId]);
+		answers = [accepted];
+		await runtime.trackEvent("session_started", { result: "ok" });
+		await settle();
+		assert.deepEqual(sent.slice(3).map((event) => [event.event_name, event.event_id, event.attempt]), [
+			["prompt_submitted", firstId, 1],
+			["prompt_succeeded", secondId, 1],
+		]);
+		assert.equal(Object.hasOwn(data, QUEUE_KEY), false, "an emptied queue leaves nothing in storage");
+
+		// Without a new event, waiting ones go out when their wait is over, and
+		// a failed try lengthens the wait. One failure stops the run: the rest
+		// of the queue is not thrown at a connection that is down.
+		sent.length = 0;
+		answers = [offline];
+		for (let i = 0; i < 3; i += 1) await runtime.trackEvent("session_started", { result: "ok" });
+		sent.length = 0;
+		assert.deepEqual(await runtime.sendQueuedDiagnostics(), { sent: 0, waiting: 3 });
+		assert.equal(sent.length, 0, "not before the wait is over");
+		const delays = [];
+		for (let i = 0; i < 3; i += 1) {
+			now = queue().retryAt;
+			const before = now;
+			assert.deepEqual(await runtime.sendQueuedDiagnostics(), { sent: 0, waiting: 3 });
+			delays.push(queue().retryAt - before);
+		}
+		assert.deepEqual(delays, [2 * 60_000, 10 * 60_000, 30 * 60_000]);
+		assert.equal(sent.length, 3, "one try per run");
+		assert.deepEqual(queue().events.map((entry) => entry.tries), [4, 1, 1]);
+		assert.deepEqual(sent.map((event) => event.attempt), [1, 2, 3]);
+
+		// A new runtime (the service worker was stopped) finds the queue in storage.
+		now = queue().retryAt;
+		answers = [accepted];
+		sent.length = 0;
+		runtime = newRuntime();
+		assert.deepEqual(await runtime.sendQueuedDiagnostics(), { sent: 3, waiting: 0 });
+		assert.deepEqual(sent.map((event) => event.attempt), [4, 1, 1]);
+		assert.equal(Object.hasOwn(data, QUEUE_KEY), false);
+
+		// Giving up: six tries, or a day. And the queue holds 40, newest kept.
+		answers = [offline];
+		await runtime.trackEvent("session_started", { result: "ok" });
+		for (let i = 0; i < 5; i += 1) {
+			now = queue().retryAt;
+			await runtime.sendQueuedDiagnostics();
+		}
+		assert.equal(queue().events[0].tries, 6);
+		sent.length = 0;
+		now = queue().retryAt;
+		assert.deepEqual(await runtime.sendQueuedDiagnostics(), { sent: 0, waiting: 0 });
+		assert.equal(sent.length, 0, "an event tried six times is dropped, not sent a seventh");
+		assert.equal(Object.hasOwn(data, QUEUE_KEY), false);
+
+		await runtime.trackEvent("session_started", { result: "ok" });
+		now += 24 * 60 * 60 * 1000;
+		sent.length = 0;
+		assert.deepEqual(await runtime.sendQueuedDiagnostics(), { sent: 0, waiting: 0 });
+		assert.equal(sent.length, 0, "a day-old event is dropped");
+
+		sent.length = 0;
+		for (let i = 0; i < 45; i += 1) await runtime.trackEvent("session_started", { result: "ok" });
+		assert.equal(queue().events.length, 40);
+		assert.deepEqual(queue().events.map((entry) => entry.payload.event_id), sent.slice(5).map((event) => event.event_id), "the oldest five went");
+
+		// Sharing turned off: waiting events are thrown away, not sent.
+		sent.length = 0;
+		answers = [accepted];
+		await runtime.updateSettings({ diagnosticsEnabled: false });
+		await settle();
+		assert.equal(sent.length, 0, "nothing is sent after sharing is turned off");
+		assert.equal(Object.hasOwn(data, QUEUE_KEY), false);
+		assert.deepEqual(await runtime.trackEvent("session_started", { result: "ok" }), { tracked: false });
+		// The same when the setting changed while the worker was stopped.
+		share(true);
+		runtime = newRuntime();
+		answers = [offline];
+		await runtime.trackEvent("session_started", { result: "ok" });
+		share(false);
+		answers = [accepted];
+		sent.length = 0;
+		now = queue().retryAt;
+		runtime = newRuntime();
+		assert.deepEqual(await runtime.sendQueuedDiagnostics(), { sent: 0, waiting: 0 });
+		assert.equal(sent.length, 0);
+		assert.equal(Object.hasOwn(data, QUEUE_KEY), false);
+
+		await assertActiveDay();
+		await assertAnswerFeedback({ data, newRuntime, share, settle });
+	} finally {
+		globalThis.fetch = originalFetch;
+		Date.now = originalNow;
+		delete data.onhandFreeTierBaseUrl;
+		delete data[QUEUE_KEY];
+		data.onhandBrowserRuntime.settings = baseSettings;
+	}
+	console.log("Diagnostics delivery: event ids, build marks, retries, giving up, sharing turned off, the daily event and answer feedback passed");
+}
+
+// background.js sends extension_active once a UTC day, with the uninstall
+// survey's question buckets. The production function runs here against fakes.
+async function assertActiveDay() {
+	const source = await readFile(new URL("../../packages/browser-extension/background.js", import.meta.url), "utf8");
+	const cut = (startMarker, endMarker) => {
+		const start = source.indexOf(startMarker);
+		assert.ok(start > 0, `background.js has ${startMarker}`);
+		return source.slice(start, source.indexOf(endMarker, start));
+	};
+	const block = [
+		'const ONHAND_ANSWERED_QUESTIONS_KEY = "onhandAnsweredQuestions";',
+		cut('const ONHAND_ACTIVE_DAY_KEY = "onhandDiagnosticsActiveDay";', "// Removing a store install opens"),
+		cut("function answeredQuestionsBucket(count) {", "function onhandSetupKind("),
+		"return trackActiveDay;",
+	].join("\n");
+	const stored = {};
+	const events = [];
+	let shares = true;
+	const fakeChrome = { storage: { local: {
+		async get(keys) { return Object.fromEntries(keys.filter((key) => key in stored).map((key) => [key, stored[key]])); },
+		async set(values) { Object.assign(stored, values); },
+	} } };
+	const runtime = { async trackEvent(name, eventData) { if (shares) events.push([name, eventData]); return { tracked: shares }; } };
+	const trackActiveDay = new Function("chrome", "getOnhandBrowserRuntime", block)(fakeChrome, () => runtime);
+	const RealDate = Date;
+	const at = (iso) => { globalThis.Date = class extends RealDate { constructor(...args) { super(...(args.length ? args : [iso])); } }; };
+	try {
+		at("2026-11-24T23:50:00Z");
+		assert.equal(await trackActiveDay(), true);
+		assert.equal(await trackActiveDay(), false, "once a day");
+		assert.deepEqual(await Promise.all([trackActiveDay(), trackActiveDay()]), [false, false]);
+		assert.deepEqual(events, [["extension_active", { result: "answered_0" }]]);
+		// A new UTC day, and each bucket of answered questions.
+		for (const [day, count, result] of [["25", 1, "answered_1"], ["26", 2, "answered_2_5"], ["27", 5, "answered_2_5"], ["28", 6, "answered_6_plus"], ["29", 400, "answered_6_plus"]]) {
+			stored.onhandAnsweredQuestions = count;
+			at(`2026-11-${day}T00:00:05Z`);
+			assert.deepEqual(await Promise.all([trackActiveDay(), trackActiveDay()]), [true, true], "two callers at once share one check");
+			assert.deepEqual(events.at(-1), ["extension_active", { result }]);
+		}
+		assert.equal(events.length, 6);
+		// Not shared: nothing is sent and the day is left open, so it is asked again later.
+		shares = false;
+		at("2026-11-30T08:00:00Z");
+		assert.equal(await trackActiveDay(), false);
+		assert.equal(stored.onhandDiagnosticsActiveDay, "2026-11-29");
+		shares = true;
+		assert.equal(await trackActiveDay(), true);
+		assert.equal(stored.onhandDiagnosticsActiveDay, "2026-11-30");
+		assert.equal(events.length, 7);
+	} finally {
+		globalThis.Date = RealDate;
+	}
+}
+
+// The report describes the turn without its words, names the model that
+// answered it, is sent whether or not diagnostics are shared, and once.
+async function assertAnswerFeedback({ data, newRuntime, share, settle }) {
+	const question = "What does the lease on Example Street say about pets?";
+	const answer = "Pets need the landlord's written consent. ".repeat(4);
+	const finished = {
+		id: "turn-fine", userPrompt: question, reply: answer, pending: false, error: false, createdAt: "2026-11-24T11:00:00.000Z",
+		durationMs: 18250.6, modelCalls: 3,
+		activities: [
+			{ id: "a1", kind: "tool", label: "Read https://example.test/lease.pdf", toolName: "browser_read_page", state: "complete" },
+			{ id: "a2", kind: "reasoning", label: "Thinking about pets", text: "The lease says…" },
+			{ id: "a3", kind: "tool", label: "Highlight “written consent”", toolName: "browser_highlight_text", state: "error" },
+		],
+		pageActions: [{ key: "highlight:1", type: "annotation", annotationId: "ann-1", url: "https://example.test/lease.pdf", title: "Lease", citationText: "written consent" }],
+		toolTraces: [],
+		answeredWith: { authMode: "free", aiProvider: "onhand-free", aiModel: "gpt-6-luna", learningMode: true, pageKind: "pdf" },
+	};
+	const legacy = { ...finished, id: "turn-legacy", answeredWith: undefined };
+	const failed = { ...finished, id: "turn-failed", error: true };
+	data.onhandBrowserRuntime = { ...data.onhandBrowserRuntime, currentSessionId: "feedback-session" };
+	data.onhandBrowserSessions = { ...(data.onhandBrowserSessions || {}), "feedback-session": { id: "feedback-session", name: "Lease", turns: [finished, legacy, failed], messages: [] } };
+	// Sharing is off and the reader has since switched model: neither changes the report.
+	share(false);
+	data.onhandBrowserRuntime.settings = { ...data.onhandBrowserRuntime.settings, aiProvider: "anthropic", aiModel: "claude-opus-5-5", authMode: "apiKey" };
+	const posts = [];
+	let reply = () => Response.json({ ok: true, accepted: true }, { status: 202 });
+	globalThis.fetch = async (url, init = {}) => {
+		posts.push([String(url), JSON.parse(String(init.body || "{}"))]);
+		return reply();
+	};
+	const runtime = newRuntime({ extensionVersion: "0.4.22", runtimeRevision: "rev-test", getInstallType: async () => "normal" });
+
+	const { report: preview } = await runtime.previewAnswerFeedback({ turnId: "turn-fine" });
+	assert.equal(posts.length, 0, "looking at the report sends nothing");
+	assert.deepEqual(preview, {
+		reason: "", comment: "", extension_version: "0.4.22", runtime_revision: "rev-test",
+		auth_mode: "free", ai_provider: "onhand-free", ai_model: "gpt-6-luna", learning_mode: true, page_kind: "pdf",
+		duration_ms: 18251, question_chars: question.length, answer_chars: answer.length, action_count: 1,
+		tool_failure_reasons: "",
+		activity_summary: [
+			{ kind: "tool", tool_name: "browser_read_page", state: "complete" },
+			{ kind: "tool", tool_name: "browser_highlight_text", state: "error" },
+		],
+		dev_build: false,
+	});
+	const previewText = JSON.stringify(preview);
+	for (const hidden of ["lease", "Lease", "pets", "consent", "example.test", "turn-fine", "feedback-session"]) {
+		assert.ok(!previewText.includes(hidden), `${hidden} is not in the report`);
+	}
+
+	await assert.rejects(runtime.submitAnswerFeedback({ turnId: "turn-fine", reason: "It was bad" }), /Choose what went wrong/);
+	await assert.rejects(runtime.submitAnswerFeedback({ turnId: "turn-failed", reason: "wrong" }), /Only a finished answer/);
+	await assert.rejects(runtime.submitAnswerFeedback({ turnId: "no-such-turn", reason: "wrong" }), /Could not find that answer/);
+	assert.equal(posts.length, 0);
+
+	// A refused or failed send is an error the card shows; the answer can be reported again.
+	reply = () => Response.json({ ok: true, accepted: false, reason: "rate_limited" }, { status: 202 });
+	await assert.rejects(runtime.submitAnswerFeedback({ turnId: "turn-fine", reason: "marks" }), /Try again tomorrow/);
+	reply = () => { throw new TypeError("Failed to fetch"); };
+	await assert.rejects(runtime.submitAnswerFeedback({ turnId: "turn-fine", reason: "marks" }), /Could not send feedback/);
+	reply = () => Response.json({ ok: true, accepted: true }, { status: 202 });
+	posts.length = 0;
+
+	assert.deepEqual(await runtime.submitAnswerFeedback({ turnId: "turn-fine", reason: "marks", comment: `  ${"x".repeat(1200)}  ` }), { sent: true, alreadySent: false });
+	await settle();
+	assert.equal(posts.length, 1, "one request, and no diagnostics event while sharing is off");
+	assert.equal(posts[0][0], FEEDBACK_URL);
+	assert.deepEqual(posts[0][1], { ...preview, reason: "marks", comment: "x".repeat(1000) });
+	const storedTurn = data.onhandBrowserSessions["feedback-session"].turns.find((turn) => turn.id === "turn-fine");
+	assert.equal(storedTurn.answerFeedback.reason, "marks");
+	assert.ok(storedTurn.answerFeedback.sentAt);
+	assert.deepEqual(await runtime.submitAnswerFeedback({ turnId: "turn-fine", reason: "slow" }), { sent: true, alreadySent: true });
+	assert.equal(posts.length, 1, "an answer is reported once");
+
+	// An answer saved before turns recorded their model names none, rather than today's.
+	await runtime.submitAnswerFeedback({ turnId: "turn-legacy", reason: "other" });
+	assert.deepEqual([posts[1][1].auth_mode, posts[1][1].ai_provider, posts[1][1].ai_model, posts[1][1].page_kind], ["", "", "", ""]);
+
+	// With sharing on, sending is also counted as a feature use.
+	share(true);
+	// (The stored turn is the object above, so it carries the feedback just recorded.)
+	data.onhandBrowserSessions["feedback-session"].turns.push({ ...finished, id: "turn-shared", answerFeedback: undefined });
+	posts.length = 0;
+	const sharing = newRuntime({ getInstallType: async () => "development" });
+	await sharing.submitAnswerFeedback({ turnId: "turn-shared", reason: "wrong" });
+	await settle();
+	assert.equal(posts[0][1].dev_build, true);
+	assert.deepEqual(posts.slice(1).map(([url, body]) => [url, body.event_name, body.data.result]), [[TELEMETRY_URL, "feature_used", "feedback_sent"]]);
+}

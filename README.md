@@ -70,7 +70,7 @@ See `docs/AGENT_TRAJECTORY_EVAL.md` for the evaluation contract, and `docs/AGENT
 - Onhand Free uses a hosted Cloudflare Worker that forwards model requests directly to OpenAI (GPT-6 Luna) with daily usage caps. Anonymous diagnostics are required for Onhand Free so the hosted endpoint can monitor reliability, cost, quota pressure, crashes, and abuse.
 - OpenAI Codex sign-in uses the browser OAuth flow with selectable Codex text models. GPT-6 Luna (`gpt-6-luna`) is the default, since Codex no longer serves `gpt-5.5` to ChatGPT accounts. GPT-6.1 Sol, GPT-6 Sol, GPT-6 Astra and the GPT-5.6 tiers are available when the signed-in plan includes them.
 - Provider API-key mode calls the selected provider directly from the extension runtime. Supported providers include OpenAI, Anthropic, Google Gemini, and OpenRouter.
-- Anonymous diagnostics and explicit error reports are redacted. They do not include prompts, page content, URLs, screenshots, saved sessions, transcripts, or keys. Sentry receives only redacted crash/exception events when diagnostics are enabled or when the user explicitly sends an anonymized error report.
+- Anonymous diagnostics, explicit error reports and "Not helpful" answer feedback are redacted. They do not include prompts, page content, URLs, screenshots, saved sessions, transcripts, or keys. Diagnostics events carry random install, session and question identifiers; answer feedback carries none. Sentry receives only redacted crash/exception events when diagnostics are enabled or when the user explicitly sends an anonymized error report.
 - `browser_run_js` is an optional, constrained last-resort runtime-state inspection tool for complex client-side pages. Users can disable it from the options page.
 
 Related docs:

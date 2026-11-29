@@ -69,7 +69,7 @@
         you are reading. Sessions stay on your device, and content only goes to an
         AI provider when you ask Onhand to help.
       </p>
-      <p class="legal-updated">Last updated: November 9, 2026</p>
+      <p class="legal-updated">Last updated: November 29, 2026</p>
     </div>
   </section>
 
@@ -144,7 +144,8 @@
             send event names (including which Onhand features were used, such
             as Learning Mode, voice, the right-click menu or exporting notes,
             and whether a question was asked on a web page, a PDF or a Google
-            Doc), extension version, runtime revision, selected
+            Doc), extension version, runtime revision, whether Onhand came
+            from a store or is a development build, selected
             provider/model category, coarse error categories (including which
             browser tool failed and a coarse reason, such as a timeout or a
             highlight whose text was not found, and whether that was on a PDF
@@ -166,6 +167,30 @@
             they never include the JavaScript expression or page data returned.
           </p>
           <p>
+            Diagnostics events carry identifiers. All of them are random values
+            made on your device: one for the install, one for the current
+            session, one for the question being answered, and one for the
+            event itself. The Onhand Worker keeps the install identifier only
+            as a hash. They let Onhand count installs instead of events, tell a
+            returning install from a new one, put the events of one question
+            together, and count an event once if it is sent twice. With Onhand
+            Free, the session and question identifiers also go with each model
+            request to the Onhand Worker, which uses them to limit how much
+            work one question can do and to match its usage record to the
+            diagnostics of the same question. The Worker does not pass them on
+            to the model provider. None of them is tied to your name, your
+            email address or an account, and removing Onhand deletes them from
+            your device.
+          </p>
+          <p>
+            Once a day while your browser is running, diagnostics also send an
+            event that says Onhand is still installed, with roughly how many
+            questions that install has had answered (none, one, two to five,
+            or more). An event that cannot be delivered waits in extension
+            storage and is tried again for up to a day; turning diagnostics off
+            discards any that are waiting.
+          </p>
+          <p>
             In Firefox, Firefox asks whether to share technical data when you
             install Onhand, and you can change that choice in about:addons under
             Onhand's Permissions and data. That choice decides whether Onhand
@@ -182,6 +207,24 @@
             not include prompts, page content, URLs, page titles, screenshots,
             saved sessions, transcripts, or keys. The same redacted error may be
             sent to Sentry so repeated failures can be grouped by release.
+          </p>
+          <p>
+            Under each answer, a Not helpful button lets you tell Onhand that
+            the answer missed. It opens a short form that shows exactly what
+            would be sent, and nothing is sent unless you pick what went wrong
+            and press Send. This works the same whether diagnostics are on or
+            off. A report holds your choice, any note you write, extension
+            version, runtime revision, whether Onhand is a development build,
+            how Onhand is set up and the provider/model category that
+            answered, whether Learning Mode was on, whether the page was a web
+            page, a PDF or a Google Doc, how long the answer took, how long
+            your question and the answer were (the number of characters, not
+            the text), how many highlights and notes the answer placed, and
+            the names and outcomes of the tools that ran, with a coarse reason
+            for any that failed. It does not include your question,
+            the answer, page content, URLs, page titles, or any install,
+            session or question identifier. Reports include your country but
+            not your IP address.
           </p>
           <p>
             When you remove Onhand installed from a browser's add-on store, the
@@ -207,7 +250,7 @@
             <li>Optional screenshots or visible-region captures used for visual grounding.</li>
             <li>Highlights, margin notes, saved sessions, and replay artifacts.</li>
             <li>OpenAI Codex sign-in state or provider API keys if you choose to save them.</li>
-            <li>An anonymous Onhand Free token, request IP-derived rate-limit counters, and aggregate location/network metadata if you choose Onhand Free or send diagnostics/error reports.</li>
+            <li>An anonymous Onhand Free token, request IP-derived rate-limit counters, and aggregate location/network metadata if you choose Onhand Free or send diagnostics, error reports or answer feedback.</li>
           </ul>
         </section>
 
@@ -221,8 +264,10 @@
           </p>
           <p>
             Onhand also keeps a count of the questions it has answered, which it
-            uses to ask once for a store rating and for the survey described
-            above. The count stays in extension storage.
+            uses to ask once for a store rating, for the survey and for the
+            daily diagnostics event described above. The count itself stays in
+            extension storage; the survey and the daily event carry only which
+            of four ranges it falls in.
           </p>
           <p>
             Onhand does not intentionally upload saved sessions to an Onhand server.
@@ -289,10 +334,13 @@
             Onhand Free stores anonymous tokens and short-lived quota or abuse
             counters in Cloudflare storage, including daily counters based on the
             request IP address for registration, diagnostics, explicit error
-            report, and removal survey rate limits. Aggregate operations events may include country,
-            Cloudflare data center, and user-agent family. Explicit anonymized
+            report, answer feedback, and removal survey rate limits. Aggregate operations events may include country,
+            Cloudflare data center, and user-agent family. Diagnostics events
+            are kept for three months, and the identifier of each event for up
+            to a week. Explicit anonymized
             error reports are stored for up to 90 days under a report id so they
-            can be inspected for support and reliability work. Removal survey
+            can be inspected for support and reliability work. Answer feedback
+            is stored for up to 90 days. Removal survey
             answers are stored for up to a year. Redacted Sentry
             crash and exception events are retained according to the Sentry
             project retention settings.

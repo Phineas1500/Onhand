@@ -706,6 +706,154 @@ try {
 	console.log("Free-tier worker regressions: PASS (feature usage events)");
 }
 
+// An event carries its own id, so one the extension sends twice (no reply
+// reached it the first time) is counted and written once. It also says how
+// many tries came before, and whether the build is an unpacked one.
+{
+	const f = fixture();
+	const send = (body, { ip = "203.0.113.20", length = true } = {}) => {
+		const text = JSON.stringify(body);
+		return worker.fetch(new Request("https://worker.test/v1/telemetry", {
+			method: "POST",
+			headers: { "Content-Type": "application/json", "CF-Connecting-IP": ip, ...(length ? { "Content-Length": String(new TextEncoder().encode(text).length) } : {}) },
+			body: text,
+		}), f.env, f.ctx);
+	};
+	const event = (eventId, extra = {}) => ({
+		event_name: "prompt_succeeded", event_id: eventId, client_id: "delivery-test-device", extension_version: "0.4.22",
+		data: { source: "extension", result: "ok" }, ...extra,
+	});
+	const firstId = "0b9d2f6e-6f0a-4c38-9a53-4a1f0b6f3c11";
+	assert.deepEqual(await (await send(event(firstId))).json(), { ok: true, accepted: true });
+	assert.deepEqual(await (await send(event(firstId, { attempt: 1 }))).json(), { ok: true, accepted: true, duplicate: true });
+	assert.deepEqual(await (await send(event(firstId.toUpperCase(), { attempt: 2 }))).json(), { ok: true, accepted: true, duplicate: true });
+	await f.flush();
+	let written = f.events.filter((point) => point.indexes[0] === "prompt_succeeded");
+	assert.equal(written.length, 1, "a repeated event is written once");
+	assert.equal(written[0].doubles[4], 1, "and counted once");
+	assert.equal(written[0].doubles[18], 0, "a store build is not marked");
+	assert.equal(written[0].doubles[19], 0, "first try");
+	assert.equal(written[0].doubles.length, 20, "Analytics Engine takes 20 numbers");
+	assert.equal(written[0].blobs.length, 20, "and 20 strings");
+
+	// A retry that arrives first is written, with its try count; an unpacked build is marked.
+	assert.equal((await (await send(event("7e0c7c55-8b43-4b54-b0a4-0d5b2b6a9f02", { attempt: 3, dev_build: true }))).json()).accepted, true);
+	// Only `true` marks a build, and the try count is a small whole number.
+	assert.equal((await (await send(event("7e0c7c55-8b43-4b54-b0a4-0d5b2b6a9f03", { attempt: 4000.7, dev_build: "true" }))).json()).accepted, true);
+	// Another address has its own counter, so the same id there is new.
+	assert.deepEqual(await (await send(event(firstId), { ip: "198.51.100.20" })).json(), { ok: true, accepted: true });
+	// No id, an id of the wrong shape, or a body with no stated length: nothing to compare, so each is written.
+	for (let i = 0; i < 2; i += 1) assert.deepEqual(await (await send(event(undefined))).json(), { ok: true, accepted: true });
+	for (let i = 0; i < 2; i += 1) assert.deepEqual(await (await send(event("../../etc/passwd"))).json(), { ok: true, accepted: true });
+	for (let i = 0; i < 2; i += 1) assert.deepEqual(await (await send(event(firstId), { length: false })).json(), { ok: true, accepted: true });
+	await f.flush();
+	written = f.events.filter((point) => point.indexes[0] === "prompt_succeeded");
+	assert.equal(written.length, 10);
+	assert.deepEqual([written[1].doubles[18], written[1].doubles[19]], [1, 3]);
+	assert.deepEqual([written[2].doubles[18], written[2].doubles[19]], [0, 9]);
+	const ledger = [...f.ledgers.values()][0];
+	assert.deepEqual([...ledger.storage.values.keys()].filter((key) => key.startsWith("event:")).sort(), [
+		"event:0b9d2f6e-6f0a-4c38-9a53-4a1f0b6f3c11", "event:7e0c7c55-8b43-4b54-b0a4-0d5b2b6a9f02", "event:7e0c7c55-8b43-4b54-b0a4-0d5b2b6a9f03",
+	], "only well-formed ids are kept, beside the day's counter");
+
+	// A repeat of a counted event still gets its answer once the day's cap is reached; a new event does not.
+	const capped = fixture();
+	capped.env.TELEMETRY_EVENTS_PER_IP_PER_DAY = "1";
+	const sendCapped = (body) => {
+		const text = JSON.stringify(body);
+		return worker.fetch(new Request("https://worker.test/v1/telemetry", {
+			method: "POST", headers: { "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.21", "Content-Length": String(text.length) }, body: text,
+		}), capped.env, capped.ctx);
+	};
+	assert.equal((await (await sendCapped(event(firstId))).json()).accepted, true);
+	assert.deepEqual(await (await sendCapped(event(firstId, { attempt: 1 }))).json(), { ok: true, accepted: true, duplicate: true });
+	assert.deepEqual(await (await sendCapped(event("7e0c7c55-8b43-4b54-b0a4-0d5b2b6a9f04"))).json(), { ok: true, accepted: false });
+	console.log("Free-tier worker regressions: PASS (event ids, tries and build marks)");
+}
+
+// The once-a-day extension_active event says roughly how many questions the
+// install has had answered, as one of four fixed values.
+{
+	const f = fixture();
+	const send = (result) => worker.fetch(new Request("https://worker.test/v1/telemetry", {
+		method: "POST",
+		headers: { "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.22" },
+		body: JSON.stringify({ event_name: "extension_active", client_id: "active-test-device", extension_version: "0.4.22", data: { source: "extension", result } }),
+	}), f.env, f.ctx);
+	for (const result of ["answered_0", "answered_1", "answered_2_5", "answered_6_plus"]) assert.equal((await (await send(result)).json()).accepted, true, result);
+	for (const refused of ["", "ok", "answered_7", "answered_2_5 on https://example.test/page"]) {
+		assert.equal((await (await send(refused)).json()).accepted, false, `refused ${JSON.stringify(refused)}`);
+	}
+	await f.flush();
+	assert.deepEqual(f.events.filter((point) => point.indexes[0] === "extension_active").map((point) => point.blobs[2]), ["answered_0", "answered_1", "answered_2_5", "answered_6_plus"]);
+	console.log("Free-tier worker regressions: PASS (daily active event)");
+}
+
+// "This answer missed": the reason is a fixed choice, the comment is the
+// reader's own words, and the rest describes the turn without its text.
+// Nothing identifies the install or the IP.
+{
+	const f = fixture();
+	const feedbackKeys = () => [...f.data.keys()].filter((key) => key.startsWith("answer-feedback:"));
+	const post = (body, ip = "203.0.113.30") => worker.fetch(new Request("https://worker.test/v1/answer-feedback", {
+		method: "POST",
+		headers: { "Content-Type": "application/json", "CF-Connecting-IP": ip },
+		body: typeof body === "string" ? body : JSON.stringify(body),
+	}), f.env, f.ctx);
+	const report = {
+		reason: "marks", comment: "  It highlighted the\n\n\n\nwrong paragraph. ", extension_version: "0.4.22", runtime_revision: "rev-abc123",
+		auth_mode: "free", ai_provider: "onhand-free", ai_model: "gpt-6-luna", learning_mode: true, page_kind: "pdf",
+		duration_ms: 18250.4, question_chars: 61, answer_chars: 840, action_count: 3,
+		tool_failure_reasons: "highlight_text:no_match*2,the page said: secret text",
+		activity_summary: [
+			{ kind: "tool", tool_name: "read_page", state: "done" },
+			{ kind: "tool", tool_name: "highlight_text", state: "error" },
+			{ kind: "tool", tool_name: "My bank statement, page 2", state: "done" },
+		],
+		client_id: "should-not-be-kept", turn_id: "turn-should-not-be-kept", session_id: "session-should-not-be-kept",
+		question: "should not be kept", answer: "should not be kept", url: "https://example.test/should-not-be-kept",
+	};
+	assert.deepEqual(await (await post(report)).json(), { ok: true, accepted: true });
+	assert.equal(feedbackKeys().length, 1);
+	assert.match(feedbackKeys()[0], /^answer-feedback:\d{4}-\d{2}-\d{2}T[\d:.]+Z:[0-9a-f]{12}$/, "keys sort by time");
+	const stored = JSON.parse(f.data.get(feedbackKeys()[0]));
+	assert.deepEqual({ ...stored, received_at: "" }, {
+		received_at: "", reason: "marks", comment: "It highlighted the\n\nwrong paragraph.", extension_version: "0.4.22", runtime_revision: "rev-abc123",
+		auth_mode: "free", ai_provider: "onhand-free", ai_model: "gpt-6-luna", learning_mode: true, page_kind: "pdf",
+		duration_ms: 18250, question_chars: 61, answer_chars: 840, action_count: 3,
+		tool_failure_reasons: "highlight_text:no_match*2",
+		activity_summary: [
+			{ kind: "tool", tool_name: "read_page", state: "done" },
+			{ kind: "tool", tool_name: "highlight_text", state: "error" },
+			{ kind: "tool", tool_name: "My_bank_statement__page_2", state: "done" },
+		],
+		dev_build: false, country: "",
+	});
+	for (const leaked of ["203.0.113.30", "should-not-be-kept", "should not be kept", "secret text"]) assert.ok(!JSON.stringify(stored).includes(leaked), `${leaked} is not stored`);
+	await f.flush();
+	const event = f.events.find((point) => point.indexes[0] === "answer_feedback");
+	assert.deepEqual([event.blobs[1], event.blobs[2], event.blobs[12], event.blobs[14], event.blobs[13]], ["extension", "marks", "gpt-6-luna", "pdf", ""], "counted by reason and model, with no device");
+	assert.equal(event.doubles[18], 0);
+
+	// The reason is required and fixed; unknown values elsewhere are dropped; an unpacked build is marked.
+	const before = feedbackKeys();
+	assert.equal((await (await post({ reason: "other", page_kind: "spreadsheet", ai_model: "<script>", dev_build: true, duration_ms: -5, activity_summary: "none" })).json()).accepted, true);
+	const sparse = JSON.parse(f.data.get(feedbackKeys().find((key) => !before.includes(key))));
+	assert.deepEqual([sparse.page_kind, sparse.ai_model, sparse.dev_build, sparse.duration_ms, sparse.comment, sparse.activity_summary], ["", "_script_", true, 0, "", []]);
+	for (const refused of [{ ...report, reason: "bored" }, { ...report, reason: undefined }, "{not json", { ...report, comment: "x".repeat(17000) }]) {
+		assert.equal((await (await post(refused)).json()).reason, "invalid_feedback");
+	}
+	assert.equal((await (await post({ ...report, comment: "y".repeat(5000) })).json()).accepted, true);
+	assert.equal(JSON.parse(f.data.get(feedbackKeys().at(-1))).comment.length <= 1000, true, "a long comment is cut");
+	assert.equal(feedbackKeys().length, 3, "refused reports are not stored");
+
+	// Thirty a day per IP (refused bodies count too).
+	for (let i = 0; i < 23; i += 1) assert.equal((await (await post(report)).json()).accepted, true);
+	assert.equal((await (await post(report)).json()).reason, "rate_limited");
+	assert.equal((await (await post(report, "198.51.100.30")).json()).accepted, true, "another IP has its own cap");
+	console.log("Free-tier worker regressions: PASS (answer feedback)");
+}
+
 const { runAdmissionRegressions } = await import("../workers/free-tier/tests/admission-regressions.mjs");
 await runAdmissionRegressions({ fixture, handle, providerMock, providerResponse, completionPayload, worker, day, token });
 
