@@ -28,9 +28,11 @@ export async function runPdfViewerTabRegressions() {
 	// webPages: addresses that answer with a web page instead of a PDF, and the PDF each one embeds.
 	// savedAddresses: addresses the browser saves as a file instead of showing (a tab sent to one stays
 	// where it was; a tab opened for one closes itself). viewerLoadError: what the viewer tab reports.
-	function harness(initialTabs, { existingViewer = null, isFirefox = false, inlineInstallError = null, webPages = {}, savedAddresses = [], viewerLoadError = "", viewerTitle = "" } = {}) {
+	// existingViewer: Onhand's viewer is on the tab. viewerOverPort: it answers over its own port
+	// (false: only the slower probe that reaches into the tab finds it).
+	function harness(initialTabs, { existingViewer = null, viewerOverPort = true, isFirefox = false, inlineInstallError = null, webPages = {}, savedAddresses = [], viewerLoadError = "", viewerTitle = "" } = {}) {
 		const tabs = new Map(initialTabs.map((tab) => [tab.id, { status: "complete", ...tab }]));
-		const created = [], installed = [], queues = [], inferred = [], updated = [], removed = [], tabWaits = [], viewerWaits = [], grants = [], selectionProbes = [];
+		const created = [], installed = [], queues = [], inferred = [], updated = [], removed = [], tabWaits = [], viewerWaits = [], grants = [], selectionProbes = [], viewerProbes = [];
 		const saved = (url) => savedAddresses.includes(String(url || ""));
 		let nextId = 100;
 		const chrome = {
@@ -73,7 +75,10 @@ export async function runPdfViewerTabRegressions() {
 			TAB_COMMAND_TIMEOUT_MS: 15000,
 			getPdfPageNumberFromSelectionPayload: () => null,
 			inferInitialPdfViewerPageLocation: async (_args, tab) => { inferred.push(tab.id); return { pageNumber: 7, source: "native-viewer" }; },
-			probeInlineOnhandPdfViewerStatus: async () => existingViewer,
+			probeInlineOnhandPdfViewerStatus: async (_id, _url, options = {}) => {
+				viewerProbes.push(options.portOnly === true ? "port" : "full");
+				return options.portOnly === true && !viewerOverPort ? null : existingViewer;
+			},
 			buildOnhandPdfViewerUrl: (url) => `chrome-extension://onhand-test/pdf-viewer.html?url=${encodeURIComponent(url)}`,
 			clampNumber: (value, fallback) => value ?? fallback,
 			simplifyTab: (tab) => ({ ...tab }),
@@ -101,7 +106,7 @@ export async function runPdfViewerTabRegressions() {
 		const api = new Function(...Object.keys(dependencies), `${functions}\nreturn {
 			open: async (args) => { switch ("open_pdf_in_onhand_viewer") { ${command} } }
 		};`)(...Object.values(dependencies));
-		return { ...api, created, installed, queues, inferred, tabs, updated, removed, tabWaits, viewerWaits, grants, selectionProbes };
+		return { ...api, created, installed, queues, inferred, tabs, updated, removed, tabWaits, viewerWaits, grants, selectionProbes, viewerProbes };
 	}
 	const native = { id: 1, windowId: 1, active: true, url: `${pdf}#page=7` };
 	const index = "https://example.test/index";
@@ -145,6 +150,35 @@ export async function runPdfViewerTabRegressions() {
 		assert.equal(result.initialPageNumber, 9);
 		assert.equal(h.installed.length, 0);
 		assert.equal(h.created.length, 0);
+		// A viewer that is already there is found first, over its own port, and
+		// the two probes of the browser's own viewer are skipped: every question
+		// about an open PDF used to wait 1.4 to 1.9 s for them (2026-11-29).
+		assert.deepEqual(h.viewerProbes, ["port"]);
+		assert.deepEqual([h.selectionProbes, h.inferred], [[], []], "a mounted viewer is reused without reading the selection or the reading position again");
+	}
+	{
+		// A viewer whose port has not connected is still found, the slower way, after the probes.
+		const h = harness([native], { existingViewer: { ready: true, pageNumber: 9, sourceUrl: pdf }, viewerOverPort: false });
+		const result = await h.open({ pdfUrl: pdf, newTab: true });
+		assert.equal(result.reusedExistingViewer, true);
+		assert.deepEqual(h.viewerProbes, ["port", "full"]);
+		assert.deepEqual([h.selectionProbes, h.inferred], [[1], [1]]);
+		assert.equal(h.installed.length, 0);
+	}
+	{
+		// No viewer yet: the first open reads the selection and the reading position as before.
+		const h = harness([native]);
+		const result = await h.open({ pdfUrl: pdf });
+		assert.deepEqual(h.viewerProbes, ["port", "full"]);
+		assert.deepEqual([h.selectionProbes, h.inferred], [[1], [1]]);
+		assert.equal(h.installed.length, 1);
+		assert.equal(result.reusedExistingViewer, undefined);
+	}
+	{
+		// A tab the navigation opened a moment ago is not probed at all.
+		const h = harness([native]);
+		await h.open({ pdfUrl: pdf, newlyOpenedTab: true });
+		assert.deepEqual(h.viewerProbes, []);
 	}
 	{
 		const viewer = `chrome-extension://onhand-test/pdf-viewer.html?url=${encodeURIComponent(pdf)}`;

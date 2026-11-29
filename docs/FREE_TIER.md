@@ -361,7 +361,13 @@ made more than 30 model calls, so page reads and navigation were refused and
 the model was told to answer; past 40 calls the next model call goes out
 without tools) and `stale_mark` (a highlight asked for by id was no longer on
 the page, usually after a reload, and could not be put back from the
-session's saved text). They never contain page text or error messages; the Worker
+session's saved text, on its own page or after reopening that page). A call
+refused by one of Onhand's own rules says which kind: `guard_budget` (the
+highlight or note budget for that kind of answer was reached), `guard_fails`
+(refused after calls of the same kind kept failing), `guard_tab` (a tab id the
+turn had not seen), `guard_weak` (words too thin to be a source, such as a
+heading), `guard_held` (marks are held this turn), `guard_repeat` (the same
+open, navigation or read again), and plain `guard` for the rest. They never contain page text or error messages; the Worker
 drops any entry that is not in that shape. Numeric fields are timestamp, status, duration, body bytes,
 quota current, quota cap, prompt tokens, completion tokens, total tokens,
 cost, action count, artifact count, tool step count, tool failure count,

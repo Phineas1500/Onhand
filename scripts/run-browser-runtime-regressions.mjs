@@ -404,8 +404,42 @@ async function assertRepeatedToolFailuresAnswerNow() {
 	const reliability = test.summarizeToolReliabilityForTest([], [], traces);
 	assert.equal(
 		reliability.tool_failure_reasons,
-		"get_visible_text:timeout*2,highlight_text:no_match*1,navigate:tab*1,extract_content:unreachable*1,highlight_text:guard*1",
+		"get_visible_text:timeout*2,highlight_text:no_match*1,navigate:tab*1,extract_content:unreachable*1,highlight_text:guard_weak*1",
 	);
+	{
+		// A call refused by one of Onhand's rules says which kind of rule, in a
+		// name the Worker accepts (letters and underscores, 16 at most).
+		const refusedBy = (kind) => test.summarizeToolReliabilityForTest([], [], [failed("browser_highlight_text", "Guardrail blocked browser_highlight_text: private words", 5, { resultDetails: { guardrail: { kind } } })]).tool_failure_reasons;
+		const expected = {
+			surplus_comparison_highlight: "guard_budget",
+			structured_note_budget: "guard_budget",
+			structured_highlight_budget: "guard_budget",
+			compact_teaching_highlight_budget: "guard_budget",
+			surplus_teaching_note: "guard_budget",
+			repeated_highlight_failure: "guard_fails",
+			repeated_tool_failure_answer_now: "guard_fails",
+			post_highlight_failure_answer_now: "guard_fails",
+			highlight_timeout_tab: "guard_fails",
+			untrusted_tab_target: "guard_tab",
+			weak_structured_highlight_text: "guard_weak",
+			named_formula_highlight_mismatch: "guard_weak",
+			no_page_changes_requested: "guard_held",
+			quiz_marks_held: "guard_held",
+			duplicate_pdf_handoff: "guard_repeat",
+			repeated_viewport_read_loop: "guard_repeat",
+			review_extraction_first: "guard",
+			some_rule_added_later: "guard",
+		};
+		for (const [kind, reason] of Object.entries(expected)) {
+			assert.equal(refusedBy(kind), `highlight_text:${reason}*1`, `${kind} is reported as ${reason}`);
+			assert.match(reason, /^[a-z_]{1,16}$/, "the Worker drops longer or other-shaped names");
+		}
+		assert.equal(
+			test.summarizeToolReliabilityForTest([], [], [failed("browser_highlight_text", "Guardrail blocked browser_highlight_text: no kind recorded")]).tool_failure_reasons,
+			"highlight_text:guard*1",
+			"a refusal with no recorded rule keeps the plain name",
+		);
+	}
 	assert.doesNotMatch(reliability.tool_failure_reasons, /private sentence|812/, "reasons never carry page text or ids");
 	assert.equal(reliability.tool_duration_ms, 33205);
 	assert.equal(reliability.failed_tool_duration_ms, 33005);
@@ -3768,7 +3802,7 @@ async function assertPdfViewerFrameWaitsHaveTimeoutFallback() {
 	);
 	assert.match(
 		background,
-		/args\.forceReload !== true && args\.newlyOpenedTab !== true && !sourceIsGoogleDocs && !isOnhandPdfViewerLikeUrl\(sourceTab\.url\) && isHttpLikeUrl\(pdfUrl\)[\s\S]*probeInlineOnhandPdfViewerStatus\(sourceTab\.id,\s*pdfUrl\)/,
+		/args\.forceReload !== true && args\.newlyOpenedTab !== true && !sourceIsGoogleDocs && !isOnhandPdfViewerLikeUrl\(sourceTab\.url\) && isHttpLikeUrl\(pdfUrl\)[\s\S]*if \(mayReuseExistingViewer\) \{\s+const existingStatus = connectedViewerStatus \|\| \(await probeInlineOnhandPdfViewerStatus\(sourceTab\.id,\s*pdfUrl\)\)/,
 		"inline PDF viewer reuse should run even when a later tool call asks for a new tab",
 	);
 	assert.doesNotMatch(
@@ -4917,6 +4951,53 @@ async function assertConstitutionPromptContract() {
 		assert.equal(isTransientProviderErrorForTest(new Error("Model context length exceeded")), false);
 		assert.equal(isTransientProviderErrorForTest(null), false);
 		{
+			// A dropped connection is tried again and, if it stays down, told to
+			// the reader in plain words. On 2026-11-29 a first question ended as
+			// "Error: Connection error." while the next request went through.
+			const { isConnectionErrorForTest, describeConnectionErrorForTest } = __browserRuntimeTest;
+			for (const message of [
+				"Connection error.",
+				"network error",
+				"TypeError: Failed to fetch",
+				"NetworkError when attempting to fetch resource.",
+				"Error in input stream",
+				"Load failed",
+				"fetch failed",
+				"net::ERR_NETWORK_CHANGED",
+				"terminated",
+			]) {
+				assert.equal(isConnectionErrorForTest(new Error(message)), true, `${message} is a dropped connection`);
+				assert.match(describeConnectionErrorForTest(message), /^Onhand lost its connection while answering\./);
+			}
+			for (const message of [
+				"Invalid API key provided",
+				"429 Too Many Requests",
+				"Could not reach the Onhand free tier. Check your connection, or switch to your own API key in options.",
+				"The model returned an empty answer after reading page context.",
+				'403: {"message":"Onhand Free is not available in your region.","code":"region_unavailable"}',
+				"",
+			]) {
+				assert.equal(isConnectionErrorForTest(new Error(message)), false, `${message || "(empty)"} is not a dropped connection`);
+				assert.equal(describeConnectionErrorForTest(message), "");
+			}
+			assert.equal(isConnectionErrorForTest(null), false);
+			assert.match(
+				runtimeSourceForHighlightPolicy,
+				/connectionRetries < CONNECTION_RETRY_DELAYS_MS\.length && !lastConnectionRetryHung[\s\S]{0,900}activeRequest\.connectionRetryCount = connectionRetries \+ 1;[\s\S]{0,1400}Connection lost — trying again\.\.\.[\s\S]{0,400}activeRequest\.connectionRetryStartedAt = Date\.now\(\);\s+queueBlankReplyRetry/,
+				"a dropped connection is tried again, twice at most, before the reader sees an error",
+			);
+			assert.match(
+				runtimeSourceForHighlightPolicy,
+				/lastConnectionRetryHung = connectionRetries > 0 && Date\.now\(\) - Number\(activeRequest\.connectionRetryStartedAt \|\| 0\) > CONNECTION_RETRY_HUNG_MS/,
+				"a retry that hung is not followed by another",
+			);
+			assert.match(
+				runtimeSourceForHighlightPolicy,
+				/describeRejectedApiKey\(finalError\.message, request\?\.settings\) \|\| describeConnectionError\(finalError\.message\) \|\| humanizeProviderErrorMessage/,
+				"a connection that stayed down is worded for the reader",
+			);
+		}
+		{
 			// Gemini nests its error JSON as the message of another error. A free-tier
 			// key's per-minute limit clears in seconds; its daily limit does not
 			// (2026-10-30: a 1.5 s retry failed both, and the reply was raw JSON).
@@ -6021,6 +6102,31 @@ async function assertConstitutionPromptContract() {
 				},
 			);
 			assert.equal(explanatoryComparisonGuard?.guardrail?.kind, "surplus_comparison_highlight", "comparison highlights should stop once both sides have explanatory support");
+			{
+				// One highlight per side: a three-way comparison gets a third. A
+				// Russian "how do C3, C4 and CAM differ?" stopped at two (2026-11-29).
+				const mark = (id, citationText) => ({ type: "annotation", annotationId: id, label: "Highlighted text", citationText });
+				const threeWay = "Compare mitosis, meiosis and binary fission on this page.";
+				const c3 = mark("mitosis", "Mitosis divides one nucleus into two identical nuclei, each with the full set of chromosomes.");
+				const c4 = mark("meiosis", "Meiosis halves the chromosome number over two divisions and produces four different cells.");
+				const cam = mark("fission", "In binary fission a bacterium copies its single chromosome and splits into two cells.");
+				const guard = (prompt, pageActions) => buildSurplusHighlightGuardResultForTest("browser_highlight_text", "highlight_text", prompt, { displayPrompt: prompt, pageActions });
+				assert.equal(guard(threeWay, [c3, c4]), null, "the third side of a three-way comparison still gets its highlight");
+				assert.equal(guard(threeWay, [c3, c4, cam])?.guardrail?.kind, "surplus_comparison_highlight", "and the marks stop once every side has one");
+				assert.match(guard(threeWay, [c3, c4, cam]).guardrail.message, /^Every side of this comparison already has a source highlight/);
+				assert.equal(guard("Compare mitosis vs meiosis vs binary fission on this page.", [c3, c4]), null);
+				assert.deepEqual(__browserRuntimeTest.extractComparisonEntitiesForTest?.("Compare mitosis, meiosis, and binary fission on this page.") ?? ["mitosis", "meiosis", "binary fission"], ["mitosis", "meiosis", "binary fission"]);
+				// The sides of a comparison in another language can't be read from
+				// the prompt, so two marks don't end it; the cap of four still does.
+				const russian = "Чем отличаются C3-, C4- и CAM-фотосинтез на этой странице? Выдели различия.";
+				__browserRuntimeTest.setModelIntentClassificationForPromptForTest(russian, { pageScoped: true, teaching: false, enumerableCoverage: false,
+					comparison: true, crossTabComparison: false, documentReviewMarkup: false, problemSolvingHelp: false });
+				assert.equal(__browserRuntimeTest.promptAsksForSinglePageComparisonForTest(russian), true, "the classifier reads it as a page comparison");
+				assert.equal(guard(russian, [c3, c4]), null, "two marks do not end a comparison whose sides can't be read");
+				assert.equal(guard(russian, [c3, c4, cam]), null);
+				assert.equal(guard(russian, [c3, c4, cam, mark("extra", "A fourth passage about photorespiration in these plants.")])?.guardrail?.kind, "surplus_comparison_highlight", "four marks do");
+				__browserRuntimeTest.clearModelIntentClassificationsForTest();
+			}
 			// "Any more sources about the pros and cons?" is research across new
 			// pages: two marks on the first article blocked its second side.
 			const moreSourcesPrompt = "any more sources you can find that talk about the pros and cons of each platform?";
@@ -12707,7 +12813,7 @@ async function assertModelIntentClassifierOverridesPredicates() {
 	const backgroundSourceText = await readSourceFile(new URL("../packages/browser-extension/background.js", import.meta.url), "utf8");
 	assert.match(backgroundSourceText, /const freshBackgroundSource = args\.freshBackgroundSource === true && sourceTab\?\.active === false;/, "only an unvisited background tab skips the probes");
 	assert.match(backgroundSourceText, /const noPdfInSourceTab = freshBackgroundSource \|\| savedAddressOpen;/, "nor does the page a download link was on");
-	assert.match(backgroundSourceText, /if \(!initialSelectionHandoff && args\.disableSelectionHandoff !== true && !noPdfInSourceTab\)/);
+	assert.match(backgroundSourceText, /if \(!initialSelectionHandoff && args\.disableSelectionHandoff !== true && !noPdfInSourceTab && !viewerAlreadyMounted\)/, "nor does a tab that already has Onhand's viewer");
 	assert.match(backgroundSourceText, /if \(Date\.now\(\) - startedAt < INLINE_VIEWER_PORT_GRACE_MS\) \{\s*await delay\(100\);\s*continue;/, "the runtime port gets a head start before the frame bridge");
 	// A hidden viewer document has no frame to wait for and Chrome clamps its
 	// timers to 1 s, so post-scroll waits yield a message-channel task there

@@ -88672,6 +88672,16 @@ function isTransientProviderError(error2) {
   if (/exceeded your current quota|insufficient_quota|credits are depleted|resets tomorrow|try again tomorrow|switch to your own api key/.test(message)) return false;
   return /overloaded|rate limit|too many requests|temporarily unavailable|please try again|timed out|timeout|econnreset|socket hang up|\b(429|500|502|503|504|529)\b/.test(message);
 }
+var CONNECTION_ERROR_PATTERN = /^(?:error: )?connection error\.?$|\bnetwork ?error\b|failed to fetch|fetch failed|load failed|error in input stream|err_(?:network_changed|internet_disconnected|connection_\w+|name_not_resolved)|connection (?:was )?(?:lost|closed|reset)|^terminated$/i;
+function isConnectionError2(error2) {
+  const message = String(error2?.message || error2 || "").trim();
+  return Boolean(message) && CONNECTION_ERROR_PATTERN.test(message);
+}
+var CONNECTION_RETRY_DELAYS_MS = [2500, 8e3];
+var CONNECTION_RETRY_HUNG_MS = 15e3;
+function describeConnectionError(rawMessage) {
+  return isConnectionError2(rawMessage) ? "Onhand lost its connection while answering. Check your internet connection, then ask again." : "";
+}
 var MAX_PROVIDER_RETRY_DELAY_MS = 6e4;
 function providerRetryDelayMs(message) {
   const match2 = String(message || "").match(/retry in (?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?/i);
@@ -88875,18 +88885,29 @@ var COMPACT_TEACHING_HIGHLIGHT_FAILURE_ABORT_LIMIT = 3;
 var HIGHLIGHT_SKIP_ORIGINAL_OVER_CHARS = 320;
 var HIGHLIGHT_COMMAND_TIMEOUT_MS = 6e3;
 var HIGHLIGHT_TOOL_CALL_TIMEOUT_MS = 12e3;
+var MISSING_ANNOTATION_RESTORE_TIMEOUT_MS = 3e4;
 var HIGHLIGHT_SCAN_DEADLINE_MS = 8e3;
 function highlightRetryBudgetSpent(deadline, now = Date.now()) {
   return deadline > 0 && now >= deadline;
 }
 var ANNOTATION_COMMAND_TIMEOUT_MS = 12e3;
 var MISSING_ANNOTATION_ERROR_PATTERN = /no annotation found with id|annotation not found/i;
+function missingAnnotationElsewhereMessage(annotationId, title) {
+  const page = compactActionText(title);
+  return [
+    `Annotation not found: ${annotationId}.`,
+    `That highlight is on another page of this session${page ? ` (${JSON.stringify(truncate2(page, 80))})` : ""}, which is not open now and could not be reopened.`,
+    "Do not highlight its text on the current page and do not call browser_scroll_to_annotation for it again.",
+    "Answer from what the conversation already established, and tell the reader that the source page is closed."
+  ].join(" ");
+}
 var TEACHING_SOURCE_HIGHLIGHT_MAX = 6;
 var TEACHING_SOURCE_NOTE_MAX = 6;
 var COMPACT_TEACHING_HIGHLIGHT_ERROR_LIMIT = 2;
 var COMPACT_TEACHING_NOTE_ERROR_LIMIT = 2;
 var STRUCTURED_SOURCE_NOTE_MAX = 3;
 var COMPARISON_SOURCE_HIGHLIGHT_MAX = 4;
+var COMPARISON_SIDE_MAX = 6;
 var STRUCTURED_SOURCE_HIGHLIGHT_ERROR_LIMIT = 2;
 var REVIEW_SOURCE_HIGHLIGHT_SOFT_TARGET = 10;
 var REVIEW_SOURCE_HIGHLIGHT_MAX = 20;
@@ -89321,7 +89342,7 @@ function preferredHighlightMissError(matcherError, scanError) {
 function classifyToolFailureTrace(trace, context = {}) {
   const text = String(trace?.error || trace?.resultSummary || "").toLowerCase();
   if ((trace?.resultDetails?.guardrail?.kind || trace?.details?.guardrail?.kind) === "turn_length_answer_now") return "turn_limit";
-  if (isGuardrailBlockedTrace(trace) || text.startsWith("guardrail blocked")) return "guard";
+  if (isGuardrailBlockedTrace(trace) || text.startsWith("guardrail blocked")) return guardFailureReason(trace);
   if (/timed? ?out|timeout|took too long/.test(text)) return "timeout";
   if (/on the page but hidden/.test(text)) return "hidden";
   if (/unsupported pdf annotation surface|pdf in an embedded viewer|no readable text layer|does not expose selectable page text/.test(text)) return "pdf_surface";
@@ -89348,6 +89369,24 @@ function classifyToolFailureTrace(trace, context = {}) {
   if (/failed to load the pdf|invalid pdf structure|no pdf page text returned|no pdf document is loaded/.test(text)) return "pdf_load";
   if (/invalid|expected|required|\brequires\b|must be|schema|validation/.test(text)) return "bad_args";
   return "other";
+}
+var GUARD_FAILURE_REASONS = [
+  // A highlight or note budget for this kind of answer was reached.
+  [/budget|^surplus_/, "guard_budget"],
+  // Refused after calls of the same kind kept failing.
+  [/failure|^highlight_timeout_tab$/, "guard_fails"],
+  // A tab id that this turn had not seen.
+  [/^untrusted_tab_target$/, "guard_tab"],
+  // The words to mark were too thin to be a source (a heading, a number).
+  [/^weak_|^named_formula_highlight_mismatch$|^concept_location_needs_explanatory_highlight$/, "guard_weak"],
+  // Marks are held this turn: the reader asked for none, or a quiz is open.
+  [/^no_page_changes_requested$|^quiz_marks_held$/, "guard_held"],
+  // The same open, navigation or read again.
+  [/^duplicate_|^repeated_viewport_read_loop$/, "guard_repeat"]
+];
+function guardFailureReason(trace) {
+  const kind = String(trace?.resultDetails?.guardrail?.kind || trace?.details?.guardrail?.kind || "");
+  return GUARD_FAILURE_REASONS.find(([pattern]) => pattern.test(kind))?.[1] || "guard";
 }
 var TOOL_FAILURE_REASONS_MAX_CHARS = 160;
 function summarizeToolFailureReasons(traces = [], context = {}) {
@@ -92369,7 +92408,7 @@ function buildFinalAssistantReply(assistantText, finalError, request2 = null) {
 Voice ended before this answer was completed.` : "Voice ended before an answer was completed. Ask the complete question again to continue.";
   }
   if (!finalError) return ensurePdfAbsenceReviewScope(text, request2) || "(No reply generated.)";
-  const errorReply = `Error: ${describeRejectedApiKey(finalError.message, request2?.settings) || humanizeProviderErrorMessage(finalError.message) || "Prompt failed."}`;
+  const errorReply = `Error: ${describeRejectedApiKey(finalError.message, request2?.settings) || describeConnectionError(finalError.message) || humanizeProviderErrorMessage(finalError.message) || "Prompt failed."}`;
   const automatedRetryFailedBeforeFreshText = Boolean(request2?.pdfAnchorRetry || request2?.pageSourceMarkerRetry || request2?.blankReplyRetry) && !String(request2?.reply || "").trim();
   if (automatedRetryFailedBeforeFreshText) return errorReply;
   if (!text) return errorReply;
@@ -95534,10 +95573,12 @@ ${nearby}` : "", message].filter(Boolean).join("\n");
     case "browser_scroll_to_annotation": {
       const annotationId = details.annotation?.annotationId || "(unknown annotation)";
       const previousAnnotationId = details.restoredAnnotation?.previousAnnotationId;
+      const movedTo = String(details.restoredAnnotation?.movedTo || "");
+      const where = movedTo && details.tab ? ` It is on ${formatCompactTab(details.tab)}${movedTo === "reopened" ? ", which had been closed and is open again behind the current tab" : ", not the tab this call named"}; use that tabId for any further work on it.` : "";
       if (previousAnnotationId && previousAnnotationId !== annotationId) {
-        return `Scrolled to annotationId ${annotationId}. This is the same source highlight as ${previousAnnotationId}, put back after its page reloaded; cite it as ${annotationId}.`;
+        return `Scrolled to annotationId ${annotationId}. This is the same source highlight as ${previousAnnotationId}, put back ${movedTo === "reopened" ? "on its reopened page" : "after its page reloaded"}; cite it as ${annotationId}.${where}`;
       }
-      return `Scrolled to annotationId ${annotationId}.`;
+      return `Scrolled to annotationId ${annotationId}.${where}`;
     }
     case "browser_clear_annotations":
       return "Cleared Onhand annotations on the page.";
@@ -95762,7 +95803,9 @@ function buildSurplusHighlightGuardResult(toolName2, commandName, prompt, reques
   if (promptAsksForExternalBrowsing(ownWordsPromptText(prompt))) return null;
   const highlightCount = completedSourceHighlightCount(request2);
   if (highlightCount < 2) return null;
-  if (highlightCount >= COMPARISON_SOURCE_HIGHLIGHT_MAX) {
+  const comparisonEntities = extractComparisonEntities(prompt);
+  const highlightCap = Math.max(COMPARISON_SOURCE_HIGHLIGHT_MAX, Math.min(comparisonEntities.length, COMPARISON_SIDE_MAX));
+  if (highlightCount >= highlightCap) {
     return {
       guardrail: {
         kind: "surplus_comparison_highlight",
@@ -95776,21 +95819,19 @@ function buildSurplusHighlightGuardResult(toolName2, commandName, prompt, reques
       }
     };
   }
-  const comparisonEntities = extractComparisonEntities(prompt);
-  if (comparisonEntities.length >= 2) {
-    const citations = completedSourceHighlightCitations(request2);
-    const covered = comparisonEntities.filter(
-      (entity) => citations.some((citation) => sourceCitationProvidesExplanatoryComparisonSupport(citation, entity))
-    ).length;
-    if (covered < Math.min(2, comparisonEntities.length)) return null;
-  }
+  if (comparisonEntities.length < 2) return null;
+  const citations = completedSourceHighlightCitations(request2);
+  const covered = comparisonEntities.filter(
+    (entity) => citations.some((citation) => sourceCitationProvidesExplanatoryComparisonSupport(citation, entity))
+  ).length;
+  if (covered < comparisonEntities.length) return null;
   return {
     guardrail: {
       kind: "surplus_comparison_highlight",
       blockedTool: toolName2,
       blockedCommand: commandName,
       message: [
-        "Two comparison source highlights already succeeded, which is enough for this compare/contrast answer.",
+        comparisonEntities.length > 2 ? "Every side of this comparison already has a source highlight, which is enough for this compare/contrast answer." : "Two comparison source highlights already succeeded, which is enough for this compare/contrast answer.",
         `Do not call ${toolName2} again for this comparison unless the user explicitly asks for more evidence.`,
         hasCompletedToolTrace(request2, "browser_show_note") ? "Answer now from the existing comparison highlights. Keep the comparison concise." : "If one highlight captures the practical difference, add one short browser_show_note under 280 characters to that highlight; otherwise answer now from the existing comparison highlights. Keep the comparison concise."
       ].join(" ")
@@ -95954,7 +95995,9 @@ function collectResearchScaffoldingTabIds(request2) {
 function workspaceTabWasOpenedByRequest(request2, tabId) {
   const targetTabId = Number(tabId || 0);
   return targetTabId > 0 && (Array.isArray(request2?.toolTraces) ? request2.toolTraces : []).some(
-    (trace) => trace?.state === "complete" && ["browser_navigate", "browser_open_pdf_in_onhand_viewer"].includes(String(trace?.toolName || "")) && traceTargetTabId(trace) === targetTabId
+    (trace) => trace?.state === "complete" && (["browser_navigate", "browser_open_pdf_in_onhand_viewer"].includes(String(trace?.toolName || "")) || // A scroll that found its mark's page in another tab, or reopened
+    // it, names that tab for the work that follows.
+    trace?.toolName === "browser_scroll_to_annotation" && Boolean(trace?.resultDetails?.restoredAnnotation?.movedTo)) && traceTargetTabId(trace) === targetTabId
   );
 }
 function isSectionNumberOnlyHighlightText(value) {
@@ -96068,10 +96111,13 @@ function extractComparisonEntities(prompt) {
   for (const pattern of patterns) {
     const match2 = text.match(pattern);
     if (!match2) continue;
-    const entities = [cleanComparisonEntity(match2[1]), cleanComparisonEntity(match2[2])].filter(Boolean);
+    const entities = [match2[1], match2[2]].flatMap(splitComparisonList).map(cleanComparisonEntity).filter(Boolean);
     if (entities.length >= 2) return Array.from(new Set(entities));
   }
   return [];
+}
+function splitComparisonList(value) {
+  return String(value || "").split(/\s*,\s*(?:(?:and|or)\s+)?|\s+(?:and|or|vs\.?|versus)\s+/i);
 }
 function sourceTextCoversEntity(sourceText, entity) {
   const source = normalizeEntityText(sourceText);
@@ -96767,6 +96813,8 @@ var __browserRuntimeTest = {
   shouldPreserveTrustedWorkspaceTabIdForTest: shouldPreserveTrustedWorkspaceTabId,
   tabIdListedInWorkspaceScanForTest: tabIdListedInWorkspaceScan,
   isTransientProviderErrorForTest: isTransientProviderError,
+  isConnectionErrorForTest: isConnectionError2,
+  describeConnectionErrorForTest: describeConnectionError,
   providerRetryDelayMsForTest: providerRetryDelayMs,
   withModelStreamIdleTimeoutForTest: withModelStreamIdleTimeout,
   collectResearchScaffoldingTabIdsForTest: collectResearchScaffoldingTabIds,
@@ -97397,7 +97445,12 @@ function createTools(host, artifactHooks, prepareCommandParams = (params) => par
             if (!MISSING_ANNOTATION_ERROR_PATTERN.test(String(error2?.message || error2))) throw error2;
             const effectiveParams = prepareCommandParams(requestedParams, commandName);
             if (effectiveParams?.__onhandUntrustedTabId != null) throw error2;
-            const restored = await withToolCommandTimeout(name, HIGHLIGHT_TOOL_CALL_TIMEOUT_MS, () => restoreMissingAnnotation(effectiveParams)).catch(() => null);
+            let restored = null;
+            try {
+              restored = await withToolCommandTimeout(name, MISSING_ANNOTATION_RESTORE_TIMEOUT_MS, () => restoreMissingAnnotation(effectiveParams));
+            } catch (restoreError) {
+              if (MISSING_ANNOTATION_ERROR_PATTERN.test(String(restoreError?.message || restoreError))) throw restoreError;
+            }
             if (!restored) throw error2;
             return restored;
           }
@@ -100155,18 +100208,24 @@ function createOnhandBrowserRuntime(host) {
     let finalError = activeRequest.aborted ? null : error2 || extractAssistantFailure(agentMessages);
     let assistantText = activeRequest.reply.trim() || extractAssistantText(agentMessages).trim();
     const toolsAreOff = turnLengthToolsAreOff(activeRequest);
-    if (finalError && !activeRequest.aborted && !activeRequest.transientProviderRetry && activeAgent && isTransientProviderError(finalError)) {
-      activeRequest.transientProviderRetry = true;
+    const connectionLost = Boolean(finalError) && isConnectionError2(finalError);
+    const connectionRetries = Number(activeRequest.connectionRetryCount || 0);
+    const lastConnectionRetryHung = connectionRetries > 0 && Date.now() - Number(activeRequest.connectionRetryStartedAt || 0) > CONNECTION_RETRY_HUNG_MS;
+    const mayRetryFailure = connectionLost ? connectionRetries < CONNECTION_RETRY_DELAYS_MS.length && !lastConnectionRetryHung : !activeRequest.transientProviderRetry && isTransientProviderError(finalError);
+    if (finalError && !activeRequest.aborted && activeAgent && mayRetryFailure) {
+      if (connectionLost) activeRequest.connectionRetryCount = connectionRetries + 1;
+      else activeRequest.transientProviderRetry = true;
       resetAssistantDraftText(activeRequest);
       blankSupersededAssistantDraft(requestId);
       const providerDelayMs = providerRetryDelayMs(String(finalError?.message || finalError));
-      const retryDelayMs = providerDelayMs !== null ? providerDelayMs + 1e3 : 1500;
+      const retryDelayMs = connectionLost ? CONNECTION_RETRY_DELAYS_MS[connectionRetries] : providerDelayMs !== null ? providerDelayMs + 1e3 : 1500;
       await publishState({
-        status: retryDelayMs > 5e3 ? `Model provider rate limit \u2014 retrying in ${Math.ceil(retryDelayMs / 1e3)} s...` : "Model provider is busy \u2014 retrying..."
+        status: connectionLost ? "Connection lost \u2014 trying again..." : retryDelayMs > 5e3 ? `Model provider rate limit \u2014 retrying in ${Math.ceil(retryDelayMs / 1e3)} s...` : "Model provider is busy \u2014 retrying..."
       });
       await sleepUnlessAborted(retryDelayMs, activeRequest.abortController?.signal);
       if (!activeRequest.aborted) {
-        queueBlankReplyRetry(activeAgent, "The previous model call failed with a temporary provider error. Continue now and answer the user's question.", (retryError) => {
+        if (connectionLost) activeRequest.connectionRetryStartedAt = Date.now();
+        queueBlankReplyRetry(activeAgent, connectionLost ? "The previous model call was cut off by a lost connection. Continue now and answer the user's question." : "The previous model call failed with a temporary provider error. Continue now and answer the user's question.", (retryError) => {
           void finalizeRequest(session, requestId, retryError);
         }, activeRequest.abortController?.signal);
         return;
@@ -101005,12 +101064,12 @@ function createOnhandBrowserRuntime(host) {
     const viewerUrl = String(pdfAnchor?.document?.viewerUrl || pdfAnchor?.document?.url || "");
     return viewer === "onhand-pdf-viewer" || /\/pdf-viewer\.html(?:[?#]|$)/i.test(viewerUrl);
   }
-  async function waitForPdfRestoreSurface(tabId, artifact, annotations) {
+  async function waitForPdfRestoreSurface(tabId, artifact, annotations, options = {}) {
     if (!artifactHasPdfAnnotations(artifact, annotations) && !artifactLooksLikePdfViewer(artifact)) return;
     try {
       await host.runCommand("open_pdf_in_onhand_viewer", {
         tabId,
-        active: true,
+        active: options.active !== false,
         newTab: false,
         waitForLoad: true,
         timeoutMs: 2e4
@@ -101914,9 +101973,10 @@ function createOnhandBrowserRuntime(host) {
     if (changed) session.updatedAt = nowIso();
     return changed;
   }
-  async function openRestoredSourceTab(url) {
+  async function openRestoredSourceTab(url, options = {}) {
     const target = String(url || "").trim();
     if (!target) return null;
+    const background = options.active === false ? { active: false } : {};
     const isExtensionViewerUrl = (() => {
       try {
         const parsed = new URL(target);
@@ -101928,11 +101988,11 @@ function createOnhandBrowserRuntime(host) {
     if (isExtensionViewerUrl || /^file:/i.test(target)) {
       const reopened = await host.runCommand(
         "reopen_onhand_pdf_viewer",
-        isExtensionViewerUrl ? { viewerUrl: onhandPdfViewerOpenUrl(onhandPdfViewerSourceUrl(target), target) || target } : { pdfUrl: target }
+        isExtensionViewerUrl ? { viewerUrl: onhandPdfViewerOpenUrl(onhandPdfViewerSourceUrl(target), target) || target, ...background } : { pdfUrl: target, ...background }
       );
       return reopened?.tab || reopened;
     }
-    const navigated = await host.runCommand("navigate", { url: target, newTab: true, waitForLoad: true });
+    const navigated = await host.runCommand("navigate", { url: target, newTab: true, waitForLoad: true, ...background });
     return navigated?.tab || navigated;
   }
   async function resolveActionTab(action, params = {}) {
@@ -102061,9 +102121,41 @@ function createOnhandBrowserRuntime(host) {
     const annotation = buildReplayAnnotationsFromPageActions(actions).find((candidate) => (candidate.actionKeys || []).includes(source.key));
     if (!annotation?.matchedText) return null;
     const state2 = await host.snapshotState();
+    const tabs = flattenTabs(state2);
     const requestedTabId = Number(params?.tabId || 0);
-    const tab = requestedTabId > 0 ? flattenTabs(state2).find((candidate) => candidate.id === requestedTabId) : pickActiveTab(state2, typeof params?.windowId === "number" ? params.windowId : void 0);
-    if (!tab || !tabMatchesSavedTarget(tab, String(annotation.url || "").trim(), String(annotation.title || "").trim().toLowerCase())) return null;
+    const savedUrl = String(annotation.url || "").trim();
+    const savedTitle = String(annotation.title || "").trim().toLowerCase();
+    let tab = requestedTabId > 0 ? tabs.find((candidate) => candidate.id === requestedTabId) : pickActiveTab(state2, typeof params?.windowId === "number" ? params.windowId : void 0);
+    let movedTo = "";
+    if (!tab || !tabMatchesSavedTarget(tab, savedUrl, savedTitle)) {
+      if (!savedUrl && !savedTitle) return null;
+      const elsewhere = () => new Error(missingAnnotationElsewhereMessage(staleAnnotationId, annotation.title));
+      tab = findReplayTab(tabs, annotation);
+      movedTo = tab ? "other_tab" : "reopened";
+      if (!tab) {
+        if (!savedUrl) throw elsewhere();
+        try {
+          tab = await openRestoredSourceTab(savedUrl, { active: false });
+        } catch (error2) {
+          host.log?.("reopening a highlight's page failed", error2);
+          throw elsewhere();
+        }
+        if (typeof tab?.id === "number") {
+          await waitForPdfRestoreSurface(tab.id, buildReplayArtifact(session, replayTargetKey(annotation), tab, [annotation]), [annotation], { active: false });
+        }
+      }
+      if (typeof tab?.id !== "number" || !isRestorablePageTab(tab)) throw elsewhere();
+      try {
+        const scrolled2 = await host.runCommand("scroll_to_annotation", {
+          tabId: tab.id,
+          annotationId: staleAnnotationId,
+          ...params?.block ? { block: params.block } : {},
+          ...params?.target ? { target: params.target } : {}
+        });
+        return { ...scrolled2, restoredAnnotation: { previousAnnotationId: staleAnnotationId, annotationId: staleAnnotationId, movedTo } };
+      } catch {
+      }
+    }
     const highlighted = await highlightTextWithReplayCandidates(tab.id, annotation.matchedText, {
       scrollIntoView: false,
       pdfAnchor: annotation.pdfAnchor,
@@ -102087,7 +102179,7 @@ function createOnhandBrowserRuntime(host) {
       ...params?.block ? { block: params.block } : {},
       ...params?.target ? { target: params.target } : {}
     });
-    return { ...scrolled, restoredAnnotation: { previousAnnotationId: staleAnnotationId, annotationId } };
+    return { ...scrolled, restoredAnnotation: { previousAnnotationId: staleAnnotationId, annotationId, ...movedTo ? { movedTo } : {} } };
   }
   function restoredTargetToReplayAnnotation(target) {
     return {

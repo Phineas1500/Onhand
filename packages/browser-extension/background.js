@@ -12446,11 +12446,12 @@ async function openSavedAddressAfterNavigation(args, navigation, knownPdf = fals
 	};
 }
 
-async function probeInlineOnhandPdfViewerStatus(tabId, pdfUrl) {
+async function probeInlineOnhandPdfViewerStatus(tabId, pdfUrl, options = {}) {
 	const statusCommand = { command: "status" };
 	const attempts = [
 		() => callOnhandPdfViewerFrameViaRuntimePort(tabId, statusCommand, "No Onhand PDF viewer runtime port found"),
-		() => callOnhandPdfViewerFrameViaBridge(tabId, statusCommand, "No Onhand PDF viewer frame context found"),
+		// portOnly: ask only a viewer that has connected, and leave the tab alone.
+		...(options.portOnly === true ? [] : [() => callOnhandPdfViewerFrameViaBridge(tabId, statusCommand, "No Onhand PDF viewer frame context found")]),
 	];
 	for (const attempt of attempts) {
 		try {
@@ -12677,7 +12678,18 @@ async function openPdfInOnhandViewer(args = {}) {
 	// Neither does the page a download link was on: the PDF is not in any tab.
 	const savedAddressOpen = isHttpLikeUrl(pdfUrl) && !pdfTabMatchesSource(sourceTab, pdfUrl) && (args.savedAddress === true || isDownloadLinkUrl(pdfUrl));
 	const noPdfInSourceTab = freshBackgroundSource || savedAddressOpen;
-	if (!initialSelectionHandoff && args.disableSelectionHandoff !== true && !noPdfInSourceTab) {
+	// Onhand's viewer is already on this tab and answering over its own port.
+	// It is reused further down as it is, and that reuse uses neither the
+	// selection nor the reading position that the next two steps collect from
+	// the browser's own viewer. They cost about 0.7 s and 1.2 s, and every
+	// question about a PDF that was already open paid for both (1.4 to 1.9 s
+	// before the first model call, measured 2026-11-29).
+	const mayReuseExistingViewer = !savedAddressOpen && args.forceReload !== true && args.newlyOpenedTab !== true && !sourceIsGoogleDocs && !isOnhandPdfViewerLikeUrl(sourceTab.url) && isHttpLikeUrl(pdfUrl);
+	const connectedViewerStatus = mayReuseExistingViewer && args.forceSelectionHandoff !== true
+		? await probeInlineOnhandPdfViewerStatus(sourceTab.id, pdfUrl, { portOnly: true })
+		: null;
+	const viewerAlreadyMounted = Boolean(connectedViewerStatus);
+	if (!initialSelectionHandoff && args.disableSelectionHandoff !== true && !noPdfInSourceTab && !viewerAlreadyMounted) {
 		const selectionStartedAt = Date.now();
 		try {
 			initialSelectionHandoff = await withOperationTimeout(
@@ -12732,7 +12744,7 @@ async function openPdfInOnhandViewer(args = {}) {
 		? { pageNumber: initialSelectionHandoff.pageNumber, source: `${initialSelectionHandoff.source || "pdf-selection"}:selection` }
 		: providedSelectionPageNumber
 			? { pageNumber: providedSelectionPageNumber, source: "provided-selection-page" }
-		: noPdfInSourceTab
+		: noPdfInSourceTab || viewerAlreadyMounted
 			? null
 		: await inferInitialPdfViewerPageLocation(args, sourceTab, pdfUrl, diagnostics);
 	const initialPageNumber = initialPageLocation?.pageNumber || null;
@@ -12781,8 +12793,8 @@ async function openPdfInOnhandViewer(args = {}) {
 	// probing a PDF tab that finished loading under half a second earlier put
 	// it back into a load that did not report complete for 15 s, so the mount
 	// after a background navigation waited out the tab-load timeout.
-	if (!savedAddressOpen && args.forceReload !== true && args.newlyOpenedTab !== true && !sourceIsGoogleDocs && !isOnhandPdfViewerLikeUrl(sourceTab.url) && isHttpLikeUrl(pdfUrl)) {
-		const existingStatus = await probeInlineOnhandPdfViewerStatus(sourceTab.id, pdfUrl);
+	if (mayReuseExistingViewer) {
+		const existingStatus = connectedViewerStatus || (await probeInlineOnhandPdfViewerStatus(sourceTab.id, pdfUrl));
 		if (existingStatus) {
 			const existingPageNumber = normalizePdfPageNumber(
 				existingStatus.pageNumber ?? existingStatus.currentPageNumber ?? existingStatus.page,
