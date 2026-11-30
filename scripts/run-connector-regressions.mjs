@@ -621,6 +621,180 @@ await test("mark links: only an address on the relay's own link page with a high
 	}
 });
 
+await test("saved pages: a link to a highlight saved for a page that is not open shows that page's site before the highlight's name", () => {
+	const token = "0123456789abcdef0123456789abcdef";
+	const link = connector.markLink(connector.MARK_LINK_DEFAULT_BASE, token, "en.wikipedia.org");
+	assert.equal(link, `https://connect.useonhand.com/go#en.wikipedia.org/${token}`);
+	assert.deepEqual(connector.markLinkTarget(link), { token, site: "en.wikipedia.org" });
+	assert.equal(connector.markLinkToken(link), token);
+	assert.deepEqual(connector.markLinkTarget(`https://connect.useonhand.com/go#${token}`), { token, site: "" });
+	assert.deepEqual(connector.markLinkTarget(`http://127.0.0.1:8898/go#127.0.0.1:8899/${token}`, ["http://127.0.0.1:8898/go"]), { token, site: "127.0.0.1:8899" });
+	for (const other of [
+		`https://connect.useonhand.com/go#/${token}`,
+		`https://connect.useonhand.com/go#en.wikipedia.org/wiki/${token}`,
+		`https://connect.useonhand.com/go#EN.wikipedia.org/${token}`,
+		`https://connect.useonhand.com/go#en.wikipedia.org@evil.example/${token}`,
+		`https://connect.useonhand.com/go#en.wikipedia.org%2F/${token}`,
+		`https://connect.useonhand.com/go#en.wikipedia.org/${token}/`,
+		`https://evil.example/go#en.wikipedia.org/${token}`,
+	]) {
+		assert.deepEqual(connector.markLinkTarget(other), { token: "", site: "" }, other);
+	}
+});
+
+await test("saved pages: only an ordinary page on the public web can have highlights saved for it", () => {
+	const ok = (address, expected = address) => assert.deepEqual(connector.savedPageAddress(address), { url: expected, site: new URL(expected).host }, address);
+	ok("https://en.wikipedia.org/wiki/Baking_powder");
+	ok("http://large.stanford.edu/courses/2021/ph240/kim1/");
+	ok("https://www.nasa.gov/missions/artemis/?page=2#crew");
+	ok("  https://example.org/a  ", "https://example.org/a");
+	ok("https://xn--bcher-kva.org/");
+	ok("https://example.xn--p1ai/");
+	// A text directive only scrolls the page: it is dropped, an ordinary anchor is kept.
+	ok("https://example.org/a#:~:text=the%20quoted%20words", "https://example.org/a");
+	for (const [address, why] of [
+		["", /full address/],
+		["en.wikipedia.org/wiki/Cake", /full address/],
+		["javascript:alert(1)", /ordinary web pages/],
+		["file:///Users/someone/notes.html", /ordinary web pages/],
+		["chrome://settings", /ordinary web pages/],
+		["data:text/html,<p>hi</p>", /ordinary web pages/],
+		["https://reader:secret@example.org/a", /sign-in details/],
+		[`https://example.org/a?q=${"x".repeat(500)}`, /too long/],
+		["https://claude.ai/chat/123", /chat site/],
+		["https://chatgpt.com/c/123", /chat site/],
+		["http://localhost/admin", /public web/],
+		["http://localhost:3000/", /public web/],
+		["http://127.0.0.1:8080/", /public web/],
+		["http://2130706433/", /public web/],
+		["http://0x7f.1/", /public web/],
+		["http://192.168.1.1/", /public web/],
+		["http://169.254.169.254/latest/meta-data/", /public web/],
+		["http://[::1]/", /public web/],
+		["http://[fd00::1]/", /public web/],
+		["http://router/", /public web/],
+		["http://printer.local/", /public web/],
+		["https://wiki.corp/", /public web/],
+		["https://build.internal/", /public web/],
+		["https://nas.home.arpa/", /public web/],
+		["http://hidden.onion/", /public web/],
+		// The address parser itself turns away a name that ends in a number.
+		["https://example.123/", /full address|public web/],
+		["https://example.org:8443/a", /port number/],
+	]) {
+		const result = connector.savedPageAddress(address);
+		assert.equal(result.url, undefined, address);
+		assert.match(result.reason, why, address);
+	}
+	// A development relay on this computer marks test pages on this computer.
+	assert.deepEqual(connector.savedPageAddress("http://127.0.0.1:8899/article.html", { allowLocal: true }), { url: "http://127.0.0.1:8899/article.html", site: "127.0.0.1:8899" });
+	assert.match(connector.savedPageAddress("file:///tmp/a.html", { allowLocal: true }).reason, /ordinary web pages/);
+});
+
+await test("saved pages: two addresses of one page are told to be the same page", () => {
+	const key = connector.pageAddressKey;
+	assert.equal(key("https://www.example.org/a/"), key("http://example.org/a"));
+	assert.equal(key("https://example.org/a?utm_source=chat&id=7&fbclid=abc#part"), key("https://example.org/a?id=7"));
+	assert.equal(key("https://example.org/a?b=2&a=1"), key("https://example.org/a?a=1&b=2"));
+	assert.notEqual(key("https://example.org/a?id=7"), key("https://example.org/a?id=8"));
+	assert.notEqual(key("https://example.org/a"), key("https://example.org/b"));
+	assert.notEqual(key("https://example.org/a"), key("https://example.com/a"));
+	assert.equal(key("chrome://settings"), "");
+	assert.equal(key("not an address"), "");
+});
+
+await test("saved pages: highlights for a page that is not open are saved with nothing opened, read or drawn, and come back with links that show the site", async () => {
+	const tabs = [tab(1, "https://claude.ai/chat/1", { title: "Claude", active: true, lastAccessed: 20 }), tab(2, "https://example.com/other", { title: "Something else", lastAccessed: 10 })];
+	const browser = fakeBrowser({ tabs, commands: {} });
+	const begun = [];
+	const recorded = [];
+	browser.deps.beginMarks = async (input) => {
+		begun.push(input);
+		return { chat: "abcd2345" };
+	};
+	browser.deps.recordMarks = async (input) => {
+		recorded.push(input);
+		return input.marks.map((mark, index) => `https://connect.useonhand.com/go#${new URL(mark.saved.url).host}/${String(index).padStart(32, "0")}`);
+	};
+	const result = await connector.runTool(
+		"highlight_on_page",
+		{
+			url: "https://en.wikipedia.org/wiki/Baking_powder#History",
+			question: "Why does a cake rise?",
+			highlights: [{ quote: "  Baking powder releases carbon dioxide.  ", note: "The gas lifts the batter.", title: "The lift" }, { quote: "" }, { quote: "It was invented in 1843." }],
+		},
+		browser.deps,
+		{ client: "Claude", via: "relay" },
+	);
+	assert.equal(result.isError, false, result.text);
+	assert.deepEqual(browser.calls, [], "no page command runs: nothing is opened, read or drawn");
+	assert.equal(browser.lastRead(), null);
+	assert.deepEqual(begun, [{ client: "Claude", chat: "", question: "Why does a cake rise?", tab: null }], "no tab is made ready: there is none");
+	assert.equal(recorded.length, 1);
+	assert.deepEqual(recorded[0].marks, [
+		{ saved: { url: "https://en.wikipedia.org/wiki/Baking_powder#History", quote: "Baking powder releases carbon dioxide.", note: "The gas lifts the batter.", label: "The lift" } },
+		{ saved: { url: "https://en.wikipedia.org/wiki/Baking_powder#History", quote: "It was invented in 1843." } },
+	]);
+	assert.equal(recorded[0].chat, "abcd2345");
+	const lines = result.text.split("\n");
+	assert.equal(lines[0], "2 highlights are saved for en.wikipedia.org. Nothing was opened: the page opens in the person's browser, with the highlight, when they follow one of the links below. The quotes have not been checked against the page.");
+	assert.match(lines[1], /code for this conversation is abcd2345\. Pass chat="abcd2345"/);
+	assert.match(lines[2], /cite it as a markdown link/);
+	assert.equal(lines[3], `1. Saved with a note: “Baking powder releases carbon dioxide.”. Link: https://connect.useonhand.com/go#en.wikipedia.org/${"0".repeat(32)}`);
+	assert.equal(lines[4], "2. Skipped: no quote given.");
+	assert.equal(lines[5], `3. Saved: “It was invented in 1843.”. Link: https://connect.useonhand.com/go#en.wikipedia.org/${"1".padStart(32, "0")}`);
+
+	// An address that is not an ordinary public page is refused before anything is kept.
+	for (const address of ["http://192.168.1.1/admin", "http://localhost:8080/", "file:///etc/hosts", "https://user:pw@example.org/"]) {
+		const refused = await connector.runTool("highlight_on_page", { url: address, highlights: [{ quote: "anything" }] }, browser.deps, { client: "Claude", via: "relay" });
+		assert.equal(refused.isError, true, address);
+	}
+	assert.equal(recorded.length, 1);
+	assert.deepEqual(browser.calls, []);
+	// Unless the relay in use is on this computer (a development setup).
+	browser.deps.allowLocalPages = async () => true;
+	const local = await connector.runTool("highlight_on_page", { url: "http://127.0.0.1:8899/article.html", highlights: [{ quote: "a local passage" }] }, browser.deps, { client: "Claude", via: "relay" });
+	assert.equal(local.isError, false, local.text);
+	assert.match(local.text, /^1 highlight is saved for 127\.0\.0\.1:8899\./);
+	// Nothing kept: the model is told, and told how to go on.
+	browser.deps.recordMarks = async () => {
+		throw new Error("storage is full");
+	};
+	const lost = await connector.runTool("highlight_on_page", { url: "https://example.org/a", highlights: [{ quote: "a passage" }] }, browser.deps, { client: "Claude", via: "relay" });
+	assert.equal(lost.isError, true);
+	assert.match(lost.text, /could not save highlights for example\.org\. Ask the person to open the page/);
+});
+
+await test("saved pages: when a tab already shows the address, it is marked now like any open page", async () => {
+	const tabs = [tab(1, "https://claude.ai/chat/1", { title: "Claude", active: true, lastAccessed: 20 }), tab(5, "https://www.example.org/article/?utm_source=x", { title: "The article", lastAccessed: 10 })];
+	const commands = {
+		highlight_text: async (args) => ({ tab: tabs[1], annotation: { annotationId: "live-1", matchedText: args.text } }),
+	};
+	const browser = fakeBrowser({ tabs, commands });
+	const recorded = [];
+	browser.deps.recordMarks = async (input) => {
+		recorded.push(input);
+		return input.marks.map(() => `https://connect.useonhand.com/go#${"a".repeat(32)}`);
+	};
+	const result = await connector.runTool("highlight_on_page", { url: "http://example.org/article", highlights: [{ quote: "a passage on the open page" }] }, browser.deps, { client: "Claude", via: "relay" });
+	assert.equal(result.isError, false, result.text);
+	assert.deepEqual(browser.calls.map((call) => [call.name, call.args.tabId]), [["highlight_text", 5]]);
+	assert.ok(recorded[0].marks[0].highlight && !recorded[0].marks[0].saved, "an open page's highlight is a real one");
+	assert.match(result.text, /^1 of 1 highlight is now on “The article”\./);
+	assert.doesNotMatch(result.text, /Nothing was opened/);
+});
+
+await test("saved pages: the tool takes an address or a tab number, not both", () => {
+	const highlights = [{ quote: "a passage" }];
+	assert.equal(validateToolArguments("highlight_on_page", { url: "https://example.org/a", highlights }), "");
+	assert.match(validateToolArguments("highlight_on_page", { url: "https://example.org/a", tab: 3, highlights }), /not both/);
+	assert.match(validateToolArguments("highlight_on_page", { url: 7, highlights }), /“url” must be/);
+	assert.match(validateToolArguments("highlight_on_page", { url: "  ", highlights }), /“url” must be/);
+	const tool = TOOLS.find((candidate) => candidate.name === "highlight_on_page");
+	assert.equal(tool.inputSchema.properties.url.type, "string");
+	assert.match(tool.description, /Onhand saves those highlights without opening anything/);
+});
+
 const freePort = () =>
 	new Promise((resolve) => {
 		const probe = net.createServer();

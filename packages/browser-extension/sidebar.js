@@ -6088,19 +6088,27 @@
 		if (tools.length) parts.push(pluralize(tools.length, "step"));
 		// A retry that recovered is internal; the expanded log still marks the
 		// step "Recovered", but the one-line summary reports only outcomes.
-		const annotations = actions.filter((action) => action?.type === "annotation");
+		// A passage a chat app saved for a page that is not open is on no page
+		// yet, and one the page turned out not to have never will be: neither
+		// is counted as highlighted, and its note is not counted as added.
+		const waiting = (action) => action?.unopened === true || action?.missed === true;
+		const savedCount = actions.filter((action) => action?.type === "annotation" && action.unopened === true).length;
+		const missedCount = actions.filter((action) => action?.type === "annotation" && action.missed === true).length;
+		const annotations = actions.filter((action) => action?.type === "annotation" && !waiting(action));
 		const sourceKey = (action) => action.annotationId || action.key;
 		const isReused = (action) => action.reusedExisting || String(action.key || "").startsWith("scroll:");
 		const newHighlights = new Set(annotations.filter((action) => !isReused(action)).map(sourceKey));
 		const reusedHighlights = new Set(annotations.filter((action) => isReused(action) && !newHighlights.has(sourceKey(action))).map(sourceKey));
 		const highlightCount = newHighlights.size;
-		const noteCount = actions.filter((action) => action?.type === "note").length;
+		const noteCount = actions.filter((action) => action?.type === "note" && !waiting(action)).length;
 		const artifactCount = actions.filter((action) => action?.type === "artifact").length;
 		if (highlightCount) parts.push(`highlighted ${pluralize(highlightCount, "passage")}`);
 		if (reusedHighlights.size) parts.push(`reused ${pluralize(reusedHighlights.size, "source")}`);
 		if (noteCount) parts.push(`added ${pluralize(noteCount, "note")}`);
+		if (savedCount) parts.push(`saved ${pluralize(savedCount, "passage")}`);
+		if (missedCount) parts.push(`${pluralize(missedCount, "passage")} not found`);
 		if (artifactCount) parts.push(`saved ${pluralize(artifactCount, "page snapshot")}`);
-		if (!tools.length && actions.length && !highlightCount && !reusedHighlights.size && !noteCount && !artifactCount) {
+		if (!tools.length && actions.length && !highlightCount && !reusedHighlights.size && !noteCount && !artifactCount && !savedCount && !missedCount) {
 			parts.push(pluralize(actions.length, "page action"));
 		}
 		return parts.join(" · ");

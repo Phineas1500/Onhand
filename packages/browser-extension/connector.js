@@ -34,6 +34,16 @@
 	// to a server; this extension sees the address open and shows the mark.
 	const MARK_LINK_DEFAULT_BASE = "https://connect.useonhand.com/go";
 	const MARK_LINK_TOKEN_PATTERN = /^[0-9a-f]{32}$/;
+	// A link to a highlight saved for a page the app found by searching also
+	// shows that page's site, before the token: the app chose the address, and
+	// the person should be able to see where a link leads before following it.
+	const MARK_LINK_SITE_PATTERN = /^[a-z0-9.-]{1,253}(:\d{1,5})?$/;
+	// Highlights saved for a page that is not open (see savedPageAddress).
+	const SAVED_PAGE_ADDRESS_MAX_CHARS = 500;
+	const SAVED_QUOTE_MAX_CHARS = 1200;
+	const SAVED_NOTE_MAX_CHARS = 1500;
+	const SAVED_NOTE_TITLE_MAX_CHARS = 80;
+	const PRIVATE_HOST_SUFFIXES = [".localhost", ".local", ".internal", ".intranet", ".lan", ".home", ".corp", ".home.arpa", ".test", ".invalid", ".example", ".onion"];
 
 	// The tab holding the conversation is never the page being asked about.
 	const CHAT_SITE_HOSTS = new Set([
@@ -107,15 +117,77 @@
 		return MARK_LINK_DEFAULT_BASE;
 	}
 
-	const markLink = (base, token) => `${base}#${token}`;
+	// site: given for a highlight saved for a page that was not open, so the
+	// link shows where it leads ("…/go#en.wikipedia.org/<token>").
+	const markLink = (base, token, site = "") => (site ? `${base}#${site}/${token}` : `${base}#${token}`);
 
-	// The highlight a browser address names, when it is one of these links.
-	function markLinkToken(address, bases = [MARK_LINK_DEFAULT_BASE]) {
+	// The highlight a browser address names, when it is one of these links,
+	// and the site the link says it leads to (none for a page that was open
+	// when it was marked). Whoever opens the link checks the site against
+	// the saved highlight's own page.
+	function markLinkTarget(address, bases = [MARK_LINK_DEFAULT_BASE]) {
 		try {
 			const url = new URL(String(address || ""));
-			const token = url.hash.slice(1);
-			if (!MARK_LINK_TOKEN_PATTERN.test(token) || url.search) return "";
-			return bases.includes(`${url.origin}${url.pathname}`) ? token : "";
+			const named = url.hash.slice(1);
+			const cut = named.lastIndexOf("/");
+			const token = cut < 0 ? named : named.slice(cut + 1);
+			const site = cut < 0 ? "" : named.slice(0, cut);
+			if (!MARK_LINK_TOKEN_PATTERN.test(token) || url.search) return { token: "", site: "" };
+			if (cut >= 0 && !MARK_LINK_SITE_PATTERN.test(site)) return { token: "", site: "" };
+			return bases.includes(`${url.origin}${url.pathname}`) ? { token, site } : { token: "", site: "" };
+		} catch {
+			return { token: "", site: "" };
+		}
+	}
+
+	const markLinkToken = (address, bases) => markLinkTarget(address, bases).token;
+
+	// The address of a page the chat app found by searching the web, checked.
+	// Onhand loads nothing for it when the app asks: its highlights wait until
+	// the reader follows one of their links. The app chose the address, and a
+	// page it read could have told it which, so the address is held to an
+	// ordinary page on the public web: no sign-in details, nothing on this
+	// computer or a private network, no port, and not long enough to carry
+	// much besides where the page is.
+	// allowLocal: a development relay on this computer, whose test pages are
+	// local.
+	function savedPageAddress(value, { allowLocal = false } = {}) {
+		const text = String(value || "").trim();
+		let url;
+		try {
+			url = new URL(text);
+		} catch {
+			return { reason: "“url” must be the full address of a web page, starting with https://." };
+		}
+		if (!/^https?:$/.test(url.protocol)) return { reason: "Onhand saves highlights only for ordinary web pages (http or https addresses)." };
+		if (url.username || url.password) return { reason: "Onhand does not save an address that carries sign-in details." };
+		if (text.length > SAVED_PAGE_ADDRESS_MAX_CHARS) return { reason: `That address is too long (over ${SAVED_PAGE_ADDRESS_MAX_CHARS} characters). Give the page's plain address.` };
+		if (isChatSiteUrl(url.href)) return { reason: "That address is a chat site, not a page to highlight." };
+		const host = url.hostname.toLowerCase();
+		if (!allowLocal) {
+			// The URL parser has already turned number-only hosts into dotted addresses.
+			const isAddress = /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.startsWith("[");
+			const topLabel = host.slice(host.lastIndexOf(".") + 1);
+			const isPublicName = host.includes(".") && (/^[a-z]{2,63}$/.test(topLabel) || /^xn--[a-z0-9-]{1,59}$/.test(topLabel));
+			if (isAddress || !isPublicName || PRIVATE_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix))) {
+				return { reason: "Onhand saves highlights only for pages on the public web, not for an address on this computer or a private network." };
+			}
+			if (url.port) return { reason: "Onhand saves highlights only for a site's ordinary address, without a port number." };
+		}
+		// A text directive only scrolls the page, which Onhand does itself.
+		if (url.hash.startsWith("#:~:")) url.hash = "";
+		return { url: url.href, site: url.host.toLowerCase() };
+	}
+
+	// Two addresses of one page: the scheme, a leading "www.", a trailing
+	// slash, the part after "#" and campaign parameters do not tell pages apart.
+	const CAMPAIGN_PARAMETER = /^(utm_[a-z0-9_]+|fbclid|gclid|mc_cid|mc_eid)$/i;
+	function pageAddressKey(value) {
+		try {
+			const url = new URL(String(value || ""));
+			if (!/^https?:$/.test(url.protocol)) return "";
+			const kept = [...url.searchParams].filter(([name]) => !CAMPAIGN_PARAMETER.test(name)).sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+			return `${url.host.toLowerCase().replace(/^www\./, "")}${url.pathname.replace(/\/+$/, "")}?${new URLSearchParams(kept)}`;
 		} catch {
 			return "";
 		}
@@ -304,11 +376,30 @@
 		// page that was read last, even if the reader has since moved to
 		// another tab.
 		const lastRead = tabs.find((candidate) => candidate.id === lastReadTabId && isReadableTab(candidate, deps.isOwnViewerUrl));
-		const picked = Number.isInteger(args?.tab)
-			? pickReadingTab(tabs, { tabId: args.tab, focusedWindowId, isOwnViewerUrl: deps.isOwnViewerUrl })
-			: lastRead
-				? { tab: lastRead, reason: "" }
-				: pickReadingTab(tabs, { focusedWindowId, isOwnViewerUrl: deps.isOwnViewerUrl });
+		// A page named by its address is one the app found by searching. When a
+		// tab already shows it, it is marked now like any open page. Otherwise
+		// nothing is opened: the highlights are saved for the reader to open.
+		let alreadyOpen = null;
+		if (typeof args?.url === "string" && args.url.trim()) {
+			const allowLocal = typeof deps.allowLocalPages === "function" ? (await deps.allowLocalPages()) === true : false;
+			const page = savedPageAddress(args.url, { allowLocal });
+			if (!page.url) return { text: page.reason, isError: true };
+			const key = pageAddressKey(page.url);
+			alreadyOpen =
+				tabs.find(
+					(candidate) =>
+						isReadableTab(candidate, deps.isOwnViewerUrl) &&
+						(pageAddressKey(candidate.url) === key || (typeof deps.pdfSourceUrl === "function" && pageAddressKey(deps.pdfSourceUrl(candidate.url)) === key)),
+				) || null;
+			if (!alreadyOpen) return await saveHighlightsForPage(page, highlights, args, deps, meta);
+		}
+		const picked = alreadyOpen
+			? { tab: alreadyOpen, reason: "" }
+			: Number.isInteger(args?.tab)
+				? pickReadingTab(tabs, { tabId: args.tab, focusedWindowId, isOwnViewerUrl: deps.isOwnViewerUrl })
+				: lastRead
+					? { tab: lastRead, reason: "" }
+					: pickReadingTab(tabs, { focusedWindowId, isOwnViewerUrl: deps.isOwnViewerUrl });
 		if (!picked.tab) return { text: picked.reason, isError: true };
 		const tab = picked.tab;
 		const client = clientNameToShow(meta?.client, meta?.via);
@@ -393,6 +484,53 @@
 			? `Onhand's code for this conversation is ${chat}. Pass chat="${chat}" on every later highlight_on_page call in this conversation, so its highlights stay together and apart from other conversations'.`
 			: "";
 		return { text: [summary, ...(code ? [code] : []), ...(citing ? [citing] : []), ...entries.map((entry, index) => `${index + 1}. ${entry.text}`)].join("\n"), isError: placed === 0 };
+	}
+
+	// Highlights for a page that is not open. Nothing is loaded: each is kept
+	// in Onhand's history with its quote and note, and gets a link. The page
+	// opens, and the highlight is made, when the reader follows that link.
+	async function saveHighlightsForPage(page, highlights, args, deps, meta = {}) {
+		const unavailable = { text: `Onhand could not save highlights for ${page.site}. Ask the person to open the page, then mark it by its tab number.`, isError: true };
+		if (typeof deps.recordMarks !== "function") return unavailable;
+		const client = clientNameToShow(meta?.client, meta?.via);
+		const question = clip(args.question, 200);
+		let chat = "";
+		if (typeof deps.beginMarks === "function") {
+			try {
+				chat = String((await deps.beginMarks({ client, chat: typeof args.chat === "string" ? args.chat : "", question, tab: null }))?.chat || "");
+			} catch {}
+		}
+		const entries = highlights.map((item) => {
+			const quote = String(item?.quote || "").trim().slice(0, SAVED_QUOTE_MAX_CHARS);
+			if (!quote) return { text: "Skipped: no quote given." };
+			const note = String(item?.note || "").trim().slice(0, SAVED_NOTE_MAX_CHARS);
+			const title = String(item?.title || "").replace(/\s+/g, " ").trim().slice(0, SAVED_NOTE_TITLE_MAX_CHARS);
+			return { text: `Saved${note ? " with a note" : ""}: “${clip(quote)}”.`, mark: { saved: { url: page.url, quote, ...(note ? { note, ...(title ? { label: title } : {}) } : {}) } } };
+		});
+		const saved = entries.filter((entry) => entry.mark);
+		if (!saved.length) return { text: "“highlights” must list at least one passage with a quote.", isError: true };
+		let links = [];
+		try {
+			const recorded = await deps.recordMarks({ client, chat, question, marks: saved.map((entry) => entry.mark) });
+			links = Array.isArray(recorded) ? recorded : [];
+		} catch {}
+		let kept = 0;
+		saved.forEach((entry, index) => {
+			const link = String(links[index] || "");
+			if (link) {
+				kept += 1;
+				entry.text += ` Link: ${link}`;
+			} else {
+				entry.text = `Could not be saved: “${clip(entry.mark.saved.quote)}”.`;
+			}
+		});
+		if (!kept) return unavailable;
+		const summary = `${kept} ${kept === 1 ? "highlight is" : "highlights are"} saved for ${page.site}. Nothing was opened: the page opens in the person's browser, with the highlight, when they follow one of the links below. The quotes have not been checked against the page.`;
+		const code = chat
+			? `Onhand's code for this conversation is ${chat}. Pass chat="${chat}" on every later highlight_on_page call in this conversation, so its highlights stay together and apart from other conversations'.`
+			: "";
+		const citing = "Where your answer relies on a passage, cite it as a markdown link to its address below, for example [what the passage shows](link).";
+		return { text: [summary, ...(code ? [code] : []), citing, ...entries.map((entry, index) => `${index + 1}. ${entry.text}`)].join("\n"), isError: false };
 	}
 
 	// meta.client: the calling app's name for itself, when the program gave
@@ -602,6 +740,9 @@
 		markLinkBase,
 		markLink,
 		markLinkToken,
+		markLinkTarget,
+		savedPageAddress,
+		pageAddressKey,
 		isChatSiteUrl,
 		isReadableTab,
 		pickReadingTab,

@@ -14186,6 +14186,151 @@ async function assertConnectorMarksStayWithTheirConversation() {
 
 // One question answered from two open tabs: the chat app marks each tab in
 // its own call, and history shows one turn with both pages.
+// A chat app marks pages it found by searching the web: pages that are not
+// open. Nothing is opened for them; the highlight is made when the reader
+// follows its link.
+async function assertConnectorSavesHighlightsForPagesNotOpen() {
+	installChromeStorageStub();
+	globalThis.chrome.storage.session = {
+		data: {},
+		async get(defaults) {
+			return { ...defaults, ...this.data };
+		},
+		async set(values) {
+			Object.assign(this.data, values);
+		},
+	};
+	const missing = new Set(["A caption the page does not show."]);
+	let nextLiveId = 1;
+	const host = createReplayHost({
+		navigateTabId: 77,
+		navigateTitle: "Why cakes rise | The Baking Review",
+		rejectHighlightText: (text) => missing.has(text),
+		highlightAnnotationId: () => `live-${nextLiveId++}`,
+		// No highlight is on the page until one is made.
+		rejectScrollToAnnotation: (id) => !/^live-/.test(id),
+	});
+	const runtime = await configureSmokeRuntime(host);
+	const page = "https://baking.example.org/why-cakes-rise";
+	const other = "https://ovens.example.org/heat";
+	const question = "Why does a cake rise?";
+	const saved = (url, quote, note, label) => ({ saved: { url, quote, ...(note ? { note, ...(label ? { label } : {}) } : {}) } });
+
+	// Three calls of one answer arrive together, none with a code: one conversation.
+	const begun = await Promise.all([1, 2, 3].map(() => runtime.beginConnectorMarks({ client: "Claude", chat: "", question })));
+	assert.equal(new Set(begun.map((entry) => entry.chat)).size, 1, "calls of one answer that arrive together share a code");
+	const chat = begun[0].chat;
+	const before = host.calls.length;
+	const first = await runtime.recordConnectorMarks({
+		client: "Claude",
+		chat,
+		question,
+		marks: [saved(page, "Baking soda releases carbon dioxide when it is heated.", "The gas is what lifts the batter.", "The lift"), saved(page, "A caption the page does not show.")],
+	});
+	const second = await runtime.recordConnectorMarks({ client: "Claude", chat, question, marks: [saved(other, "An oven that is not hot enough lets the gas escape.")] });
+	assert.equal(host.calls.length, before, "saving highlights opens nothing and runs no page command");
+	assert.equal(second.sessionId, first.sessionId);
+	assert.deepEqual(first.sites, ["baking.example.org", "baking.example.org"], "each saved highlight's link shows its site");
+	assert.deepEqual(second.sites, ["ovens.example.org"]);
+	assert.match(first.actionKeys[0], /^note:saved-[0-9a-f]{16}$/, "a link to a saved highlight with a note opens the note");
+	assert.match(first.actionKeys[1], /^highlight:saved-[0-9a-f]{16}$/);
+	const turnOf = () => getStoredStore().sessions[first.sessionId].turns[0];
+	assert.equal(getStoredStore().sessions[first.sessionId].turns.length, 1);
+	assert.equal(getStoredStore().sessions[first.sessionId].name, "Claude: Why does a cake rise");
+	const idOf = (key) => key.replace(/^(?:note|highlight):/, "");
+	assert.equal(
+		turnOf().reply,
+		[
+			"Claude saved 2 passages for “baking.example.org/why-cakes-rise”. The page opens when you follow one:",
+			"",
+			`- **The lift.** The gas is what lifts the batter. [[cite:${idOf(first.actionKeys[0])}]]`,
+			`- “A caption the page does not show.” [[cite:${idOf(first.actionKeys[1])}]]`,
+			"",
+			"Claude saved 1 passage for “ovens.example.org/heat”. The page opens when you follow one:",
+			"",
+			`- “An oven that is not hot enough lets the gas escape.” [[cite:${idOf(second.actionKeys[0])}]]`,
+		].join("\n"),
+	);
+	assert.ok(turnOf().pageActions.every((action) => action.unopened === true && action.tabId === null));
+	assert.ok(turnOf().pageActions.filter((action) => action.type === "note").every((action) => action.framed === true), "a chat app's note is drawn out of the page's reach");
+
+	// The same passage sent again for the same page is the one already saved.
+	const again = await runtime.recordConnectorMarks({ client: "Claude", chat, question, marks: [saved(page, "Baking soda releases carbon dioxide when it is heated.", "The gas is what lifts the batter.", "The lift")] });
+	assert.deepEqual(again.actionKeys, [first.actionKeys[0]], "a saved passage sent again keeps its key, and so its link");
+	assert.equal(turnOf().pageActions.length, 4);
+	// Sent again without its note, it is still the same passage, and its link still opens the note.
+	const bare = await runtime.recordConnectorMarks({ client: "Claude", chat, question, marks: [saved(page, "Baking soda releases carbon dioxide when it is heated.")] });
+	assert.deepEqual(bare.actionKeys, [first.actionKeys[0]]);
+	assert.equal(turnOf().pageActions.length, 4);
+
+	// Restoring the session's pages opens none of them: the reader has not chosen to.
+	await assert.rejects(runtime.restoreSession(first.sessionId), /no saved pages or highlights/i);
+	assert.equal(host.calls.filter((call) => call.name === "navigate").length, 0);
+
+	// The reader follows the first link: the page opens, and the highlight and its note are made.
+	let from = host.calls.length;
+	await runtime.activateAction(first.actionKeys[0], { sessionPath: first.sessionId });
+	let ran = host.calls.slice(from);
+	assert.deepEqual(ran.filter((call) => call.name === "navigate").map((call) => [call.args.url, call.args.newTab]), [[page, true]]);
+	const made = ran.filter((call) => call.name === "highlight_text");
+	assert.equal(made.length, 1);
+	assert.equal(made[0].args.text, "Baking soda releases carbon dioxide when it is heated.");
+	assert.equal(made[0].args.tabId, 77);
+	assert.ok(made[0].args.exactOnly !== true && made[0].args.allowApproximate !== false, "a quote never checked against the page is looked for the ordinary way, not exactly");
+	const noted = ran.filter((call) => call.name === "show_note");
+	assert.deepEqual(noted.map((call) => [call.args.annotationId, call.args.note, call.args.label, call.args.framed]), [["live-1", "The gas is what lifts the batter.", "The lift", true]]);
+	assert.equal(ran.filter((call) => call.name === "show_page_notice").length, 0);
+	let actions = turnOf().pageActions;
+	const placedHighlight = actions.find((action) => action.key === `highlight:${idOf(first.actionKeys[0])}`);
+	const placedNote = actions.find((action) => action.key === first.actionKeys[0]);
+	assert.equal(placedHighlight.annotationId, "live-1");
+	assert.equal(placedNote.annotationId, "live-1");
+	assert.ok(!placedHighlight.unopened && !placedNote.unopened && placedHighlight.tabId === 77);
+	// The page's other saved highlight now knows the page's title, and is still waiting.
+	const waiting = actions.find((action) => action.key === first.actionKeys[1]);
+	assert.equal(waiting.title, "Why cakes rise | The Baking Review");
+	assert.equal(waiting.unopened, true);
+	assert.match(turnOf().reply, /^Claude marked 2 passages on “Why cakes rise \| The Baking Review”:\n\n- \*\*The lift\.\*\* The gas is what lifts the batter\. \[\[cite:live-1\]\]/);
+	assert.match(turnOf().reply, /Claude saved 1 passage for “ovens\.example\.org\/heat”/, "a page not yet opened still says so");
+
+	// Following it again finds the highlight where it is: nothing is made twice.
+	from = host.calls.length;
+	await runtime.activateAction(first.actionKeys[0], { sessionPath: first.sessionId });
+	ran = host.calls.slice(from);
+	assert.equal(ran.filter((call) => call.name === "highlight_text" || call.name === "navigate").length, 0);
+	assert.ok(ran.some((call) => call.name === "scroll_to_annotation" && call.args.annotationId === "live-1"));
+
+	// The second link: the page is open, and it does not have the passage.
+	// The page stays, a notice says so, and the mark is kept as not found.
+	from = host.calls.length;
+	await runtime.activateAction(first.actionKeys[1], { sessionPath: first.sessionId });
+	ran = host.calls.slice(from);
+	assert.equal(ran.filter((call) => call.name === "navigate").length, 0, "the page is already open");
+	assert.equal(ran.filter((call) => call.name === "highlight_text").length, 3, "the passage is looked for again while the page settles");
+	assert.deepEqual(ran.filter((call) => call.name === "show_page_notice").map((call) => [call.args.tabId, call.args.kind, call.args.app]), [[77, "passage_not_found", "Claude"]]);
+	actions = turnOf().pageActions;
+	const lost = actions.find((action) => action.key === first.actionKeys[1]);
+	assert.ok(lost.missed === true && !lost.unopened);
+	assert.match(turnOf().reply, /- “A caption the page does not show\.” \[\[cite:saved-[0-9a-f]{16}\]\] \*\(not found on the page\)\*/);
+	assert.match(turnOf().reply, /^Claude marked 1 passage on “Why cakes rise \| The Baking Review”:/, "a passage the page does not have is not counted as marked");
+	// The page changes (or had not finished loading): following the link again finds it.
+	missing.clear();
+	from = host.calls.length;
+	await runtime.activateAction(first.actionKeys[1], { sessionPath: first.sessionId });
+	ran = host.calls.slice(from);
+	assert.equal(ran.filter((call) => call.name === "highlight_text").length, 1);
+	assert.equal(ran.filter((call) => call.name === "show_page_notice").length, 0);
+	const found = turnOf().pageActions.find((action) => action.key === first.actionKeys[1]);
+	assert.ok(!found.missed && found.annotationId === "live-2");
+	// A note sent for it only now joins the highlight where it stands, on the page.
+	const noted2 = await runtime.recordConnectorMarks({ client: "Claude", chat, question, marks: [saved(page, "A caption the page does not show.", "Why the caption matters.")] });
+	assert.equal(noted2.actionKeys[0], `note:${idOf(first.actionKeys[1])}`);
+	const lateNote = turnOf().pageActions.find((action) => action.key === noted2.actionKeys[0]);
+	assert.ok(lateNote.annotationId === "live-2" && !lateNote.unopened && !lateNote.missed && lateNote.tabId === 77 && lateNote.framed === true);
+	assert.doesNotMatch(turnOf().reply, /not found on the page/);
+	assert.match(turnOf().reply, /^Claude marked 2 passages on “Why cakes rise \| The Baking Review”:/);
+}
+
 async function assertConnectorMarksAcrossTabsShareATurn() {
 	installChromeStorageStub();
 	const host = createReplayHost();
@@ -14684,6 +14829,7 @@ async function main() {
 	await assertConnectorMarksBecomeAHistorySession();
 	await assertConnectorMarksStayWithTheirConversation();
 	await assertConnectorMarksAcrossTabsShareATurn();
+	await assertConnectorSavesHighlightsForPagesNotOpen();
 	await assertLocalFileCitationActivationReusesOpenFileTab();
 	await assertReplayActionActivationRepairsStaleAnnotationWithExactSource();
 	await assertRepeatedCitationRecoveryPreservesAnswerIds();

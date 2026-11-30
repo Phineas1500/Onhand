@@ -90971,6 +90971,7 @@ function buildReplayAnnotationsFromPageActions(pageActions = []) {
   const notes = /* @__PURE__ */ new Map();
   for (const action of pageActions) {
     if (!action || typeof action !== "object") continue;
+    if (action.unopened || action.missed) continue;
     if (action.type === "note") {
       const noteText = compactActionText(action.citationText || action.detail);
       if (!noteText) continue;
@@ -91308,13 +91309,29 @@ function buildConnectorTurnReply(client, actions) {
     const heading = note ? storedOnPageNoteTitle(note.noteLabel).replace(/[*_`[\]<>]/g, "").trim() : "";
     const body = noteText ? `${heading ? `**${heading}.** ` : ""}${noteText}` : `\u201C${truncate2(compactActionText(highlight.citationText || highlight.detail), 160)}\u201D`;
     const pageKey = compactActionText(highlight.url) || compactActionText(highlight.title) || "page";
-    const page = pages.get(pageKey) || { title: compactActionText(highlight.title) || compactActionText(highlight.url) || "the page", lines: [] };
-    page.lines.push(`- ${body} [[cite:${annotationId}]]`);
+    const page = pages.get(pageKey) || { title: compactActionText(highlight.title) || compactActionText(highlight.url) || "the page", lines: [], unopened: 0, missed: 0 };
+    page.lines.push(`- ${body} [[cite:${annotationId}]]${highlight.missed ? " *(not found on the page)*" : ""}`);
+    if (highlight.unopened) page.unopened += 1;
+    if (highlight.missed) page.missed += 1;
     pages.set(pageKey, page);
   }
-  return Array.from(pages.values()).map((page) => `${client} marked ${page.lines.length} passage${page.lines.length === 1 ? "" : "s"} on \u201C${truncate2(page.title, 90)}\u201D:
+  const count = (passages) => `${passages} passage${passages === 1 ? "" : "s"}`;
+  return Array.from(pages.values()).map((page) => {
+    const title = truncate2(page.title, 90);
+    const found = page.lines.length - page.missed;
+    const heading = page.unopened === page.lines.length ? `${client} saved ${count(page.lines.length)} for \u201C${title}\u201D. The page opens when you follow one:` : found ? `${client} marked ${count(found)} on \u201C${title}\u201D:` : `${client} saved ${count(page.lines.length)} for \u201C${title}\u201D:`;
+    return `${heading}
 
-${page.lines.join("\n")}`).join("\n\n");
+${page.lines.join("\n")}`;
+  }).join("\n\n");
+}
+function savedPageTitle(url) {
+  try {
+    const parsed = new URL(url);
+    return truncate2(`${parsed.host.replace(/^www\./, "")}${parsed.pathname.replace(/\/+$/, "")}`, 90);
+  } catch {
+    return truncate2(url, 90);
+  }
 }
 function buildSessionState(session) {
   return {
@@ -99803,13 +99820,69 @@ function createOnhandBrowserRuntime(host) {
   }
   let connectorRecordQueue = Promise.resolve();
   let sessionListRevision = Date.now();
+  const SAVED_CONNECTOR_MARK_PREFIX = "saved-";
+  const savedPageSite = (url) => {
+    try {
+      return new URL(url).host.toLowerCase();
+    } catch {
+      return "";
+    }
+  };
+  function buildSavedConnectorMark(saved) {
+    const url = String(saved?.url || "").trim();
+    const quote = String(saved?.quote || "").trim();
+    if (!/^https?:\/\//i.test(url) || !quote) return null;
+    const id = `${SAVED_CONNECTOR_MARK_PREFIX}${Array.from(crypto.getRandomValues(new Uint8Array(8)), (value) => value.toString(16).padStart(2, "0")).join("")}`;
+    const title = savedPageTitle(url);
+    const noteText = String(saved?.note || "").trim();
+    const noteLabel = storedOnPageNoteTitle(saved?.label);
+    const highlight = {
+      key: `highlight:${id}`,
+      type: "annotation",
+      tabId: null,
+      windowId: null,
+      title,
+      url,
+      annotationId: id,
+      label: "Saved highlight",
+      detail: truncate2(quote, 72),
+      citationText: quote,
+      unopened: true,
+      savedUrl: url,
+      savedQuote: quote
+    };
+    const note = noteText ? {
+      key: `note:${id}`,
+      type: "note",
+      tabId: null,
+      windowId: null,
+      title,
+      url,
+      annotationId: id,
+      label: "Added note",
+      detail: truncate2(noteText, 72),
+      citationText: noteText,
+      ...noteLabel ? { noteLabel } : {},
+      framed: true,
+      unopened: true
+    } : null;
+    return { highlight, note };
+  }
+  const CONNECTOR_OPENING_CODE_WINDOW_MS = 60 * 1e3;
+  let connectorOpeningCode = null;
   async function beginConnectorMarks(input = {}) {
     const begin = async () => {
       const client = compactActionText(input.client).slice(0, 40) || CONNECTOR_GENERIC_CLIENT;
       const question = truncate2(compactActionText(input.question), 200);
       const given = cleanConnectorChatCode(input.chat);
       const session = findConnectorSession(await loadStore(), { client, chat: given, question });
-      const chat = session?.connector?.chat || given || newConnectorChatCode();
+      let chat = session?.connector?.chat || given;
+      if (!chat) {
+        const opening = connectorOpeningCode;
+        const together = opening && opening.client === client && Date.now() - opening.at < CONNECTOR_OPENING_CODE_WINDOW_MS && (!question || !opening.question || opening.question === question);
+        chat = together ? opening.chat : newConnectorChatCode();
+        connectorOpeningCode = { client, question: question || (together ? opening.question : ""), chat, at: together ? opening.at : Date.now() };
+      }
       const cleared = Number.isInteger(input.tabId) ? await showConnectorChatOnTab(input.tabId, chat) : false;
       return { chat, cleared };
     };
@@ -99818,12 +99891,99 @@ function createOnhandBrowserRuntime(host) {
     });
     return await result;
   }
+  const SAVED_MARK_PLACE_ATTEMPTS = 3;
+  const SAVED_MARK_RETRY_MS = 1200;
+  async function placeSavedConnectorMark(input) {
+    const { store: store2, session, isCurrentSession, action, highlight, tab } = input;
+    if (typeof tab?.id !== "number") throw new Error("That page could not be opened.");
+    const tabId = tab.id;
+    const savedId = compactActionText(highlight.annotationId);
+    const quote = String(highlight.savedQuote || highlight.citationText || highlight.detail || "").trim();
+    let placed = null;
+    for (let attempt = 0; attempt < SAVED_MARK_PLACE_ATTEMPTS && !placed; attempt += 1) {
+      if (attempt) await new Promise((resolve) => setTimeout(resolve, SAVED_MARK_RETRY_MS));
+      try {
+        const result = await host.runCommand("highlight_text", { tabId, text: quote, clearExisting: false, scrollIntoView: true, reuseExisting: true });
+        if (result?.annotation?.annotationId) placed = result;
+      } catch {
+      }
+    }
+    const liveTab = placed?.tab || tab;
+    const copies = [...Array.isArray(session.pageActions) ? session.pageActions : [], ...Array.isArray(session.turns) ? session.turns.flatMap((turn) => turn.pageActions || []) : []];
+    const pageUrl = compactActionText(highlight.url);
+    for (const candidate of copies) {
+      if (!pageUrl || compactActionText(candidate.url) !== pageUrl || !/^(?:highlight|note):saved-/.test(String(candidate.key || ""))) continue;
+      if (liveTab?.title) candidate.title = liveTab.title;
+      if (liveTab?.url) candidate.url = liveTab.url;
+    }
+    const mine = copies.filter((candidate) => compactActionText(candidate.annotationId) === savedId && /^(?:highlight|note):/.test(String(candidate.key || "")));
+    if (!placed) {
+      for (const candidate of mine) {
+        delete candidate.unopened;
+        candidate.missed = true;
+      }
+      await host.runCommand("show_page_notice", { tabId, kind: "passage_not_found", app: session.connector?.client || "" }).catch(() => {
+      });
+    } else {
+      const annotationId = String(placed.annotation.annotationId);
+      const matched = String(placed.annotation.matchedText || "").trim();
+      for (const candidate of mine) {
+        delete candidate.unopened;
+        delete candidate.missed;
+        rebindPageActionAnnotation(candidate, annotationId);
+        candidate.tabId = tabId;
+        if (typeof liveTab?.windowId === "number") candidate.windowId = liveTab.windowId;
+        if (candidate.type !== "annotation") continue;
+        if (matched) {
+          candidate.citationText = matched;
+          candidate.detail = truncate2(matched, 72);
+        }
+        candidate.label = "Highlighted text";
+        if (placed.annotation.pdfAnchor) candidate.pdfAnchor = placed.annotation.pdfAnchor;
+        if (placed.annotation.anchor) candidate.anchor = placed.annotation.anchor;
+      }
+      const note = mine.find((candidate) => candidate.type === "note");
+      const noteText = note ? compactActionText(note.citationText || note.detail) : "";
+      if (note && noteText) {
+        try {
+          const shown = await host.runCommand("show_note", {
+            tabId,
+            annotationId,
+            note: noteText,
+            label: storedOnPageNoteTitle(note.noteLabel) || ON_PAGE_NOTE_DEFAULT_LABEL,
+            scrollIntoView: true,
+            framed: true
+          });
+          const pdfAnchor = shown?.note?.pdfAnchor;
+          if (pdfAnchor) {
+            for (const candidate of mine) if (candidate.type === "note") candidate.pdfAnchor = pdfAnchor;
+          }
+        } catch (error2) {
+          host.log?.("a saved highlight's note could not be shown", error2);
+        }
+      }
+      await noteConnectorTabChat(tabId, connectorLayerKey(session));
+    }
+    for (const turn of session.turns || []) {
+      if (typeof turn.connectorOrigin === "string") turn.reply = buildConnectorTurnReply(turn.connectorOrigin, turn.pageActions || []);
+    }
+    session.messages = createStoredConversationMessages(session.turns);
+    session.updatedAt = nowIso();
+    store2.sessions[session.id] = session;
+    await saveStore(store2, { sessions: [session] });
+    sessionListRevision += 1;
+    if (isCurrentSession && !activeRequest) {
+      await publishState({ currentSession: buildSessionState(session), turns: session.turns || [], messages: buildConversationMessages(session.messages), pageActions: session.pageActions || [] });
+    }
+    return action;
+  }
   async function recordConnectorMarks(input = {}) {
     const save = async () => {
       const client = compactActionText(input.client).slice(0, 40) || CONNECTOR_GENERIC_CLIENT;
       const question = truncate2(compactActionText(input.question), 200);
       const given = cleanConnectorChatCode(input.chat);
       const marks = (Array.isArray(input.marks) ? input.marks : []).map((mark) => {
+        if (mark?.saved) return buildSavedConnectorMark(mark.saved);
         const highlight = mark?.highlight ? buildPageAction("browser_highlight_text", mark.highlight) : null;
         if (!highlight?.annotationId) return null;
         const note = mark?.note ? buildPageAction("browser_show_note", mark.note) : null;
@@ -99836,7 +99996,7 @@ function createOnhandBrowserRuntime(host) {
         return { highlight, note };
       });
       const placed = marks.filter(Boolean);
-      if (!placed.length) return { sessionId: "", actionKeys: marks.map(() => ""), chat: given };
+      if (!placed.length) return { sessionId: "", actionKeys: marks.map(() => ""), sites: marks.map(() => ""), chat: given };
       const store2 = await loadStore();
       const now = Date.now();
       const age = (iso) => now - (Date.parse(iso) || 0);
@@ -99865,6 +100025,24 @@ function createOnhandBrowserRuntime(host) {
       if (continues && question && !turn.userPrompt) turn.userPrompt = question;
       const byKey = new Map((turn.pageActions || []).map((action) => [action.key, action]));
       for (const mark of placed) {
+        if (mark.highlight.key.startsWith(`highlight:${SAVED_CONNECTOR_MARK_PREFIX}`)) {
+          const kept = collectSessionPageActions(session).find(
+            (action) => action.type === "annotation" && String(action.key || "").startsWith(`highlight:${SAVED_CONNECTOR_MARK_PREFIX}`) && action.savedQuote === mark.highlight.savedQuote && action.savedUrl === mark.highlight.savedUrl
+          );
+          if (kept) {
+            const keptNoteKey = `note:${actionKeySuffix(kept, "highlight:")}`;
+            const keptNote = byKey.get(keptNoteKey) || collectSessionPageActions(session).find((action) => action.key === keptNoteKey) || null;
+            if (!keptNote && mark.note) {
+              const added = { ...mark.note, key: keptNoteKey, annotationId: kept.annotationId, tabId: kept.tabId, windowId: kept.windowId, title: kept.title, url: kept.url };
+              if (!kept.unopened) delete added.unopened;
+              if (kept.missed) added.missed = true;
+              mark.note = added;
+            } else {
+              mark.note = keptNote;
+            }
+            mark.highlight = kept;
+          }
+        }
         if (!byKey.has(mark.highlight.key)) byKey.set(mark.highlight.key, mark.highlight);
         if (mark.note) byKey.set(mark.note.key, mark.note);
       }
@@ -99879,7 +100057,13 @@ function createOnhandBrowserRuntime(host) {
       if (store2.currentSessionId === session.id && !activeRequest) {
         await publishState({ currentSession: buildSessionState(session), turns: session.turns, messages: buildConversationMessages(session.messages), pageActions: session.pageActions });
       }
-      return { sessionId: session.id, actionKeys: marks.map((mark) => mark ? (mark.note || mark.highlight).key : ""), chat };
+      return {
+        sessionId: session.id,
+        actionKeys: marks.map((mark) => mark ? (mark.note || mark.highlight).key : ""),
+        // The site a saved highlight's link shows, and has to lead to.
+        sites: marks.map((mark) => mark?.highlight.savedUrl ? savedPageSite(mark.highlight.savedUrl) : ""),
+        chat
+      };
     };
     const result = connectorRecordQueue.then(save);
     connectorRecordQueue = result.catch(() => {
@@ -103819,6 +104003,10 @@ Mark and answer from this text. Call browser_extract_content again only to conti
       const tab = await resolveActionTab(action);
       const tabId = typeof tab?.id === "number" ? tab.id : void 0;
       if (session.connector && actionBelongsToSession && typeof tabId === "number") await showConnectorChatOnTab(tabId, connectorLayerKey(session));
+      const savedHighlight = action.type === "note" ? pairedHighlight : action;
+      if (session.connector && actionBelongsToSession && savedHighlight && (savedHighlight.unopened || savedHighlight.missed)) {
+        return await placeSavedConnectorMark({ store: store2, session, isCurrentSession, action, highlight: savedHighlight, tab });
+      }
       let changed = false;
       const targetAnnotationId = action.type === "note" && pairedHighlight?.annotationId ? compactActionText(pairedHighlight.annotationId) : compactActionText(action.annotationId);
       const targetKind = action.type === "note" ? "note" : "annotation";

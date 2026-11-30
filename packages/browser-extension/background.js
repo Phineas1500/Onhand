@@ -16557,6 +16557,22 @@ async function handleCommandInner(name, args = {}) {
 				};
 			});
 		}
+		case "show_page_notice": {
+			// A short message from Onhand in the corner of a page. The words are
+			// fixed, chosen by `kind`; only the chat app's name is filled in. Used
+			// when a highlight saved for the page could not be found on it.
+			const tab = await resolveTargetTab(args);
+			if (!canRunPageToolkitOnTab(tab)) return { tab: simplifyTab(tab), shown: false };
+			const toolkitOptions = await getPageToolkitOptions(tab);
+			const app = String(args.app || "").replace(/\s+/g, " ").trim().slice(0, 40);
+			const message =
+				args.kind === "passage_not_found"
+					? `Onhand could not find the highlighted passage on this page. The page may differ from the copy ${app || "the chat app"} read.`
+					: "";
+			if (!message) throw new Error("show_page_notice requires a known 'kind'");
+			const [injected] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: showOnhandPageNotice, args: [message, String(toolkitOptions?.theme || "system")] });
+			return { tab: simplifyTab(tab), shown: injected?.result === true };
+		}
 		case "clear_annotations": {
 			const tab = await resolveTargetTab(args);
 			return await withTabCommand(tab.id, async () => {
@@ -18030,23 +18046,79 @@ const connectorToolDeps = {
 		const saved = await getOnhandBrowserRuntime().recordConnectorMarks({ client, chat, question, marks });
 		const sessionId = String(saved?.sessionId || "");
 		const actionKeys = Array.isArray(saved?.actionKeys) ? saved.actionKeys : [];
+		const sites = Array.isArray(saved?.sites) ? saved.sites : [];
 		if (!sessionId) return [];
 		const stored = await chrome.storage.local.get({ [globalThis.OnhandConnector.RELAY_URL_STORAGE_KEY]: "" });
 		const base = globalThis.OnhandConnector.markLinkBase(stored[globalThis.OnhandConnector.RELAY_URL_STORAGE_KEY]);
-		const tokens = await connectorMarkLinkTokens(sessionId, actionKeys);
-		return tokens.map((token) => (token ? globalThis.OnhandConnector.markLink(base, token) : ""));
+		const tokens = await connectorMarkLinkTokens(sessionId, actionKeys, sites);
+		return tokens.map((token, index) => (token ? globalThis.OnhandConnector.markLink(base, token, String(sites[index] || "")) : ""));
+	},
+	// Highlights can be saved for a page on this computer only when the relay
+	// in use is itself on this computer: a development setup, whose test
+	// pages are local. Everyone else's saved pages are on the public web.
+	async allowLocalPages() {
+		const stored = await chrome.storage.local.get({ [globalThis.OnhandConnector.RELAY_URL_STORAGE_KEY]: "" });
+		return /^ws:\/\/(127\.0\.0\.1|localhost)[:/]/i.test(String(stored[globalThis.OnhandConnector.RELAY_URL_STORAGE_KEY] || "").trim());
 	},
 };
 
+// Runs in the page (Onhand's isolated world): a small card in the corner
+// that says one thing and goes away. Its words are Onhand's own.
+function showOnhandPageNotice(message, theme) {
+	const HOST_ATTRIBUTE = "data-onhand-page-notice";
+	for (const old of document.querySelectorAll(`[${HOST_ATTRIBUTE}]`)) old.remove();
+	const dark = theme === "dark" || (theme !== "light" && window.matchMedia?.("(prefers-color-scheme: dark)")?.matches === true);
+	const host = document.createElement("div");
+	host.setAttribute(HOST_ATTRIBUTE, "");
+	host.style.cssText = "all: initial !important; position: fixed !important; top: 16px !important; right: 16px !important; z-index: 2147483647 !important;";
+	const root = host.attachShadow({ mode: "closed" });
+	const card = document.createElement("div");
+	card.setAttribute("role", "status");
+	card.style.cssText = [
+		"box-sizing: border-box",
+		"max-width: min(22rem, calc(100vw - 32px))",
+		"padding: 12px 14px 13px",
+		`background: ${dark ? "#1f1d2e" : "#e6dbd1"}`,
+		`color: ${dark ? "#e0def4" : "#575279"}`,
+		`border: 1px solid ${dark ? "#44415a" : "#cac1b9"}`,
+		`border-left: 3px solid ${dark ? "#f6c177" : "#ea9d34"}`,
+		"border-radius: 3px",
+		"box-shadow: 0 6px 24px rgba(0, 0, 0, 0.18)",
+		'font: 15px/1.45 "New York", "Iowan Old Style", Charter, Georgia, serif',
+	].join(";");
+	const head = document.createElement("div");
+	head.style.cssText = `display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 6px; font: 600 11px/1 "Ioskeley Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: 0.08em; text-transform: uppercase; color: ${dark ? "#908caa" : "#797593"};`;
+	const name = document.createElement("span");
+	name.textContent = "Onhand";
+	const close = document.createElement("button");
+	close.type = "button";
+	close.setAttribute("aria-label", "Dismiss");
+	close.textContent = "×";
+	close.style.cssText = "all: unset; cursor: pointer; font: 16px/1 system-ui, sans-serif; padding: 0 2px; color: inherit;";
+	const body = document.createElement("div");
+	body.textContent = message;
+	head.append(name, close);
+	card.append(head, body);
+	root.append(card);
+	const remove = () => host.remove();
+	close.addEventListener("click", remove);
+	setTimeout(remove, 20000);
+	(document.body || document.documentElement).append(host);
+	return true;
+}
+
 // Which saved mark each link names: token → [session id, page action key,
-// time made]. A token is random and says nothing about the mark, and it is
+// time made] and, for a highlight saved for a page that was not open, the
+// site its link shows. A token is random and says nothing about the mark, and it is
 // not the id the mark carries in the page, which the page's own scripts can
 // read. Kept on this device only; the oldest go first past the limit.
 const CONNECTOR_MARK_LINKS_STORAGE_KEY = "onhandConnectorMarkLinks";
 const CONNECTOR_MARK_LINKS_KEEP = 2000;
 let connectorMarkLinkChain = Promise.resolve();
 
-function connectorMarkLinkTokens(sessionId, actionKeys) {
+// sites: for a highlight saved for a page that was not open, the site its
+// link shows and must lead to; "" for a mark made on an open page.
+function connectorMarkLinkTokens(sessionId, actionKeys, sites = []) {
 	const run = async () => {
 		const stored = await chrome.storage.local.get({ [CONNECTOR_MARK_LINKS_STORAGE_KEY]: {} });
 		const index = stored[CONNECTOR_MARK_LINKS_STORAGE_KEY] && typeof stored[CONNECTOR_MARK_LINKS_STORAGE_KEY] === "object" ? stored[CONNECTOR_MARK_LINKS_STORAGE_KEY] : {};
@@ -18064,7 +18136,8 @@ function connectorMarkLinkTokens(sessionId, actionKeys) {
 				token = Array.from(crypto.getRandomValues(new Uint8Array(16)), (value) => value.toString(16).padStart(2, "0")).join("");
 				known.set(actionKey, token);
 			}
-			index[token] = [sessionId, actionKey, now];
+			const site = String(sites[actionKeys.indexOf(actionKey)] || "");
+			index[token] = site ? [sessionId, actionKey, now, site] : [sessionId, actionKey, now];
 			return token;
 		});
 		const entries = Object.entries(index);
@@ -18088,10 +18161,13 @@ async function openConnectorMarkLink(linkTabId, address) {
 	const connector = globalThis.OnhandConnector;
 	const stored = await chrome.storage.local.get({ [connector.RELAY_URL_STORAGE_KEY]: "", [CONNECTOR_MARK_LINKS_STORAGE_KEY]: {} });
 	const bases = [...new Set([connector.MARK_LINK_DEFAULT_BASE, connector.markLinkBase(stored[connector.RELAY_URL_STORAGE_KEY])])];
-	const token = connector.markLinkToken(address, bases);
+	const { token, site } = connector.markLinkTarget(address, bases);
 	const entry = token ? stored[CONNECTOR_MARK_LINKS_STORAGE_KEY]?.[token] : null;
 	if (!Array.isArray(entry)) return { opened: false, reason: token ? "unknown" : "not-a-link" };
-	const [sessionId, actionKey] = entry;
+	const [sessionId, actionKey, , savedSite = ""] = entry;
+	// A highlight saved for a page the chat app found: its link opens that
+	// page, so it has to say which site that is, and say it truthfully.
+	if (String(savedSite || "") !== site) return { opened: false, reason: "site-mismatch" };
 	await getOnhandBrowserRuntime().activateAction(actionKey, { sessionPath: sessionId });
 	// The link's tab was only a way in. One opened by a click goes away; one
 	// the reader typed the address into goes back to where it was.

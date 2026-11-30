@@ -65,6 +65,19 @@ async function assertButtonOnlyOnFinishedAnswers({ renderSidebar, createState })
 		turn("failed", { error: true, reply: "Error: the model could not be reached." }),
 		turn("reported", { answerFeedback: { reason: "slow", sentAt: "2026-11-24T12:05:00.000Z" } }),
 		turn("from-chat", { connectorOrigin: "Claude", reply: "Claude marked 1 passage on “Lease”:" }),
+		// Passages a chat app saved for pages it found by searching: one waiting
+		// for its page to be opened (with its note), one made since, one the
+		// page did not have.
+		turn("saved-from-chat", {
+			connectorOrigin: "Claude",
+			reply: "Claude saved 1 passage for “example.org/a”. The page opens when you follow one:\n\n- A note. [[cite:saved-1]]",
+			pageActions: [
+				{ key: "highlight:saved-1", type: "annotation", annotationId: "saved-1", label: "Saved highlight", detail: "Waiting", unopened: true },
+				{ key: "note:saved-1", type: "note", annotationId: "saved-1", label: "Added note", detail: "A note.", framed: true, unopened: true },
+				{ key: "highlight:saved-2", type: "annotation", annotationId: "live-2", label: "Highlighted text", detail: "Made" },
+				{ key: "highlight:saved-3", type: "annotation", annotationId: "saved-3", label: "Saved highlight", detail: "Absent", missed: true },
+			],
+		}),
 	];
 	const h = await harness(renderSidebar, state);
 	try {
@@ -76,6 +89,11 @@ async function assertButtonOnlyOnFinishedAnswers({ renderSidebar, createState })
 		assert.match(h.entry("reported").querySelector(".onhand-feedback-note").textContent, /Feedback sent/);
 		assert.equal(h.button("from-chat"), null, "marks a chat app made are not Onhand's answer to report");
 		assert.ok(h.entry("from-chat").querySelector("[data-copy-turn-id]"), "its list of marks can still be copied");
+		assert.match(
+			h.entry("saved-from-chat").querySelector(".onhand-support").textContent.replace(/\s+/g, " ").trim(),
+			/^(?:>\s*)?Done · highlighted 1 passage · saved 1 passage · 1 passage not found(?! ·)/,
+			"a passage that is on no page yet is not counted as highlighted, and its note not as added",
+		);
 		assert.equal(h.card(), null, "no card until the reader asks for one");
 		assert.equal(h.sent("sidebar:preview-answer-feedback").length, 0);
 	} finally {
