@@ -95,6 +95,9 @@ function getOnhandBrowserRuntime() {
 			},
 			extensionVersion: chrome.runtime.getManifest().version,
 			runtimeRevision: ONHAND_EXTENSION_RUNTIME_REVISION,
+			// A page that draws itself again after loading drops the highlights
+			// made before: they are looked for at these times and put back.
+			keepMarksChecksMs: [1500, 4000, 8000],
 			getInstallType: async () => (await chrome.management.getSelf())?.installType || "",
 			onPromptFinished: (event) => {
 				void recordAnsweredQuestion(event).catch((error) => log("Could not count the answered question", error?.message || String(error)));
@@ -7712,6 +7715,21 @@ const createPageToolkit = (options = {}) => {
 		return widenNarrowNotePlacement({ target: container, position: "afterend" });
 	};
 
+	// A note never goes inside text a reader can edit (a caption the page's
+	// editor left editable can be marked: see isStrayEditableRoot). It follows
+	// the outermost editable element instead, or the table for an editable cell.
+	const keepNoteOutOfEditableText = (placement) => {
+		const target = placement?.target;
+		if (!(target instanceof Element)) return placement;
+		let root = null;
+		for (let current = placement.position === "beforeend" ? target : target.parentElement; current instanceof Element; current = current.parentElement) {
+			if (current.hasAttribute("contenteditable") && isEditableValue(current)) root = current;
+		}
+		if (!root) return placement;
+		const table = root.matches("td, th, tr, tbody, thead, tfoot, caption") ? root.closest("table") : null;
+		return { target: table || root, position: "afterend" };
+	};
+
 	const insertNoteAtPlacement = (note, placement) => {
 		const target = placement?.target;
 		if (!(target instanceof Element)) throw new Error("Could not determine where to place the note");
@@ -7755,7 +7773,7 @@ const createPageToolkit = (options = {}) => {
 						if (highlightKind !== "inline" && highlightKind !== "block") return NodeFilter.FILTER_REJECT;
 					}
 					if (options.excludePdfViewerUi === true && parent.closest(PDF_VIEWER_UI_TEXT_EXCLUDED_SELECTOR)) return NodeFilter.FILTER_REJECT;
-					if (parent.closest('[contenteditable="true"], [contenteditable=true]')) return NodeFilter.FILTER_REJECT;
+					if (options.includeEditable !== true && parent.closest('[contenteditable="true"], [contenteditable=true]')) return NodeFilter.FILTER_REJECT;
 					if (isInsideExcludedAnnotationAncestor(parent)) return NodeFilter.FILTER_REJECT;
 				if (parent.closest(EXCLUDED_HIGHLIGHT_TEXT_ANCESTOR_SELECTOR)) return NodeFilter.FILTER_REJECT;
 				if (isFootnoteReferenceMarker(parent)) return NodeFilter.FILTER_REJECT;
@@ -9393,6 +9411,52 @@ const createPageToolkit = (options = {}) => {
 		return best?.element || null;
 	};
 
+	// Text marked editable that nobody is editing. A published article can
+	// carry contenteditable="true" on its figures and their captions, or on
+	// table cells, left there by the editor it was written in (starlust.org,
+	// 2026-11-30: every photo in the article body is an editable <figure> with
+	// an editable <figcaption>; the sentence a chat app quoted was in one of
+	// those captions and was reported as not on the page). Onhand never puts
+	// its own elements inside text a reader can edit, so such a passage is
+	// marked by its whole block, which only sets attributes on that block.
+	// What tells it from a place where someone writes: the outermost editable
+	// element is a figure, caption, cell, paragraph, list item or heading of
+	// its own (editors are built on <div>s), it is short, it holds no form
+	// fields, it is not inside a form or a text box by role, and the reader's
+	// cursor is not in it.
+	const STRAY_EDITABLE_BLOCK_TAGS = new Set(["FIGCAPTION", "CAPTION", "TD", "TH", "P", "LI", "DD", "DT", "BLOCKQUOTE", "H1", "H2", "H3", "H4", "H5", "H6"]);
+	const STRAY_EDITABLE_MAX_CHARS = 1200;
+	const isEditableValue = (element) => ["", "true", "plaintext-only"].includes(String(element.getAttribute("contenteditable") ?? "false").toLowerCase());
+	const isStrayEditableRoot = (root) => {
+		if (!(root instanceof HTMLElement) || !(root.tagName === "FIGURE" || STRAY_EDITABLE_BLOCK_TAGS.has(root.tagName))) return false;
+		if (document.designMode === "on" || root.parentElement?.closest("[contenteditable]")) return false;
+		if (root.querySelector("input, textarea, select")) return false;
+		if (root.closest('form, [role="textbox"], [role="searchbox"], [role="combobox"], [aria-multiline="true"]')) return false;
+		if (root.contains(document.activeElement)) return false;
+		return (root.textContent || "").length <= STRAY_EDITABLE_MAX_CHARS;
+	};
+
+	// The block of stray editable text that holds the quote word for word, or null.
+	const findStrayEditableBlockHolding = (queries) => {
+		for (const root of document.querySelectorAll("[contenteditable]")) {
+			if (!isEditableValue(root) || !isStrayEditableRoot(root) || !isVisible(root) || isInsideExcludedAnnotationAncestor(root)) continue;
+			const textNodes = collectHighlightTextNodes(root, { includeEditable: true });
+			if (!textNodes.length) continue;
+			const mappedText = buildNormalizedTextMap(textNodes, { blockBoundaries: true });
+			for (const mode of buildExactHighlightModes(mappedText, queries)) {
+				const foundAt = mode.query ? mode.text.indexOf(mode.query) : -1;
+				if (foundAt === -1) continue;
+				// The caption, cell or paragraph the quote starts in; the root
+				// itself when the text sits straight in it.
+				let block = mode.positions[foundAt]?.node?.parentElement || root;
+				while (block !== root && !STRAY_EDITABLE_BLOCK_TAGS.has(block.tagName)) block = block.parentElement || root;
+				if (!root.contains(block)) block = root;
+				return { host: block, fallback: mode.fallback };
+			}
+		}
+		return null;
+	};
+
 	const highlightText = async (query, options = {}) => {
 		const rawQuery = String(query ?? "").trim();
 		const normalizedQuery = lowerText(rawQuery);
@@ -9705,6 +9769,37 @@ const createPageToolkit = (options = {}) => {
 				if (approximate && (!bestApproximateMatch || approximate.score > bestApproximateMatch.score)) {
 					bestApproximateMatch = { ...approximate, mappedText, container: block };
 				}
+			}
+		}
+
+		// The quote may be in text marked editable that nobody is editing (a
+		// caption the page's editor left that way). It is marked by its block.
+		if (matchIndex === 0 && occurrence === 1) {
+			const stray = findStrayEditableBlockHolding(highlightQueries);
+			if (stray) {
+				const existingId = stray.host.getAttribute("data-onhand-highlight-kind") === "block" ? stray.host.getAttribute("data-onhand-annotation-id") : null;
+				if (existingId) {
+					// A second quote from the same block shares its mark: making
+					// another would take the first one's id, and its note with it.
+					if (scrollIntoView) stray.host.scrollIntoView({ behavior: "auto", block: "center", inline: "nearest" });
+					await waitForLayout();
+					return {
+						annotationId: existingId,
+						kind: "block",
+						matchedText: getElementText(stray.host).slice(0, 500) || normalizeText(rawQuery),
+						container: summarizeElement(findAnnotationContainer(stray.host)),
+						rect: rectToObject(stray.host.getBoundingClientRect()),
+						scrollY: window.scrollY,
+						approximate: Boolean(stray.fallback),
+						reusedExisting: true,
+						fallback: stray.fallback || "editable-block",
+					};
+				}
+				return await highlightBlockElement(stray.host, rawQuery, {
+					scrollIntoView,
+					approximate: Boolean(stray.fallback),
+					fallback: stray.fallback || "editable-block",
+				});
 			}
 		}
 
@@ -10461,7 +10556,7 @@ const createPageToolkit = (options = {}) => {
 			return await showPdfNote(annotationElement, rawAnnotationId, rawNoteText, { ...options, frame });
 		}
 		const container = findAnnotationContainer(annotationElement);
-		const insertionPlacement = findNoteInsertionPlacement(container);
+		const insertionPlacement = keepNoteOutOfEditableText(findNoteInsertionPlacement(container));
 		const replacedCount = removeNotesForAnnotation(rawAnnotationId);
 		const noteId = nextAnnotationId();
 		const note = document.createElement("div");
@@ -16559,15 +16654,19 @@ async function handleCommandInner(name, args = {}) {
 		}
 		case "show_page_notice": {
 			// A short message from Onhand in the corner of a page. The words are
-			// fixed, chosen by `kind`; only the chat app's name is filled in. Used
-			// when a highlight saved for the page could not be found on it.
+			// fixed, chosen by `kind`; only the chat app's name and a count are
+			// filled in. Used when highlights saved for the page could not be
+			// found on it. It says what happened and where the quote is, and
+			// gives no reason: the page may have changed, the app may have
+			// reworded the passage, or the words may sit where Onhand cannot mark.
 			const tab = await resolveTargetTab(args);
 			if (!canRunPageToolkitOnTab(tab)) return { tab: simplifyTab(tab), shown: false };
 			const toolkitOptions = await getPageToolkitOptions(tab);
 			const app = String(args.app || "").replace(/\s+/g, " ").trim().slice(0, 40);
+			const count = Number.isInteger(args.count) && args.count > 1 ? Math.min(args.count, 99) : 1;
 			const message =
 				args.kind === "passage_not_found"
-					? `Onhand could not find the highlighted passage on this page. The page may differ from the copy ${app || "the chat app"} read.`
+					? `Onhand could not find ${count > 1 ? `${count} passages` : "the passage"} ${app || "the chat app"} quoted from this page. ${count > 1 ? "The quotes are" : "The quote is"} in Onhand's panel.`
 					: "";
 			if (!message) throw new Error("show_page_notice requires a known 'kind'");
 			const [injected] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: showOnhandPageNotice, args: [message, String(toolkitOptions?.theme || "system")] });

@@ -2694,6 +2694,92 @@ async function assertLooseTextOutsideProseContainersHighlights() {
 	console.log("Loose text outside prose containers highlights; hidden text says so passed");
 }
 
+// A published article can carry contenteditable="true" on its figures and
+// captions, left there by the editor it was written in (starlust.org,
+// 2026-11-30). A quote from such a caption was reported as not on the page.
+// It is marked by its whole block, with nothing put inside the editable text;
+// places where someone writes stay untouched.
+async function assertStrayEditableCaptionsHighlightByBlock() {
+	const caption = "Shortly after splashdown on Friday, April 10, 2026, divers captured underwater imagery of the heat shield. (Image Source: U.S. Navy)";
+	const html = `<!doctype html><html><body><main><article>
+		<p>The heat shield was studied for months after the flight ended.</p>
+		<figure class="image" contenteditable="true"><img contenteditable="false" src="shield.jpg" alt="${caption}"><figcaption contenteditable="true" data-gramm="false">${caption}</figcaption></figure>
+		<table><tbody><tr><td contenteditable="true">The capsule spent nine days in space.</td><td>9</td></tr></tbody></table>
+		<div class="editor" contenteditable="true" role="textbox"><p>A draft the reader is writing about the recovery of the capsule.</p></div>
+		<div class="plain-editor" contenteditable="true"><p>Another draft, in an editor that names no role at all.</p></div>
+		<form><p contenteditable="true">A comment being written inside a form about the mission.</p></form>
+		<div contenteditable="false"><p contenteditable="true">An editable island inside an editor's own widget.</p></div>
+		<p id="typing" contenteditable="true" tabindex="0">A paragraph the reader has put the cursor in right now.</p>
+	</article></main></body></html>`;
+	const { dom, toolkit } = await createToolkit(html);
+	const { document } = dom.window;
+	const figure = document.querySelector("figure");
+	const figcaption = document.querySelector("figcaption");
+	const figureBefore = figure.innerHTML;
+	const withoutMarks = (markup) => markup.replace(/ data-onhand-[a-z-]+="[^"]*"/g, "");
+
+	// Reading already includes the caption, so a model can quote it.
+	assert.match(toolkit.getVisibleText().text, /divers captured underwater imagery of the heat shield/);
+
+	const part = await toolkit.highlightText("splashdown on Friday, April 10, 2026, divers captured underwater imagery of the heat shield.", { scrollIntoView: false });
+	assert.equal(part.kind, "block");
+	assert.equal(part.fallback, "editable-block");
+	assert.equal(part.approximate, false);
+	assert.equal(part.matchedText, caption, "the whole caption is the mark");
+	assert.equal(document.querySelector(`[data-onhand-annotation-id="${part.annotationId}"]`), figcaption, "the mark is the caption itself");
+	assert.equal(withoutMarks(figure.innerHTML), figureBefore, "nothing was put inside the editable figure: only attributes on the caption");
+	assert.equal(figcaption.childNodes.length, 1, "the caption's text is one untouched text node");
+
+	// A second quote from the same caption shares the mark, and its note.
+	const again = await toolkit.highlightText("divers captured underwater imagery", { scrollIntoView: false });
+	assert.equal(again.annotationId, part.annotationId);
+	assert.equal(again.reusedExisting, true);
+
+	// The whole caption, source line and all, lands on the caption too, not on
+	// the photo whose alt text repeats it.
+	toolkit.clearAnnotations();
+	const whole = await toolkit.highlightText(caption, { scrollIntoView: false });
+	assert.equal(document.querySelector(`[data-onhand-annotation-id="${whole.annotationId}"]`), figcaption);
+
+	// Its note sits after the figure, outside everything editable.
+	await toolkit.showNote(whole.annotationId, "The date the flight ended.", { scrollIntoView: false });
+	const note = document.querySelector("[data-onhand-note-kind]");
+	assert.equal(note.previousElementSibling, figure, "the note follows the figure");
+	assert.equal(note.closest("[contenteditable]"), null);
+	assert.equal(withoutMarks(figure.innerHTML), figureBefore);
+
+	// An editable cell: the cell is marked, and its note follows the table.
+	const cell = await toolkit.highlightText("The capsule spent nine days in space.", { scrollIntoView: false });
+	const td = document.querySelector("td[contenteditable]");
+	assert.equal(document.querySelector(`[data-onhand-annotation-id="${cell.annotationId}"]`), td);
+	assert.equal(td.innerHTML, "The capsule spent nine days in space.");
+	await toolkit.showNote(cell.annotationId, "How long the flight lasted.", { scrollIntoView: false });
+	assert.equal(document.querySelector(`[data-onhand-note-for="${cell.annotationId}"]`).previousElementSibling, document.querySelector("table"), "the note follows the table");
+	assert.equal(td.innerHTML, "The capsule spent nine days in space.");
+
+	// Places where someone writes are left alone, as before.
+	for (const [quote, why] of [
+		["A draft the reader is writing about the recovery of the capsule.", "a text box by role"],
+		["Another draft, in an editor that names no role at all.", "an editor built on a div"],
+		["A comment being written inside a form about the mission.", "a field in a form"],
+		["An editable island inside an editor's own widget.", "editable text inside an editor's structure"],
+	]) {
+		await assert.rejects(() => toolkit.highlightText(quote, { scrollIntoView: false, exactOnly: true }), /No visible text matched/, why);
+	}
+	// The reader's cursor is in the paragraph: not now. Once it has left: yes.
+	const typing = document.getElementById("typing");
+	typing.focus();
+	assert.equal(document.activeElement, typing);
+	await assert.rejects(() => toolkit.highlightText("A paragraph the reader has put the cursor in right now.", { scrollIntoView: false, exactOnly: true }), /No visible text matched/);
+	typing.blur();
+	const left = await toolkit.highlightText("A paragraph the reader has put the cursor in right now.", { scrollIntoView: false });
+	assert.equal(left.kind, "block");
+	assert.equal(typing.childNodes.length, 1);
+	for (const editor of document.querySelectorAll(".editor, .plain-editor, form")) assert.equal(editor.querySelector("[data-onhand-annotation-id], [data-onhand-note-kind]"), null, "no mark or note in an editor");
+	dom.window.close();
+	console.log("Captions and cells a page's editor left editable highlight by their block passed");
+}
+
 // The punctuation-tolerant and fuzzy matches compared ASCII letters only, so
 // outside Latin script a quote had to match to the character: a Russian,
 // Arabic, Hindi or Japanese quote with other punctuation, a cut-off end or a
@@ -5925,6 +6011,7 @@ async function main() {
 	await assertSearchResultLinks();
 	await assertZeroViewportTabStillHighlights();
 	await assertLooseTextOutsideProseContainersHighlights();
+	await assertStrayEditableCaptionsHighlightByBlock();
 	await assertFuzzyMatchingWorksOutsideLatinScript();
 	await assertNotesShowTheirTitle();
 	await assertNoteTextCannotBendNoteMarkup();

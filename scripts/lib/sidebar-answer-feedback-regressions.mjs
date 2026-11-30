@@ -78,9 +78,21 @@ async function assertButtonOnlyOnFinishedAnswers({ renderSidebar, createState })
 				{ key: "highlight:saved-3", type: "annotation", annotationId: "saved-3", label: "Saved highlight", detail: "Absent", missed: true },
 			],
 		}),
+		// A chat app's turn whose heading shares words with a passage on another
+		// page: only the lines that name a mark get its chip.
+		turn("chat-headings", {
+			connectorOrigin: "Claude",
+			reply: "Claude marked 1 passage on “Why cakes rise”:\n\n- The lift. [[cite:c1]]\n\nClaude marked 1 passage on “Ovens and heat”:\n\n- Why a fan oven is quicker. [[cite:c2]]",
+			pageActions: [
+				{ key: "highlight:c1", type: "annotation", annotationId: "c1", label: "Highlighted text", title: "Why cakes rise", detail: "Baking soda releases carbon dioxide.", citationText: "Baking soda releases carbon dioxide." },
+				{ key: "highlight:c2", type: "annotation", annotationId: "c2", label: "Highlighted text", title: "Ovens and heat", detail: "Why a fan oven makes the cake rise sooner.", citationText: "Why a fan oven makes the cake rise sooner." },
+			],
+		}),
 	];
 	const h = await harness(renderSidebar, state);
 	try {
+		assert.equal(h.entry("chat-headings").querySelectorAll(".onhand-cite").length, 2, "a chat app's turn has one chip per mark it names");
+		assert.equal([...h.entry("chat-headings").querySelectorAll("p")].filter((paragraph) => /^Claude marked/.test(paragraph.textContent.trim()) && paragraph.querySelector(".onhand-cite")).length, 0, "its headings get no chip from words they share with a passage");
 		assert.equal(h.button("fine").textContent, "Not helpful");
 		assert.equal(h.button("fine").getAttribute("aria-expanded"), "false");
 		assert.equal(h.button("fine").previousElementSibling.dataset.copyTurnId, "fine", "it sits beside Copy");

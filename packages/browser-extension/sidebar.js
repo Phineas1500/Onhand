@@ -852,10 +852,24 @@
 		return extractCitationMarkers(text).text;
 	}
 
+	// A turn of marks a chat app made names each mark with a marker of its own.
+	// Its headings ("Claude marked 2 passages on …") carry the page's title,
+	// which shares words with the page's passages, and must not be given a
+	// mark's chip for that.
+	let explicitCitationsOnly = false;
+	function renderChatAppReplyMarkdown(text, citationGroups, citationNumbering) {
+		explicitCitationsOnly = true;
+		try {
+			return renderReplyMarkdown(text, citationGroups, citationNumbering);
+		} finally {
+			explicitCitationsOnly = false;
+		}
+	}
+
 	function citationsForRenderedText(text, citationGroups) {
 		const { text: cleanedText, ids } = extractCitationMarkers(text);
 		const explicit = resolveExplicitCitations(ids, citationGroups);
-		const citations = explicit.length ? explicit : findCitationsForBlock(cleanedText, citationGroups);
+		const citations = explicit.length || explicitCitationsOnly ? explicit : findCitationsForBlock(cleanedText, citationGroups);
 		return { cleanedText, citations };
 	}
 
@@ -4514,6 +4528,9 @@
 				restoredPages: Array.isArray(response.restoredPages) ? response.restoredPages : [],
 				restoredCount: Number(response.restoredCount || 0),
 			};
+			// A restore can change what a turn says (a chat app's saved passages
+			// become highlights): show that now, not at the next poll.
+			await requestState().catch(() => {});
 			renderState({
 				...(currentState || {}),
 				status:
@@ -6167,7 +6184,7 @@
 				<div class="onhand-a ${turn?.pending ? "pending" : ""}">
 					${supportMarkup ? `<div class="onhand-support">${supportMarkup}</div>` : ""}
 						<div class="onhand-response">
-							${reply ? (isVoiceTurn && !turn?.error ? renderReplyMarkdownWithCitationFallback(reply, citationGroups, citationNumbering) : renderReplyMarkdown(reply, citationGroups, citationNumbering)) : '<p class="reply-placeholder">Thinking…</p>'}
+							${reply ? (fromChatApp ? renderChatAppReplyMarkdown(reply, citationGroups, citationNumbering) : isVoiceTurn && !turn?.error ? renderReplyMarkdownWithCitationFallback(reply, citationGroups, citationNumbering) : renderReplyMarkdown(reply, citationGroups, citationNumbering)) : '<p class="reply-placeholder">Thinking…</p>'}
 							${turn?.pending ? '<span class="onhand-cursor"></span>' : ""}
 							${renderRealtimeSourceButtons(sourceActions, `turn:${getStateSessionPath(currentState)}:${turn?.id || ""}`)}
 						</div>
