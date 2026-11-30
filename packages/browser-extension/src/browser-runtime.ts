@@ -15590,6 +15590,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		if (!turn) throw new Error("Could not find that answer.");
 		// A failed turn has its own report (submitErrorReport).
 		if (turn.pending || turn.error) throw new Error("Only a finished answer can be reported.");
+		// Marks a chat app made through the connector: Onhand's model did not answer.
+		if (typeof turn.connectorOrigin === "string") throw new Error("Only Onhand's own answers can be reported.");
 		return { store, session, turn };
 	}
 

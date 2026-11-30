@@ -269,8 +269,9 @@ async function assertAnswerFeedback({ data, newRuntime, share, settle }) {
 	};
 	const legacy = { ...finished, id: "turn-legacy", answeredWith: undefined };
 	const failed = { ...finished, id: "turn-failed", error: true };
+	const fromChat = { ...finished, id: "turn-chat", connectorOrigin: "Claude", answeredWith: undefined };
 	data.onhandBrowserRuntime = { ...data.onhandBrowserRuntime, currentSessionId: "feedback-session" };
-	data.onhandBrowserSessions = { ...(data.onhandBrowserSessions || {}), "feedback-session": { id: "feedback-session", name: "Lease", turns: [finished, legacy, failed], messages: [] } };
+	data.onhandBrowserSessions = { ...(data.onhandBrowserSessions || {}), "feedback-session": { id: "feedback-session", name: "Lease", turns: [finished, legacy, failed, fromChat], messages: [] } };
 	// Sharing is off and the reader has since switched model: neither changes the report.
 	share(false);
 	data.onhandBrowserRuntime.settings = { ...data.onhandBrowserRuntime.settings, aiProvider: "anthropic", aiModel: "claude-opus-5-5", authMode: "apiKey" };
@@ -303,6 +304,9 @@ async function assertAnswerFeedback({ data, newRuntime, share, settle }) {
 	await assert.rejects(runtime.submitAnswerFeedback({ turnId: "turn-fine", reason: "It was bad" }), /Choose what went wrong/);
 	await assert.rejects(runtime.submitAnswerFeedback({ turnId: "turn-failed", reason: "wrong" }), /Only a finished answer/);
 	await assert.rejects(runtime.submitAnswerFeedback({ turnId: "no-such-turn", reason: "wrong" }), /Could not find that answer/);
+	// Marks a chat app made through the connector are not an Onhand answer.
+	await assert.rejects(runtime.previewAnswerFeedback({ turnId: "turn-chat" }), /Only Onhand's own answers/);
+	await assert.rejects(runtime.submitAnswerFeedback({ turnId: "turn-chat", reason: "marks" }), /Only Onhand's own answers/);
 	assert.equal(posts.length, 0);
 
 	// A refused or failed send is an error the card shows; the answer can be reported again.

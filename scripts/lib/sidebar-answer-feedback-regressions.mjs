@@ -64,6 +64,7 @@ async function assertButtonOnlyOnFinishedAnswers({ renderSidebar, createState })
 		turn("fine"),
 		turn("failed", { error: true, reply: "Error: the model could not be reached." }),
 		turn("reported", { answerFeedback: { reason: "slow", sentAt: "2026-11-24T12:05:00.000Z" } }),
+		turn("from-chat", { connectorOrigin: "Claude", reply: "Claude marked 1 passage on “Lease”:" }),
 	];
 	const h = await harness(renderSidebar, state);
 	try {
@@ -73,6 +74,8 @@ async function assertButtonOnlyOnFinishedAnswers({ renderSidebar, createState })
 		assert.equal(h.button("failed"), null, "a failed turn has the error report instead");
 		assert.equal(h.button("reported"), null, "an answer is reported once");
 		assert.match(h.entry("reported").querySelector(".onhand-feedback-note").textContent, /Feedback sent/);
+		assert.equal(h.button("from-chat"), null, "marks a chat app made are not Onhand's answer to report");
+		assert.ok(h.entry("from-chat").querySelector("[data-copy-turn-id]"), "its list of marks can still be copied");
 		assert.equal(h.card(), null, "no card until the reader asks for one");
 		assert.equal(h.sent("sidebar:preview-answer-feedback").length, 0);
 	} finally {

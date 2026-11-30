@@ -6446,9 +6446,11 @@
 
 		// "Not helpful" opens a card (openAnswerFeedbackCard) where the reader says
 		// what went wrong and sees what would be sent before sending it. Failed
-		// turns have the error report instead.
+		// turns have the error report instead. Marks a chat app made through the
+		// connector are not Onhand's answer: the answer is in that app, and a
+		// report here would describe a turn no Onhand model took part in.
 		function renderAnswerFeedbackControl(turn, turnId) {
-			if (turn?.error || turn?.interrupted) return "";
+			if (turn?.error || turn?.interrupted || typeof turn?.connectorOrigin === "string") return "";
 			if (turn?.answerFeedback?.sentAt) return '<span class="onhand-feedback-note">Feedback sent. Thank you.</span>';
 			return `<button class="onhand-feedback-button" data-feedback-turn-id="${escapeAttribute(turnId)}" type="button" aria-expanded="false" aria-label="Report that this answer was not helpful">Not helpful</button>`;
 		}

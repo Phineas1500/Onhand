@@ -99249,6 +99249,7 @@ function createOnhandBrowserRuntime(host) {
     const turn = (Array.isArray(session?.turns) ? session.turns : []).find((candidate) => String(candidate?.id || "") === id);
     if (!turn) throw new Error("Could not find that answer.");
     if (turn.pending || turn.error) throw new Error("Only a finished answer can be reported.");
+    if (typeof turn.connectorOrigin === "string") throw new Error("Only Onhand's own answers can be reported.");
     return { store: store2, session, turn };
   }
   async function buildAnswerFeedbackReport(turn, reason, comment) {
