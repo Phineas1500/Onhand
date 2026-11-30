@@ -770,7 +770,7 @@ const VISIBLE_TEXT_TOOL_MAX_CHARS = 2400;
 // The model sees at most 8000 characters of a PDF page read (formatPdfPagesForModel).
 const PDF_READ_PREFLIGHT_MAX_PAGES = 12;
 const PDF_READ_PREFLIGHT_MAX_CHARS = 8000;
-const SOLO_HIGHLIGHT_HINT = " If this answer needs more highlights, send all the remaining ones together in your next step, as parallel calls with their notes, and then write the answer: each separate step is a full round the user waits through.";
+const SOLO_HIGHLIGHT_HINT = " If this answer needs more highlights, send all the remaining ones together in your next step, as one browser_highlight_text call: the first passage in text and the others in alsoHighlight, each with its note. Then write the answer: each separate step is a full round the user waits through.";
 // The end-of-answer check sends a PDF answer back when no note has landed
 // (shouldRequirePdfAnchorRetry). Said with the highlights instead, the note
 // costs one step; found at the end it cost a discarded answer and, with the
@@ -778,7 +778,13 @@ const SOLO_HIGHLIGHT_HINT = " If this answer needs more highlights, send all the
 // own round (2026-11-29: 12 of the 16 extra model calls in 18 PDF questions).
 const PDF_NOTE_UP_FRONT_RULE = "An answer from a PDF carries at least one note: give the highlight that carries the explanation its note in the same browser_highlight_text call (note and noteTitle). A note added afterwards costs another step.";
 const PDF_NOTE_MISSING_HINT = " None of this answer's highlights has a note yet, and an answer from a PDF carries at least one. In your next step, call browser_show_note on the highlight that carries the explanation (its annotationId is in these results), together with any highlights still to place; then write the answer. Do not highlight a passage again to add its note.";
-const REPEATED_HIGHLIGHT_HINT = " This passage was already highlighted for this answer, so nothing new was marked. Do not highlight it again; a note for it goes through browser_show_note with this annotationId.";
+const REPEATED_HIGHLIGHT_HINT = " This passage was already highlighted for this answer, so nothing new was marked; the highlight stands as the answer's source. Do not highlight it or scroll to it again; a note for it goes through browser_show_note with this annotationId.";
+// The model sometimes scrolls to the highlights it has just placed, one per
+// round, taking the follow-up rule ("scroll to the existing highlight the
+// answer relies on") for its own new marks (2026-11-30: four rounds in two
+// answers). A highlight of this turn is already the turn's source.
+const OWN_HIGHLIGHT_SCROLL_HINT = " This highlight was placed for this answer and already counts as its source, so no scroll was needed. Do not scroll to this answer's other highlights; write the answer now.";
+const OWN_HIGHLIGHTS_NO_SCROLL_HINT = " This answer already has its own highlights as its sources, so no scroll is needed; write the answer now.";
 const PDF_PASSAGE_PREFLIGHT_MAX_PASSAGES = 5;
 const PDF_PASSAGE_PREFLIGHT_CONTEXT_CHARS = 450;
 const PDF_PASSAGE_PREFLIGHT_PASSAGE_CHARS = 900;
@@ -881,7 +887,7 @@ Onhand's constitution:
 
 Default answer mode:
 - A request too vague to act on (a lone "?", "hmm", or a single unclear word) gets one short clarifying question about what the user wants from the page, with no page work.
-- When a question calls for page work, use as few steps as you can; every step is a full model round trip the user waits through. Once you know the supporting passages, place all of the answer's highlights in one step of parallel tool calls, and give each one that needs a note its note in the same browser_highlight_text call (its note field). Then write the answer. When the page's readable text is already in your context, mark and answer from it instead of reading the page again.
+- When a question calls for page work, use as few steps as you can; every step is a full model round trip the user waits through. Once you know the supporting passages, place all of the answer's highlights in one step: one browser_highlight_text call with the first passage in text and the others in alsoHighlight (parallel calls also count as one step), and give each one that needs a note its note in that same call (its note field). Then write the answer. When the page's readable text is already in your context, mark and answer from it instead of reading the page again.
 - For every question you answer from page material, create a durable source highlight on the exact visible/readable text that supports each point the answer states — one for a one-point answer, one per distinct point otherwise — then answer in chat referencing those highlights. This applies to ordinary factual questions too: do not answer chat-only when the page supports the claim. Exceptions: if the user explicitly asks for no page changes, answer in prose only; for a quick visual figure/diagram question, answer sidebar-only after capturing the image; and if the page genuinely does not support the claim, say so rather than forcing a generic highlight. Add a short note when the highlight is interpretive (name the passage's role or explain a hard step); a plain confirmatory highlight may stand without a note. Requests to teach, review, walk through, or summarize what a page says, requests for highlighting/notes, evidence location, learning/review source markers, or source/navigation work all create highlights as well, following the multi-point rules below.
 - If captured context already contains the needed text, answer from it and avoid extra inspection. If it does not, do one focused read of the current page before answering. Do not call the same read tool repeatedly unless the first result is unusable.
 - If the user asks about a named section, heading, phrase, table, row, value, tensor, or item and the visible snapshot does not contain it, call browser_extract_content once before saying it is missing, not visible, or asking the user to scroll. A visible-text-only read is not enough to rule out offscreen page content.
@@ -1098,6 +1104,15 @@ const HIGHLIGHT_TEXT_SCHEMA = Type.Object({
 	text: Type.String({ description: "Exact visible or PDF-reader text to highlight on the page" }),
 	note: Type.Optional(Type.String({ description: `Optional short interpretive margin note to attach to this highlight as soon as it lands (${MARK_POLICY.noteShapePhrase}); same rules as browser_show_note. Use it instead of a separate browser_show_note call for a highlight you are placing now. An answer from a PDF needs at least one note.` })),
 	noteTitle: Type.Optional(Type.String({ description: `Title shown above the note: ${MARK_POLICY.noteTitlePhrase}, not a generic word such as "Note" or "Key point". Set it whenever note is set.` })),
+	alsoHighlight: Type.Optional(Type.Array(
+		Type.Object({
+			text: Type.String({ description: "Exact visible or PDF-reader text of this passage" }),
+			note: Type.Optional(Type.String({ description: "Its margin note, by the same rules as note. A passage that needs a note gets it here: a note added afterwards costs another round." })),
+			noteTitle: Type.Optional(Type.String({ description: "Title shown above its note" })),
+			tabId: OPTIONAL_NUMBER_OR_STRING_SCHEMA("Its tab, when the passage is in another tab than the one this call targets"),
+		}),
+		{ description: "The answer's other highlights, placed by this same call after text, in order. Each passage that needs a note carries it here (note and noteTitle), like the first. Put every remaining highlight of the answer here instead of calling browser_highlight_text once per passage: each separate call is a full round the user waits through." },
+	)),
 	occurrence: Type.Optional(Type.Number({ description: "1-based occurrence of the match to highlight" })),
 	clearExisting: Type.Optional(Type.Boolean({ description: "Clear existing Onhand highlights first. Defaults to false so follow-up source highlights accumulate." })),
 	scrollIntoView: Type.Optional(Type.Boolean({ description: "Scroll the highlighted match into view. Always on for turn highlights; false is not honored." })),
@@ -1130,6 +1145,15 @@ const SHOW_NOTE_SCHEMA = Type.Object({
 	annotationId: Type.String({ description: "Annotation ID returned by browser_highlight_text" }),
 	note: Type.String({ description: `A short interpretive marginal note (${MARK_POLICY.noteShapePhrase}) shown near the highlighted content. Name the passage's role or explain the hard step; do not paraphrase the highlight. The note carries the explanation for its mark.` }),
 	label: Type.Optional(Type.String({ description: `Title shown above the note: ${MARK_POLICY.noteTitlePhrase}, not a generic word such as "Note" or "Key point". Give every note one.` })),
+	alsoNote: Type.Optional(Type.Array(
+		Type.Object({
+			annotationId: Type.String({ description: "Annotation ID of another highlight" }),
+			note: Type.String({ description: "Its note, by the same rules as note" }),
+			label: Type.Optional(Type.String({ description: "Title shown above its note" })),
+			tabId: OPTIONAL_NUMBER_OR_STRING_SCHEMA("Its tab, when that highlight is in another tab than the one this call targets"),
+		}),
+		{ description: "The answer's other notes, added by this same call, each on its own highlight. Put every remaining note here instead of calling browser_show_note once per note: each separate call is a full round the user waits through." },
+	)),
 	scrollIntoView: Type.Optional(Type.Boolean({ description: "Keep the highlighted content in view when showing the note. Always on for turn notes; false is not honored." })),
 });
 
@@ -1744,6 +1768,11 @@ const STRUCTURED_SOURCE_HIGHLIGHT_ERROR_LIMIT = 2;
 const REVIEW_SOURCE_HIGHLIGHT_SOFT_TARGET = 10;
 const REVIEW_SOURCE_HIGHLIGHT_MAX = 20;
 const REVIEW_SOURCE_NOTE_MAX = 20;
+// How many other passages one browser_highlight_text call may carry
+// (alsoHighlight), or other notes one browser_show_note call (alsoNote): with
+// the call's own, a whole review pass. The mark budgets above still apply to
+// each one.
+const ALSO_HIGHLIGHT_MAX = REVIEW_SOURCE_HIGHLIGHT_MAX - 1;
 
 function shouldTryHighlightScanFallbackBeforeOriginal(value: unknown) {
 	const text = normalizeHighlightRetryCandidate(value);
@@ -1928,7 +1957,10 @@ async function withToolCommandTimeout(label: string, timeoutMs: number, run: () 
 
 function countToolTracesByState(request: any, toolName: string, states: string[] = []) {
 	const allowedStates = new Set(states);
-	return (Array.isArray(request?.toolTraces) ? request.toolTraces : []).filter((trace: any) => {
+	// A browser_show_note call that carries other notes (alsoNote) is still
+	// running while they are added; its own note has landed and counts.
+	const inCall = toolName === "browser_show_note" && allowedStates.has("complete") ? Math.max(0, Number(request?.inCallNoteCredit) || 0) : 0;
+	return inCall + (Array.isArray(request?.toolTraces) ? request.toolTraces : []).filter((trace: any) => {
 		if (trace?.toolName !== toolName) return false;
 		return !allowedStates.size || allowedStates.has(trace?.state);
 	}).length;
@@ -5327,7 +5359,7 @@ function buildPdfAnchorRetryPrompt(request: any, assistantText: string) {
 		const one = marks.length === 1;
 		return [
 			`The highlight${one ? "" : "s"} for this answer ${one ? "is" : "are"} in place, but ${one ? "it has no note" : "none has a note"}, and an answer from a PDF carries at least one.`,
-			`Call browser_show_note on the highlight that carries the explanation: ${MARK_POLICY.noteShapePhrase}, ${MARK_POLICY.noteJobPhrase}, with a title, and not a paraphrase of the highlight. More than one note goes in the same step as parallel calls.`,
+			`Call browser_show_note on the highlight that carries the explanation: ${MARK_POLICY.noteShapePhrase}, ${MARK_POLICY.noteJobPhrase}, with a title, and not a paraphrase of the highlight. More than one note goes in the same call: the first as annotationId and note, the others in alsoNote.`,
 			marks.join("\n"),
 			"Do not call browser_highlight_text, browser_pdf_jump_to_page or browser_scroll_to_annotation for this: the highlights are already on the page, and nothing needs to be marked or shown again.",
 			"After the note lands, give your answer again as written below, citing the same highlights. Do not say that you highlighted or added a note.",
@@ -5941,6 +5973,13 @@ function isCompletedSourceHighlightTrace(trace: any) {
 	return Boolean(details && /\bannotationId\b/i.test(JSON.stringify(details)));
 }
 
+// A browser_highlight_text call that carries other passages (alsoHighlight) is
+// still running while they are placed: its own highlight has landed, but its
+// trace is not complete. The credit counts it for the other passages' guards.
+function inCallHighlightCredit(request: any) {
+	return Math.max(0, Number(request?.inCallHighlightCredit) || 0);
+}
+
 function completedSourceHighlightCount(request: any) {
 	const traceCount = (Array.isArray(request?.toolTraces) ? request.toolTraces : []).filter(isCompletedSourceHighlightTrace).length;
 	const actionCount = (Array.isArray(request?.pageActions) ? request.pageActions : []).filter((action: any) => (
@@ -5949,11 +5988,11 @@ function completedSourceHighlightCount(request: any) {
 		action?.type === "highlight" ||
 		(action?.type === "annotation" && action?.annotationId)
 	)).length;
-	return Math.max(traceCount, actionCount);
+	return Math.max(traceCount, actionCount) + inCallHighlightCredit(request);
 }
 
 function completedSourceHighlightTraceCount(request: any) {
-	return (Array.isArray(request?.toolTraces) ? request.toolTraces : []).filter(isCompletedSourceHighlightTrace).length;
+	return (Array.isArray(request?.toolTraces) ? request.toolTraces : []).filter(isCompletedSourceHighlightTrace).length + inCallHighlightCredit(request);
 }
 
 // G18 tells follow-ups to reuse existing session anchors instead of
@@ -8523,7 +8562,7 @@ function buildLaneReasoningProfile(settings: RuntimeSettings, prompt: string, at
 			promptPolicy: [
 				"Runtime policy: Page note-taking. The user asked for notes on this page, and the on-page marks are the deliverable.",
 				"Read the ENTIRE piece before placing any marks: call browser_extract_content (no small maxChars), and while its excerpt says the page continues, call it again with the startBlock it reports until you reach the end. The captured snapshot covers only the visible top of the page.",
-				`Then mark the piece start to end, placing all the marks in one step of parallel browser_highlight_text calls: one highlight per key point someone reviewing it would want — the thesis, each main argument or turn, the key evidence or examples, and the conclusion — spread across the whole piece rather than clustered at the top; typically around ${REVIEW_SOURCE_HIGHLIGHT_SOFT_TARGET} marks for an essay or article, more for a long one.`,
+				`Then mark the piece start to end, placing all the marks in one step (one browser_highlight_text call with the first passage in text and the others in alsoHighlight): one highlight per key point someone reviewing it would want — the thesis, each main argument or turn, the key evidence or examples, and the conclusion — spread across the whole piece rather than clustered at the top; typically around ${REVIEW_SOURCE_HIGHLIGHT_SOFT_TARGET} marks for an essay or article, more for a long one.`,
 				"Highlight one exact sentence or clause per mark: never glue a heading onto body text, never cut a word, and leave out footnote markers.",
 				"Give each interpretive highlight a browser_show_note (one to two sentences) saying why the point matters or how it connects to the rest; a plainly stated fact may stand without one. Notes interpret — they never paraphrase the highlight.",
 				"Keep the chat reply to one or two lines: how many points you marked and the piece's main takeaway in a sentence. The takeaway synthesizes the whole piece, so it carries no citation chips. Do not list or restate the marks or notes in chat. Never mention internal budgets, guardrails, or tool limits in the reply.",
@@ -10331,7 +10370,7 @@ function buildLauncherPrompt(
 		"- If the captured context already includes the needed text, answer from it without extra read tools; still anchor each page point you state with a highlight.",
 			`- Source-thorough path: if the question has distinct subclaims or asks for support/evidence, highlight each key point you actually explain; do not add extra highlights just to increase source count. ${MARK_POLICY.comparisonMarks} For roadmap/list/process/derivation/proof prompts, mark every required top-level item before child/subtopic items; do not silently drop required items that the page contains. Do not highlight full algorithms or every sub-step unless asked. Keep the answer concise.`,
 		"- Roadmap/list/navigation answers need the actual supporting list or linked items, not a heading-only highlight. Each named step/item in chat needs its own source highlight, or one highlighted source list/table/span that literally contains every named item. If a heading-only highlight is blocked, retry with the item's explanatory sentence under that heading. If a required item still cannot be highlighted after retry, keep it in the answer without a user-facing marker note — never silently omit the item itself.",
-		"- For list-shaped visible/readable text, highlight the exact item words one item at a time: one highlight per item, all placed in the same step as parallel calls. Treat Markdown bullets and heading markers in tool output as structure cues, not part of the page text to quote.",
+		"- For list-shaped visible/readable text, highlight the exact item words one item at a time: one highlight per item, all placed in the same step (one browser_highlight_text call: the first item in text, the others in alsoHighlight). Treat Markdown bullets and heading markers in tool output as structure cues, not part of the page text to quote.",
 		"- If a page-wide list appears partial in the visible snapshot, use browser_extract_content once before answering. Do not substitute nearby headings for missing list items.",
 		"- If the user asks about a named section, heading, phrase, table, row, value, tensor, or item that is not in the visible snapshot, use browser_extract_content once before saying it is missing, not visible, or asking the user to scroll. A visible-text-only read is not enough to rule out offscreen page content.",
 		"- Do not call browser_extract_content more than once unless the first result is unusable. Finish any reading before your first highlight, so each point is marked once from the text you will quote.",
@@ -12169,7 +12208,7 @@ function buildSurplusTeachingHighlightGuardResult(toolName: string, commandName:
 			message: [
 				`${completedSourceHighlightCount(request)} source highlights already cover the key concepts for this teaching answer.`,
 				`Do not call ${toolName} again for this turn.`,
-				`Give each interpretive highlight that still lacks one a short browser_show_note under ${ON_PAGE_NOTE_MAX_CHARS} characters, then answer from the marks. Keep the answer concise.`,
+				`Give each interpretive highlight that still lacks one a short browser_show_note under ${ON_PAGE_NOTE_MAX_CHARS} characters, all in one call (the others in its alsoNote), then answer from the marks. Keep the answer concise.`,
 				"Do not claim the highlighter failed.",
 			].join(" "),
 		},
@@ -12270,7 +12309,7 @@ function buildCompactTeachingHighlightBudgetGuardResult(toolName: string, comman
 			message: [
 				`${highlightCount} source highlight${highlightCount === 1 ? "" : "s"} already succeeded and ${errorCount} later highlight attempts failed.`,
 				`Do not call ${toolName} again for this compact teaching answer.`,
-				"Give each interpretive highlight that lacks one a short browser_show_note under 280 characters, then answer from the marks.",
+				"Give each interpretive highlight that lacks one a short browser_show_note under 280 characters, all in one call (the others in its alsoNote), then answer from the marks.",
 				"Keep the sidebar answer compact. Do not claim the highlighter failed or describe tool work.",
 			].join(" "),
 		},
@@ -12824,6 +12863,7 @@ export const __browserRuntimeTest = {
 	describeConnectionErrorForTest: describeConnectionError,
 	formatPdfSearchForModelForTest: formatPdfSearchForModel,
 	highlightResultHintForTest: highlightResultHint,
+	ownHighlightScrollHintForTest: ownHighlightScrollHint,
 	assistantRoundToolCallsForTest: assistantRoundToolCalls,
 	deterministicPdfReviewScopeForTest: deterministicPdfReviewScope,
 	buildUnloadedPdfTabContextForTest: buildUnloadedPdfTabContext,
@@ -13447,12 +13487,66 @@ function createRecordLearningEventTool(recordLearningEvent: (event: LearningEven
 	};
 }
 
+// The passages a browser_highlight_text call carries beyond its own text.
+// GPT-6 Luna often sends one tool call per round whatever the prompt and the
+// reminders say (six highlights in six rounds, three notes in three more,
+// 2026-11-30), so one call can place all of an answer's highlights.
+function alsoHighlightItems(params: any) {
+	const list = Array.isArray(params?.alsoHighlight) ? params.alsoHighlight : [];
+	return list
+		.map((item: any) => (typeof item === "string" ? { text: item } : item))
+		.filter((item: any) => item && typeof item === "object" && String(item.text || "").trim());
+}
+
+// The notes a browser_show_note call carries beyond its own.
+function alsoNoteItems(params: any) {
+	const list = Array.isArray(params?.alsoNote) ? params.alsoNote : [];
+	return list.filter((item: any) => item && typeof item === "object" && String(item.annotationId || "").trim() && String(item.note || "").trim());
+}
+
+// Each carried passage or note is recorded as a call of its own. Its id keeps
+// the part after "|" (the assistant message the call came in), so a check
+// that holds a message's sibling calls treats it as one of them.
+function alsoHighlightCallId(callId: string, index: number) {
+	const splitAt = callId.lastIndexOf("|");
+	return splitAt >= 0 ? `${callId.slice(0, splitAt)}:also:${index}${callId.slice(splitAt)}` : `${callId}:also:${index}`;
+}
+
+function alsoHighlightBaseCallId(callId: string) {
+	return String(callId || "").replace(/:also:\d+(?=\||$)/, "");
+}
+
+// A guard that refused one passage for what that passage is (a weak span, a
+// tab that may not be targeted). Any other refusal holds for the turn, so the
+// passages after it are not attempted.
+function isPassageSpecificHighlightGuard(guardrail: any) {
+	return /^(?:weak_|named_formula_highlight_mismatch$|untrusted_tab_target$|concept_location_needs_explanatory_highlight$|highlight_timeout_tab$)/.test(String(guardrail?.kind || ""));
+}
+
+// What a scroll to a highlight tells the model when this turn has placed
+// highlights of its own: with the annotation's id when the scroll reached one
+// of them, with "" when the scroll failed.
+function ownHighlightScrollHint(request: any, annotationId = "") {
+	const own = (Array.isArray(request?.toolTraces) ? request.toolTraces : []).filter(isCompletedSourceHighlightTrace);
+	if (!own.length) return "";
+	if (!annotationId) return OWN_HIGHLIGHTS_NO_SCROLL_HINT;
+	return own.some((trace: any) => markerGateAnnotationId(trace) === annotationId) ? OWN_HIGHLIGHT_SCROLL_HINT : "";
+}
+
 // The tool calls one assistant message asked for: one model round.
 function assistantRoundToolCalls(message: any) {
 	const content = Array.isArray(message?.content) ? message.content : [];
 	return content
 		.filter((part: any) => part?.type === "toolCall")
-		.map((part: any) => ({ id: String(part?.id || ""), name: String(part?.name || ""), note: Boolean(String(part?.arguments?.note || "").trim()) }));
+		.map((part: any) => {
+			const also = String(part?.name || "") === "browser_highlight_text" ? alsoHighlightItems(part?.arguments) : [];
+			return {
+				id: String(part?.id || ""),
+				name: String(part?.name || ""),
+				note: Boolean(String(part?.arguments?.note || "").trim()) || also.some((item: any) => String(item?.note || "").trim()),
+				passages: 1 + also.length,
+			};
+		});
 }
 
 // Whether the end-of-answer check would send this PDF answer back for a note:
@@ -13478,18 +13572,22 @@ function pdfAnswerLacksNote(request: any, round: any[]) {
 function highlightResultHint(request: any, toolCallId: string, annotationId = "") {
 	const round = Array.isArray(request?.roundToolCalls) ? request.roundToolCalls : [];
 	const highlights = round.filter((call: any) => call?.name === "browser_highlight_text");
-	if (!highlights.some((call: any) => call?.id === toolCallId)) return "";
+	const baseId = alsoHighlightBaseCallId(toolCallId);
+	if (!highlights.some((call: any) => call?.id === baseId)) return "";
 	const hints: string[] = [];
 	const repeated = Boolean(annotationId) && (Array.isArray(request?.toolTraces) ? request.toolTraces : []).some((trace: any) =>
 		trace?.toolCallId !== toolCallId && isCompletedSourceHighlightTrace(trace) && markerGateAnnotationId(trace) === annotationId);
 	if (repeated) hints.push(REPEATED_HIGHLIGHT_HINT);
+	// A passage carried in another call's alsoHighlight: what is said about the
+	// rest of the turn comes with that call.
+	if (baseId !== toolCallId) return hints.join("");
 	if (pdfAnswerLacksNote(request, round)) {
 		const roundKey = String(round[0]?.id || "");
 		if (request.noteReminderRound !== roundKey) {
 			request.noteReminderRound = roundKey;
 			hints.push(PDF_NOTE_MISSING_HINT);
 		}
-	} else if (highlights.length === 1 && !repeated) {
+	} else if (highlights.length === 1 && (Number(highlights[0]?.passages) || 1) === 1 && !repeated) {
 		hints.push(SOLO_HIGHLIGHT_HINT);
 	}
 	return hints.join("");
@@ -13512,7 +13610,17 @@ function createTools(
 	runHighlightScanFallback: (effectiveParams: Record<string, unknown>, lastError: unknown) => Promise<any | null> = async () => null,
 	recordCompanionToolCall: (toolName: string, toolCallId: string, requestedArgs: unknown, effectiveArgs: unknown, result: unknown, isError: boolean) => void = () => {},
 	restoreMissingAnnotation: (effectiveParams: Record<string, unknown>) => Promise<any | null> = async () => null,
-	highlightFollowUpHint: (toolCallId: string, annotationId: string) => string = () => "",
+	highlightFollowUpHint: (toolCallId: string, annotationId: string, commandName?: string) => string = () => "",
+	// The passages a highlight call carries in alsoHighlight, and the notes a
+	// note call carries in alsoNote, are recorded as calls of their own: begin
+	// before each one runs, end with its result. credit(tool, 1) holds while
+	// they run and the carrying call's own highlight or note has landed (see
+	// inCallHighlightCredit).
+	carriedCalls: {
+		begin: (toolName: string, toolCallId: string, args: unknown) => void;
+		end: (toolName: string, toolCallId: string, result: unknown, isError: boolean) => void;
+		credit: (toolName: string, count: number) => void;
+	} = { begin() {}, end() {}, credit() {} },
 ): AgentTool[] {
 	// A note passed with a highlight is added as soon as the highlight lands, in
 	// the same tool call: no extra model round trip for the annotationId, and no
@@ -13551,19 +13659,28 @@ function createTools(
 		parameters: any,
 		commandName: string,
 		options: { sequential?: boolean } = {},
-	): AgentTool => ({
+	): AgentTool => {
+	const tool: AgentTool = {
 		name,
 		label,
 		description,
 		parameters,
 		executionMode: options.sequential ? "sequential" : undefined,
-		async execute(_toolCallId, params) {
+		async execute(_toolCallId, params, signal) {
 			const companionNoteParams = commandName === "highlight_text" && (params as any)?.note ? { ...(params as any) } : null;
-			if (commandName === "highlight_text" && ((params as any)?.note !== undefined || (params as any)?.noteTitle !== undefined)) {
-				// The note and its title belong to the note command, not the highlight.
+			const alsoHighlight = commandName === "highlight_text" ? alsoHighlightItems(params) : [];
+			const alsoNote = commandName === "show_note" ? alsoNoteItems(params) : [];
+			if (commandName === "show_note" && (params as any)?.alsoNote !== undefined) {
+				params = { ...(params as any) };
+				delete (params as any).alsoNote;
+			}
+			if (commandName === "highlight_text" && ((params as any)?.note !== undefined || (params as any)?.noteTitle !== undefined || (params as any)?.alsoHighlight !== undefined)) {
+				// The note and its title belong to the note command, not the
+				// highlight; the other passages are placed one by one below.
 				params = { ...(params as any) };
 				delete (params as any).note;
 				delete (params as any).noteTitle;
+				delete (params as any).alsoHighlight;
 			}
 			const executeCommand = async () => {
 				let result: any;
@@ -13712,16 +13829,145 @@ function createTools(
 					details: result,
 				};
 			};
+			const callId = String(_toolCallId || name);
+			if (commandName === "show_note" && alsoNote.length) {
+				let noted: any = null;
+				let failed: any = null;
+				try {
+					noted = await executeCommand();
+				} catch (error) {
+					failed = error;
+				}
+				const noteGuardrail = (noted as any)?.details?.guardrail || null;
+				const others = await placeCarried(callId, params, alsoNote, {
+					landed: Boolean(noted) && !noteGuardrail,
+					held: Boolean(noteGuardrail) && !isPassageSpecificHighlightGuard(noteGuardrail),
+					signal,
+					noun: "note",
+					ownKey: String((params as any)?.annotationId || "").trim(),
+					key: (item: any) => String(item.annotationId || "").trim(),
+					params: (item: any) => ({ annotationId: String(item.annotationId).trim(), note: String(item.note), ...(String(item.label || "").trim() ? { label: String(item.label).trim() } : {}) }),
+				});
+				if (failed) throw new Error(`${failed?.message || String(failed)}${others}`);
+				const noteContent = Array.isArray((noted as any)?.content) ? (noted as any).content : [];
+				return { ...(noted as any), content: noteContent.map((part: any, index: number) => index === 0 && part?.type === "text" ? { ...part, text: `${part.text}${others}` } : part) };
+			}
+			if (commandName === "scroll_to_annotation") {
+				// A scroll to a highlight this answer has just placed (or a failed one
+				// in such a turn) says that no scroll was needed.
+				try {
+					const scrolled: any = await executeCommand();
+					const scrollHint = scrolled?.details?.guardrail ? "" : highlightFollowUpHint(callId, String((params as any)?.annotationId || "").trim(), commandName);
+					if (!scrollHint) return scrolled;
+					const scrollContent = Array.isArray(scrolled?.content) ? scrolled.content : [];
+					return { ...scrolled, content: scrollContent.map((part: any, index: number) => index === 0 && part?.type === "text" ? { ...part, text: `${part.text}${scrollHint}` } : part) };
+				} catch (error: any) {
+					const scrollHint = highlightFollowUpHint(callId, "", commandName);
+					if (!scrollHint) throw error;
+					throw new Error(`${error?.message || String(error)}${scrollHint}`);
+				}
+			}
 			if (commandName !== "highlight_text") return await executeCommand();
-			const highlighted = await withToolCommandTimeout(`${name} tool call`, HIGHLIGHT_TOOL_CALL_TIMEOUT_MS, executeCommand);
-			if ((highlighted as any)?.details?.guardrail) return highlighted;
-			const noteStatus = companionNoteParams ? await addCompanionNote(String(_toolCallId || name), companionNoteParams, (highlighted as any)?.details) : "";
-			const soloHint = highlightFollowUpHint(String(_toolCallId || name), compactActionText((highlighted as any)?.details?.annotation?.annotationId));
-			if (!noteStatus && !soloHint) return highlighted;
+			let highlighted: any = null;
+			let missed: any = null;
+			try {
+				highlighted = await withToolCommandTimeout(`${name} tool call`, HIGHLIGHT_TOOL_CALL_TIMEOUT_MS, executeCommand);
+			} catch (error) {
+				// A call that carries other passages still places them when its own
+				// passage is not found; the miss is reported with their results.
+				if (!alsoHighlight.length) throw error;
+				missed = error;
+			}
+			const guardrail = (highlighted as any)?.details?.guardrail || null;
+			if (guardrail && !alsoHighlight.length) return highlighted;
+			const landed = Boolean(highlighted) && !guardrail;
+			const noteStatus = landed && companionNoteParams ? await addCompanionNote(callId, companionNoteParams, (highlighted as any)?.details) : "";
+			const soloHint = landed ? highlightFollowUpHint(callId, compactActionText((highlighted as any)?.details?.annotation?.annotationId)) : "";
+			const others = alsoHighlight.length
+				? await placeCarried(callId, params, alsoHighlight, {
+					landed,
+					held: Boolean(guardrail) && !isPassageSpecificHighlightGuard(guardrail),
+					signal,
+					noun: "passage",
+					ownKey: passageKey((params as any)?.text),
+					key: (item: any) => passageKey(item.text),
+					params: (item: any) => {
+						const note = String(item.note || "").trim();
+						const noteTitle = String(item.noteTitle || "").trim();
+						return { text: String(item.text), ...(note ? { note } : {}), ...(note && noteTitle ? { noteTitle } : {}) };
+					},
+				})
+				: "";
+			if (missed) throw new Error(`${missed?.message || String(missed)}${others}`);
+			if (!noteStatus && !soloHint && !others) return highlighted;
 			const content = Array.isArray((highlighted as any)?.content) ? (highlighted as any).content : [];
-			return { ...(highlighted as any), content: content.map((part: any, index: number) => index === 0 && part?.type === "text" ? { ...part, text: `${part.text}${noteStatus || ""}${soloHint}` } : part) };
+			return { ...(highlighted as any), content: content.map((part: any, index: number) => index === 0 && part?.type === "text" ? { ...part, text: `${part.text}${noteStatus || ""}${others}${soloHint}` } : part) };
 		},
-	});
+	};
+	const passageKey = (text: unknown) => String(text || "").replace(/\s+/g, " ").trim().toLowerCase();
+	// What one call carries beyond its own passage or note (alsoHighlight,
+	// alsoNote), done in order after its own. Each goes through the tool's whole
+	// path (the same preparation, guards, retries and, for a passage, its note)
+	// under a call id of its own, and is recorded as its own call, so everything
+	// that counts an answer's highlights and notes sees it exactly as it sees
+	// one sent as a parallel call. Returns the lines the model reads about them.
+	const placeCarried = async (callId: string, params: any, items: any[], state: {
+		landed: boolean;
+		held: boolean;
+		signal?: AbortSignal;
+		noun: "passage" | "note";
+		ownKey: string;
+		key: (item: any) => string;
+		params: (item: any) => Record<string, unknown>;
+	}) => {
+		const done = new Set<string>([state.ownKey]);
+		const lines: string[] = [];
+		let held = state.held;
+		let skipped = 0;
+		carriedCalls.credit(name, state.landed ? 1 : 0);
+		try {
+			for (let index = 0; index < items.length; index += 1) {
+				const item = items[index];
+				if (held || index >= ALSO_HIGHLIGHT_MAX || state.signal?.aborted) {
+					skipped += 1;
+					continue;
+				}
+				const key = state.key(item);
+				if (done.has(key)) {
+					lines.push(`${index + 2}. Not ${state.noun === "note" ? "added" : "placed"} a second time: the same ${state.noun === "note" ? "highlight" : "passage"} as an earlier one in this call.`);
+					continue;
+				}
+				done.add(key);
+				// It is in the tab this call targets unless it names its own.
+				const target = item.tabId !== undefined && item.tabId !== null && item.tabId !== ""
+					? { tabId: item.tabId }
+					: Object.fromEntries(["tabId", "windowId", "titleContains", "urlContains"].filter((field) => params?.[field] !== undefined).map((field) => [field, params[field]]));
+				const itemParams = { ...target, ...state.params(item) };
+				const itemCallId = alsoHighlightCallId(callId, index + 1);
+				carriedCalls.begin(name, itemCallId, itemParams);
+				try {
+					const result: any = await tool.execute(itemCallId, itemParams as any, state.signal);
+					carriedCalls.end(name, itemCallId, result, false);
+					const text = (Array.isArray(result?.content) ? result.content : []).find((part: any) => part?.type === "text")?.text || "Done.";
+					lines.push(`${index + 2}. ${text}`);
+					const itemGuardrail = result?.details?.guardrail;
+					if (itemGuardrail && !isPassageSpecificHighlightGuard(itemGuardrail)) held = true;
+				} catch (error: any) {
+					const message = error?.message || String(error);
+					carriedCalls.end(name, itemCallId, message, true);
+					lines.push(`${index + 2}. ${state.noun === "note" ? "Note not added" : "Not highlighted"}: ${message}`);
+				}
+			}
+		} finally {
+			carriedCalls.credit(name, 0);
+		}
+		const plural = skipped === 1 ? "" : "s";
+		const unattempted = skipped ? `${skipped} ${lines.length ? "more" : "other"} ${state.noun}${plural} in this call ${skipped === 1 ? "was" : "were"} not attempted.` : "";
+		if (!lines.length) return unattempted ? ` ${unattempted}` : "";
+		return `\nThe other ${state.noun}s in this call:\n${[...lines, unattempted].filter(Boolean).join("\n")}\n`;
+	};
+	return tool;
+	};
 
 	return [
 		createRecordLearningEventTool(recordLearningEvent),
@@ -13909,7 +14155,7 @@ function createTools(
 		commandTool(
 			"browser_highlight_text",
 			"Browser Highlight Text",
-				`Highlight exact visible/readable text that supports a material claim. The text argument must be copied from page text, not paraphrased from your answer. Use short, distinctive explanatory spans, usually one sentence or phrase under 180 characters. Avoid page-title, course-title, reading-list, and heading-only highlights unless that heading alone answers the user's question. On comment threads and forums, copy only the comment's own sentences; never include usernames, timestamps, or navigation chrome such as '2 minutes ago', '| parent | next', or 'reply'. For cross-tab work after browser_list_tabs, pass the source tab's tabId to highlight in that tab directly; do not activate or switch tabs to place a highlight. For broad teach/review/summarize prompts, highlight the key concepts the answer actually rests on — ${MARK_POLICY.teachBudgetPhrase} meaningful highlights; do not mark every section or every sentence you mention. For compare/contrast prompts, prefer one concise support highlight per side, plus at most one direct contrast/conclusion sentence; do not highlight full algorithms or every sub-step unless asked. If the answer names multiple roadmap/list/navigation items, mark every required top-level item the answer names unless one exact visible span literally contains the full named list. Mark top-level sibling items before nested children; after marking a parent/top-level item, move to the next sibling item instead of marking child headings, examples, usage patterns, or subfeatures under the same parent unless the user asks for that breakdown. For list items, send the item words, not a heading-plus-list block; Markdown markers in tool output are structure cues. If the user explicitly asks to highlight a formula/equation, use the selected formula text when available or the closest visible formula label; rendered math matches are promoted to block highlights. For ordinary source grounding where rendered math extraction is collapsed or fragmented, prefer the nearby explanatory sentence, label, or caption instead of copying broken formula text. If an item cannot be highlighted successfully, do not claim it as page-supported. For simple non-list questions, use this at most once before answering.`,
+				`Highlight exact visible/readable text that supports a material claim. The text argument must be copied from page text, not paraphrased from your answer. Use short, distinctive explanatory spans, usually one sentence or phrase under 180 characters. Avoid page-title, course-title, reading-list, and heading-only highlights unless that heading alone answers the user's question. On comment threads and forums, copy only the comment's own sentences; never include usernames, timestamps, or navigation chrome such as '2 minutes ago', '| parent | next', or 'reply'. For cross-tab work after browser_list_tabs, pass the source tab's tabId to highlight in that tab directly; do not activate or switch tabs to place a highlight. For broad teach/review/summarize prompts, highlight the key concepts the answer actually rests on — ${MARK_POLICY.teachBudgetPhrase} meaningful highlights; do not mark every section or every sentence you mention. For compare/contrast prompts, prefer one concise support highlight per side, plus at most one direct contrast/conclusion sentence; do not highlight full algorithms or every sub-step unless asked. If the answer names multiple roadmap/list/navigation items, mark every required top-level item the answer names unless one exact visible span literally contains the full named list. Mark top-level sibling items before nested children; after marking a parent/top-level item, move to the next sibling item instead of marking child headings, examples, usage patterns, or subfeatures under the same parent unless the user asks for that breakdown. For list items, send the item words, not a heading-plus-list block; Markdown markers in tool output are structure cues. If the user explicitly asks to highlight a formula/equation, use the selected formula text when available or the closest visible formula label; rendered math matches are promoted to block highlights. For ordinary source grounding where rendered math extraction is collapsed or fragmented, prefer the nearby explanatory sentence, label, or caption instead of copying broken formula text. If an item cannot be highlighted successfully, do not claim it as page-supported. A simple one-point answer needs one highlight. An answer that needs several places them all with one call: the first passage in text and the others in alsoHighlight, each with its own note; do not call this once per passage.`,
 
 			HIGHLIGHT_TEXT_SCHEMA,
 			"highlight_text",
@@ -13918,7 +14164,7 @@ function createTools(
 		commandTool(
 			"browser_show_note",
 			"Browser Show Note",
-			`Attach a short marginal note to a highlight. The note carries the explanation for its mark: ${MARK_POLICY.noteShapePhrase}, ${MARK_POLICY.noteJobPhrase} — not a summary or detached answer. Do not paraphrase the highlight. Give each interpretive highlight its note; skip notes on purely confirmatory marks.`,
+			`Attach a short marginal note to a highlight. The note carries the explanation for its mark: ${MARK_POLICY.noteShapePhrase}, ${MARK_POLICY.noteJobPhrase} — not a summary or detached answer. Do not paraphrase the highlight. Give each interpretive highlight its note; skip notes on purely confirmatory marks. Several notes go in one call: the first as annotationId and note, the others in alsoNote; do not call this once per note.`,
 			SHOW_NOTE_SCHEMA,
 			"show_note",
 			{ sequential: true },
@@ -16223,6 +16469,24 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 
 	// A tool call made inside another one (a note added with its highlight) is
 	// reported like any model-issued call: trace, activity, and page action.
+	// Records each passage of a highlight call's alsoHighlight, and each note of
+	// a note call's alsoNote, as a call of its own, as it runs.
+	function carriedCallRecorder(session: RuntimeSession) {
+		return {
+			begin: (toolName: string, toolCallId: string, args: unknown) => {
+				if (activeRequest) handleAgentEvent(session, activeRequest.id, { type: "tool_execution_start", toolCallId, toolName, args } as any);
+			},
+			end: (toolName: string, toolCallId: string, result: unknown, isError: boolean) => {
+				if (activeRequest) handleAgentEvent(session, activeRequest.id, { type: "tool_execution_end", toolCallId, toolName, result, isError } as any);
+			},
+			credit: (toolName: string, count: number) => {
+				if (!activeRequest) return;
+				if (toolName === "browser_show_note") activeRequest.inCallNoteCredit = count;
+				else activeRequest.inCallHighlightCredit = count;
+			},
+		};
+	}
+
 	function recordCompanionToolCall(session: RuntimeSession, toolName: string, toolCallId: string, args: unknown, effectiveArgs: unknown, result: unknown, isError: boolean) {
 		if (!activeRequest) return;
 		handleAgentEvent(session, activeRequest.id, { type: "tool_execution_start", toolCallId, toolName, args } as any);
@@ -16723,6 +16987,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				},
 				(...call) => recordCompanionToolCall(session, ...call),
 				(effectiveParams) => restoreMissingSessionAnnotation(session, effectiveParams),
+				undefined,
+				carriedCallRecorder(session),
 			),
 			prompt,
 			attachments,
@@ -20124,7 +20390,10 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 							},
 							(...call) => recordCompanionToolCall(session, ...call),
 							(effectiveParams) => restoreMissingSessionAnnotation(session, effectiveParams),
-							(toolCallId, annotationId) => highlightResultHint(activeRequest, toolCallId, annotationId),
+							(toolCallId, annotationId, commandName) => commandName === "scroll_to_annotation"
+								? ownHighlightScrollHint(activeRequest, annotationId)
+								: highlightResultHint(activeRequest, toolCallId, annotationId),
+							carriedCallRecorder(session),
 						),
 						prompt,
 						attachments,

@@ -2159,7 +2159,7 @@ async function assertSelectionFormatting() {
 		role: "assistant",
 		content: [{ type: "text", text: "Marking." }, ...calls.map(([id, name, args = {}]) => ({ type: "toolCall", id, name, arguments: args }))],
 	});
-	assert.deepEqual(roundOf(["a", "browser_highlight_text"], ["n", "browser_show_note"]), [{ id: "a", name: "browser_highlight_text", note: false }, { id: "n", name: "browser_show_note", note: false }]);
+	assert.deepEqual(roundOf(["a", "browser_highlight_text"], ["n", "browser_show_note"]), [{ id: "a", name: "browser_highlight_text", note: false, passages: 1 }, { id: "n", name: "browser_show_note", note: false, passages: 1 }]);
 	assert.deepEqual(roundOf(["a", "browser_highlight_text", { text: "x", note: " Why it matters. " }], ["b", "browser_highlight_text", { text: "y", note: "  " }]).map((call) => call.note), [true, false]);
 	assert.deepEqual(__browserRuntimeTest.assistantRoundToolCallsForTest({ role: "assistant", content: "plain text" }), []);
 	const hintFor = __browserRuntimeTest.highlightResultHintForTest;
@@ -4292,7 +4292,7 @@ async function assertConstitutionPromptContract() {
 	assert.match(contract.answerPrompt, /explicit named formula\/equation\/theorem requests/);
 	assert.match(contract.answerPrompt, /do not substitute a nearby unrelated formula/);
 	assert.match(contract.answerPrompt, /block formula highlight/);
-	assert.match(contract.answerPrompt, /highlight the exact item words one item at a time: one highlight per item, all placed in the same step as parallel calls/);
+	assert.match(contract.answerPrompt, /highlight the exact item words one item at a time: one highlight per item, all placed in the same step \(one browser_highlight_text call: the first item in text, the others in alsoHighlight\)/);
 	const runtimeSourceForHighlightPolicy = [
 		await (await import("node:fs/promises")).readFile(new URL("../packages/browser-extension/src/browser-runtime.ts", import.meta.url), "utf8"),
 		// Policy wording shared by multiple prompt surfaces lives in the
@@ -13387,6 +13387,188 @@ async function assertHighlightsCanCarryTheirNote() {
 	console.log("Highlights carrying their note: attach, failed highlight, guarded note, and plain highlight passed");
 }
 
+// One browser_highlight_text call can carry the answer's other passages
+// (alsoHighlight). GPT-6 Luna often sends one tool call per round whatever it
+// is told: six highlights took six rounds (2026-11-30). Each carried passage
+// goes through the same path and is recorded as its own call, so the checks
+// that count an answer's highlights see it as they see a parallel call.
+async function assertOneHighlightCallCanCarrySeveralPassages() {
+	const { __browserRuntimeTest: test } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+	const commands = [];
+	const notes = [];
+	const calls = [];
+	const credits = [];
+	let credit = 0;
+	let landedTotal = 0;
+	let cap = Infinity;
+	const noteCredits = [];
+	let noteCredit = 0;
+	let notedTotal = 0;
+	let noteCap = Infinity;
+	const host = {
+		async runCommand(name, args) {
+			commands.push({ name, args });
+			if (name === "highlight_text") {
+				if (/missing/.test(args.text)) throw new Error(`No visible text matched: ${args.text}`);
+				return { tab: { id: Number(args.tabId) || 5, title: "Page", url: "https://example.test/" }, annotation: { annotationId: `onhand-${args.text.length}`, matchedText: args.text } };
+			}
+			if (name === "show_note") {
+				if (/gone/.test(args.annotationId)) throw new Error(`Annotation not found: ${args.annotationId}`);
+				return { tab: { id: Number(args.tabId) || 5 }, note: { annotationId: args.annotationId, note: args.note } };
+			}
+			return {};
+		},
+	};
+	// A cap as the runtime counts it: the highlights that finished, plus the
+	// carrying call's own highlight while its other passages run.
+	const guard = (toolName, commandName) => commandName === "highlight_text" && landedTotal + credit >= cap
+		? { guardrail: { kind: "surplus_teaching_highlight", blockedTool: toolName, message: "Enough highlights." } }
+		: commandName === "show_note" && notedTotal + noteCredit >= noteCap
+			? { guardrail: { kind: "surplus_teaching_note", blockedTool: toolName, message: "Enough notes." } }
+			: null;
+	const tools = test.createToolsForTest(host, {}, (params) => params, undefined, () => {}, guard, async () => null,
+		(toolName, toolCallId, args, effectiveArgs, result, isError) => notes.push({ toolName, toolCallId, isError }),
+		async () => null,
+		undefined,
+		{
+			begin: (toolName, id, args) => calls.push({ toolName, id, args, state: "running" }),
+			end: (toolName, id, result, isError) => {
+				const call = calls.find((entry) => entry.id === id);
+				call.state = isError ? "error" : result?.details?.guardrail ? "guard" : "complete";
+				call.result = result;
+				if (call.state === "complete" && toolName === "browser_highlight_text") landedTotal += 1;
+				if (call.state === "complete" && toolName === "browser_show_note") notedTotal += 1;
+			},
+			credit: (toolName, count) => {
+				if (toolName === "browser_show_note") { noteCredit = count; noteCredits.push(count); } else { credit = count; credits.push(count); }
+			},
+		});
+	const highlight = tools.find((tool) => tool.name === "browser_highlight_text");
+	assert.ok(highlight.parameters.properties.alsoHighlight, "browser_highlight_text accepts other passages");
+	assert.match(highlight.description, /the first passage in text and the others in alsoHighlight/);
+	const run = async (id, params) => { const result = await highlight.execute(id, params); if (!result?.details?.guardrail) landedTotal += 1; return result; };
+
+	// Three passages land, one is not on the page, one repeats the first.
+	const several = await run("call_1|msg_9", {
+		text: "First passage here.",
+		note: "Why the first matters.",
+		alsoHighlight: [
+			{ text: "Second passage here.", note: "Why the second matters.", noteTitle: "Second" },
+			{ text: "missing passage" },
+			{ text: "first  passage HERE." },
+			{ text: "A passage in the other tab.", tabId: 8 },
+		],
+	});
+	assert.equal(several.details.annotation.annotationId, "onhand-19", "the call's own result is its own passage");
+	assert.ok(calls.every((call) => call.toolName === "browser_highlight_text"));
+	assert.deepEqual(calls.map((call) => [call.id, call.state]), [["call_1:also:1|msg_9", "complete"], ["call_1:also:2|msg_9", "error"], ["call_1:also:4|msg_9", "complete"]],
+		"each carried passage is a call of its own, in the same assistant message; a repeat of an earlier passage is not sent");
+	assert.deepEqual(calls[0].args, { text: "Second passage here.", note: "Why the second matters.", noteTitle: "Second" });
+	assert.deepEqual(calls[2].args, { tabId: 8, text: "A passage in the other tab." }, "a passage names its own tab");
+	assert.ok(commands.filter((call) => call.name === "highlight_text").every((call) => call.args.alsoHighlight === undefined && call.args.note === undefined), "the page gets one passage per command");
+	assert.equal(commands.find((call) => call.name === "highlight_text" && call.args.text === "A passage in the other tab.").args.tabId, 8);
+	assert.deepEqual(notes.map((note) => note.toolCallId), ["call_1|msg_9:note", "call_1:also:1|msg_9:note"], "each passage's note is added as it lands");
+	assert.match(several.content[0].text, /^Highlighted[^\n]*annotationId: onhand-19\. Note added\.\nThe other passages in this call:\n2\. Highlighted[^\n]*annotationId: onhand-20\. Note added\.\n3\. Not highlighted: No visible text matched: missing passage\n4\. Not placed a second time[^\n]*\n5\. Highlighted[^\n]*\[tabId 8\][^\n]*annotationId: onhand-27\.\n$/);
+	assert.deepEqual(credits, [1, 0], "the call's own highlight counts while the others run, and only then");
+
+	// The call's own passage is not on the page: the others are still placed,
+	// and the miss is reported with their results.
+	calls.length = 0;
+	credits.length = 0;
+	await assert.rejects(highlight.execute("c2", { text: "missing first", alsoHighlight: [{ text: "Fourth passage, found." }] }),
+		(error) => /^No visible text matched: missing first\nThe other passages in this call:\n2\. Highlighted[^\n]*annotationId: onhand-22\./.test(error.message));
+	assert.deepEqual(calls.map((call) => [call.id, call.state]), [["c2:also:1", "complete"]]);
+	assert.deepEqual(credits, [0, 0], "a passage that missed is not counted");
+
+	// A cap two highlights away: the call's own passage and the next one land,
+	// the third is refused and the fourth is not attempted. Without the credit
+	// for the call's own highlight the third would have landed.
+	calls.length = 0;
+	cap = landedTotal + 2;
+	const capped = await run("c3", { text: "Fifth passage, found.", alsoHighlight: [{ text: "Sixth passage, found." }, { text: "Seventh passage, found." }, { text: "Eighth passage, found." }] });
+	assert.deepEqual(calls.map((call) => call.state), ["complete", "guard"]);
+	assert.match(capped.content[0].text, /\n2\. Highlighted[^\n]*\n3\. Guardrail blocked browser_highlight_text: Enough highlights\.\n1 more passage in this call was not attempted\.\n$/);
+
+	// The call's own passage is refused for the turn: nothing else is tried.
+	calls.length = 0;
+	const held = await highlight.execute("c4", { text: "Ninth passage, found.", alsoHighlight: [{ text: "Tenth passage, found." }, { text: "Eleventh passage, found." }] });
+	assert.equal(held.details.guardrail.kind, "surplus_teaching_highlight");
+	assert.match(held.content[0].text, /Enough highlights\. 2 other passages in this call were not attempted\.$/);
+	assert.equal(calls.length, 0);
+
+	// A plain call is unchanged.
+	cap = Infinity;
+	const plain = await highlight.execute("c5", { text: "Twelfth passage, found." });
+	assert.doesNotMatch(plain.content[0].text, /other passages/);
+
+	// A note call carries the other notes the same way: each is its own
+	// browser_show_note call; a highlight that is gone and a repeat are told.
+	const showNote = tools.find((tool) => tool.name === "browser_show_note");
+	assert.ok(showNote.parameters.properties.alsoNote, "browser_show_note accepts other notes");
+	assert.match(showNote.description, /the others in alsoNote/);
+	calls.length = 0;
+	commands.length = 0;
+	const noted = await showNote.execute("n1|msg_4", {
+		annotationId: "onhand-19",
+		note: "First note.",
+		label: "One",
+		alsoNote: [
+			{ annotationId: "onhand-20", note: "Second note.", label: "Two" },
+			{ annotationId: "onhand-gone", note: "Third note." },
+			{ annotationId: "onhand-19", note: "Again on the first." },
+			{ annotationId: "onhand-27", note: "Fourth note.", tabId: 8 },
+		],
+	});
+	notedTotal += 1;
+	assert.deepEqual(calls.map((call) => [call.toolName, call.id, call.state]), [["browser_show_note", "n1:also:1|msg_4", "complete"], ["browser_show_note", "n1:also:2|msg_4", "error"], ["browser_show_note", "n1:also:4|msg_4", "complete"]]);
+	assert.deepEqual(commands.filter((call) => call.name === "show_note").map((call) => call.args), [
+		{ annotationId: "onhand-19", note: "First note.", label: "One" },
+		{ annotationId: "onhand-20", note: "Second note.", label: "Two" },
+		{ annotationId: "onhand-gone", note: "Third note." },
+		{ tabId: 8, annotationId: "onhand-27", note: "Fourth note." },
+	], "the page gets one note per command, without the list");
+	assert.match(noted.content[0].text, /^Added note to annotationId onhand-19[^\n]*\nThe other notes in this call:\n2\. Added note to annotationId onhand-20[^\n]*\n3\. Note not added: Annotation not found: onhand-gone\n4\. Not added a second time: the same highlight as an earlier one in this call\.\n5\. Added note to annotationId onhand-27[^\n]*\n$/);
+	assert.deepEqual(noteCredits, [1, 0], "the call's own note counts while the others are added");
+	// A cap one note away: the call's own note lands and the next is refused.
+	calls.length = 0;
+	noteCap = notedTotal + 1;
+	const cappedNotes = await showNote.execute("n2", { annotationId: "onhand-21", note: "Fifth note.", alsoNote: [{ annotationId: "onhand-22", note: "Sixth note." }, { annotationId: "onhand-23", note: "Seventh note." }] });
+	assert.deepEqual(calls.map((call) => call.state), ["guard"]);
+	assert.match(cappedNotes.content[0].text, /\n2\. Guardrail blocked browser_show_note: Enough notes\.\n1 more note in this call was not attempted\.\n$/);
+	noteCap = Infinity;
+	const plainNote = await showNote.execute("n3", { annotationId: "onhand-21", note: "A note alone." });
+	assert.doesNotMatch(plainNote.content[0].text, /other notes/);
+
+	// A scroll to a highlight this answer has just placed is told it was not
+	// needed; a scroll to an earlier answer's highlight (G18) is left alone.
+	const ownMark = { toolCallId: "h9", toolName: "browser_highlight_text", state: "complete", resultSummary: 'Highlighted "x". annotationId: onhand-pdf-own-1.' };
+	assert.match(test.ownHighlightScrollHintForTest({ toolTraces: [ownMark] }, "onhand-pdf-own-1"), /already counts as its source, so no scroll was needed\. Do not scroll to this answer's other highlights; write the answer now\./);
+	assert.equal(test.ownHighlightScrollHintForTest({ toolTraces: [ownMark] }, "onhand-pdf-earlier-7"), "", "a reused highlight from an earlier answer is a real scroll");
+	assert.match(test.ownHighlightScrollHintForTest({ toolTraces: [ownMark] }, ""), /already has its own highlights as its sources, so no scroll is needed/);
+	assert.equal(test.ownHighlightScrollHintForTest({ toolTraces: [] }, ""), "", "a turn without highlights of its own says nothing");
+	assert.equal(test.ownHighlightScrollHintForTest({ toolTraces: [{ ...ownMark, state: "error" }] }, "onhand-pdf-own-1"), "");
+	const scrollCommands = [];
+	const scrollHost = { async runCommand(name, args) { scrollCommands.push(name); if (/gone/.test(args.annotationId)) throw new Error(`Annotation not found: ${args.annotationId}`); return { tab: { id: 5 }, annotation: { annotationId: args.annotationId } }; } };
+	const scrollTools = test.createToolsForTest(scrollHost, {}, (params) => params, undefined, () => {}, () => null, async () => null, () => {}, async () => null,
+		(toolCallId, annotationId, commandName) => commandName === "scroll_to_annotation" ? test.ownHighlightScrollHintForTest({ toolTraces: [ownMark] }, annotationId) : "");
+	const scroll = scrollTools.find((tool) => tool.name === "browser_scroll_to_annotation");
+	assert.match((await scroll.execute("s1", { annotationId: "onhand-pdf-own-1" })).content[0].text, /no scroll was needed/);
+	assert.doesNotMatch((await scroll.execute("s2", { annotationId: "onhand-pdf-earlier-7" })).content[0].text, /scroll was needed|no scroll is needed/);
+	await assert.rejects(scroll.execute("s3", { annotationId: "onhand-pdf-gone-3" }), /Annotation not found: onhand-pdf-gone-3 This answer already has its own highlights as its sources/);
+
+	// The round's bookkeeping counts the carried passages and their notes.
+	const round = test.assistantRoundToolCallsForTest({ role: "assistant", content: [{ type: "toolCall", id: "call_7|msg_2", name: "browser_highlight_text", arguments: { text: "x", alsoHighlight: [{ text: "y", note: "Why." }, { text: "z" }] } }] });
+	assert.deepEqual(round, [{ id: "call_7|msg_2", name: "browser_highlight_text", note: true, passages: 3 }]);
+	const pdfRead = { toolName: "browser_pdf_read_pages", state: "complete", resultSummary: "PDF pages 1-12" };
+	assert.equal(test.highlightResultHintForTest({ displayPrompt: "Explain this.", toolTraces: [pdfRead], roundToolCalls: round }, "call_7|msg_2"), "", "a call that carries its other passages and a note needs no reminder");
+	const bare = test.assistantRoundToolCallsForTest({ role: "assistant", content: [{ type: "toolCall", id: "call_8|msg_3", name: "browser_highlight_text", arguments: { text: "x", alsoHighlight: [{ text: "y" }] } }] });
+	const bareRequest = { displayPrompt: "Explain this.", toolTraces: [pdfRead, { toolCallId: "call_8|msg_3", toolName: "browser_highlight_text", state: "complete", resultSummary: 'Highlighted "x". annotationId: onhand-pdf-a1.' }], roundToolCalls: bare };
+	assert.equal(test.highlightResultHintForTest({ ...bareRequest }, "call_8:also:1|msg_3", "onhand-pdf-b2"), "", "what is said about the rest of the turn comes with the carrying call");
+	assert.match(test.highlightResultHintForTest({ ...bareRequest }, "call_8:also:1|msg_3", "onhand-pdf-a1"), /already highlighted for this answer/, "a carried passage that repeats a highlight says so");
+	assert.match(test.highlightResultHintForTest({ ...bareRequest, toolTraces: [pdfRead] }, "call_8|msg_3", "onhand-pdf-a1"), /has a note yet/, "no note anywhere in the call: the PDF note reminder");
+	console.log("Highlight and note calls carrying several: own calls, notes, miss, repeat, cap with credit, and held call passed");
+}
+
 // On a slow computer each "not here" can take seconds. The retries used to run
 // into the call's 12 s cap, which reads as a stalled page and blocks every
 // later highlight on the tab. Past the scan deadline no further try starts and
@@ -14061,6 +14243,7 @@ async function main() {
 	await assertPageInjectionNoticeAndClassifierPageContext();
 	await assertCitedSourceQuestionsOpenTheSource();
 	await assertHighlightsCanCarryTheirNote();
+	await assertOneHighlightCallCanCarrySeveralPassages();
 	await assertSlowHighlightMissesReportTheMiss();
 	await assertNoteLookupFailuresDoNotStopNotes();
 	await assertNoteTakingNeverGetsTheTeachingCap();
