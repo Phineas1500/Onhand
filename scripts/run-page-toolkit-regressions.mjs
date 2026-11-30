@@ -132,7 +132,7 @@ async function assertDetachedPdfViewerOpenRouting() {
 		"detached opens must convert the fresh tab in place and skip selection handoff",
 	);
 	assert.ok(
-		backgroundSource.includes("async function withTabCommand(tabId, fn, timeoutMs = TAB_COMMAND_TIMEOUT_MS)"),
+		backgroundSource.includes("async function withTabCommand(tabId, fn, timeoutMs = TAB_COMMAND_TIMEOUT_MS, options = {})"),
 		"withTabCommand must accept a per-command timeout so detached PDF opens outlive the 15s default",
 	);
 }
@@ -5555,7 +5555,7 @@ return classifyBlockedNavigation;`)();
 		"insecure-site-warning",
 		"plain-HTTP interstitials must be named so the model reports them instead of silently moving on",
 	);
-	assert.match(classify({ url: "http://spiff.cis.rit.edu/paper.pdf", title: "" }, interstitial).detail, /Only the user can click Continue/);
+	assert.match(classify({ url: "http://spiff.cis.rit.edu/paper.pdf", title: "" }, interstitial).detail, /Only the user can reload the tab or click Continue to site/);
 	assert.equal(classify({ url: "https://broken.example/paper.pdf", title: "" }, interstitial).kind, "browser-interstitial");
 	assert.equal(classify({ url: "https://pubs.aip.org/article", title: "Just a moment..." }, null).kind, "bot-challenge");
 	assert.equal(classify({ url: "https://example.com/ok", title: "A normal page" }, null), null, "real destinations must not be classified as blocked");
@@ -5727,7 +5727,7 @@ async function assertFrozenTabIsWokenBeforeItsCommand() {
 	assert.equal(refused.sent.length, 2);
 
 	const background = await readFile(new URL("../packages/browser-extension/background.js", import.meta.url), "utf8");
-	assert.match(background, /return wakeFrozenTab\(tabId\)\.then\(\(\) => fn\(\)\);/, "every command on a tab wakes it first");
+	assert.match(background, /return refuseStuckPendingTab\(tabId, options\)\.then\(\(\) => wakeFrozenTab\(tabId\)\)\.then\(\(\) => fn\(\)\);/, "every command on a tab wakes it first");
 }
 
 // A Gradescope graded copy is built afresh for every request (10.7 s before
@@ -5740,7 +5740,7 @@ async function assertViewerWaitsForASlowSite() {
 	const limit = Number(/const ONHAND_AUTHENTICATED_PDF_LOAD_TIMEOUT_MS = (\d+);/.exec(background)?.[1]);
 	assert.ok(limit >= 30000, "a tab may take its time to hand over a PDF its site builds on request");
 	assert.match(background, /return await readDebuggerStream\(send, resource\.stream\);[\s\S]{0,120}\}, ONHAND_AUTHENTICATED_PDF_LOAD_TIMEOUT_MS \+ 30000\);/, "and the debugger task that carries it is given as long");
-	assert.match(background, /\}, ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS \+ TAB_COMMAND_TIMEOUT_MS\);/, "the open command outlasts the wait");
+	assert.match(background, /\}, ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS \+ TAB_COMMAND_TIMEOUT_MS, \{ allowStuckPendingTab: !pdfOpenConcernsPendingTab\(tab, targetArgs\) \}\);/, "the open command outlasts the wait");
 	assert.equal((background.match(/if \(status\?\.fetchingFromSite\) deadline = Math\.max\(deadline, startedAt \+ ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS\);/g) || []).length, 5, "every status route extends the wait");
 
 	const declaration = await loadBackgroundFunction("waitForOnhandPdfViewerReady");

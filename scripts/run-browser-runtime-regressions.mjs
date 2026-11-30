@@ -6,6 +6,7 @@ import { runPdfViewerTabRegressions } from "./lib/pdf-viewer-tab-regressions.mjs
 import { runTabWakeRegressions } from "./lib/tab-wake-regressions.mjs";
 import { runWelcomeOpenRegressions } from "./lib/welcome-open-regressions.mjs";
 import { runFeatureUsageRegressions } from "./lib/feature-usage-regressions.mjs";
+import { runDiagnosticsDeliveryRegressions } from "./lib/diagnostics-delivery-regressions.mjs";
 import { runContextMenuRegressions } from "./lib/context-menu-regressions.mjs";
 import { runSessionNotesRegressions } from "./lib/session-notes-regressions.mjs";
 import { runCodexSpeedRegressions } from "./lib/codex-speed-regressions.mjs";
@@ -43,6 +44,9 @@ function installChromeStorageStub() {
 				},
 				async set(values) {
 					Object.assign(this.data, values);
+				},
+				async remove(keys) {
+					for (const key of [].concat(keys)) delete this.data[key];
 				},
 			},
 		},
@@ -400,8 +404,42 @@ async function assertRepeatedToolFailuresAnswerNow() {
 	const reliability = test.summarizeToolReliabilityForTest([], [], traces);
 	assert.equal(
 		reliability.tool_failure_reasons,
-		"get_visible_text:timeout*2,highlight_text:no_match*1,navigate:tab*1,extract_content:unreachable*1,highlight_text:guard*1",
+		"get_visible_text:timeout*2,highlight_text:no_match*1,navigate:tab*1,extract_content:unreachable*1,highlight_text:guard_weak*1",
 	);
+	{
+		// A call refused by one of Onhand's rules says which kind of rule, in a
+		// name the Worker accepts (letters and underscores, 16 at most).
+		const refusedBy = (kind) => test.summarizeToolReliabilityForTest([], [], [failed("browser_highlight_text", "Guardrail blocked browser_highlight_text: private words", 5, { resultDetails: { guardrail: { kind } } })]).tool_failure_reasons;
+		const expected = {
+			surplus_comparison_highlight: "guard_budget",
+			structured_note_budget: "guard_budget",
+			structured_highlight_budget: "guard_budget",
+			compact_teaching_highlight_budget: "guard_budget",
+			surplus_teaching_note: "guard_budget",
+			repeated_highlight_failure: "guard_fails",
+			repeated_tool_failure_answer_now: "guard_fails",
+			post_highlight_failure_answer_now: "guard_fails",
+			highlight_timeout_tab: "guard_fails",
+			untrusted_tab_target: "guard_tab",
+			weak_structured_highlight_text: "guard_weak",
+			named_formula_highlight_mismatch: "guard_weak",
+			no_page_changes_requested: "guard_held",
+			quiz_marks_held: "guard_held",
+			duplicate_pdf_handoff: "guard_repeat",
+			repeated_viewport_read_loop: "guard_repeat",
+			review_extraction_first: "guard",
+			some_rule_added_later: "guard",
+		};
+		for (const [kind, reason] of Object.entries(expected)) {
+			assert.equal(refusedBy(kind), `highlight_text:${reason}*1`, `${kind} is reported as ${reason}`);
+			assert.match(reason, /^[a-z_]{1,16}$/, "the Worker drops longer or other-shaped names");
+		}
+		assert.equal(
+			test.summarizeToolReliabilityForTest([], [], [failed("browser_highlight_text", "Guardrail blocked browser_highlight_text: no kind recorded")]).tool_failure_reasons,
+			"highlight_text:guard*1",
+			"a refusal with no recorded rule keeps the plain name",
+		);
+	}
 	assert.doesNotMatch(reliability.tool_failure_reasons, /private sentence|812/, "reasons never carry page text or ids");
 	assert.equal(reliability.tool_duration_ms, 33205);
 	assert.equal(reliability.failed_tool_duration_ms, 33005);
@@ -2062,7 +2100,117 @@ async function assertSelectionFormatting() {
 	});
 	assert.match(coveredPdfSearch, /Exact-text coverage: 35\/35 PDF pages \(complete\)/);
 	assert.match(coveredPdfSearch, /rules out only this exact wording/i);
-	assert.match(coveredPdfSearch, /search multiple conceptually distinct phrasings/i);
+	assert.match(coveredPdfSearch, /search conceptually distinct phrasings \(several in one call, with alsoSearch\)/i);
+	// The phrase is on no page but its words are: the passages are shown, so
+	// the model does not search one wording after another, a round each.
+	const wordMatchPdfSearch = formatToolResultForModel("browser_pdf_search", {
+		search: {
+			query: "C4 фотосинтез",
+			matchCount: 0,
+			matches: [],
+			coverage: { searchedPageCount: 17, totalPageCount: 17, searchedAllPages: true },
+			wordMatches: [
+				{ pageNumber: 11, text: "Фотосинтез по пути С4 проводят около 7600 видов растений.", matchedWords: ["Фотосинтез", "С4"], startsPage: false, endsPage: false, matchKind: "words" },
+			],
+		},
+	});
+	assert.match(wordMatchPdfSearch, /No PDF matches found for "C4 фотосинтез"/);
+	assert.match(wordMatchPdfSearch, /These passages hold its words/);
+	assert.match(wordMatchPdfSearch, /1\. \[p\. 11\] words found: Фотосинтез, С4\n   …Фотосинтез по пути С4 проводят около 7600 видов растений\.…/);
+	assert.match(wordMatchPdfSearch, /do not show that the exact phrase is absent/);
+	assert.doesNotMatch(wordMatchPdfSearch, /conceptually distinct phrasings/);
+	// Several wordings in one call: one block each, and no invitation to search again.
+	const multiPdfSearch = formatToolResultForModel("browser_pdf_search", {
+		search: {
+			query: "фотодыхание | С4-фотосинтез",
+			matches: [],
+			queries: [
+				{ query: "фотодыхание", matchCount: 0, matches: [], coverage: { searchedPageCount: 17, totalPageCount: 17, searchedAllPages: true }, wordMatches: [{ pageNumber: 5, text: "при фотодыхании выделяется CO2", matchedWords: ["фотодыхании"], startsPage: true, endsPage: false }] },
+				{ query: "С4-фотосинтез", matchCount: 2, totalMatchCount: 2, matches: [{ pageNumber: 10, occurrence: 1, matchedText: "С4-фотосинтез", snippet: "С4-фотосинтез, или цикл Хэтча — Слэка" }], coverage: { searchedPageCount: 17, totalPageCount: 17, searchedAllPages: true } },
+			],
+		},
+	});
+	assert.match(multiPdfSearch, /No PDF matches found for "фотодыхание"[\s\S]*1\. \[p\. 5\] words found: фотодыхании\n   при фотодыхании выделяется CO2…/);
+	assert.match(multiPdfSearch, /PDF search for "С4-фотосинтез": 2 match\(es\)[\s\S]*\[p\. 10 occurrence 1\]/);
+	assert.match(multiPdfSearch, /These are all the searches of this call\./);
+	// A call that searched several wordings counts as several searches for an
+	// absence claim; the up-front passage ranking is not a search for a phrase.
+	const fullCoverage = { searchedPageCount: 35, totalPageCount: 35, searchedAllPages: true };
+	const readTrace = { state: "complete", toolName: "browser_pdf_read_pages", resultDetails: { pages: { pageNumbers: [1, 2, 3] } } };
+	const multiSearchScope = __browserRuntimeTest.deterministicPdfReviewScopeForTest({
+		toolTraces: [
+			{ state: "complete", toolName: "browser_pdf_search", args: { query: "waiting period" }, resultDetails: { search: { query: "waiting period | cooling-off", queries: [{ query: "waiting period", coverage: fullCoverage, matches: [] }, { query: "cooling-off", coverage: fullCoverage, matches: [] }] } } },
+			readTrace,
+		],
+	});
+	assert.equal(multiSearchScope?.searchCount, 2, "two wordings in one call are two searches");
+	assert.equal(multiSearchScope?.totalPageCount, 35);
+	const passageOnlyScope = __browserRuntimeTest.deterministicPdfReviewScopeForTest({
+		toolTraces: [
+			{ state: "complete", toolName: "browser_pdf_search", args: { query: "a", passagesOnly: true }, resultDetails: { search: { query: "a", coverage: fullCoverage, matches: [] } } },
+			{ state: "complete", toolName: "browser_pdf_search", args: { query: "b", passagesOnly: true }, resultDetails: { search: { query: "b", coverage: fullCoverage, matches: [] } } },
+			readTrace,
+		],
+	});
+	assert.equal(passageOnlyScope, null, "the up-front passage ranking is not a phrase search");
+	// A highlight sent alone is told to send the rest together; highlights
+	// sent together are not.
+	const roundOf = (...calls) => __browserRuntimeTest.assistantRoundToolCallsForTest({
+		role: "assistant",
+		content: [{ type: "text", text: "Marking." }, ...calls.map(([id, name, args = {}]) => ({ type: "toolCall", id, name, arguments: args }))],
+	});
+	assert.deepEqual(roundOf(["a", "browser_highlight_text"], ["n", "browser_show_note"]), [{ id: "a", name: "browser_highlight_text", note: false, passages: 1 }, { id: "n", name: "browser_show_note", note: false, passages: 1 }]);
+	assert.deepEqual(roundOf(["a", "browser_highlight_text", { text: "x", note: " Why it matters. " }], ["b", "browser_highlight_text", { text: "y", note: "  " }]).map((call) => call.note), [true, false]);
+	assert.deepEqual(__browserRuntimeTest.assistantRoundToolCallsForTest({ role: "assistant", content: "plain text" }), []);
+	const hintFor = __browserRuntimeTest.highlightResultHintForTest;
+	const soloRequest = { roundToolCalls: roundOf(["a", "browser_highlight_text"], ["n", "browser_show_note"]) };
+	assert.match(hintFor(soloRequest, "a"), /send all the remaining ones together in your next step/);
+	// Two highlights of one round run one after another, so the second can
+	// start seconds after the first: neither is alone.
+	const batchRequest = { roundToolCalls: roundOf(["a", "browser_highlight_text"], ["b", "browser_highlight_text"]) };
+	assert.equal(hintFor(batchRequest, "a"), "");
+	assert.equal(hintFor(batchRequest, "b"), "");
+	// The round is the last one reported: an earlier round's highlight does not
+	// make a later lone highlight part of a batch.
+	const laterRequest = { roundToolCalls: roundOf(["c", "browser_highlight_text"]) };
+	assert.match(hintFor(laterRequest, "c"), /send all the remaining ones together/);
+	// A highlight no reported round asked for (run by Onhand itself) gets none.
+	assert.equal(hintFor(laterRequest, "a"), "");
+	assert.equal(hintFor({ roundToolCalls: [] }, "missing"), "");
+	assert.equal(hintFor({}, "missing"), "");
+	// A PDF answer is sent back at the end when no note landed. The highlights
+	// say so while the model is still marking: once a round, with the first
+	// highlight of the round that lands, and in place of the "sent alone"
+	// reminder.
+	const pdfRead = { toolName: "browser_pdf_read_pages", state: "complete", resultSummary: "PDF pages 1-12" };
+	const pdfBare = () => ({ displayPrompt: "How do C3 and C4 plants differ?", toolTraces: [pdfRead], roundToolCalls: roundOf(["a", "browser_highlight_text", { text: "x" }], ["b", "browser_highlight_text", { text: "y" }]) });
+	const pdfTwoBare = pdfBare();
+	assert.match(hintFor(pdfTwoBare, "a"), /None of this answer's highlights has a note yet, and an answer from a PDF carries at least one/);
+	assert.equal(hintFor(pdfTwoBare, "b"), "", "the note reminder comes once a round");
+	// The round's first highlight failed to match (its result never asks): the
+	// next one that lands carries the reminder.
+	const firstMissed = pdfBare();
+	assert.match(hintFor(firstMissed, "b"), /call browser_show_note on the highlight that carries the explanation/);
+	assert.match(hintFor(pdfBare(), "a"), /Do not highlight a passage again to add its note/);
+	// A later round that still brings no note is told again.
+	const nextRound = { ...pdfTwoBare, roundToolCalls: roundOf(["c", "browser_highlight_text", { text: "z" }]) };
+	assert.match(hintFor(nextRound, "c"), /has a note yet/);
+	assert.doesNotMatch(hintFor({ ...pdfBare(), roundToolCalls: roundOf(["a", "browser_highlight_text", { text: "x" }]) }, "a"), /send all the remaining ones together/, "the note reminder already covers the highlights still to place");
+	// A note in the same round, in an earlier round, or a prompt that forbids
+	// page changes: nothing to say about notes.
+	assert.equal(hintFor({ ...pdfBare(), roundToolCalls: roundOf(["a", "browser_highlight_text", { text: "x", note: "Why." }], ["b", "browser_highlight_text", { text: "y" }]) }, "b"), "");
+	assert.equal(hintFor({ ...pdfBare(), roundToolCalls: roundOf(["a", "browser_highlight_text", { text: "x" }], ["b", "browser_highlight_text", { text: "y" }], ["n", "browser_show_note", { annotationId: "m1", note: "Why." }]) }, "b"), "");
+	assert.equal(hintFor({ ...pdfBare(), toolTraces: [pdfRead, { toolName: "browser_show_note", state: "complete", resultSummary: "Added note" }] }, "b"), "");
+	assert.equal(hintFor({ ...pdfBare(), displayPrompt: "How do C3 and C4 plants differ? Do not add highlights or notes." }, "b"), "");
+	assert.equal(hintFor({ ...pdfBare(), toolTraces: [] }, "b"), "", "an ordinary web page has no note rule");
+	// The same passage highlighted again returns the annotation it already
+	// has; the result says that nothing new was marked.
+	const earlierMark = { toolCallId: "a", toolName: "browser_highlight_text", state: "complete", resultSummary: 'Highlighted "x" on Paper. annotationId: mark-1.' };
+	const repeatRequest = { toolTraces: [earlierMark, { toolName: "browser_show_note", state: "complete", resultSummary: "Added note" }], roundToolCalls: roundOf(["r", "browser_highlight_text", { text: "x" }]) };
+	assert.match(hintFor(repeatRequest, "r", "mark-1"), /already highlighted for this answer, so nothing new was marked/);
+	assert.doesNotMatch(hintFor(repeatRequest, "r", "mark-1"), /send all the remaining ones together/);
+	assert.doesNotMatch(hintFor(repeatRequest, "r", "mark-2"), /already highlighted/);
+	assert.doesNotMatch(hintFor({ ...repeatRequest, roundToolCalls: roundOf(["a", "browser_highlight_text", { text: "x" }]) }, "a", "mark-1"), /already highlighted/, "a highlight is not a repeat of itself");
 	const scopedPdfAbsenceReply = ensurePdfAbsenceReviewScopeForTest(
 		"No specific waiting period is stated for loans.",
 		{
@@ -3764,7 +3912,7 @@ async function assertPdfViewerFrameWaitsHaveTimeoutFallback() {
 	);
 	assert.match(
 		background,
-		/args\.forceReload !== true && args\.newlyOpenedTab !== true && !sourceIsGoogleDocs && !isOnhandPdfViewerLikeUrl\(sourceTab\.url\) && isHttpLikeUrl\(pdfUrl\)[\s\S]*probeInlineOnhandPdfViewerStatus\(sourceTab\.id,\s*pdfUrl\)/,
+		/args\.forceReload !== true && args\.newlyOpenedTab !== true && !sourceIsGoogleDocs && !isOnhandPdfViewerLikeUrl\(sourceTab\.url\) && isHttpLikeUrl\(pdfUrl\)[\s\S]*if \(mayReuseExistingViewer\) \{\s+const existingStatus = connectedViewerStatus \|\| \(await probeInlineOnhandPdfViewerStatus\(sourceTab\.id,\s*pdfUrl\)\)/,
 		"inline PDF viewer reuse should run even when a later tool call asks for a new tab",
 	);
 	assert.doesNotMatch(
@@ -3801,7 +3949,7 @@ async function assertPdfViewerFrameWaitsHaveTimeoutFallback() {
 	);
 	assert.match(
 		background,
-		/async function withTabCommand\(tabId, fn, timeoutMs = TAB_COMMAND_TIMEOUT_MS\) \{[\s\S]*?const scheduledTask = withOperationTimeout\(\s*previousTask\s*\.catch\(\(\) => \{\}\)\s*\.then\(\(\) => \{[\s\S]*?return wakeFrozenTab\(tabId\)\.then\(\(\) => fn\(\)\);\s*\}\),\s*timeoutMs,/,
+		/async function withTabCommand\(tabId, fn, timeoutMs = TAB_COMMAND_TIMEOUT_MS, options = \{\}\) \{[\s\S]*?const scheduledTask = withOperationTimeout\(\s*previousTask\s*\.catch\(\(\) => \{\}\)\s*\.then\(\(\) => \{[\s\S]*?return refuseStuckPendingTab\(tabId, options\)\.then\(\(\) => wakeFrozenTab\(tabId\)\)\.then\(\(\) => fn\(\)\);\s*\}\),\s*timeoutMs,/,
 		"tab command queues should time out the wait behind a prior page command (and the wake of a frozen tab), not only the command body",
 	);
 	const corpusCommandCase = background.match(/case "search_linked_pdf_corpus": \{[\s\S]*?(?=\n\t\tcase "activate_tab")/)?.[0] || "";
@@ -4144,7 +4292,7 @@ async function assertConstitutionPromptContract() {
 	assert.match(contract.answerPrompt, /explicit named formula\/equation\/theorem requests/);
 	assert.match(contract.answerPrompt, /do not substitute a nearby unrelated formula/);
 	assert.match(contract.answerPrompt, /block formula highlight/);
-	assert.match(contract.answerPrompt, /highlight the exact item words one item at a time: one highlight per item, all placed in the same step as parallel calls/);
+	assert.match(contract.answerPrompt, /highlight the exact item words one item at a time: one highlight per item, all placed in the same step \(one browser_highlight_text call: the first item in text, the others in alsoHighlight\)/);
 	const runtimeSourceForHighlightPolicy = [
 		await (await import("node:fs/promises")).readFile(new URL("../packages/browser-extension/src/browser-runtime.ts", import.meta.url), "utf8"),
 		// Policy wording shared by multiple prompt surfaces lives in the
@@ -4912,6 +5060,53 @@ async function assertConstitutionPromptContract() {
 		assert.equal(isTransientProviderErrorForTest(new Error("Invalid API key provided")), false, "permanent auth failures must surface immediately");
 		assert.equal(isTransientProviderErrorForTest(new Error("Model context length exceeded")), false);
 		assert.equal(isTransientProviderErrorForTest(null), false);
+		{
+			// A dropped connection is tried again and, if it stays down, told to
+			// the reader in plain words. On 2026-11-29 a first question ended as
+			// "Error: Connection error." while the next request went through.
+			const { isConnectionErrorForTest, describeConnectionErrorForTest } = __browserRuntimeTest;
+			for (const message of [
+				"Connection error.",
+				"network error",
+				"TypeError: Failed to fetch",
+				"NetworkError when attempting to fetch resource.",
+				"Error in input stream",
+				"Load failed",
+				"fetch failed",
+				"net::ERR_NETWORK_CHANGED",
+				"terminated",
+			]) {
+				assert.equal(isConnectionErrorForTest(new Error(message)), true, `${message} is a dropped connection`);
+				assert.match(describeConnectionErrorForTest(message), /^Onhand lost its connection while answering\./);
+			}
+			for (const message of [
+				"Invalid API key provided",
+				"429 Too Many Requests",
+				"Could not reach the Onhand free tier. Check your connection, or switch to your own API key in options.",
+				"The model returned an empty answer after reading page context.",
+				'403: {"message":"Onhand Free is not available in your region.","code":"region_unavailable"}',
+				"",
+			]) {
+				assert.equal(isConnectionErrorForTest(new Error(message)), false, `${message || "(empty)"} is not a dropped connection`);
+				assert.equal(describeConnectionErrorForTest(message), "");
+			}
+			assert.equal(isConnectionErrorForTest(null), false);
+			assert.match(
+				runtimeSourceForHighlightPolicy,
+				/connectionRetries < CONNECTION_RETRY_DELAYS_MS\.length && !lastConnectionRetryHung[\s\S]{0,900}activeRequest\.connectionRetryCount = connectionRetries \+ 1;[\s\S]{0,1400}Connection lost — trying again\.\.\.[\s\S]{0,400}activeRequest\.connectionRetryStartedAt = Date\.now\(\);\s+queueBlankReplyRetry/,
+				"a dropped connection is tried again, twice at most, before the reader sees an error",
+			);
+			assert.match(
+				runtimeSourceForHighlightPolicy,
+				/lastConnectionRetryHung = connectionRetries > 0 && Date\.now\(\) - Number\(activeRequest\.connectionRetryStartedAt \|\| 0\) > CONNECTION_RETRY_HUNG_MS/,
+				"a retry that hung is not followed by another",
+			);
+			assert.match(
+				runtimeSourceForHighlightPolicy,
+				/describeRejectedApiKey\(finalError\.message, request\?\.settings\) \|\| describeConnectionError\(finalError\.message\) \|\| humanizeProviderErrorMessage/,
+				"a connection that stayed down is worded for the reader",
+			);
+		}
 		{
 			// Gemini nests its error JSON as the message of another error. A free-tier
 			// key's per-minute limit clears in seconds; its daily limit does not
@@ -5845,6 +6040,31 @@ async function assertConstitutionPromptContract() {
 		"PDF page reads that feed an answer should require a retry when no highlight/note succeeded",
 	);
 	assert.match(buildPdfAnchorRetryPromptForTest(pdfReadWithoutAnchorsRequest, "Draft answer"), /You read PDF pages for this answer but did not leave a durable PDF source highlight/);
+	// Highlights without a note: the message asks for the note alone, names the
+	// highlights, and rules out marking or jumping again.
+	const pdfMarkedWithoutNoteRequest = {
+		...pdfReadWithoutAnchorsRequest,
+		toolTraces: [
+			...pdfReadWithoutAnchorsRequest.toolTraces,
+			{ toolName: "browser_highlight_text", state: "complete", args: { text: "Chlorophyll absorbs red and blue light and reflects green." }, resultSummary: 'Highlighted "Chlorophyll absorbs red and blue light" on Paper - https://example.test/p.pdf [tabId 41]. annotationId: onhand-pdf-a1.' },
+			{ toolName: "browser_highlight_text", state: "complete", args: { text: "Carotenoids widen the range of light a plant can use." }, resultSummary: 'Highlighted "Carotenoids widen the range" on Paper - https://example.test/p.pdf [tabId 41]. annotationId: onhand-pdf-a2.' },
+			{ toolName: "browser_highlight_text", state: "complete", args: { text: "Chlorophyll absorbs red and blue light and reflects green." }, resultSummary: 'Highlighted "Chlorophyll absorbs red and blue light" on Paper - https://example.test/p.pdf [tabId 41]. annotationId: onhand-pdf-a1.' },
+		],
+	};
+	assert.equal(shouldRequirePdfAnchorRetryForTest(pdfMarkedWithoutNoteRequest), true, "a PDF answer with highlights and no note is still sent back");
+	const noteOnlyPrompt = buildPdfAnchorRetryPromptForTest(pdfMarkedWithoutNoteRequest, "Draft answer [[cite:onhand-pdf-a1]]");
+	assert.match(noteOnlyPrompt, /^The highlights for this answer are in place, but none has a note, and an answer from a PDF carries at least one\./);
+	assert.doesNotMatch(noteOnlyPrompt, /did not leave a durable PDF source highlight/);
+	assert.match(noteOnlyPrompt, /Call browser_show_note on the highlight that carries the explanation/);
+	assert.match(noteOnlyPrompt, /under 280 characters/);
+	assert.match(noteOnlyPrompt, /- annotationId onhand-pdf-a1 \(tabId 41\): "Chlorophyll absorbs red and blue light and reflects green\."/);
+	assert.match(noteOnlyPrompt, /- annotationId onhand-pdf-a2 \(tabId 41\)/);
+	assert.equal(noteOnlyPrompt.match(/annotationId onhand-pdf-a1/g).length, 1, "a passage highlighted twice is listed once");
+	assert.match(noteOnlyPrompt, /Do not call browser_highlight_text, browser_pdf_jump_to_page or browser_scroll_to_annotation for this/);
+	assert.match(noteOnlyPrompt, /give your answer again as written below/);
+	assert.match(noteOnlyPrompt, /Your answer:\nDraft answer \[\[cite:onhand-pdf-a1\]\]/);
+	const oneMarkPrompt = buildPdfAnchorRetryPromptForTest({ ...pdfMarkedWithoutNoteRequest, toolTraces: pdfMarkedWithoutNoteRequest.toolTraces.slice(0, -2) }, "Draft answer");
+	assert.match(oneMarkPrompt, /^The highlight for this answer is in place, but it has no note/);
 		assert.match(buildPdfAnchorRetryPromptForTest(pdfReadWithoutAnchorsRequest, "Draft answer"), /browser_highlight_text/);
 		assert.match(buildPdfAnchorRetryPromptForTest(pdfReadWithoutAnchorsRequest, "Draft answer"), /browser_show_note/);
 		assert.match(buildPdfAnchorRetryPromptForTest(pdfReadWithoutAnchorsRequest, "Draft answer"), /under 280 characters/);
@@ -6017,6 +6237,31 @@ async function assertConstitutionPromptContract() {
 				},
 			);
 			assert.equal(explanatoryComparisonGuard?.guardrail?.kind, "surplus_comparison_highlight", "comparison highlights should stop once both sides have explanatory support");
+			{
+				// One highlight per side: a three-way comparison gets a third. A
+				// Russian "how do C3, C4 and CAM differ?" stopped at two (2026-11-29).
+				const mark = (id, citationText) => ({ type: "annotation", annotationId: id, label: "Highlighted text", citationText });
+				const threeWay = "Compare mitosis, meiosis and binary fission on this page.";
+				const c3 = mark("mitosis", "Mitosis divides one nucleus into two identical nuclei, each with the full set of chromosomes.");
+				const c4 = mark("meiosis", "Meiosis halves the chromosome number over two divisions and produces four different cells.");
+				const cam = mark("fission", "In binary fission a bacterium copies its single chromosome and splits into two cells.");
+				const guard = (prompt, pageActions) => buildSurplusHighlightGuardResultForTest("browser_highlight_text", "highlight_text", prompt, { displayPrompt: prompt, pageActions });
+				assert.equal(guard(threeWay, [c3, c4]), null, "the third side of a three-way comparison still gets its highlight");
+				assert.equal(guard(threeWay, [c3, c4, cam])?.guardrail?.kind, "surplus_comparison_highlight", "and the marks stop once every side has one");
+				assert.match(guard(threeWay, [c3, c4, cam]).guardrail.message, /^Every side of this comparison already has a source highlight/);
+				assert.equal(guard("Compare mitosis vs meiosis vs binary fission on this page.", [c3, c4]), null);
+				assert.deepEqual(__browserRuntimeTest.extractComparisonEntitiesForTest?.("Compare mitosis, meiosis, and binary fission on this page.") ?? ["mitosis", "meiosis", "binary fission"], ["mitosis", "meiosis", "binary fission"]);
+				// The sides of a comparison in another language can't be read from
+				// the prompt, so two marks don't end it; the cap of four still does.
+				const russian = "Чем отличаются C3-, C4- и CAM-фотосинтез на этой странице? Выдели различия.";
+				__browserRuntimeTest.setModelIntentClassificationForPromptForTest(russian, { pageScoped: true, teaching: false, enumerableCoverage: false,
+					comparison: true, crossTabComparison: false, documentReviewMarkup: false, problemSolvingHelp: false });
+				assert.equal(__browserRuntimeTest.promptAsksForSinglePageComparisonForTest(russian), true, "the classifier reads it as a page comparison");
+				assert.equal(guard(russian, [c3, c4]), null, "two marks do not end a comparison whose sides can't be read");
+				assert.equal(guard(russian, [c3, c4, cam]), null);
+				assert.equal(guard(russian, [c3, c4, cam, mark("extra", "A fourth passage about photorespiration in these plants.")])?.guardrail?.kind, "surplus_comparison_highlight", "four marks do");
+				__browserRuntimeTest.clearModelIntentClassificationsForTest();
+			}
 			// "Any more sources about the pros and cons?" is research across new
 			// pages: two marks on the first article blocked its second side.
 			const moreSourcesPrompt = "any more sources you can find that talk about the pros and cons of each platform?";
@@ -6403,6 +6648,28 @@ async function assertConstitutionPromptContract() {
 		shouldRequirePdfAnchorRetryForTest({ ...pdfReadWithoutAnchorsRequest, displayPrompt: "What does this mean? Do not add highlights or notes." }),
 		false,
 		"explicit no-page-change prompts should not trigger the PDF anchor retry",
+	);
+	// G18 on a PDF: a follow-up that scrolled to an earlier answer's highlight
+	// has its source marker; one that also placed a highlight of its own still
+	// owes that highlight's note.
+	const reusedPdfAnchor = { toolName: "browser_scroll_to_annotation", state: "complete", args: { annotationId: "onhand-pdf-earlier-1" }, resultSummary: "Scrolled to annotationId onhand-pdf-earlier-1." };
+	assert.equal(
+		shouldRequirePdfAnchorRetryForTest({ ...pdfReadWithoutAnchorsRequest, toolTraces: [...pdfReadWithoutAnchorsRequest.toolTraces, reusedPdfAnchor] }),
+		false,
+		"a PDF follow-up that reuses an earlier highlight should not be sent back for a new one",
+	);
+	assert.equal(
+		shouldRequirePdfAnchorRetryForTest({ ...pdfReadWithoutAnchorsRequest, toolTraces: [...pdfReadWithoutAnchorsRequest.toolTraces, { ...reusedPdfAnchor, resultSummary: "Guardrail blocked browser_scroll_to_annotation: the annotation was not found." }] }),
+		true,
+		"a scroll that a guardrail refused is not a reused highlight",
+	);
+	assert.equal(
+		shouldRequirePdfAnchorRetryForTest({
+			...pdfReadWithoutAnchorsRequest,
+			toolTraces: [...pdfReadWithoutAnchorsRequest.toolTraces, reusedPdfAnchor, { toolName: "browser_highlight_text", state: "complete", resultSummary: 'Highlighted "x". annotationId: onhand-pdf-new-2.' }],
+		}),
+		true,
+		"a new highlight placed beside a reused one still needs its note",
 	);
 	assert.equal(
 		shouldRequirePdfAnchorRetryForTest({ ...pdfReadWithoutAnchorsRequest, pdfAnchorRetry: true }),
@@ -12702,8 +12969,15 @@ async function assertModelIntentClassifierOverridesPredicates() {
 	assert.match(runtimeSourceText, /sourceWasOpenedByThisRequest \? \{ \.\.\.backgroundParams, newTab: false, freshBackgroundSource: true \}/);
 	const backgroundSourceText = await readSourceFile(new URL("../packages/browser-extension/background.js", import.meta.url), "utf8");
 	assert.match(backgroundSourceText, /const freshBackgroundSource = args\.freshBackgroundSource === true && sourceTab\?\.active === false;/, "only an unvisited background tab skips the probes");
+	// Firefox and Opera have no sidePanel.onOpened, so an opened panel is
+	// reported when the panel page says it loaded.
+	assert.match(
+		backgroundSourceText,
+		/message\?\.type === "sidebar:native-panel-opened"[\s\S]{0,700}if \(!chrome\.sidePanel\?\.onOpened\?\.addListener\) \{\s+getOnhandBrowserRuntime\(\)\.trackEvent\("sidepanel_opened", \{ result: "ok" \}\)/,
+		"a browser without sidePanel.onOpened still reports an opened panel, once, and Chrome does not report it twice",
+	);
 	assert.match(backgroundSourceText, /const noPdfInSourceTab = freshBackgroundSource \|\| savedAddressOpen;/, "nor does the page a download link was on");
-	assert.match(backgroundSourceText, /if \(!initialSelectionHandoff && args\.disableSelectionHandoff !== true && !noPdfInSourceTab\)/);
+	assert.match(backgroundSourceText, /if \(!initialSelectionHandoff && args\.disableSelectionHandoff !== true && !noPdfInSourceTab && !viewerAlreadyMounted\)/, "nor does a tab that already has Onhand's viewer");
 	assert.match(backgroundSourceText, /if \(Date\.now\(\) - startedAt < INLINE_VIEWER_PORT_GRACE_MS\) \{\s*await delay\(100\);\s*continue;/, "the runtime port gets a head start before the frame bridge");
 	// A hidden viewer document has no frame to wait for and Chrome clamps its
 	// timers to 1 s, so post-scroll waits yield a message-channel task there
@@ -13111,6 +13385,188 @@ async function assertHighlightsCanCarryTheirNote() {
 	assert.doesNotMatch(plain.content[0].text, /Note/, "a highlight without a note is unchanged");
 	assert.equal(recorded.length, 2);
 	console.log("Highlights carrying their note: attach, failed highlight, guarded note, and plain highlight passed");
+}
+
+// One browser_highlight_text call can carry the answer's other passages
+// (alsoHighlight). GPT-6 Luna often sends one tool call per round whatever it
+// is told: six highlights took six rounds (2026-11-30). Each carried passage
+// goes through the same path and is recorded as its own call, so the checks
+// that count an answer's highlights see it as they see a parallel call.
+async function assertOneHighlightCallCanCarrySeveralPassages() {
+	const { __browserRuntimeTest: test } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+	const commands = [];
+	const notes = [];
+	const calls = [];
+	const credits = [];
+	let credit = 0;
+	let landedTotal = 0;
+	let cap = Infinity;
+	const noteCredits = [];
+	let noteCredit = 0;
+	let notedTotal = 0;
+	let noteCap = Infinity;
+	const host = {
+		async runCommand(name, args) {
+			commands.push({ name, args });
+			if (name === "highlight_text") {
+				if (/missing/.test(args.text)) throw new Error(`No visible text matched: ${args.text}`);
+				return { tab: { id: Number(args.tabId) || 5, title: "Page", url: "https://example.test/" }, annotation: { annotationId: `onhand-${args.text.length}`, matchedText: args.text } };
+			}
+			if (name === "show_note") {
+				if (/gone/.test(args.annotationId)) throw new Error(`Annotation not found: ${args.annotationId}`);
+				return { tab: { id: Number(args.tabId) || 5 }, note: { annotationId: args.annotationId, note: args.note } };
+			}
+			return {};
+		},
+	};
+	// A cap as the runtime counts it: the highlights that finished, plus the
+	// carrying call's own highlight while its other passages run.
+	const guard = (toolName, commandName) => commandName === "highlight_text" && landedTotal + credit >= cap
+		? { guardrail: { kind: "surplus_teaching_highlight", blockedTool: toolName, message: "Enough highlights." } }
+		: commandName === "show_note" && notedTotal + noteCredit >= noteCap
+			? { guardrail: { kind: "surplus_teaching_note", blockedTool: toolName, message: "Enough notes." } }
+			: null;
+	const tools = test.createToolsForTest(host, {}, (params) => params, undefined, () => {}, guard, async () => null,
+		(toolName, toolCallId, args, effectiveArgs, result, isError) => notes.push({ toolName, toolCallId, isError }),
+		async () => null,
+		undefined,
+		{
+			begin: (toolName, id, args) => calls.push({ toolName, id, args, state: "running" }),
+			end: (toolName, id, result, isError) => {
+				const call = calls.find((entry) => entry.id === id);
+				call.state = isError ? "error" : result?.details?.guardrail ? "guard" : "complete";
+				call.result = result;
+				if (call.state === "complete" && toolName === "browser_highlight_text") landedTotal += 1;
+				if (call.state === "complete" && toolName === "browser_show_note") notedTotal += 1;
+			},
+			credit: (toolName, count) => {
+				if (toolName === "browser_show_note") { noteCredit = count; noteCredits.push(count); } else { credit = count; credits.push(count); }
+			},
+		});
+	const highlight = tools.find((tool) => tool.name === "browser_highlight_text");
+	assert.ok(highlight.parameters.properties.alsoHighlight, "browser_highlight_text accepts other passages");
+	assert.match(highlight.description, /the first passage in text and the others in alsoHighlight/);
+	const run = async (id, params) => { const result = await highlight.execute(id, params); if (!result?.details?.guardrail) landedTotal += 1; return result; };
+
+	// Three passages land, one is not on the page, one repeats the first.
+	const several = await run("call_1|msg_9", {
+		text: "First passage here.",
+		note: "Why the first matters.",
+		alsoHighlight: [
+			{ text: "Second passage here.", note: "Why the second matters.", noteTitle: "Second" },
+			{ text: "missing passage" },
+			{ text: "first  passage HERE." },
+			{ text: "A passage in the other tab.", tabId: 8 },
+		],
+	});
+	assert.equal(several.details.annotation.annotationId, "onhand-19", "the call's own result is its own passage");
+	assert.ok(calls.every((call) => call.toolName === "browser_highlight_text"));
+	assert.deepEqual(calls.map((call) => [call.id, call.state]), [["call_1:also:1|msg_9", "complete"], ["call_1:also:2|msg_9", "error"], ["call_1:also:4|msg_9", "complete"]],
+		"each carried passage is a call of its own, in the same assistant message; a repeat of an earlier passage is not sent");
+	assert.deepEqual(calls[0].args, { text: "Second passage here.", note: "Why the second matters.", noteTitle: "Second" });
+	assert.deepEqual(calls[2].args, { tabId: 8, text: "A passage in the other tab." }, "a passage names its own tab");
+	assert.ok(commands.filter((call) => call.name === "highlight_text").every((call) => call.args.alsoHighlight === undefined && call.args.note === undefined), "the page gets one passage per command");
+	assert.equal(commands.find((call) => call.name === "highlight_text" && call.args.text === "A passage in the other tab.").args.tabId, 8);
+	assert.deepEqual(notes.map((note) => note.toolCallId), ["call_1|msg_9:note", "call_1:also:1|msg_9:note"], "each passage's note is added as it lands");
+	assert.match(several.content[0].text, /^Highlighted[^\n]*annotationId: onhand-19\. Note added\.\nThe other passages in this call:\n2\. Highlighted[^\n]*annotationId: onhand-20\. Note added\.\n3\. Not highlighted: No visible text matched: missing passage\n4\. Not placed a second time[^\n]*\n5\. Highlighted[^\n]*\[tabId 8\][^\n]*annotationId: onhand-27\.\n$/);
+	assert.deepEqual(credits, [1, 0], "the call's own highlight counts while the others run, and only then");
+
+	// The call's own passage is not on the page: the others are still placed,
+	// and the miss is reported with their results.
+	calls.length = 0;
+	credits.length = 0;
+	await assert.rejects(highlight.execute("c2", { text: "missing first", alsoHighlight: [{ text: "Fourth passage, found." }] }),
+		(error) => /^No visible text matched: missing first\nThe other passages in this call:\n2\. Highlighted[^\n]*annotationId: onhand-22\./.test(error.message));
+	assert.deepEqual(calls.map((call) => [call.id, call.state]), [["c2:also:1", "complete"]]);
+	assert.deepEqual(credits, [0, 0], "a passage that missed is not counted");
+
+	// A cap two highlights away: the call's own passage and the next one land,
+	// the third is refused and the fourth is not attempted. Without the credit
+	// for the call's own highlight the third would have landed.
+	calls.length = 0;
+	cap = landedTotal + 2;
+	const capped = await run("c3", { text: "Fifth passage, found.", alsoHighlight: [{ text: "Sixth passage, found." }, { text: "Seventh passage, found." }, { text: "Eighth passage, found." }] });
+	assert.deepEqual(calls.map((call) => call.state), ["complete", "guard"]);
+	assert.match(capped.content[0].text, /\n2\. Highlighted[^\n]*\n3\. Guardrail blocked browser_highlight_text: Enough highlights\.\n1 more passage in this call was not attempted\.\n$/);
+
+	// The call's own passage is refused for the turn: nothing else is tried.
+	calls.length = 0;
+	const held = await highlight.execute("c4", { text: "Ninth passage, found.", alsoHighlight: [{ text: "Tenth passage, found." }, { text: "Eleventh passage, found." }] });
+	assert.equal(held.details.guardrail.kind, "surplus_teaching_highlight");
+	assert.match(held.content[0].text, /Enough highlights\. 2 other passages in this call were not attempted\.$/);
+	assert.equal(calls.length, 0);
+
+	// A plain call is unchanged.
+	cap = Infinity;
+	const plain = await highlight.execute("c5", { text: "Twelfth passage, found." });
+	assert.doesNotMatch(plain.content[0].text, /other passages/);
+
+	// A note call carries the other notes the same way: each is its own
+	// browser_show_note call; a highlight that is gone and a repeat are told.
+	const showNote = tools.find((tool) => tool.name === "browser_show_note");
+	assert.ok(showNote.parameters.properties.alsoNote, "browser_show_note accepts other notes");
+	assert.match(showNote.description, /the others in alsoNote/);
+	calls.length = 0;
+	commands.length = 0;
+	const noted = await showNote.execute("n1|msg_4", {
+		annotationId: "onhand-19",
+		note: "First note.",
+		label: "One",
+		alsoNote: [
+			{ annotationId: "onhand-20", note: "Second note.", label: "Two" },
+			{ annotationId: "onhand-gone", note: "Third note." },
+			{ annotationId: "onhand-19", note: "Again on the first." },
+			{ annotationId: "onhand-27", note: "Fourth note.", tabId: 8 },
+		],
+	});
+	notedTotal += 1;
+	assert.deepEqual(calls.map((call) => [call.toolName, call.id, call.state]), [["browser_show_note", "n1:also:1|msg_4", "complete"], ["browser_show_note", "n1:also:2|msg_4", "error"], ["browser_show_note", "n1:also:4|msg_4", "complete"]]);
+	assert.deepEqual(commands.filter((call) => call.name === "show_note").map((call) => call.args), [
+		{ annotationId: "onhand-19", note: "First note.", label: "One" },
+		{ annotationId: "onhand-20", note: "Second note.", label: "Two" },
+		{ annotationId: "onhand-gone", note: "Third note." },
+		{ tabId: 8, annotationId: "onhand-27", note: "Fourth note." },
+	], "the page gets one note per command, without the list");
+	assert.match(noted.content[0].text, /^Added note to annotationId onhand-19[^\n]*\nThe other notes in this call:\n2\. Added note to annotationId onhand-20[^\n]*\n3\. Note not added: Annotation not found: onhand-gone\n4\. Not added a second time: the same highlight as an earlier one in this call\.\n5\. Added note to annotationId onhand-27[^\n]*\n$/);
+	assert.deepEqual(noteCredits, [1, 0], "the call's own note counts while the others are added");
+	// A cap one note away: the call's own note lands and the next is refused.
+	calls.length = 0;
+	noteCap = notedTotal + 1;
+	const cappedNotes = await showNote.execute("n2", { annotationId: "onhand-21", note: "Fifth note.", alsoNote: [{ annotationId: "onhand-22", note: "Sixth note." }, { annotationId: "onhand-23", note: "Seventh note." }] });
+	assert.deepEqual(calls.map((call) => call.state), ["guard"]);
+	assert.match(cappedNotes.content[0].text, /\n2\. Guardrail blocked browser_show_note: Enough notes\.\n1 more note in this call was not attempted\.\n$/);
+	noteCap = Infinity;
+	const plainNote = await showNote.execute("n3", { annotationId: "onhand-21", note: "A note alone." });
+	assert.doesNotMatch(plainNote.content[0].text, /other notes/);
+
+	// A scroll to a highlight this answer has just placed is told it was not
+	// needed; a scroll to an earlier answer's highlight (G18) is left alone.
+	const ownMark = { toolCallId: "h9", toolName: "browser_highlight_text", state: "complete", resultSummary: 'Highlighted "x". annotationId: onhand-pdf-own-1.' };
+	assert.match(test.ownHighlightScrollHintForTest({ toolTraces: [ownMark] }, "onhand-pdf-own-1"), /already counts as its source, so no scroll was needed\. Do not scroll to this answer's other highlights; write the answer now\./);
+	assert.equal(test.ownHighlightScrollHintForTest({ toolTraces: [ownMark] }, "onhand-pdf-earlier-7"), "", "a reused highlight from an earlier answer is a real scroll");
+	assert.match(test.ownHighlightScrollHintForTest({ toolTraces: [ownMark] }, ""), /already has its own highlights as its sources, so no scroll is needed/);
+	assert.equal(test.ownHighlightScrollHintForTest({ toolTraces: [] }, ""), "", "a turn without highlights of its own says nothing");
+	assert.equal(test.ownHighlightScrollHintForTest({ toolTraces: [{ ...ownMark, state: "error" }] }, "onhand-pdf-own-1"), "");
+	const scrollCommands = [];
+	const scrollHost = { async runCommand(name, args) { scrollCommands.push(name); if (/gone/.test(args.annotationId)) throw new Error(`Annotation not found: ${args.annotationId}`); return { tab: { id: 5 }, annotation: { annotationId: args.annotationId } }; } };
+	const scrollTools = test.createToolsForTest(scrollHost, {}, (params) => params, undefined, () => {}, () => null, async () => null, () => {}, async () => null,
+		(toolCallId, annotationId, commandName) => commandName === "scroll_to_annotation" ? test.ownHighlightScrollHintForTest({ toolTraces: [ownMark] }, annotationId) : "");
+	const scroll = scrollTools.find((tool) => tool.name === "browser_scroll_to_annotation");
+	assert.match((await scroll.execute("s1", { annotationId: "onhand-pdf-own-1" })).content[0].text, /no scroll was needed/);
+	assert.doesNotMatch((await scroll.execute("s2", { annotationId: "onhand-pdf-earlier-7" })).content[0].text, /scroll was needed|no scroll is needed/);
+	await assert.rejects(scroll.execute("s3", { annotationId: "onhand-pdf-gone-3" }), /Annotation not found: onhand-pdf-gone-3 This answer already has its own highlights as its sources/);
+
+	// The round's bookkeeping counts the carried passages and their notes.
+	const round = test.assistantRoundToolCallsForTest({ role: "assistant", content: [{ type: "toolCall", id: "call_7|msg_2", name: "browser_highlight_text", arguments: { text: "x", alsoHighlight: [{ text: "y", note: "Why." }, { text: "z" }] } }] });
+	assert.deepEqual(round, [{ id: "call_7|msg_2", name: "browser_highlight_text", note: true, passages: 3 }]);
+	const pdfRead = { toolName: "browser_pdf_read_pages", state: "complete", resultSummary: "PDF pages 1-12" };
+	assert.equal(test.highlightResultHintForTest({ displayPrompt: "Explain this.", toolTraces: [pdfRead], roundToolCalls: round }, "call_7|msg_2"), "", "a call that carries its other passages and a note needs no reminder");
+	const bare = test.assistantRoundToolCallsForTest({ role: "assistant", content: [{ type: "toolCall", id: "call_8|msg_3", name: "browser_highlight_text", arguments: { text: "x", alsoHighlight: [{ text: "y" }] } }] });
+	const bareRequest = { displayPrompt: "Explain this.", toolTraces: [pdfRead, { toolCallId: "call_8|msg_3", toolName: "browser_highlight_text", state: "complete", resultSummary: 'Highlighted "x". annotationId: onhand-pdf-a1.' }], roundToolCalls: bare };
+	assert.equal(test.highlightResultHintForTest({ ...bareRequest }, "call_8:also:1|msg_3", "onhand-pdf-b2"), "", "what is said about the rest of the turn comes with the carrying call");
+	assert.match(test.highlightResultHintForTest({ ...bareRequest }, "call_8:also:1|msg_3", "onhand-pdf-a1"), /already highlighted for this answer/, "a carried passage that repeats a highlight says so");
+	assert.match(test.highlightResultHintForTest({ ...bareRequest, toolTraces: [pdfRead] }, "call_8|msg_3", "onhand-pdf-a1"), /has a note yet/, "no note anywhere in the call: the PDF note reminder");
+	console.log("Highlight and note calls carrying several: own calls, notes, miss, repeat, cap with credit, and held call passed");
 }
 
 // On a slow computer each "not here" can take seconds. The retries used to run
@@ -14102,6 +14558,7 @@ async function main() {
 	await assertPageInjectionNoticeAndClassifierPageContext();
 	await assertCitedSourceQuestionsOpenTheSource();
 	await assertHighlightsCanCarryTheirNote();
+	await assertOneHighlightCallCanCarrySeveralPassages();
 	await assertSlowHighlightMissesReportTheMiss();
 	await assertNoteLookupFailuresDoNotStopNotes();
 	await assertNoteTakingNeverGetsTheTeachingCap();
@@ -14114,6 +14571,7 @@ async function main() {
 	await runTabWakeRegressions();
 	await runWelcomeOpenRegressions();
 	await runFeatureUsageRegressions({ installChromeStorageStub, createReplayHost });
+	await runDiagnosticsDeliveryRegressions({ installChromeStorageStub, createReplayHost });
 	await runContextMenuRegressions();
 	await runSessionNotesRegressions({ installChromeStorageStub });
 	await runNoteTitleRegressions({ installChromeStorageStub });

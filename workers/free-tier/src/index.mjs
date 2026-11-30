@@ -3,8 +3,9 @@
 // Proxies text, image, and function-calling requests to OpenAI's official API.
 // POST /v1/register issues an anonymous token; /v1/chat/completions streams
 // completions; /v1/decisions answers the extension's request classifier;
-// /v1/telemetry and /v1/error-reports collect diagnostics; /v1/uninstall-feedback
-// takes answers from the survey page that opens when Onhand is removed.
+// /v1/telemetry and /v1/error-reports collect diagnostics; /v1/answer-feedback
+// takes a reader's "this answer missed" report; /v1/uninstall-feedback takes
+// answers from the survey page that opens when Onhand is removed.
 // Per-device, per-turn, concurrency, and shared cost controls stay server-side.
 // Places OpenAI doesn't serve get a different model through OpenRouter; see
 // region-fallback.mjs.
@@ -36,6 +37,12 @@ const ERROR_REPORT_TTL_SECONDS = 60 * 60 * 24 * 90;
 const MAX_UNINSTALL_FEEDBACK_BODY_BYTES = 8_000;
 const MAX_UNINSTALL_FEEDBACK_COMMENT_CHARS = 1000;
 const UNINSTALL_FEEDBACK_TTL_SECONDS = 60 * 60 * 24 * 365;
+const MAX_ANSWER_FEEDBACK_BODY_BYTES = 16_000;
+const MAX_ANSWER_FEEDBACK_COMMENT_CHARS = 1000;
+const ANSWER_FEEDBACK_TTL_SECONDS = 60 * 60 * 24 * 90;
+// What a reader can say went wrong with an answer (sidebar.js).
+const ANSWER_FEEDBACK_REASONS = new Set(["wrong", "off_topic", "unclear", "marks", "slow", "other"]);
+const ANSWER_FEEDBACK_PAGE_KINDS = new Set(["web", "pdf", "doc"]);
 // Answers on website/uninstalled.html, and the details the extension passes it.
 const UNINSTALL_REASONS = new Set(["not_working", "answers", "slow", "unclear", "setup", "limit", "privacy", "trying", "other"]);
 const UNINSTALL_BROWSERS = new Set(["chrome", "edge", "firefox", "opera"]);
@@ -63,7 +70,13 @@ const TELEMETRY_EVENT_NAMES = new Set([
 	"browser_run_js_succeeded",
 	"browser_run_js_failed",
 	"feature_used",
+	"extension_active",
 ]);
+// An extension_active event is sent once a day while the browser runs with
+// Onhand installed. Its result says roughly how many questions the install
+// has had answered, in the uninstall survey's buckets.
+const TELEMETRY_ACTIVE_RESULTS = new Set(["answered_0", "answered_1", "answered_2_5", "answered_6_plus"]);
+const TELEMETRY_EVENT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 // A feature_used event names the feature in its result ("ask_starter",
 // "notes_copied"). Only an identifier passes, so free text sent there never
 // reaches Analytics Engine; the extension keeps the list of names.
@@ -270,6 +283,10 @@ function analyticsDataPoint(eventName, fields, context) {
 			finiteNumber(fields.finalToolFailureCount),
 			finiteNumber(fields.toolDurationMs),
 			finiteNumber(fields.failedToolDurationMs),
+			// 1 for an unpacked (development) build of the extension: ours, not a reader's.
+			finiteNumber(fields.devBuild),
+			// How many times the extension had tried to send this event before.
+			finiteNumber(fields.deliveryAttempt),
 		],
 	};
 }
@@ -318,11 +335,11 @@ async function hashIdentifier(value) {
 		.slice(0, 32);
 }
 
-async function bumpDailyCounter(env, key, cap) {
+async function bumpDailyCounter(env, key, cap, eventId = "") {
 	// IP quotas do not compete for the daily cost object: each key has its own
 	// small durable counter. The raw IP is not exposed in the object name.
 	const name = `quota:${await hashIdentifier(key)}`;
-	try { return await dailyCostLedger(env, name).increment({ day: todayKey(), key, cap }); }
+	try { return await dailyCostLedger(env, name).increment({ day: todayKey(), key, cap, ...(eventId ? { eventId } : {}) }); }
 	catch {
 		console.error("free_tier_quota_unavailable", name);
 		return { allowed: false, current: 0, unavailable: true };
@@ -1003,7 +1020,26 @@ function telemetryData(payload) {
 		toolFailureReasons: compactToolFailureReasons(data.tool_failure_reasons),
 		toolDurationMs: finiteNumber(data.tool_duration_ms),
 		failedToolDurationMs: finiteNumber(data.failed_tool_duration_ms),
+		devBuild: payload.dev_build === true ? 1 : 0,
+		deliveryAttempt: Math.min(9, Math.max(0, Math.floor(finiteNumber(payload.attempt)))),
 	};
+}
+
+// A body that states a small length is read before the request is counted,
+// because the id that marks a repeated event is inside it. Anything else is
+// read after the count, as it always was.
+async function readSmallBody(request, maxBytes) {
+	const declared = Number(request.headers.get("Content-Length"));
+	return Number.isInteger(declared) && declared > 0 && declared <= maxBytes ? await request.text() : null;
+}
+
+function parseJson(text) {
+	try { return JSON.parse(text); } catch { return undefined; }
+}
+
+function telemetryEventId(payload) {
+	const id = typeof payload?.event_id === "string" ? payload.event_id.toLowerCase() : "";
+	return TELEMETRY_EVENT_ID_PATTERN.test(id) ? id : "";
 }
 
 // Only "tool:reason*count" entries pass, so free text sent in this field
@@ -1059,8 +1095,12 @@ function errorReportData(payload) {
 async function handleTelemetry(request, env, ctx) {
 	const cap = envNumber(env, "TELEMETRY_EVENTS_PER_IP_PER_DAY", 1000);
 	const ipKey = `telemetry:${clientIp(request)}:${todayKey()}`;
-	const quota = await bumpDailyCounter(env, ipKey, cap);
+	const early = await readSmallBody(request, MAX_TELEMETRY_BODY_BYTES);
+	const earlyPayload = early === null ? undefined : parseJson(early);
+	const quota = await bumpDailyCounter(env, ipKey, cap, telemetryEventId(earlyPayload));
 	if (quota.unavailable) return json(202, { ok: true, accepted: false, reason: "temporarily_unavailable" });
+	// The first copy of this event was counted and written; only its reply was lost.
+	if (quota.duplicate) return json(202, { ok: true, accepted: true, duplicate: true });
 	if (!quota.allowed) {
 		writeAnalytics(ctx, env, "telemetry_rate_limited", {
 			source: "extension",
@@ -1072,7 +1112,7 @@ async function handleTelemetry(request, env, ctx) {
 		return json(202, { ok: true, accepted: false });
 	}
 
-	const raw = await request.text();
+	const raw = early ?? await request.text();
 	if (raw.length > MAX_TELEMETRY_BODY_BYTES) {
 		writeAnalytics(ctx, env, "telemetry_rejected", {
 			source: "extension",
@@ -1086,16 +1126,13 @@ async function handleTelemetry(request, env, ctx) {
 		return json(202, { ok: true, accepted: false });
 	}
 
-	let payload;
-	try {
-		payload = JSON.parse(raw);
-	} catch {
-		return json(202, { ok: true, accepted: false });
-	}
+	const payload = early === null ? parseJson(raw) : earlyPayload;
+	if (payload === undefined) return json(202, { ok: true, accepted: false });
 	const eventName = compactString(payload?.event_name, 80);
 	if (!TELEMETRY_EVENT_NAMES.has(eventName)) return json(202, { ok: true, accepted: false });
 	const data = telemetryData(payload);
 	if (eventName === "feature_used" && !TELEMETRY_FEATURE_NAME_PATTERN.test(data.result)) return json(202, { ok: true, accepted: false });
+	if (eventName === "extension_active" && !TELEMETRY_ACTIVE_RESULTS.has(data.result)) return json(202, { ok: true, accepted: false });
 	const deviceHash = await hashIdentifier(payload?.client_id);
 	writeAnalytics(ctx, env, eventName, {
 		...data,
@@ -1254,6 +1291,78 @@ async function handleUninstallFeedback(request, env, ctx) {
 	return json(202, { ok: true, accepted: true });
 }
 
+// A reader pressed "this answer missed", picked what went wrong and pressed
+// Send. The comment is text they chose to write. The rest describes the turn
+// without its words: which tools ran and whether they worked, how long the
+// question and the answer were, the model. Nothing names the install, so a
+// report cannot be joined to diagnostics events.
+async function handleAnswerFeedback(request, env, ctx) {
+	const cap = envNumber(env, "ANSWER_FEEDBACK_PER_IP_PER_DAY", 30);
+	const quota = await bumpDailyCounter(env, `answer-feedback:${clientIp(request)}:${todayKey()}`, cap);
+	if (quota.unavailable) return json(202, { ok: true, accepted: false, reason: "temporarily_unavailable" });
+	if (!quota.allowed) return json(202, { ok: true, accepted: false, reason: "rate_limited" });
+
+	const raw = await request.text();
+	const payload = raw.length <= MAX_ANSWER_FEEDBACK_BODY_BYTES ? parseJson(raw) : undefined;
+	const reason = oneOf(ANSWER_FEEDBACK_REASONS, payload?.reason);
+	if (!reason) return json(202, { ok: true, accepted: false, reason: "invalid_feedback" });
+
+	const receivedAt = new Date().toISOString();
+	const feedback = {
+		received_at: receivedAt,
+		reason,
+		comment: compactStructuredString(payload.comment, MAX_ANSWER_FEEDBACK_COMMENT_CHARS),
+		extension_version: compactString(payload.extension_version, 40).replace(/[^0-9.]/g, ""),
+		runtime_revision: compactIdentifier(payload.runtime_revision, 80),
+		auth_mode: compactIdentifier(payload.auth_mode, 40),
+		ai_provider: compactIdentifier(payload.ai_provider, 80),
+		ai_model: compactString(payload.ai_model, 120).replace(/[^A-Za-z0-9_.:\/-]/g, "_"),
+		learning_mode: payload.learning_mode === true,
+		page_kind: oneOf(ANSWER_FEEDBACK_PAGE_KINDS, payload.page_kind),
+		duration_ms: wholeNumber(payload.duration_ms),
+		question_chars: wholeNumber(payload.question_chars),
+		answer_chars: wholeNumber(payload.answer_chars),
+		action_count: wholeNumber(payload.action_count),
+		tool_failure_reasons: compactToolFailureReasons(payload.tool_failure_reasons),
+		activity_summary: safeActivitySummary(payload.activity_summary).map(identifierActivity),
+		dev_build: payload.dev_build === true,
+		country: analyticsContext(request).country,
+	};
+	// Keys sort by time, so the digest lists a week with one prefix scan.
+	const id = crypto.randomUUID().replaceAll("-", "").slice(0, 12);
+	await env.FREE_TIER_KV.put(`answer-feedback:${receivedAt}:${id}`, JSON.stringify(feedback), { expirationTtl: ANSWER_FEEDBACK_TTL_SECONDS });
+	writeAnalytics(ctx, env, "answer_feedback", {
+		source: "extension",
+		result: reason,
+		extensionVersion: feedback.extension_version,
+		runtimeRevision: feedback.runtime_revision,
+		authMode: feedback.auth_mode,
+		aiProvider: feedback.ai_provider,
+		aiModel: feedback.ai_model,
+		errorCode: feedback.page_kind,
+		durationMs: feedback.duration_ms,
+		bodyBytes: feedback.comment.length,
+		actionCount: feedback.action_count,
+		toolFailureReasons: feedback.tool_failure_reasons,
+		devBuild: feedback.dev_build ? 1 : 0,
+	}, request);
+	return json(202, { ok: true, accepted: true });
+}
+
+function wholeNumber(value) {
+	return Math.min(1e9, Math.max(0, Math.round(finiteNumber(value))));
+}
+
+// Tool names and states are identifiers. Anything else sent in their place
+// (a sentence, a page title) is cut down to one.
+function identifierActivity(activity) {
+	return {
+		kind: compactIdentifier(activity.kind, 32),
+		tool_name: compactIdentifier(activity.tool_name, 80),
+		state: compactIdentifier(activity.state, 32),
+	};
+}
+
 export default {
 	async fetch(request, env, ctx) {
 		const url = new URL(request.url);
@@ -1274,6 +1383,9 @@ export default {
 		}
 		if (request.method === "POST" && url.pathname === "/v1/error-reports") {
 			return await handleErrorReport(request, env, ctx);
+		}
+		if (request.method === "POST" && url.pathname === "/v1/answer-feedback") {
+			return await handleAnswerFeedback(request, env, ctx);
 		}
 		if (request.method === "POST" && url.pathname === "/v1/uninstall-feedback") {
 			return await handleUninstallFeedback(request, env, ctx);

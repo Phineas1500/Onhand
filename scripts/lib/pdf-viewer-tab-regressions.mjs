@@ -9,7 +9,8 @@ export async function runPdfViewerTabRegressions() {
 		"isLikelyPdfResourceUrl", "normalizePdfUrlCandidate", "isOwnExtensionPdfViewerUrl", "isOnhandPdfViewerLikeUrl",
 		"extractPdfSourceUrlFromViewerLikeUrl", "resolvePdfSourceUrlForViewer", "stripUrlHash", "normalizePdfPageNumber",
 		"shouldDetachPdfViewerOpenFromSourceTab", "pdfTabMatchesSource", "findExistingPdfViewerTab", "tabNavigationWait",
-		"isDownloadLinkUrl", "watchMainFrameCommits", "tabWasHandedAFile", "isMissingTabError", "shouldInferPdfPageNumberFromTab", "openPdfInOnhandViewer"];
+		"isDownloadLinkUrl", "watchMainFrameCommits", "tabWasHandedAFile", "isMissingTabError", "shouldInferPdfPageNumberFromTab",
+		"tabNavigationIsPending", "pendingTabAddress", "tabIsStuckPending", "markTabStuckPending", "pdfOpenConcernsPendingTab", "pdfTabLoadGaveUpRecently", "settlePendingPdfSourceTab", "openPdfInOnhandViewer"];
 	const functions = names.map((name) => {
 		const match = new RegExp(`^(?:async )?function ${name}\\(`, "m").exec(source);
 		assert.ok(match, `Missing production function ${name}`);
@@ -25,12 +26,16 @@ export async function runPdfViewerTabRegressions() {
 	const exportUrl = "https://docs.google.com/document/d/test/export?format=pdf";
 	const messageMatch = /const WEB_PAGE_AT_PDF_ADDRESS_MESSAGE =\s*("(?:[^"\\]|\\.)*");/.exec(source);
 	assert.ok(messageMatch, "Missing production message WEB_PAGE_AT_PDF_ADDRESS_MESSAGE");
+	const stillLoadingMatch = /const TAB_STILL_LOADING_MESSAGE =\s*("(?:[^"\\]|\\.)*");/.exec(source);
+	assert.ok(stillLoadingMatch, "Missing production message TAB_STILL_LOADING_MESSAGE");
 	// webPages: addresses that answer with a web page instead of a PDF, and the PDF each one embeds.
 	// savedAddresses: addresses the browser saves as a file instead of showing (a tab sent to one stays
 	// where it was; a tab opened for one closes itself). viewerLoadError: what the viewer tab reports.
-	function harness(initialTabs, { existingViewer = null, isFirefox = false, inlineInstallError = null, webPages = {}, savedAddresses = [], viewerLoadError = "", viewerTitle = "" } = {}) {
+	// existingViewer: Onhand's viewer is on the tab. viewerOverPort: it answers over its own port
+	// (false: only the slower probe that reaches into the tab finds it).
+	function harness(initialTabs, { existingViewer = null, viewerOverPort = true, isFirefox = false, inlineInstallError = null, webPages = {}, savedAddresses = [], viewerLoadError = "", viewerTitle = "" } = {}) {
 		const tabs = new Map(initialTabs.map((tab) => [tab.id, { status: "complete", ...tab }]));
-		const created = [], installed = [], queues = [], inferred = [], updated = [], removed = [], tabWaits = [], viewerWaits = [], grants = [], selectionProbes = [];
+		const created = [], installed = [], queues = [], inferred = [], updated = [], removed = [], tabWaits = [], viewerWaits = [], grants = [], selectionProbes = [], viewerProbes = [];
 		const saved = (url) => savedAddresses.includes(String(url || ""));
 		let nextId = 100;
 		const chrome = {
@@ -73,12 +78,20 @@ export async function runPdfViewerTabRegressions() {
 			TAB_COMMAND_TIMEOUT_MS: 15000,
 			getPdfPageNumberFromSelectionPayload: () => null,
 			inferInitialPdfViewerPageLocation: async (_args, tab) => { inferred.push(tab.id); return { pageNumber: 7, source: "native-viewer" }; },
-			probeInlineOnhandPdfViewerStatus: async () => existingViewer,
+			probeInlineOnhandPdfViewerStatus: async (_id, _url, options = {}) => {
+				viewerProbes.push(options.portOnly === true ? "port" : "full");
+				return options.portOnly === true && !viewerOverPort ? null : existingViewer;
+			},
 			buildOnhandPdfViewerUrl: (url) => `chrome-extension://onhand-test/pdf-viewer.html?url=${encodeURIComponent(url)}`,
 			clampNumber: (value, fallback) => value ?? fallback,
 			simplifyTab: (tab) => ({ ...tab }),
 			log: () => {},
-			waitForTabComplete: (id, _timeoutMs, options = {}) => { tabWaits.push({ id, ...options }); return chrome.tabs.get(id); },
+			waitForTabComplete: (id, timeoutMs, options = {}) => {
+				tabWaits.push({ id, ...options, ...(tabs.get(id)?.status === "loading" ? { timeoutMs } : {}) });
+				// afterWait: what a tab that was still loading has become once waited for.
+				if (tabs.get(id)?.afterWait) Object.assign(tabs.get(id), tabs.get(id).afterWait, { afterWait: undefined });
+				return chrome.tabs.get(id);
+			},
 			ensureInlinePdfViewerBridgeToken: async () => {},
 			grantOnhandPdfViewerCredentialedSource: (id, url) => { grants.push({ id, url }); },
 			installInlineOnhandPdfViewer: async (id, url, options) => {
@@ -96,12 +109,17 @@ export async function runPdfViewerTabRegressions() {
 			withTabCommand: async (id, run) => { queues.push(id); return await run(); },
 			classifyBlockedNavigation: () => null,
 			WEB_PAGE_AT_PDF_ADDRESS_MESSAGE: JSON.parse(messageMatch[1]),
+			TAB_STILL_LOADING_MESSAGE: JSON.parse(stillLoadingMatch[1]),
+			TAB_WAKE_TIMEOUT_MS: 10000,
+			PDF_SOURCE_TAB_LOAD_WAIT_MS: 20000,
+			STUCK_PENDING_TAB_MEMORY_MS: 60000,
+			stuckPendingTabs: new Map(),
 			describeWebPageAtPdfAddress: async (tab) => webPages[String(tab?.url || "").split("#")[0]] ?? null,
 		};
 		const api = new Function(...Object.keys(dependencies), `${functions}\nreturn {
 			open: async (args) => { switch ("open_pdf_in_onhand_viewer") { ${command} } }
 		};`)(...Object.values(dependencies));
-		return { ...api, created, installed, queues, inferred, tabs, updated, removed, tabWaits, viewerWaits, grants, selectionProbes };
+		return { ...api, created, installed, queues, inferred, tabs, updated, removed, tabWaits, viewerWaits, grants, selectionProbes, viewerProbes };
 	}
 	const native = { id: 1, windowId: 1, active: true, url: `${pdf}#page=7` };
 	const index = "https://example.test/index";
@@ -145,6 +163,91 @@ export async function runPdfViewerTabRegressions() {
 		assert.equal(result.initialPageNumber, 9);
 		assert.equal(h.installed.length, 0);
 		assert.equal(h.created.length, 0);
+		// A viewer that is already there is found first, over its own port, and
+		// the two probes of the browser's own viewer are skipped: every question
+		// about an open PDF used to wait 1.4 to 1.9 s for them (2026-11-29).
+		assert.deepEqual(h.viewerProbes, ["port"]);
+		assert.deepEqual([h.selectionProbes, h.inferred], [[], []], "a mounted viewer is reused without reading the selection or the reading position again");
+	}
+	{
+		// A viewer whose port has not connected is still found, the slower way, after the probes.
+		const h = harness([native], { existingViewer: { ready: true, pageNumber: 9, sourceUrl: pdf }, viewerOverPort: false });
+		const result = await h.open({ pdfUrl: pdf, newTab: true });
+		assert.equal(result.reusedExistingViewer, true);
+		assert.deepEqual(h.viewerProbes, ["port", "full"]);
+		assert.deepEqual([h.selectionProbes, h.inferred], [[1], [1]]);
+		assert.equal(h.installed.length, 0);
+	}
+	{
+		// No viewer yet: the first open reads the selection and the reading position as before.
+		const h = harness([native]);
+		const result = await h.open({ pdfUrl: pdf });
+		assert.deepEqual(h.viewerProbes, ["port", "full"]);
+		assert.deepEqual([h.selectionProbes, h.inferred], [[1], [1]]);
+		assert.equal(h.installed.length, 1);
+		assert.equal(result.reusedExistingViewer, undefined);
+	}
+	{
+		// A tab the navigation opened a moment ago is not probed at all.
+		const h = harness([native]);
+		await h.open({ pdfUrl: pdf, newlyOpenedTab: true });
+		assert.deepEqual(h.viewerProbes, []);
+	}
+	{
+		// The tab's site has not answered (a reload over a connection that just
+		// changed): one wait, then a plain failure, and nothing reads the tab.
+		// The same tab asked again fails at once.
+		const pending = { ...native, status: "loading", pendingUrl: pdf };
+		const h = harness([pending]);
+		await assert.rejects(h.open({}), /This tab is still loading: its site has not answered/);
+		assert.deepEqual(h.tabWaits.map((wait) => wait.id), [1, 1], "the tab is waited for, and nothing else is");
+		assert.equal(h.tabWaits[0].timeoutMs, 10000);
+		assert.ok(h.tabWaits[1].timeoutMs > 19000 && h.tabWaits[1].timeoutMs <= 20000, "twenty seconds in all from the start of the open");
+		assert.deepEqual([h.selectionProbes, h.inferred, h.installed], [[], [], []], "no selection, page-location or viewer step on a tab that has not loaded");
+		await assert.rejects(h.open({}), /This tab is still loading/);
+		await assert.rejects(h.open({ tabId: 1 }), /This tab is still loading/);
+		assert.equal(h.tabWaits.filter((wait) => wait.timeoutMs).length, 2, "asked again, with or without the tab named, it does not wait again");
+	}
+	{
+		// Firefox does not name the address a tab is waiting for: a tab waiting
+		// for its first page is a blank page that is still loading. It is
+		// waited for and refused the same way, instead of "no PDF address".
+		const blank = { ...native, url: "about:blank", status: "loading" };
+		delete blank.pendingUrl;
+		const h = harness([blank]);
+		await assert.rejects(h.open({}), /This tab is still loading: its site has not answered/);
+		assert.ok(h.tabWaits.some((wait) => wait.timeoutMs > 9000), "the blank tab is waited for");
+		assert.deepEqual([h.inferred, h.installed], [[], []]);
+		await assert.rejects(h.open({}), /This tab is still loading/);
+		// A PDF named for it is still opened: the blank tab holds nothing to wait for.
+		const named = harness([{ ...blank }]);
+		const opened = await named.open({ pdfUrl: pdf, newTab: true, active: false });
+		assert.ok(opened.tab.id >= 100, "a named PDF opens in its own tab");
+		// A blank tab that is not loading is not "waiting on its site".
+		const idle = harness([{ ...native, url: "about:blank", status: "complete" }]);
+		await assert.rejects(idle.open({}), /Could not determine a PDF URL/);
+	}
+	{
+		// A slow site that answers within the wait opens as usual.
+		const h = harness([{ ...native, status: "loading", pendingUrl: pdf, afterWait: { status: "complete", pendingUrl: undefined } }]);
+		const result = await h.open({});
+		assert.equal(result.tab.id, 1);
+		assert.equal(h.installed.length, 1);
+	}
+	{
+		// Onhand's viewer is still on the page the tab shows: it keeps answering.
+		const h = harness([{ ...native, status: "loading", pendingUrl: pdf }], { existingViewer: { ready: true, pdfUrl: pdf } });
+		const result = await h.open({});
+		assert.equal(result.reusedExistingViewer, true);
+		assert.deepEqual(h.tabWaits.filter((wait) => wait.timeoutMs > 10000), [], "no further wait for the site");
+	}
+	{
+		// A PDF named for another address does not wait on a tab that is loading something else.
+		const other = "https://papers.example.test/other.pdf";
+		const h = harness([{ ...native, url: index, status: "loading", pendingUrl: "https://example.test/next" }]);
+		const result = await h.open({ pdfUrl: other, newTab: true, active: false });
+		assert.ok(result.tab.id >= 100, "opened in its own tab");
+		assert.deepEqual(h.tabWaits.filter((wait) => wait.timeoutMs > 10000), [], "no wait for the other tab's site");
 	}
 	{
 		const viewer = `chrome-extension://onhand-test/pdf-viewer.html?url=${encodeURIComponent(pdf)}`;

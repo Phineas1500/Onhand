@@ -192,6 +192,12 @@ function initializeExtensionSurface() {
 	getOnhandBrowserRuntime()
 		.startErrorReporting()
 		.catch((error) => log("Could not start error reporting", error?.message || String(error)));
+	// Diagnostics an earlier run could not deliver, then today's "still installed" event.
+	getOnhandBrowserRuntime()
+		.sendQueuedDiagnostics()
+		.catch(() => {})
+		.then(() => trackActiveDay())
+		.catch((error) => log("Could not record the active day", error?.message || String(error)));
 	configureSidePanelActionClick();
 	configureOperaSidebarAction();
 	ensureOffscreenDocument().catch((error) => {
@@ -484,10 +490,59 @@ async function focusTab(tabId) {
 // place (it stays in the background) and wait for either to finish loading.
 const TAB_WAKE_TIMEOUT_MS = 10000;
 
+// A tab whose address has been asked for and has not answered: a reload over
+// a connection that just changed (a reader whose VPN moved country), or a
+// site that is down. Commands sent to it each waited out their own limit, one
+// after another: a question on such a PDF tab took 137 s to say it could not
+// read the tab, and the open step alone 95 s (measured 2026-11-29). Once one
+// command has waited out a limit there, the tab is remembered, and the next
+// ones are refused at once until its site answers.
+const TAB_STILL_LOADING_MESSAGE =
+	"This tab is still loading: its site has not answered, so nothing in it can be opened, read or marked yet. Do not call tools on this tab again this turn. If the question needs this tab, tell the user it has not finished loading and to check their connection or reload the tab, then ask again.";
+const STUCK_PENDING_TAB_MEMORY_MS = 60000;
+const STUCK_PENDING_TAB_MIN_WAIT_MS = 4000;
+const stuckPendingTabs = new Map();
+
+// A tab that has asked its site for a page and has nothing from it yet.
+// Chromium names the address it is waiting for (pendingUrl). Firefox has no
+// such field: there, a tab waiting for its first page is a blank page that is
+// still loading.
+function tabNavigationIsPending(tab) {
+	if (tab?.status !== "loading") return false;
+	if (/^https?:\/\//i.test(String(tab.pendingUrl || ""))) return true;
+	return tab.pendingUrl === undefined && (!tab.url || tab.url === "about:blank");
+}
+
+function pendingTabAddress(tab) {
+	return String(tab?.pendingUrl || "").split("#")[0];
+}
+
+function tabIsStuckPending(tab) {
+	const stuck = stuckPendingTabs.get(tab?.id);
+	if (!stuck) return false;
+	if (tabNavigationIsPending(tab) && pendingTabAddress(tab) === stuck.address && Date.now() - stuck.at < STUCK_PENDING_TAB_MEMORY_MS) return true;
+	stuckPendingTabs.delete(tab?.id);
+	return false;
+}
+
+function markTabStuckPending(tab) {
+	if (!tabNavigationIsPending(tab)) return false;
+	if (stuckPendingTabs.size > 200) stuckPendingTabs.clear();
+	stuckPendingTabs.set(tab.id, { address: pendingTabAddress(tab), at: Date.now() });
+	return true;
+}
+
+async function refuseStuckPendingTab(tabId, options = {}) {
+	if (options.allowStuckPendingTab === true || !stuckPendingTabs.has(tabId)) return;
+	if (tabIsStuckPending(await chrome.tabs.get(tabId).catch(() => null))) throw new Error(TAB_STILL_LOADING_MESSAGE);
+}
+
 async function wakeTabForPageCommand(tab) {
 	const unloaded = Boolean(tab?.discarded) || tab?.status === "unloaded";
 	const stillOpening = tab?.status === "loading" && (Boolean(tab.pendingUrl) || !tab.url || tab.url === "about:blank");
 	if (!tab?.id || (!unloaded && !stillOpening) || (unloaded && !tab.url)) return tab;
+	// Already found waiting on its site: the command is refused, not waited for.
+	if (tabIsStuckPending(tab)) return tab;
 	if (unloaded) {
 		log("Reloading a discarded tab for a page command", tab.id);
 		await chrome.tabs.reload(tab.id);
@@ -4311,7 +4366,7 @@ async function wakeFrozenTab(tabId) {
 	}
 }
 
-async function withTabCommand(tabId, fn, timeoutMs = TAB_COMMAND_TIMEOUT_MS) {
+async function withTabCommand(tabId, fn, timeoutMs = TAB_COMMAND_TIMEOUT_MS, options = {}) {
 	const enqueuedAt = Date.now();
 	const previousTask = tabCommandTaskChains.get(tabId) || Promise.resolve();
 	const scheduledTask = withOperationTimeout(
@@ -4323,16 +4378,29 @@ async function withTabCommand(tabId, fn, timeoutMs = TAB_COMMAND_TIMEOUT_MS) {
 				// wait separately to make the signature unmistakable.
 				const queueWaitMs = Date.now() - enqueuedAt;
 				if (queueWaitMs > 500) log("slow queue wait", `tab ${tabId}`, `${queueWaitMs}ms`);
-				return wakeFrozenTab(tabId).then(() => fn());
+				// Checked here, after the queue, so commands that were already
+				// waiting behind the one that found the tab stuck are refused too.
+				return refuseStuckPendingTab(tabId, options).then(() => wakeFrozenTab(tabId)).then(() => fn());
 			}),
 		timeoutMs,
 		`Timed out waiting for page command on tab ${tabId}`,
 	);
-	const trackedTask = scheduledTask.finally(() => {
-		if (tabCommandTaskChains.get(tabId) === trackedTask) {
-			tabCommandTaskChains.delete(tabId);
-		}
-	});
+	const trackedTask = scheduledTask
+		.catch(async (error) => {
+			// A command that waited out a limit on a tab whose site has not
+			// answered. Noted inside the chain, so the commands queued behind
+			// this one see it before they run.
+			if (Date.now() - enqueuedAt >= STUCK_PENDING_TAB_MIN_WAIT_MS && /timed? ?out/i.test(String(error?.message || error))) {
+				const tab = await chrome.tabs.get(tabId).catch(() => null);
+				if (markTabStuckPending(tab)) log("tab is still waiting on its site; later commands on it are refused until it answers", tabId);
+			}
+			throw error;
+		})
+		.finally(() => {
+			if (tabCommandTaskChains.get(tabId) === trackedTask) {
+				tabCommandTaskChains.delete(tabId);
+			}
+		});
 	tabCommandTaskChains.set(tabId, trackedTask);
 	return await trackedTask;
 }
@@ -12545,12 +12613,16 @@ function classifyBlockedNavigation(tab, probeError) {
 			};
 		}
 		if (/chrome-error:\/\/chromewebdata|showing error page/i.test(message)) {
+			// A plain-HTTP address shows the same unscriptable page for a site
+			// that could not be reached as for the browser's not-secure warning,
+			// so the wording covers both. It used to name only the warning, and a
+			// reader whose connection had dropped was told to "Continue to site".
 			const insecure = /^http:\/\//i.test(url);
 			return {
 				kind: insecure ? "insecure-site-warning" : "browser-interstitial",
 				detail: insecure
-					? "The browser is showing a not-secure warning because this site uses plain HTTP. Only the user can click Continue to site; do not retry and do not try to bypass it. Name this blocked source in the answer and use an alternative."
-					: "The browser is showing an error or security interstitial for this destination (invalid certificate, unreachable server, or similar). Only the user can click through a security warning; do not retry and do not try to bypass it. Name this blocked source in the answer and use an alternative.",
+					? "The browser is showing its own error page or not-secure warning for this plain-HTTP address instead of the page: the site could not be reached, or the browser is asking before opening a site without HTTPS. Only the user can reload the tab or click Continue to site; do not retry and do not try to bypass it. If this is the tab the user asked about, tell them it did not load and to reload it; otherwise name this blocked source in the answer and use an alternative."
+					: "The browser is showing its own error or security warning page for this address instead of the page: the site could not be reached, or its certificate was refused. Only the user can reload the tab or click through a security warning; do not retry and do not try to bypass it. If this is the tab the user asked about, tell them it did not load and to reload it; otherwise name this blocked source in the answer and use an alternative.",
 			};
 		}
 	}
@@ -12716,11 +12788,12 @@ async function openSavedAddressAfterNavigation(args, navigation, knownPdf = fals
 	};
 }
 
-async function probeInlineOnhandPdfViewerStatus(tabId, pdfUrl) {
+async function probeInlineOnhandPdfViewerStatus(tabId, pdfUrl, options = {}) {
 	const statusCommand = { command: "status" };
 	const attempts = [
 		() => callOnhandPdfViewerFrameViaRuntimePort(tabId, statusCommand, "No Onhand PDF viewer runtime port found"),
-		() => callOnhandPdfViewerFrameViaBridge(tabId, statusCommand, "No Onhand PDF viewer frame context found"),
+		// portOnly: ask only a viewer that has connected, and leave the tab alone.
+		...(options.portOnly === true ? [] : [() => callOnhandPdfViewerFrameViaBridge(tabId, statusCommand, "No Onhand PDF viewer frame context found")]),
 	];
 	for (const attempt of attempts) {
 		try {
@@ -12878,8 +12951,41 @@ async function describeWebPageAtPdfAddress(tab, pdfUrl) {
 	return { embeddedPdfUrl: fileLink };
 }
 
+// A PDF tab whose site has not answered (see TAB_STILL_LOADING_MESSAGE): the
+// old page is still in the tab, so the open's own steps (two tab waits, the
+// selection capture, the toolkit read, the page-location check) each waited
+// out a limit. The tab gets one wait, and then the plain message.
+const PDF_SOURCE_TAB_LOAD_WAIT_MS = 20000;
+
+// Whether an open with these arguments is about the address this tab is
+// waiting on. A PDF named for somewhere else does not wait on this tab.
+function pdfOpenConcernsPendingTab(tab, args = {}) {
+	if (!tabNavigationIsPending(tab)) return false;
+	const namedAddress = typeof args.pdfUrl === "string" && args.pdfUrl.trim() ? stripUrlHash(args.pdfUrl.trim()) : "";
+	return !namedAddress || namedAddress === pendingTabAddress(tab) || namedAddress === stripUrlHash(String(tab.url || ""));
+}
+
+function pdfTabLoadGaveUpRecently(tab, args = {}) {
+	return pdfOpenConcernsPendingTab(tab, args) && tabIsStuckPending(tab);
+}
+
+async function settlePendingPdfSourceTab(tab, args, openStartedAt) {
+	if (!pdfOpenConcernsPendingTab(tab, args)) return tab;
+	const currentAddress = stripUrlHash(String(tab.url || ""));
+	// Onhand's viewer on the page the tab still shows keeps answering.
+	if (isHttpLikeUrl(currentAddress) && (await probeInlineOnhandPdfViewerStatus(tab.id, currentAddress, { portOnly: true }).catch(() => null))) return tab;
+	// A second call in the same turn does not wait the whole time again.
+	const waitMs = tabIsStuckPending(tab) ? 0 : Math.max(0, PDF_SOURCE_TAB_LOAD_WAIT_MS - (Date.now() - openStartedAt));
+	const settled = waitMs > 0 ? await waitForTabComplete(tab.id, waitMs) : await chrome.tabs.get(tab.id);
+	if (!tabNavigationIsPending(settled)) return settled;
+	markTabStuckPending(settled);
+	log("PDF tab is still waiting on its site; not opening the viewer", tab.id);
+	throw new Error(TAB_STILL_LOADING_MESSAGE);
+}
+
 async function openPdfInOnhandViewer(args = {}) {
-	const sourceTab = await resolveTargetTab(args);
+	const openStartedAt = Number(args.openStartedAt) || Date.now();
+	const sourceTab = await settlePendingPdfSourceTab(await resolveTargetTab(args), args, openStartedAt);
 	let pdfUrl;
 	try {
 		pdfUrl = resolvePdfSourceUrlForViewer(args, sourceTab);
@@ -12947,7 +13053,18 @@ async function openPdfInOnhandViewer(args = {}) {
 	// Neither does the page a download link was on: the PDF is not in any tab.
 	const savedAddressOpen = isHttpLikeUrl(pdfUrl) && !pdfTabMatchesSource(sourceTab, pdfUrl) && (args.savedAddress === true || isDownloadLinkUrl(pdfUrl));
 	const noPdfInSourceTab = freshBackgroundSource || savedAddressOpen;
-	if (!initialSelectionHandoff && args.disableSelectionHandoff !== true && !noPdfInSourceTab) {
+	// Onhand's viewer is already on this tab and answering over its own port.
+	// It is reused further down as it is, and that reuse uses neither the
+	// selection nor the reading position that the next two steps collect from
+	// the browser's own viewer. They cost about 0.7 s and 1.2 s, and every
+	// question about a PDF that was already open paid for both (1.4 to 1.9 s
+	// before the first model call, measured 2026-11-29).
+	const mayReuseExistingViewer = !savedAddressOpen && args.forceReload !== true && args.newlyOpenedTab !== true && !sourceIsGoogleDocs && !isOnhandPdfViewerLikeUrl(sourceTab.url) && isHttpLikeUrl(pdfUrl);
+	const connectedViewerStatus = mayReuseExistingViewer && args.forceSelectionHandoff !== true
+		? await probeInlineOnhandPdfViewerStatus(sourceTab.id, pdfUrl, { portOnly: true })
+		: null;
+	const viewerAlreadyMounted = Boolean(connectedViewerStatus);
+	if (!initialSelectionHandoff && args.disableSelectionHandoff !== true && !noPdfInSourceTab && !viewerAlreadyMounted) {
 		const selectionStartedAt = Date.now();
 		try {
 			initialSelectionHandoff = await withOperationTimeout(
@@ -13002,7 +13119,7 @@ async function openPdfInOnhandViewer(args = {}) {
 		? { pageNumber: initialSelectionHandoff.pageNumber, source: `${initialSelectionHandoff.source || "pdf-selection"}:selection` }
 		: providedSelectionPageNumber
 			? { pageNumber: providedSelectionPageNumber, source: "provided-selection-page" }
-		: noPdfInSourceTab
+		: noPdfInSourceTab || viewerAlreadyMounted
 			? null
 		: await inferInitialPdfViewerPageLocation(args, sourceTab, pdfUrl, diagnostics);
 	const initialPageNumber = initialPageLocation?.pageNumber || null;
@@ -13051,8 +13168,8 @@ async function openPdfInOnhandViewer(args = {}) {
 	// probing a PDF tab that finished loading under half a second earlier put
 	// it back into a load that did not report complete for 15 s, so the mount
 	// after a background navigation waited out the tab-load timeout.
-	if (!savedAddressOpen && args.forceReload !== true && args.newlyOpenedTab !== true && !sourceIsGoogleDocs && !isOnhandPdfViewerLikeUrl(sourceTab.url) && isHttpLikeUrl(pdfUrl)) {
-		const existingStatus = await probeInlineOnhandPdfViewerStatus(sourceTab.id, pdfUrl);
+	if (mayReuseExistingViewer) {
+		const existingStatus = connectedViewerStatus || (await probeInlineOnhandPdfViewerStatus(sourceTab.id, pdfUrl));
 		if (existingStatus) {
 			const existingPageNumber = normalizePdfPageNumber(
 				existingStatus.pageNumber ?? existingStatus.currentPageNumber ?? existingStatus.page,
@@ -15917,18 +16034,28 @@ async function handleCommandInner(name, args = {}) {
 						}
 					}, openTimeoutMs);
 				}
+				const openStartedAt = Date.now();
+				// Asked again about a tab that was just found still waiting on its
+				// site: say so now, before another wait for it to load.
+				if (typeof targetArgs.tabId === "number") {
+					const namedTab = await chrome.tabs.get(targetArgs.tabId).catch(() => null);
+					if (pdfTabLoadGaveUpRecently(namedTab, targetArgs)) throw new Error(TAB_STILL_LOADING_MESSAGE);
+				}
 				const tab = await resolveTargetTab(targetArgs);
+				if (pdfTabLoadGaveUpRecently(tab, targetArgs)) throw new Error(TAB_STILL_LOADING_MESSAGE);
 				// Each step inside has its own limit; this one only has to outlast
 				// a viewer that is waiting for a slow site to send the file.
 				return await withTabCommand(tab.id, async () => {
 					try {
-						return await openPdfInOnhandViewer({ ...targetArgs, tabId: tab.id });
+						return await openPdfInOnhandViewer({ ...targetArgs, tabId: tab.id, openStartedAt });
 					} catch (error) {
 						const blocked = classifyBlockedNavigation(tab, error);
 						if (blocked) throw new Error(`The PDF tab is blocked before it can load. ${blocked.detail}`);
 						throw error;
 					}
-				}, ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS + TAB_COMMAND_TIMEOUT_MS);
+					// An open that is not about the address this tab is waiting on
+					// (a PDF named for a new tab) still runs.
+				}, ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS + TAB_COMMAND_TIMEOUT_MS, { allowStuckPendingTab: !pdfOpenConcernsPendingTab(tab, targetArgs) });
 			}
 		case "get_cookies": {
 			const tab = await resolveTargetTab(args);
@@ -16226,9 +16353,16 @@ async function handleCommandInner(name, args = {}) {
 				const search = await runPdfViewerToolkitMethod(tab, "searchPdf", {
 					query: args.query,
 					text: args.text,
+					// Other wordings to search in the same call.
+					queries: Array.isArray(args.alsoSearch) ? args.alsoSearch : Array.isArray(args.queries) ? args.queries : undefined,
 					maxMatches: args.maxMatches,
 					limit: args.limit,
 					maxContextChars: args.maxContextChars,
+					// exactOnly: the phrase itself or nothing. passagesOnly: rank
+					// passages by the words, from minPageNumber on.
+					exactOnly: args.exactOnly === true,
+					passagesOnly: args.passagesOnly === true,
+					minPageNumber: args.minPageNumber,
 				});
 				return {
 					tab: simplifyTab(tab),
@@ -17139,6 +17273,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 		if (message?.type === "sidebar:native-panel-opened") {
 			const windowId = await resolveSidebarMessageWindowId(message, _sender);
 			await setSidebarWindowOpen(windowId, true);
+			// Chrome and Edge report an opened panel through sidePanel.onOpened
+			// above. Firefox and Opera have no such event, so their installs never
+			// showed "opened the panel": 9 of 22 Firefox installs in three weeks
+			// sent nothing after "installed", and nothing said whether they had
+			// seen Onhand at all (2026-11-29).
+			if (!chrome.sidePanel?.onOpened?.addListener) {
+				getOnhandBrowserRuntime().trackEvent("sidepanel_opened", { result: "ok" }).catch(() => {});
+			}
 			sendResponse({ ok: true, windowId, open: true });
 			return;
 		}
@@ -17521,6 +17663,22 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 			return;
 		}
 
+		if (message?.type === "sidebar:preview-answer-feedback") {
+			const result = await getOnhandBrowserRuntime().previewAnswerFeedback({ turnId: String(message.turnId || "") });
+			sendResponse({ ok: true, result });
+			return;
+		}
+
+		if (message?.type === "sidebar:submit-answer-feedback") {
+			const result = await getOnhandBrowserRuntime().submitAnswerFeedback({
+				turnId: String(message.turnId || ""),
+				reason: String(message.reason || ""),
+				comment: String(message.comment || ""),
+			});
+			sendResponse({ ok: true, result });
+			return;
+		}
+
 		if (message?.type === "sidebar:activate-action") {
 			const runtime = getOnhandBrowserRuntime();
 			const result = await runtime.activateAction(message.key, {
@@ -17636,6 +17794,29 @@ async function recordAnsweredQuestion(event) {
 	await chrome.storage.local.set({ [ONHAND_ANSWERED_QUESTIONS_KEY]: count });
 	await updateUninstallUrl();
 	return true;
+}
+
+// Once a UTC day while the browser runs with Onhand installed, diagnostics
+// (when the reader shares them) say the install is still there, and roughly
+// how many questions it has had answered. Nothing about what was asked.
+const ONHAND_ACTIVE_DAY_KEY = "onhandDiagnosticsActiveDay";
+let activeDayCheck = null;
+
+function trackActiveDay() {
+	activeDayCheck ||= (async () => {
+		const day = new Date().toISOString().slice(0, 10);
+		const stored = await chrome.storage.local.get([ONHAND_ACTIVE_DAY_KEY, ONHAND_ANSWERED_QUESTIONS_KEY]);
+		if (stored?.[ONHAND_ACTIVE_DAY_KEY] === day) return false;
+		const bucket = answeredQuestionsBucket(Number(stored?.[ONHAND_ANSWERED_QUESTIONS_KEY]) || 0);
+		const result = `answered_${bucket.replace("-", "_").replace("+", "_plus")}`;
+		const { tracked } = await getOnhandBrowserRuntime().trackEvent("extension_active", { result });
+		// Not shared today: ask again at the next start rather than marking the day.
+		if (tracked) await chrome.storage.local.set({ [ONHAND_ACTIVE_DAY_KEY]: day });
+		return Boolean(tracked);
+	})().finally(() => {
+		activeDayCheck = null;
+	});
+	return activeDayCheck;
 }
 
 // Removing a store install opens a one-question survey on useonhand.com. Its

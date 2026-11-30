@@ -71,13 +71,23 @@ export async function runStaleHighlightRegressions({ installChromeStorageStub, c
 	// note; the page then reloads (or not), and the follow-up scrolls to the
 	// highlight the session remembers.
 	const noteText = "Before I explain: what role do you think Alpha smoke content plays here?";
-	const runFollowUp = async ({ afterFirstTurn }) => {
+	const runFollowUp = async ({ afterFirstTurn, rejectNavigate }) => {
 		installChromeStorageStub();
 		const tab = { id: 7, windowId: 3, active: true, title: "Replay smoke page", url: "https://example.test/replay-smoke" };
-		const page = { reloaded: false };
-		const host = createReplayHost({ tabs: [tab], highlightAnnotationId: () => (page.reloaded ? "restored-highlight" : "smoke-highlight") });
+		// liveOnTab: a tab that still has the first turn's highlight.
+		const page = { reloaded: false, liveOnTab: 0 };
+		const tabs = [tab];
+		const host = createReplayHost({ tabs, strictTabIds: true, rejectNavigate, highlightAnnotationId: () => (page.reloaded ? "restored-highlight" : "smoke-highlight") });
+		const snapshotState = host.snapshotState.bind(host);
+		const extraTabs = [];
+		host.addTab = (extra) => extraTabs.push(extra);
 		const runCommand = host.runCommand.bind(host);
 		host.runCommand = async (name, args = {}) => {
+			const extra = extraTabs.find((candidate) => candidate.id === Number(args.tabId));
+			if (extra && name === "scroll_to_annotation" && page.liveOnTab === extra.id) {
+				host.calls.push({ name, args });
+				return { tab: extra, annotation: { annotationId: args.annotationId } };
+			}
 			if (page.reloaded && name === "scroll_to_annotation" && args.annotationId === "smoke-highlight") {
 				host.calls.push({ name, args });
 				throw new Error("No annotation found with id: smoke-highlight");
@@ -91,7 +101,8 @@ export async function runStaleHighlightRegressions({ installChromeStorageStub, c
 		assert.equal(taught?.activeRequestId, null, "the first turn did not finish");
 		assert.equal(taught.learnerState.openChecks[0].annotationId, "smoke-highlight");
 
-		afterFirstTurn({ tab, page });
+		afterFirstTurn({ tab, page, host });
+		if (extraTabs.length) host.snapshotState = async () => { const state = await snapshotState(); state.windows[0].tabs.push(...extraTabs); return state; };
 		const callsBefore = host.calls.length;
 		await runtime.submitPrompt({
 			prompt: "I think the Alpha smoke content plays the role of confirming extraction works.",
@@ -148,18 +159,78 @@ export async function runStaleHighlightRegressions({ installChromeStorageStub, c
 		assert.equal(noteAction.annotationId, "restored-highlight");
 	}
 
-	// The tab moved to another page: the same words there are not the source
-	// the earlier answer pointed at, so nothing is re-created.
+	// The tab moved to another page (or the question is asked from another tab
+	// after the first one was closed). The same words on that page are not the
+	// source the earlier answer pointed at, so nothing is marked there: the
+	// highlight's own page is opened again behind the current tab, and the
+	// highlight is put back on it. A long session over several PDFs used to
+	// fail here seven calls in a row (2026-11-29).
 	{
-		const { calls, answered } = await runFollowUp({
+		const { calls, answered, session } = await runFollowUp({
 			afterFirstTurn({ tab, page }) {
 				page.reloaded = true;
 				tab.url = "https://example.test/another-article";
 				tab.title = "Another article";
 			},
 		});
-		assert.deepEqual(scrollIds(calls), ["smoke-highlight"]);
+		const reopen = calls.filter((call) => call.name === "navigate");
+		assert.equal(reopen.length, 1, "the highlight's page is opened again");
+		assert.equal(reopen[0].args.url, "https://example.test/replay-smoke");
+		assert.equal(reopen[0].args.newTab, true);
+		assert.equal(reopen[0].args.active, false, "behind the tab the reader is on");
+		const highlights = calls.filter((call) => call.name === "highlight_text");
+		assert.equal(highlights.length, 1);
+		assert.equal(highlights[0].args.tabId, 99, "the highlight goes back on its own page, not the page now in the first tab");
+		assert.equal(calls.some((call) => ["highlight_text", "show_note"].includes(call.name) && call.args.tabId === 7), false, "nothing is marked on the other page");
+		assert.deepEqual(scrollIds(calls), ["smoke-highlight", "smoke-highlight", "restored-highlight"], "the reopened page is asked for the mark before it is made again");
+		assert.equal(calls.filter((call) => call.name === "scroll_to_annotation").at(-1).args.tabId, 99);
+		const lastTurn = answered.turns.at(-1);
+		assert.equal((lastTurn.activities || []).some((activity) => activity.state === "error"), false, "no step of the follow-up failed");
+		const scrollTrace = (lastTurn.toolTraces || []).find((trace) => trace.toolName === "browser_scroll_to_annotation");
+		assert.match(scrollTrace.resultSummary, /put back on its reopened page; cite it as restored-highlight\. It is on .*\[tabId 99\], which had been closed and is open again behind the current tab; use that tabId/);
+		assert.equal(test.workspaceTabWasOpenedByRequestForTest({ toolTraces: lastTurn.toolTraces }, 99), true, "the reopened tab can be named by the calls that follow");
+		assert.equal(test.workspaceTabWasOpenedByRequestForTest({ toolTraces: lastTurn.toolTraces }, 7), false);
+		assert.equal(answered.learnerState.openChecks[0].annotationId, "restored-highlight");
+		assert.equal(turnActions(session).find((action) => action.key === "highlight:smoke-highlight").tabId, 99, "the session now points at the reopened tab");
+	}
+
+	// Its page is already open in another tab and still has the mark: the
+	// scroll named the wrong tab, so it is run on the right one and nothing is
+	// made again.
+	{
+		const { calls, answered } = await runFollowUp({
+			afterFirstTurn({ tab, page, host }) {
+				page.reloaded = true;
+				page.liveOnTab = 8;
+				host.addTab({ id: 8, windowId: 3, active: false, title: "Replay smoke page", url: "https://example.test/replay-smoke" });
+				tab.url = "https://example.test/another-article";
+				tab.title = "Another article";
+			},
+		});
+		assert.equal(calls.some((call) => call.name === "navigate"), false, "an open page is not opened twice");
+		assert.equal(calls.some((call) => call.name === "highlight_text"), false, "a mark that is still there is not made again");
+		assert.deepEqual(calls.filter((call) => call.name === "scroll_to_annotation").map((call) => call.args.tabId), [undefined, 8], "first the tab the reader is on, then the tab that shows the mark's page");
+		const scrollTrace = (answered.turns.at(-1).toolTraces || []).find((trace) => trace.toolName === "browser_scroll_to_annotation");
+		assert.match(scrollTrace.resultSummary, /^Scrolled to annotationId smoke-highlight\. It is on .*\[tabId 8\], not the tab this call named; use that tabId/);
+	}
+
+	// Its page cannot be opened again (a link that stopped working): the miss
+	// says where the mark lives, so the model does not look for the passage on
+	// the page that happens to be open.
+	{
+		const { calls, answered } = await runFollowUp({
+			rejectNavigate: () => true,
+			afterFirstTurn({ tab, page }) {
+				page.reloaded = true;
+				tab.url = "https://example.test/another-article";
+				tab.title = "Another article";
+			},
+		});
 		assert.equal(calls.some((call) => call.name === "highlight_text" || call.name === "show_note"), false, "no highlight is made on a different page");
+		const scrollTrace = (answered.turns.at(-1).toolTraces || []).find((trace) => trace.toolName === "browser_scroll_to_annotation");
+		assert.equal(scrollTrace.state, "error");
+		assert.match(scrollTrace.error, /^Annotation not found: smoke-highlight\. That highlight is on another page of this session \("Replay smoke page"\), which is not open now and could not be reopened\. Do not highlight its text on the current page/);
+		assert.equal(test.summarizeToolReliabilityForTest([], [], [{ toolName: "browser_scroll_to_annotation", state: "error", error: scrollTrace.error, duration_ms: 20 }]).tool_failure_reasons, "scroll_to_annotation:stale_mark*1", "still counted as a lost mark");
 		assert.equal(answered.learnerState.openChecks[0].annotationId, "smoke-highlight");
 		assert.ok(String(answered.turns.at(-1).reply || "").length > 0, "the turn still answers");
 	}

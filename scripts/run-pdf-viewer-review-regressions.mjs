@@ -227,7 +227,8 @@ async function assertUnrenderedPagesKeepTextWithoutBeingWalked() {
 	// Search and read take an unrendered page's text from the cache, not from its layer.
 	layer.querySelector("span").textContent = "Stale layer text that tools must not read.";
 	const walked = [];
-	const tools = loadFunctions(["normalizeText", "foldTypesetPunctuation", "isPendingPage", "pdfSearch", "pdfReadPages"], {
+	const tools = loadFunctions(["normalizeText", "foldTypesetPunctuation", "isPendingPage", "foldSearchWord", "searchWordsOf", "searchWordMatch", "rankPassagesByWords", "pdfSearch", "pdfSearchOne", "pdfReadPages"], {
+		SEARCH_LOOKALIKE_LETTERS: constant("SEARCH_LOOKALIKE_LETTERS"), WORD_SEARCH_MAX_QUERY_WORDS: constant("WORD_SEARCH_MAX_QUERY_WORDS"), PDF_SEARCH_MAX_QUERIES: constant("PDF_SEARCH_MAX_QUERIES"),
 		pageTextContentCache, cachedPdfTextLayerInfo: null, pdfDocument: dependencies.pdfDocument,
 		getPdfPages: () => [pageAt(1)], getPdfPageByNumber: () => pageAt(1), getPageNumber: () => 1, parsePdfPageNumbers: () => [1],
 		getPageTextContent: async (pageNumber) => pageTextContentCache.get(pageNumber), loadPageTexts: async () => {},
@@ -384,7 +385,10 @@ async function assertExtractionCoverage() {
 		sourceUrl: "https://example.test/fixture.pdf",
 		document: { title: "Fixture" },
 	};
-	const viewer = loadFunctions(["normalizeText", "foldTypesetPunctuation", "textFromPdfTextItems", "getPageTextContent", "loadPageTexts", "describePdfTextLayer", "pdfSearch", "pdfReadPages"], dependencies);
+	const viewer = loadFunctions(
+		["normalizeText", "foldTypesetPunctuation", "textFromPdfTextItems", "getPageTextContent", "loadPageTexts", "describePdfTextLayer", "foldSearchWord", "searchWordsOf", "searchWordMatch", "rankPassagesByWords", "pdfSearch", "pdfSearchOne", "pdfReadPages"],
+		{ ...dependencies, SEARCH_LOOKALIKE_LETTERS: constant("SEARCH_LOOKALIKE_LETTERS"), WORD_SEARCH_MAX_QUERY_WORDS: constant("WORD_SEARCH_MAX_QUERY_WORDS"), PDF_SEARCH_MAX_QUERIES: constant("PDF_SEARCH_MAX_QUERIES") },
+	);
 	await assert.rejects(viewer.getPageTextContent(2), /Damaged page stream/);
 	assert.equal(pageTextContentCache.has(2), false, "failed extraction must remain retryable");
 	const search = await viewer.pdfSearch({ query: "absent needle" });
@@ -413,7 +417,8 @@ async function assertExtractionCoverage() {
 	// A typed ' " or - finds a PDF's typeset one: searching the IRS W-4 for
 	// "Employee's Withholding Certificate" found nothing, because the form
 	// sets its title with a curly apostrophe.
-	const typeset = loadFunctions(["normalizeText", "foldTypesetPunctuation", "textFromPdfTextItems", "getPageTextContent", "loadPageTexts", "describePdfTextLayer", "pdfSearch"], {
+	const typeset = loadFunctions(["normalizeText", "foldTypesetPunctuation", "textFromPdfTextItems", "getPageTextContent", "loadPageTexts", "describePdfTextLayer", "foldSearchWord", "searchWordsOf", "searchWordMatch", "rankPassagesByWords", "pdfSearch", "pdfSearchOne"], {
+		SEARCH_LOOKALIKE_LETTERS: constant("SEARCH_LOOKALIKE_LETTERS"), WORD_SEARCH_MAX_QUERY_WORDS: constant("WORD_SEARCH_MAX_QUERY_WORDS"), PDF_SEARCH_MAX_QUERIES: constant("PDF_SEARCH_MAX_QUERIES"),
 		...dependencies, pageTextContentCache: new Map(), cachedPdfTextLayerInfo: null,
 		pdfDocument: { numPages: 1, async getPage() {
 			return { async getTextContent() { return { items: [{ str: "Form W-4 Employee\u2019s Withholding Certificate \u2013 \u201cStep 1\u201d", hasEOL: true }] }; } };
@@ -625,6 +630,129 @@ async function assertPdfQuotesMatchDespitePunctuationAndMissingWords() {
 	assert.equal(found?.page, pages[1], "the near match is taken from the page that holds the sentence");
 	assert.equal(await viewer.findNearPdfTextMatch("Convolutional networks rarely factor images along the spatial dimensions of each layer", pages), null);
 	dom.window.close();
+}
+
+// The PDF search compared text as typed, so another form of a word, a Latin C
+// typed for the Cyrillic С, or a space where the page has a hyphen found
+// nothing, and the model searched one wording after another, a model round
+// each. A phrase that is on no page now returns the passages that hold its
+// words, and one call can carry several wordings.
+async function assertPdfSearchFindsWordsWhenThePhraseIsAbsent() {
+	const texts = [
+		"Фотосинтез — сложный химический процесс преобразования энергии видимого света в энергию химических связей органических веществ при участии фотосинтетических пигментов.",
+		"Газообмен листа: при фотодыхании кислород поглощается, а углекислый газ выделяется. При интенсивном фотосинтезе углеводы могут полимеризоваться.",
+		"С4-фотосинтез, или цикл Хэтча — Слэка, уменьшает потери в процессе фотодыхания. Цикл Кальвина у таких растений идёт в клетках обкладки проводящих пучков.",
+		"История изучения. В 1877 году В. Пфеффер назвал этот процесс «фотосинтезом». Хлорофиллы были впервые выделены в 1818 году.",
+		"Photosynthesis in C3 plants fixes carbon directly. The organism keeps its stomata open, and photosynthesis slows when the station statistics show a dry season.",
+	];
+	const pages = texts.map((_, index) => ({ pageNumber: index + 1, querySelector: () => null, getBoundingClientRect: () => ({ width: 100, height: 150, top: 0 }) }));
+	let textLayerChecks = 0;
+	const viewer = loadFunctions(
+		["normalizeText", "foldTypesetPunctuation", "snippetForMatch", "foldSearchWord", "searchWordsOf", "searchWordMatch", "rankPassagesByWords", "pdfSearch", "pdfSearchOne"],
+		{
+			pdfDocument: { numPages: texts.length },
+			getPdfPages: () => pages,
+			isPendingPage: () => true,
+			getPageNumber: (page) => page.pageNumber,
+			getPageTextContent: async (pageNumber) => texts[pageNumber - 1],
+			loadPageTexts: async () => {},
+			pdfPageText: () => "",
+			findMappedTextRange: () => null,
+			buildPdfAnchor: () => null,
+			visibleEnough: () => false,
+			describePdfTextLayer: async () => { textLayerChecks += 1; return { likelyScanned: false }; },
+			sourceUrl: "https://example.test/fotosintez.pdf",
+			document: { title: "Фотосинтез" },
+			SEARCH_LOOKALIKE_LETTERS: constant("SEARCH_LOOKALIKE_LETTERS"),
+			WORD_SEARCH_MAX_QUERY_WORDS: constant("WORD_SEARCH_MAX_QUERY_WORDS"),
+			PDF_SEARCH_MAX_QUERIES: constant("PDF_SEARCH_MAX_QUERIES"),
+		},
+	);
+
+	// The phrase as typed is still an exact match, with no word passages beside it.
+	const exact = await viewer.pdfSearch({ query: "цикл Кальвина" });
+	assert.equal(exact.matchCount, 1);
+	assert.equal(exact.matches[0].pageNumber, 3);
+	assert.equal(exact.wordMatches, undefined, "an exact match is not padded with word passages");
+	assert.equal(exact.coverage.searchKind, "exact-text");
+
+	// Another form of the word.
+	const otherForm = await viewer.pdfSearch({ query: "фотодыхание" });
+	assert.equal(otherForm.matchCount, 0, "the exact match count stays exact");
+	assert.deepEqual(otherForm.matches, []);
+	assert.deepEqual(otherForm.wordMatches.map((passage) => passage.pageNumber).sort(), [2, 3]);
+	assert.ok(otherForm.wordMatches.every((passage) => passage.matchKind === "words"));
+	assert.ok(otherForm.wordMatches.some((passage) => passage.matchedWords.includes("фотодыхании")), "the words are reported as the page has them");
+	assert.ok(texts[1].includes(otherForm.wordMatches.find((passage) => passage.pageNumber === 2).text.slice(0, 40)), "a passage is the page's own text");
+	assert.equal(otherForm.coverage.searchedAllPages, true);
+	assert.equal(otherForm.textLayer, undefined, "a word match is not reported as a scan");
+
+	// A Latin C for the Cyrillic С, and a space for the hyphen.
+	const lookalike = await viewer.pdfSearch({ query: "C4 фотосинтез" });
+	assert.equal(lookalike.matchCount, 0);
+	assert.equal(lookalike.wordMatches[0].pageNumber, 3);
+	assert.deepEqual(lookalike.wordMatches[0].matchedWords, ["С4", "фотосинтез"]);
+	assert.equal(lookalike.wordMatches[0].startsPage, true);
+
+	// Numbers and short words must be the same word: C3 is not C4.
+	assert.equal(viewer.searchWordMatch("c3", "c4"), 0);
+	assert.equal(viewer.searchWordMatch("1877", "1878"), 0);
+	assert.equal(viewer.searchWordMatch("кот", "кода"), 0);
+	assert.equal(viewer.searchWordMatch(viewer.foldSearchWord("фотосинтеза"), viewer.foldSearchWord("Фотосинтез")), 0.8);
+	assert.equal(viewer.searchWordMatch("organisms", "organism"), 0.8);
+	assert.equal(viewer.searchWordMatch("plants", "plant"), 0.8);
+	assert.equal(viewer.searchWordMatch("analysis", "analyses"), 0.8);
+	assert.equal(viewer.searchWordMatch("plant", "planet"), 0, "a short Latin word that differs near its end is another word");
+	assert.equal(viewer.searchWordMatch("word", "work"), 0);
+	assert.equal(viewer.searchWordMatch("station", "statistics"), 0);
+	assert.equal(viewer.searchWordMatch("process", "progress"), 0);
+	const folded = (a, b) => viewer.searchWordMatch(viewer.foldSearchWord(a), viewer.foldSearchWord(b));
+	assert.equal(folded("история", "историю"), 0.8);
+	assert.equal(folded("вода", "воды"), 0.8, "a case ending on a short stem");
+	assert.equal(folded("изучал", "изучение"), 0.8);
+	assert.equal(folded("цикл", "циклический"), 0, "a much longer word is not a form of the short one");
+	assert.equal(folded("вода", "водопровод"), 0);
+
+	// A whole question: the rare words decide, not the ones every page has.
+	const question = viewer.rankPassagesByWords(texts.map((text, index) => ({ pageNumber: index + 1, text })), "Кто и как изучал фотосинтез? Расскажи про историю открытия.");
+	assert.equal(question.passages[0].pageNumber, 4, "the history page outranks pages that only say 'фотосинтез'");
+	assert.ok(question.passages[0].matchedWords.includes("История"));
+
+	// Words of the question that are on no page do not invent a passage.
+	const absent = await viewer.pdfSearch({ query: "квантовая хромодинамика" });
+	assert.equal(absent.matchCount, 0);
+	assert.equal(absent.wordMatches, undefined);
+	assert.deepEqual(absent.textLayer, { likelyScanned: false }, "a complete miss still says whether the PDF is a scan");
+
+	// The phrase itself or nothing, for a caller that needs the exact place.
+	textLayerChecks = 0;
+	const exactOnly = await viewer.pdfSearch({ query: "фотодыхание", exactOnly: true });
+	assert.equal(exactOnly.wordMatches, undefined);
+	assert.equal(textLayerChecks, 1);
+
+	// Passages only, from a page on: what the up-front read asks for.
+	textLayerChecks = 0;
+	const passagesOnly = await viewer.pdfSearch({ query: "Где происходит цикл Кальвина?", passagesOnly: true, minPageNumber: 3 });
+	assert.equal(passagesOnly.matchCount, 0);
+	assert.ok(passagesOnly.wordMatches.length >= 1);
+	assert.ok(passagesOnly.wordMatches.every((passage) => passage.pageNumber >= 3), "pages before the given one are left out");
+	assert.equal(passagesOnly.wordMatches[0].pageNumber, 3);
+	const nothingPast = await viewer.pdfSearch({ query: "галобактерии", passagesOnly: true, minPageNumber: 3 });
+	assert.equal(nothingPast.wordMatches, undefined);
+	assert.equal(textLayerChecks, 0, "the up-front ranking does not inspect the text layer");
+
+	// Several wordings in one call.
+	const several = await viewer.pdfSearch({ query: "фотодыхание", queries: ["цикл Кальвина", "фотодыхание", "", "stomata"] });
+	assert.deepEqual(several.queries.map((entry) => entry.query), ["фотодыхание", "цикл Кальвина", "stomata"], "the same wording is searched once");
+	assert.equal(several.query, "фотодыхание | цикл Кальвина | stomata");
+	assert.equal(several.matchCount, 2);
+	assert.deepEqual(several.matches.map((match) => [match.query, match.pageNumber]), [["цикл Кальвина", 3], ["stomata", 5]]);
+	assert.ok(several.queries[0].wordMatches.length >= 1, "a wording that missed keeps its word passages");
+	assert.equal(several.queries[1].wordMatches, undefined);
+	assert.ok(several.queries.every((entry) => entry.coverage.searchedAllPages === true), "each wording reports its own coverage");
+	const capped = await viewer.pdfSearch({ query: "a1", queries: ["a2", "a3", "a4", "a5", "a6", "a7", "a8"] });
+	assert.equal(capped.queries.length, constant("PDF_SEARCH_MAX_QUERIES"));
+	await assert.rejects(viewer.pdfSearch({ query: "  ", queries: [] }), /non-empty query/);
 }
 
 function assertFirstAnnotationCreatedDuringTransientZoom() {
@@ -967,6 +1095,7 @@ await assertZoomPreservesLiveEdits(0);
 await assertZoomPreservesLiveEdits(1);
 await assertCitationAndHighlightSearchSurvivePageFailures();
 await assertPdfQuotesMatchDespitePunctuationAndMissingWords();
+await assertPdfSearchFindsWordsWhenThePhraseIsAbsent();
 assertFirstAnnotationCreatedDuringTransientZoom();
 await assertPdfScrollRestoresInsideViewerWithPausedFrames();
 await assertViewerAnswersAreNotSentAgain();

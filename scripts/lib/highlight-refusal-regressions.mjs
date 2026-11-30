@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 
 // One real turn made 26 failed tool calls, 16 of them highlights whose reason
 // reached telemetry only as "other". These pin what was learned from it: the
@@ -30,6 +31,62 @@ export async function runHighlightRefusalRegressions({ installChromeStorageStub 
 		"open_pdf_in_onhand_viewer:not_pdf*1",
 	);
 	assert.equal(reasons([failed("browser_open_pdf_in_onhand_viewer", "Could not determine a PDF URL for the Onhand viewer. Open a direct PDF tab.")]), "open_pdf_in_onhand_viewer:not_pdf*1");
+	// The PDF tab shows the browser's own error page (a reader whose VPN changed
+	// country mid-session, 2026-11-28). Its wording once held "invalid
+	// certificate", and the failure was filed as bad arguments.
+	const backgroundSource = await readFile(new URL("../../packages/browser-extension/background.js", import.meta.url), "utf8");
+	const classifierStart = backgroundSource.indexOf("function classifyBlockedNavigation(");
+	const classifyBlockedNavigation = new Function(`${backgroundSource.slice(classifierStart, backgroundSource.indexOf("\n}\n", classifierStart) + 2)}\nreturn classifyBlockedNavigation;`)();
+	const runInNewContextBlocked = (url, probeError, title = "") => classifyBlockedNavigation({ url, title }, probeError ? new Error(probeError) : null).detail;
+	const blockedTab = (url, probeError, title = "") => `The PDF tab is blocked before it can load. ${runInNewContextBlocked(url, probeError, title)}`;
+	assert.equal(
+		reasons([failed("browser_open_pdf_in_onhand_viewer", blockedTab("https://papers.example/a.pdf", "Frame with ID 0 is showing error page"))]),
+		"open_pdf_in_onhand_viewer:error_page*1",
+		"an https PDF tab on the browser's error page has its own name",
+	);
+	assert.equal(
+		reasons([failed("browser_open_pdf_in_onhand_viewer", blockedTab("http://papers.example/a.pdf", "Frame with ID 0 is showing error page"))]),
+		"open_pdf_in_onhand_viewer:error_page*1",
+		"and so does a plain-HTTP one",
+	);
+	assert.match(
+		runInNewContextBlocked("http://papers.example/a.pdf", "Frame with ID 0 is showing error page"),
+		/error page or not-secure warning[\s\S]*could not be reached[\s\S]*tell them it did not load and to reload it/,
+		"a plain-HTTP error page is not described as only a not-secure warning",
+	);
+	assert.equal(
+		reasons([failed("browser_open_pdf_in_onhand_viewer", blockedTab("https://papers.example/a.pdf", "", "Just a moment..."))]),
+		"open_pdf_in_onhand_viewer:bot_wall*1",
+	);
+	assert.equal(
+		reasons([failed("browser_open_pdf_in_onhand_viewer", blockedTab("https://papers.example/a.pdf", "The page did not respond to scripts within 5000ms."))]),
+		"open_pdf_in_onhand_viewer:unresponsive*1",
+	);
+	// A PDF tab whose site has not answered: one bounded wait, then its own name.
+	const stillLoading = backgroundSource.match(/const TAB_STILL_LOADING_MESSAGE =\s+"([^"]+)";/)?.[1] || "";
+	assert.ok(stillLoading, "the still-loading message is defined");
+	assert.equal(reasons([failed("browser_open_pdf_in_onhand_viewer", stillLoading)]), "open_pdf_in_onhand_viewer:tab_loading*1");
+	assert.match(
+		backgroundSource,
+		/const sourceTab = await settlePendingPdfSourceTab\(await resolveTargetTab\(args\), args, openStartedAt\);/,
+		"the open step settles a tab that is mid-navigation before any step that reads it",
+	);
+	assert.match(
+		backgroundSource,
+		/if \(pdfTabLoadGaveUpRecently\(namedTab, targetArgs\)\) throw new Error\(TAB_STILL_LOADING_MESSAGE\);\s+\}\s+const tab = await resolveTargetTab\(targetArgs\);\s+if \(pdfTabLoadGaveUpRecently\(tab, targetArgs\)\) throw/,
+		"a second open of the same waiting tab is refused before another wait for it to load",
+	);
+	// The model hears it once, before its first call, with the tab named.
+	const unloaded = test.buildUnloadedPdfTabContextForTest({ message: stillLoading, tabId: 41 });
+	assert.match(unloaded, /\(tabId 41\) did not load: its site has not answered yet/);
+	assert.match(unloaded, /reply now, in one or two sentences and without calling tools/, "a question about that tab is answered at once");
+	assert.match(unloaded, /Read other open tabs only when the question names them or is plainly about them\./, "other tabs stay usable when asked for");
+	assert.match(
+		test.buildUnloadedPdfTabContextForTest({ message: blockedTab("https://papers.example/a.pdf", "Frame with ID 0 is showing error page") }),
+		/The PDF tab the user is on did not load: the browser is showing its own error or warning page there/,
+	);
+	assert.equal(test.buildUnloadedPdfTabContextForTest({ message: "This tab is a web page, not a PDF file" }), "", "other open failures add nothing");
+	assert.equal(test.buildUnloadedPdfTabContextForTest(undefined), "");
 	// A PDF tool aimed at a web page (a course site's file page).
 	assert.equal(reasons([failed("browser_pdf_search", "That tab is a web page, not a PDF in Onhand's viewer, so the PDF tools have nothing to read there. Read it with the page tools. If it links to a PDF file, open that link with browser_open_pdf_in_onhand_viewer (pdfUrl) and use the tab id it returns.")]), "pdf_search:not_pdf*1");
 	assert.equal(reasons([failed("browser_pdf_read_pages", "No PDF page text returned.")]), "pdf_read_pages:pdf_load*1");

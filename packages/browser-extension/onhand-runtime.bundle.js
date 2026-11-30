@@ -88020,8 +88020,16 @@ var ONHAND_DIAGNOSTICS_EVENT_NAMES = /* @__PURE__ */ new Set([
   "browser_run_js_started",
   "browser_run_js_succeeded",
   "browser_run_js_failed",
-  "feature_used"
+  "feature_used",
+  // Once a day while the browser runs with Onhand installed (background.js).
+  "extension_active"
 ]);
+var DIAGNOSTICS_QUEUE_STORAGE_KEY = "onhandDiagnosticsQueue";
+var DIAGNOSTICS_QUEUE_MAX_EVENTS = 40;
+var DIAGNOSTICS_QUEUE_MAX_AGE_MS = 24 * 60 * 60 * 1e3;
+var DIAGNOSTICS_MAX_TRIES = 6;
+var DIAGNOSTICS_SEND_TIMEOUT_MS = 1e4;
+var DIAGNOSTICS_RETRY_DELAYS_MS = [3e4, 2 * 6e4, 10 * 6e4, 30 * 6e4];
 var ONHAND_FEATURE_NAMES = /* @__PURE__ */ new Set([
   // How a question was asked, and on what.
   "ask_starter",
@@ -88042,8 +88050,12 @@ var ONHAND_FEATURE_NAMES = /* @__PURE__ */ new Set([
   "notes_downloaded",
   "rating_shown",
   "rating_clicked",
-  "rating_snoozed"
+  "rating_snoozed",
+  "feedback_opened",
+  "feedback_sent"
 ]);
+var ANSWER_FEEDBACK_REASONS = /* @__PURE__ */ new Set(["wrong", "off_topic", "unclear", "marks", "slow", "other"]);
+var ANSWER_FEEDBACK_COMMENT_MAX_CHARS = 1e3;
 var SUPPORTED_API_PROVIDERS = {
   [OPENAI_API_PROVIDER]: {
     id: OPENAI_API_PROVIDER,
@@ -88135,6 +88147,16 @@ var TOOL_RESULT_MAX_CHARS = 1800;
 var VISIBLE_TEXT_TOOL_MAX_CHARS = 2400;
 var PDF_READ_PREFLIGHT_MAX_PAGES = 12;
 var PDF_READ_PREFLIGHT_MAX_CHARS = 8e3;
+var SOLO_HIGHLIGHT_HINT = " If this answer needs more highlights, send all the remaining ones together in your next step, as one browser_highlight_text call: the first passage in text and the others in alsoHighlight, each with its note. Then write the answer: each separate step is a full round the user waits through.";
+var PDF_NOTE_UP_FRONT_RULE = "An answer from a PDF carries at least one note: give the highlight that carries the explanation its note in the same browser_highlight_text call (note and noteTitle). A note added afterwards costs another step.";
+var PDF_NOTE_MISSING_HINT = " None of this answer's highlights has a note yet, and an answer from a PDF carries at least one. In your next step, call browser_show_note on the highlight that carries the explanation (its annotationId is in these results), together with any highlights still to place; then write the answer. Do not highlight a passage again to add its note.";
+var REPEATED_HIGHLIGHT_HINT = " This passage was already highlighted for this answer, so nothing new was marked; the highlight stands as the answer's source. Do not highlight it or scroll to it again; a note for it goes through browser_show_note with this annotationId.";
+var OWN_HIGHLIGHT_SCROLL_HINT = " This highlight was placed for this answer and already counts as its source, so no scroll was needed. Do not scroll to this answer's other highlights; write the answer now.";
+var OWN_HIGHLIGHTS_NO_SCROLL_HINT = " This answer already has its own highlights as its sources, so no scroll is needed; write the answer now.";
+var PDF_PASSAGE_PREFLIGHT_MAX_PASSAGES = 5;
+var PDF_PASSAGE_PREFLIGHT_CONTEXT_CHARS = 450;
+var PDF_PASSAGE_PREFLIGHT_PASSAGE_CHARS = 900;
+var PDF_PASSAGE_PREFLIGHT_MAX_QUERY_CHARS = 600;
 var RECENT_CONTEXT_TURN_LIMIT = 4;
 var RECENT_CONTEXT_PROMPT_MAX_CHARS = 260;
 var RECENT_CONTEXT_REPLY_MAX_CHARS = 700;
@@ -88220,7 +88242,7 @@ Onhand's constitution:
 
 Default answer mode:
 - A request too vague to act on (a lone "?", "hmm", or a single unclear word) gets one short clarifying question about what the user wants from the page, with no page work.
-- When a question calls for page work, use as few steps as you can; every step is a full model round trip the user waits through. Once you know the supporting passages, place all of the answer's highlights in one step of parallel tool calls, and give each one that needs a note its note in the same browser_highlight_text call (its note field). Then write the answer. When the page's readable text is already in your context, mark and answer from it instead of reading the page again.
+- When a question calls for page work, use as few steps as you can; every step is a full model round trip the user waits through. Once you know the supporting passages, place all of the answer's highlights in one step: one browser_highlight_text call with the first passage in text and the others in alsoHighlight (parallel calls also count as one step), and give each one that needs a note its note in that same call (its note field). Then write the answer. When the page's readable text is already in your context, mark and answer from it instead of reading the page again.
 - For every question you answer from page material, create a durable source highlight on the exact visible/readable text that supports each point the answer states \u2014 one for a one-point answer, one per distinct point otherwise \u2014 then answer in chat referencing those highlights. This applies to ordinary factual questions too: do not answer chat-only when the page supports the claim. Exceptions: if the user explicitly asks for no page changes, answer in prose only; for a quick visual figure/diagram question, answer sidebar-only after capturing the image; and if the page genuinely does not support the claim, say so rather than forcing a generic highlight. Add a short note when the highlight is interpretive (name the passage's role or explain a hard step); a plain confirmatory highlight may stand without a note. Requests to teach, review, walk through, or summarize what a page says, requests for highlighting/notes, evidence location, learning/review source markers, or source/navigation work all create highlights as well, following the multi-point rules below.
 - If captured context already contains the needed text, answer from it and avoid extra inspection. If it does not, do one focused read of the current page before answering. Do not call the same read tool repeatedly unless the first result is unusable.
 - If the user asks about a named section, heading, phrase, table, row, value, tensor, or item and the visible snapshot does not contain it, call browser_extract_content once before saying it is missing, not visible, or asking the user to scroll. A visible-text-only read is not enough to rule out offscreen page content.
@@ -88323,7 +88345,8 @@ var OPEN_PDF_VIEWER_SCHEMA = typebox_exports.Object({
 });
 var PDF_SEARCH_SCHEMA = typebox_exports.Object({
   ...TAB_MATCH_SCHEMA,
-  query: typebox_exports.String({ description: "Exact word or phrase to search across the full extracted PDF text" }),
+  query: typebox_exports.String({ description: "Word or phrase to search across the full extracted PDF text" }),
+  alsoSearch: typebox_exports.Optional(typebox_exports.Array(typebox_exports.String(), { description: "Other wordings or related terms to search for in this same call (up to 5). Put every search you intend to make here instead of calling the tool again: each call is a full model round the user waits through." })),
   maxMatches: typebox_exports.Optional(typebox_exports.Number({ description: "Maximum number of PDF text matches to return" })),
   maxContextChars: typebox_exports.Optional(typebox_exports.Number({ description: "Context characters to include before and after each match" }))
 });
@@ -88408,8 +88431,17 @@ var CAPTURE_STATE_SCHEMA = typebox_exports.Object({
 var HIGHLIGHT_TEXT_SCHEMA = typebox_exports.Object({
   ...TAB_MATCH_SCHEMA,
   text: typebox_exports.String({ description: "Exact visible or PDF-reader text to highlight on the page" }),
-  note: typebox_exports.Optional(typebox_exports.String({ description: `Optional short interpretive margin note to attach to this highlight as soon as it lands (${MARK_POLICY.noteShapePhrase}); same rules as browser_show_note. Use it instead of a separate browser_show_note call for a highlight you are placing now.` })),
+  note: typebox_exports.Optional(typebox_exports.String({ description: `Optional short interpretive margin note to attach to this highlight as soon as it lands (${MARK_POLICY.noteShapePhrase}); same rules as browser_show_note. Use it instead of a separate browser_show_note call for a highlight you are placing now. An answer from a PDF needs at least one note.` })),
   noteTitle: typebox_exports.Optional(typebox_exports.String({ description: `Title shown above the note: ${MARK_POLICY.noteTitlePhrase}, not a generic word such as "Note" or "Key point". Set it whenever note is set.` })),
+  alsoHighlight: typebox_exports.Optional(typebox_exports.Array(
+    typebox_exports.Object({
+      text: typebox_exports.String({ description: "Exact visible or PDF-reader text of this passage" }),
+      note: typebox_exports.Optional(typebox_exports.String({ description: "Its margin note, by the same rules as note. A passage that needs a note gets it here: a note added afterwards costs another round." })),
+      noteTitle: typebox_exports.Optional(typebox_exports.String({ description: "Title shown above its note" })),
+      tabId: OPTIONAL_NUMBER_OR_STRING_SCHEMA("Its tab, when the passage is in another tab than the one this call targets")
+    }),
+    { description: "The answer's other highlights, placed by this same call after text, in order. Each passage that needs a note carries it here (note and noteTitle), like the first. Put every remaining highlight of the answer here instead of calling browser_highlight_text once per passage: each separate call is a full round the user waits through." }
+  )),
   occurrence: typebox_exports.Optional(typebox_exports.Number({ description: "1-based occurrence of the match to highlight" })),
   clearExisting: typebox_exports.Optional(typebox_exports.Boolean({ description: "Clear existing Onhand highlights first. Defaults to false so follow-up source highlights accumulate." })),
   scrollIntoView: typebox_exports.Optional(typebox_exports.Boolean({ description: "Scroll the highlighted match into view. Always on for turn highlights; false is not honored." })),
@@ -88440,6 +88472,15 @@ var SHOW_NOTE_SCHEMA = typebox_exports.Object({
   annotationId: typebox_exports.String({ description: "Annotation ID returned by browser_highlight_text" }),
   note: typebox_exports.String({ description: `A short interpretive marginal note (${MARK_POLICY.noteShapePhrase}) shown near the highlighted content. Name the passage's role or explain the hard step; do not paraphrase the highlight. The note carries the explanation for its mark.` }),
   label: typebox_exports.Optional(typebox_exports.String({ description: `Title shown above the note: ${MARK_POLICY.noteTitlePhrase}, not a generic word such as "Note" or "Key point". Give every note one.` })),
+  alsoNote: typebox_exports.Optional(typebox_exports.Array(
+    typebox_exports.Object({
+      annotationId: typebox_exports.String({ description: "Annotation ID of another highlight" }),
+      note: typebox_exports.String({ description: "Its note, by the same rules as note" }),
+      label: typebox_exports.Optional(typebox_exports.String({ description: "Title shown above its note" })),
+      tabId: OPTIONAL_NUMBER_OR_STRING_SCHEMA("Its tab, when that highlight is in another tab than the one this call targets")
+    }),
+    { description: "The answer's other notes, added by this same call, each on its own highlight. Put every remaining note here instead of calling browser_show_note once per note: each separate call is a full round the user waits through." }
+  )),
   scrollIntoView: typebox_exports.Optional(typebox_exports.Boolean({ description: "Keep the highlighted content in view when showing the note. Always on for turn notes; false is not honored." }))
 });
 var SCROLL_TO_ANNOTATION_SCHEMA = typebox_exports.Object({
@@ -88660,6 +88701,16 @@ function isTransientProviderError(error2) {
   if (/exceeded your current quota|insufficient_quota|credits are depleted|resets tomorrow|try again tomorrow|switch to your own api key/.test(message)) return false;
   return /overloaded|rate limit|too many requests|temporarily unavailable|please try again|timed out|timeout|econnreset|socket hang up|\b(429|500|502|503|504|529)\b/.test(message);
 }
+var CONNECTION_ERROR_PATTERN = /^(?:error: )?connection error\.?$|\bnetwork ?error\b|failed to fetch|fetch failed|load failed|error in input stream|err_(?:network_changed|internet_disconnected|connection_\w+|name_not_resolved)|connection (?:was )?(?:lost|closed|reset)|^terminated$/i;
+function isConnectionError2(error2) {
+  const message = String(error2?.message || error2 || "").trim();
+  return Boolean(message) && CONNECTION_ERROR_PATTERN.test(message);
+}
+var CONNECTION_RETRY_DELAYS_MS = [2500, 8e3];
+var CONNECTION_RETRY_HUNG_MS = 15e3;
+function describeConnectionError(rawMessage) {
+  return isConnectionError2(rawMessage) ? "Onhand lost its connection while answering. Check your internet connection, then ask again." : "";
+}
 var MAX_PROVIDER_RETRY_DELAY_MS = 6e4;
 function providerRetryDelayMs(message) {
   const match2 = String(message || "").match(/retry in (?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?/i);
@@ -88863,22 +88914,34 @@ var COMPACT_TEACHING_HIGHLIGHT_FAILURE_ABORT_LIMIT = 3;
 var HIGHLIGHT_SKIP_ORIGINAL_OVER_CHARS = 320;
 var HIGHLIGHT_COMMAND_TIMEOUT_MS = 6e3;
 var HIGHLIGHT_TOOL_CALL_TIMEOUT_MS = 12e3;
+var MISSING_ANNOTATION_RESTORE_TIMEOUT_MS = 3e4;
 var HIGHLIGHT_SCAN_DEADLINE_MS = 8e3;
 function highlightRetryBudgetSpent(deadline, now = Date.now()) {
   return deadline > 0 && now >= deadline;
 }
 var ANNOTATION_COMMAND_TIMEOUT_MS = 12e3;
 var MISSING_ANNOTATION_ERROR_PATTERN = /no annotation found with id|annotation not found/i;
+function missingAnnotationElsewhereMessage(annotationId, title) {
+  const page = compactActionText(title);
+  return [
+    `Annotation not found: ${annotationId}.`,
+    `That highlight is on another page of this session${page ? ` (${JSON.stringify(truncate2(page, 80))})` : ""}, which is not open now and could not be reopened.`,
+    "Do not highlight its text on the current page and do not call browser_scroll_to_annotation for it again.",
+    "Answer from what the conversation already established, and tell the reader that the source page is closed."
+  ].join(" ");
+}
 var TEACHING_SOURCE_HIGHLIGHT_MAX = 6;
 var TEACHING_SOURCE_NOTE_MAX = 6;
 var COMPACT_TEACHING_HIGHLIGHT_ERROR_LIMIT = 2;
 var COMPACT_TEACHING_NOTE_ERROR_LIMIT = 2;
 var STRUCTURED_SOURCE_NOTE_MAX = 3;
 var COMPARISON_SOURCE_HIGHLIGHT_MAX = 4;
+var COMPARISON_SIDE_MAX = 6;
 var STRUCTURED_SOURCE_HIGHLIGHT_ERROR_LIMIT = 2;
 var REVIEW_SOURCE_HIGHLIGHT_SOFT_TARGET = 10;
 var REVIEW_SOURCE_HIGHLIGHT_MAX = 20;
 var REVIEW_SOURCE_NOTE_MAX = 20;
+var ALSO_HIGHLIGHT_MAX = REVIEW_SOURCE_HIGHLIGHT_MAX - 1;
 function shouldTryHighlightScanFallbackBeforeOriginal(value) {
   const text = normalizeHighlightRetryCandidate(value);
   if (!text || text.length > 100) return false;
@@ -89055,7 +89118,8 @@ async function withToolCommandTimeout(label, timeoutMs, run) {
 }
 function countToolTracesByState(request2, toolName2, states = []) {
   const allowedStates = new Set(states);
-  return (Array.isArray(request2?.toolTraces) ? request2.toolTraces : []).filter((trace) => {
+  const inCall = toolName2 === "browser_show_note" && allowedStates.has("complete") ? Math.max(0, Number(request2?.inCallNoteCredit) || 0) : 0;
+  return inCall + (Array.isArray(request2?.toolTraces) ? request2.toolTraces : []).filter((trace) => {
     if (trace?.toolName !== toolName2) return false;
     return !allowedStates.size || allowedStates.has(trace?.state);
   }).length;
@@ -89309,7 +89373,11 @@ function preferredHighlightMissError(matcherError, scanError) {
 function classifyToolFailureTrace(trace, context = {}) {
   const text = String(trace?.error || trace?.resultSummary || "").toLowerCase();
   if ((trace?.resultDetails?.guardrail?.kind || trace?.details?.guardrail?.kind) === "turn_length_answer_now") return "turn_limit";
-  if (isGuardrailBlockedTrace(trace) || text.startsWith("guardrail blocked")) return "guard";
+  if (isGuardrailBlockedTrace(trace) || text.startsWith("guardrail blocked")) return guardFailureReason(trace);
+  if (/browser is showing (?:its own |an? )?(?:error|not-secure)/.test(text)) return "error_page";
+  if (/tab is still loading/.test(text)) return "tab_loading";
+  if (/bot-verification challenge/.test(text)) return "bot_wall";
+  if (/not responding to scripts/.test(text)) return "unresponsive";
   if (/timed? ?out|timeout|took too long/.test(text)) return "timeout";
   if (/on the page but hidden/.test(text)) return "hidden";
   if (/unsupported pdf annotation surface|pdf in an embedded viewer|no readable text layer|does not expose selectable page text/.test(text)) return "pdf_surface";
@@ -89336,6 +89404,24 @@ function classifyToolFailureTrace(trace, context = {}) {
   if (/failed to load the pdf|invalid pdf structure|no pdf page text returned|no pdf document is loaded/.test(text)) return "pdf_load";
   if (/invalid|expected|required|\brequires\b|must be|schema|validation/.test(text)) return "bad_args";
   return "other";
+}
+var GUARD_FAILURE_REASONS = [
+  // A highlight or note budget for this kind of answer was reached.
+  [/budget|^surplus_/, "guard_budget"],
+  // Refused after calls of the same kind kept failing.
+  [/failure|^highlight_timeout_tab$/, "guard_fails"],
+  // A tab id that this turn had not seen.
+  [/^untrusted_tab_target$/, "guard_tab"],
+  // The words to mark were too thin to be a source (a heading, a number).
+  [/^weak_|^named_formula_highlight_mismatch$|^concept_location_needs_explanatory_highlight$/, "guard_weak"],
+  // Marks are held this turn: the reader asked for none, or a quiz is open.
+  [/^no_page_changes_requested$|^quiz_marks_held$/, "guard_held"],
+  // The same open, navigation or read again.
+  [/^duplicate_|^repeated_viewport_read_loop$/, "guard_repeat"]
+];
+function guardFailureReason(trace) {
+  const kind = String(trace?.resultDetails?.guardrail?.kind || trace?.details?.guardrail?.kind || "");
+  return GUARD_FAILURE_REASONS.find(([pattern]) => pattern.test(kind))?.[1] || "guard";
 }
 var TOOL_FAILURE_REASONS_MAX_CHARS = 160;
 function summarizeToolFailureReasons(traces = [], context = {}) {
@@ -91815,7 +91901,9 @@ function shouldRequirePdfAnchorRetry(request2) {
   if (!request2 || request2.aborted || request2.pdfAnchorRetry) return false;
   if (promptForbidsPageChanges(request2.displayPrompt)) return false;
   if (!hasCompletedToolTrace(request2, "browser_pdf_read_pages")) return false;
-  return !(hasCompletedToolTrace(request2, "browser_highlight_text") && hasCompletedToolTrace(request2, "browser_show_note"));
+  const marked = hasCompletedToolTrace(request2, "browser_highlight_text");
+  if (!marked && completedReusedAnchorCount(request2) > 0) return false;
+  return !(marked && hasCompletedToolTrace(request2, "browser_show_note"));
 }
 function promptAsksForVisualMechanism(prompt) {
   const text = ownWordsPromptText(prompt);
@@ -91866,6 +91954,28 @@ function buildPdfAnchorRetryPrompt(request2, assistantText) {
   const traces = Array.isArray(request2?.toolTraces) ? request2.toolTraces : [];
   const pdfTraceText = traces.filter((trace) => trace?.state === "complete" && ["browser_pdf_search", "browser_pdf_read_pages", "browser_pdf_jump_to_page"].includes(trace.toolName)).map((trace) => `${trace.toolName}:
 ${truncateStructuredText(String(trace.resultSummary || ""), 2400)}`).filter(Boolean).join("\n\n");
+  const marked = /* @__PURE__ */ new Set();
+  const marks = traces.filter(isCompletedSourceHighlightTrace).map((trace) => {
+    const annotationId = markerGateAnnotationId(trace);
+    if (!annotationId || marked.has(annotationId)) return "";
+    marked.add(annotationId);
+    const tabId = String(trace?.resultSummary || "").match(/\[tabId (\d+)\]/)?.[1];
+    const text = truncate2(String(trace?.args?.text || "").replace(/\s+/g, " ").trim(), 110);
+    return `- annotationId ${annotationId}${tabId ? ` (tabId ${tabId})` : ""}${text ? `: "${text}"` : ""}`;
+  }).filter(Boolean);
+  if (marks.length && !hasCompletedToolTrace(request2, "browser_show_note")) {
+    const one = marks.length === 1;
+    return [
+      `The highlight${one ? "" : "s"} for this answer ${one ? "is" : "are"} in place, but ${one ? "it has no note" : "none has a note"}, and an answer from a PDF carries at least one.`,
+      `Call browser_show_note on the highlight that carries the explanation: ${MARK_POLICY.noteShapePhrase}, ${MARK_POLICY.noteJobPhrase}, with a title, and not a paraphrase of the highlight. More than one note goes in the same call: the first as annotationId and note, the others in alsoNote.`,
+      marks.join("\n"),
+      "Do not call browser_highlight_text, browser_pdf_jump_to_page or browser_scroll_to_annotation for this: the highlights are already on the page, and nothing needs to be marked or shown again.",
+      "After the note lands, give your answer again as written below, citing the same highlights. Do not say that you highlighted or added a note.",
+      `Original user question: ${stripVoicePromptPrefix(request2?.displayPrompt || "")}`,
+      assistantText ? `Your answer:
+${truncateStructuredText(assistantText, 3e3)}` : ""
+    ].filter(Boolean).join("\n\n");
+  }
   return [
     "You read PDF pages for this answer but did not leave a durable PDF source highlight.",
     "Before answering, call browser_pdf_jump_to_page if useful, then call browser_highlight_text with exact text copied from the PDF page/read result, then call browser_show_note with one short marginal note under 280 characters on that highlight.",
@@ -91950,13 +92060,16 @@ function isCompletedSourceHighlightTrace(trace) {
   const details = trace?.details || trace?.resultDetails;
   return Boolean(details && /\bannotationId\b/i.test(JSON.stringify(details)));
 }
+function inCallHighlightCredit(request2) {
+  return Math.max(0, Number(request2?.inCallHighlightCredit) || 0);
+}
 function completedSourceHighlightCount(request2) {
   const traceCount = (Array.isArray(request2?.toolTraces) ? request2.toolTraces : []).filter(isCompletedSourceHighlightTrace).length;
   const actionCount = (Array.isArray(request2?.pageActions) ? request2.pageActions : []).filter((action) => String(action?.key || "").startsWith("highlight:") || action?.label === "Highlighted text" || action?.type === "highlight" || action?.type === "annotation" && action?.annotationId).length;
-  return Math.max(traceCount, actionCount);
+  return Math.max(traceCount, actionCount) + inCallHighlightCredit(request2);
 }
 function completedSourceHighlightTraceCount(request2) {
-  return (Array.isArray(request2?.toolTraces) ? request2.toolTraces : []).filter(isCompletedSourceHighlightTrace).length;
+  return (Array.isArray(request2?.toolTraces) ? request2.toolTraces : []).filter(isCompletedSourceHighlightTrace).length + inCallHighlightCredit(request2);
 }
 function isCompletedReusedAnchorTrace(trace) {
   if (trace?.state !== "complete" || trace?.toolName !== "browser_scroll_to_annotation") return false;
@@ -92285,16 +92398,19 @@ function deterministicPdfReviewScope(request2) {
   const traces = (Array.isArray(request2?.toolTraces) ? request2.toolTraces : []).filter(
     (trace) => trace?.state === "complete"
   );
-  const searches = traces.filter((trace) => trace?.toolName === "browser_pdf_search").map((trace) => {
+  const searches = traces.filter((trace) => trace?.toolName === "browser_pdf_search" && trace?.args?.passagesOnly !== true).flatMap((trace) => {
     const details = trace?.resultDetails || {};
     const search = details?.search || details;
-    const coverage = search?.coverage || {};
-    return {
-      query: String(search?.query || trace?.effectiveArgs?.query || trace?.args?.query || "").trim().toLowerCase(),
-      searchedPageCount: Number(coverage.searchedPageCount || 0),
-      totalPageCount: Number(coverage.totalPageCount || 0),
-      searchedAllPages: coverage.searchedAllPages === true
-    };
+    const entries = Array.isArray(search?.queries) && search.queries.length > 1 ? search.queries : [search];
+    return entries.map((entry) => {
+      const coverage = entry?.coverage || {};
+      return {
+        query: String(entry?.query || trace?.effectiveArgs?.query || trace?.args?.query || "").trim().toLowerCase(),
+        searchedPageCount: Number(coverage.searchedPageCount || 0),
+        totalPageCount: Number(coverage.totalPageCount || 0),
+        searchedAllPages: coverage.searchedAllPages === true
+      };
+    });
   }).filter((search) => search.totalPageCount > 0);
   const uniqueQueries = new Set(searches.map((search) => search.query).filter(Boolean));
   if (uniqueQueries.size < 2 || searches.length < 2) return null;
@@ -92382,7 +92498,7 @@ function buildFinalAssistantReply(assistantText, finalError, request2 = null) {
 Voice ended before this answer was completed.` : "Voice ended before an answer was completed. Ask the complete question again to continue.";
   }
   if (!finalError) return ensurePdfAbsenceReviewScope(text, request2) || "(No reply generated.)";
-  const errorReply = `Error: ${describeRejectedApiKey(finalError.message, request2?.settings) || humanizeProviderErrorMessage(finalError.message) || "Prompt failed."}`;
+  const errorReply = `Error: ${describeRejectedApiKey(finalError.message, request2?.settings) || describeConnectionError(finalError.message) || humanizeProviderErrorMessage(finalError.message) || "Prompt failed."}`;
   const automatedRetryFailedBeforeFreshText = Boolean(request2?.pdfAnchorRetry || request2?.pageSourceMarkerRetry || request2?.blankReplyRetry) && !String(request2?.reply || "").trim();
   if (automatedRetryFailedBeforeFreshText) return errorReply;
   if (!text) return errorReply;
@@ -93510,7 +93626,7 @@ function buildLaneReasoningProfile(settings2, prompt, attachments = []) {
       promptPolicy: [
         "Runtime policy: Page note-taking. The user asked for notes on this page, and the on-page marks are the deliverable.",
         "Read the ENTIRE piece before placing any marks: call browser_extract_content (no small maxChars), and while its excerpt says the page continues, call it again with the startBlock it reports until you reach the end. The captured snapshot covers only the visible top of the page.",
-        `Then mark the piece start to end, placing all the marks in one step of parallel browser_highlight_text calls: one highlight per key point someone reviewing it would want \u2014 the thesis, each main argument or turn, the key evidence or examples, and the conclusion \u2014 spread across the whole piece rather than clustered at the top; typically around ${REVIEW_SOURCE_HIGHLIGHT_SOFT_TARGET} marks for an essay or article, more for a long one.`,
+        `Then mark the piece start to end, placing all the marks in one step (one browser_highlight_text call with the first passage in text and the others in alsoHighlight): one highlight per key point someone reviewing it would want \u2014 the thesis, each main argument or turn, the key evidence or examples, and the conclusion \u2014 spread across the whole piece rather than clustered at the top; typically around ${REVIEW_SOURCE_HIGHLIGHT_SOFT_TARGET} marks for an essay or article, more for a long one.`,
         "Highlight one exact sentence or clause per mark: never glue a heading onto body text, never cut a word, and leave out footnote markers.",
         "Give each interpretive highlight a browser_show_note (one to two sentences) saying why the point matters or how it connects to the rest; a plainly stated fact may stand without one. Notes interpret \u2014 they never paraphrase the highlight.",
         "Keep the chat reply to one or two lines: how many points you marked and the piece's main takeaway in a sentence. The takeaway synthesizes the whole piece, so it carries no citation chips. Do not list or restate the marks or notes in chat. Never mention internal budgets, guardrails, or tool limits in the reply."
@@ -94011,6 +94127,18 @@ function askFeatureNames(input) {
   if (isOnhandPdfViewerUrl(url) || isLikelyPdfUrlForAutoHandoff(url) || /^file:.*\.pdf(?:[?#]|$)/i.test(url)) names.push("ask_on_pdf");
   else if (isGoogleDocsDocumentUrlForContext(url)) names.push("ask_on_doc");
   return names;
+}
+function describeUnloadedPdfTab(message) {
+  const text = String(message || "");
+  if (/tab is still loading/i.test(text)) return "its site has not answered yet, so the tab is still loading";
+  if (/browser is showing (?:its own |an? )?(?:error|not-secure)/i.test(text)) return "the browser is showing its own error or warning page there instead of the PDF";
+  return "";
+}
+function buildUnloadedPdfTabContext(failure) {
+  const reason = describeUnloadedPdfTab(failure?.message);
+  if (!reason) return "";
+  const tabId = Number(failure?.tabId || 0);
+  return `The PDF tab the user is on${tabId > 0 ? ` (tabId ${tabId})` : ""} did not load: ${reason}. Onhand could not open or read it, and no tool can this turn: do not call browser_open_pdf_in_onhand_viewer, the PDF tools or the page-reading tools on it. A question about that tab ("this paper", "this page", "here") cannot be answered from other tabs: reply now, in one or two sentences and without calling tools, that the tab has not loaded and that reloading it (or checking the connection) and asking again will fix it. Read other open tabs only when the question names them or is plainly about them.`;
 }
 function shouldAutoOpenPdfViewerForTab(tab) {
   if (typeof tab?.id !== "number") return false;
@@ -94909,7 +95037,7 @@ ${String(prompt || "").trim() || "(See attached files.)"}`,
     "- If the captured context already includes the needed text, answer from it without extra read tools; still anchor each page point you state with a highlight.",
     `- Source-thorough path: if the question has distinct subclaims or asks for support/evidence, highlight each key point you actually explain; do not add extra highlights just to increase source count. ${MARK_POLICY.comparisonMarks} For roadmap/list/process/derivation/proof prompts, mark every required top-level item before child/subtopic items; do not silently drop required items that the page contains. Do not highlight full algorithms or every sub-step unless asked. Keep the answer concise.`,
     "- Roadmap/list/navigation answers need the actual supporting list or linked items, not a heading-only highlight. Each named step/item in chat needs its own source highlight, or one highlighted source list/table/span that literally contains every named item. If a heading-only highlight is blocked, retry with the item's explanatory sentence under that heading. If a required item still cannot be highlighted after retry, keep it in the answer without a user-facing marker note \u2014 never silently omit the item itself.",
-    "- For list-shaped visible/readable text, highlight the exact item words one item at a time: one highlight per item, all placed in the same step as parallel calls. Treat Markdown bullets and heading markers in tool output as structure cues, not part of the page text to quote.",
+    "- For list-shaped visible/readable text, highlight the exact item words one item at a time: one highlight per item, all placed in the same step (one browser_highlight_text call: the first item in text, the others in alsoHighlight). Treat Markdown bullets and heading markers in tool output as structure cues, not part of the page text to quote.",
     "- If a page-wide list appears partial in the visible snapshot, use browser_extract_content once before answering. Do not substitute nearby headings for missing list items.",
     "- If the user asks about a named section, heading, phrase, table, row, value, tensor, or item that is not in the visible snapshot, use browser_extract_content once before saying it is missing, not visible, or asking the user to scroll. A visible-text-only read is not enough to rule out offscreen page content.",
     "- Do not call browser_extract_content more than once unless the first result is unusable. Finish any reading before your first highlight, so each point is marked once from the text you will quote.",
@@ -95122,10 +95250,28 @@ function formatArtifactList(artifacts) {
    ${summary.url || "(no url)"}`;
   }).join("\n");
 }
+function formatPdfWordMatchesForModel(wordMatches, maxPassages, maxChars) {
+  return wordMatches.slice(0, maxPassages).map((passage, index) => {
+    const words = Array.isArray(passage.matchedWords) && passage.matchedWords.length ? ` words found: ${truncate2(passage.matchedWords.join(", "), 120)}` : "";
+    const text = truncateStructuredText(String(passage.text || passage.snippet || ""), maxChars);
+    return `${index + 1}. [p. ${passage.pageNumber || "?"}]${words}
+   ${passage.startsPage ? "" : "\u2026"}${text}${passage.endsPage ? "" : "\u2026"}`;
+  });
+}
 function formatPdfSearchForModel(details) {
   const search = details.search || details || {};
+  if (Array.isArray(search.queries) && search.queries.length > 1) {
+    const blocks = search.queries.map((entry) => formatOnePdfSearchForModel(entry, { maxMatches: 4, maxPassages: 3, passageChars: 700 }));
+    return `${blocks.join("\n\n")}
+
+These are all the searches of this call. Mark and answer from what they found; read a page with browser_pdf_read_pages only if a passage is cut short of what you need.`;
+  }
+  return formatOnePdfSearchForModel(search, { maxMatches: 12, maxPassages: 5, passageChars: 900 });
+}
+function formatOnePdfSearchForModel(search, limits) {
   const query = String(search.query || "").trim();
   const matches = Array.isArray(search.matches) ? search.matches : [];
+  const wordMatches = Array.isArray(search.wordMatches) ? search.wordMatches : [];
   const coverage = search.coverage || {};
   const totalMatches = typeof search.totalMatchCount === "number" ? search.totalMatchCount : typeof search.matchCount === "number" ? search.matchCount : matches.length;
   const searchedPageCount = Number(coverage.searchedPageCount || 0);
@@ -95135,6 +95281,14 @@ function formatPdfSearchForModel(details) {
   const coverageLine = hasCoverage ? `Exact-text coverage: ${searchedPageCount}/${totalPageCount || "?"} PDF pages${searchedAllPages ? " (complete)" : " (incomplete)"}.` : "Exact-text coverage was not reported; do not describe this as a whole-document verification.";
   if (!matches.length) {
     const miss = `No PDF matches found${query ? ` for "${truncate2(query, 120)}"` : ""}.`;
+    if (wordMatches.length) {
+      return [
+        `${miss} ${coverageLine}`,
+        "The phrase is not in the PDF as typed. These passages hold its words (other word forms and look-alike letters count), best first:",
+        ...formatPdfWordMatchesForModel(wordMatches, limits.maxPassages, limits.passageChars),
+        "They are the PDF's own text: copy exact words from them to highlight. They do not show that the exact phrase is absent for a whole-document claim."
+      ].join("\n");
+    }
     if (search.textLayer?.likelyScanned) {
       return [
         miss,
@@ -95146,10 +95300,10 @@ function formatPdfSearchForModel(details) {
     return [
       miss,
       coverageLine,
-      "This rules out only this exact wording, not synonymous wording or a concept stated elsewhere. For an absence or whole-document claim, search multiple conceptually distinct phrasings and read the governing sections plus relevant matches/cross-references before answering."
+      "Neither the phrase nor its words in another form are in the PDF's text. This rules out only this exact wording and other forms of its words, not synonymous wording or a concept stated elsewhere. For an absence or whole-document claim, search conceptually distinct phrasings (several in one call, with alsoSearch) and read the governing sections plus relevant matches/cross-references before answering."
     ].join(" ");
   }
-  const lines = matches.slice(0, 12).map((match2, index) => {
+  const lines = matches.slice(0, limits.maxMatches).map((match2, index) => {
     const page = match2.pageNumber || "?";
     const anchorText = truncate2(match2.matchedText || match2.text || query || "match", 120);
     const snippet = truncateStructuredText(match2.snippet || [match2.before, match2.matchedText, match2.after].filter(Boolean).join(" "), 420);
@@ -95548,10 +95702,12 @@ ${nearby}` : "", message].filter(Boolean).join("\n");
     case "browser_scroll_to_annotation": {
       const annotationId = details.annotation?.annotationId || "(unknown annotation)";
       const previousAnnotationId = details.restoredAnnotation?.previousAnnotationId;
+      const movedTo = String(details.restoredAnnotation?.movedTo || "");
+      const where = movedTo && details.tab ? ` It is on ${formatCompactTab(details.tab)}${movedTo === "reopened" ? ", which had been closed and is open again behind the current tab" : ", not the tab this call named"}; use that tabId for any further work on it.` : "";
       if (previousAnnotationId && previousAnnotationId !== annotationId) {
-        return `Scrolled to annotationId ${annotationId}. This is the same source highlight as ${previousAnnotationId}, put back after its page reloaded; cite it as ${annotationId}.`;
+        return `Scrolled to annotationId ${annotationId}. This is the same source highlight as ${previousAnnotationId}, put back ${movedTo === "reopened" ? "on its reopened page" : "after its page reloaded"}; cite it as ${annotationId}.${where}`;
       }
-      return `Scrolled to annotationId ${annotationId}.`;
+      return `Scrolled to annotationId ${annotationId}.${where}`;
     }
     case "browser_clear_annotations":
       return "Cleared Onhand annotations on the page.";
@@ -95776,7 +95932,9 @@ function buildSurplusHighlightGuardResult(toolName2, commandName, prompt, reques
   if (promptAsksForExternalBrowsing(ownWordsPromptText(prompt))) return null;
   const highlightCount = completedSourceHighlightCount(request2);
   if (highlightCount < 2) return null;
-  if (highlightCount >= COMPARISON_SOURCE_HIGHLIGHT_MAX) {
+  const comparisonEntities = extractComparisonEntities(prompt);
+  const highlightCap = Math.max(COMPARISON_SOURCE_HIGHLIGHT_MAX, Math.min(comparisonEntities.length, COMPARISON_SIDE_MAX));
+  if (highlightCount >= highlightCap) {
     return {
       guardrail: {
         kind: "surplus_comparison_highlight",
@@ -95790,21 +95948,19 @@ function buildSurplusHighlightGuardResult(toolName2, commandName, prompt, reques
       }
     };
   }
-  const comparisonEntities = extractComparisonEntities(prompt);
-  if (comparisonEntities.length >= 2) {
-    const citations = completedSourceHighlightCitations(request2);
-    const covered = comparisonEntities.filter(
-      (entity) => citations.some((citation) => sourceCitationProvidesExplanatoryComparisonSupport(citation, entity))
-    ).length;
-    if (covered < Math.min(2, comparisonEntities.length)) return null;
-  }
+  if (comparisonEntities.length < 2) return null;
+  const citations = completedSourceHighlightCitations(request2);
+  const covered = comparisonEntities.filter(
+    (entity) => citations.some((citation) => sourceCitationProvidesExplanatoryComparisonSupport(citation, entity))
+  ).length;
+  if (covered < comparisonEntities.length) return null;
   return {
     guardrail: {
       kind: "surplus_comparison_highlight",
       blockedTool: toolName2,
       blockedCommand: commandName,
       message: [
-        "Two comparison source highlights already succeeded, which is enough for this compare/contrast answer.",
+        comparisonEntities.length > 2 ? "Every side of this comparison already has a source highlight, which is enough for this compare/contrast answer." : "Two comparison source highlights already succeeded, which is enough for this compare/contrast answer.",
         `Do not call ${toolName2} again for this comparison unless the user explicitly asks for more evidence.`,
         hasCompletedToolTrace(request2, "browser_show_note") ? "Answer now from the existing comparison highlights. Keep the comparison concise." : "If one highlight captures the practical difference, add one short browser_show_note under 280 characters to that highlight; otherwise answer now from the existing comparison highlights. Keep the comparison concise."
       ].join(" ")
@@ -95968,7 +96124,9 @@ function collectResearchScaffoldingTabIds(request2) {
 function workspaceTabWasOpenedByRequest(request2, tabId) {
   const targetTabId = Number(tabId || 0);
   return targetTabId > 0 && (Array.isArray(request2?.toolTraces) ? request2.toolTraces : []).some(
-    (trace) => trace?.state === "complete" && ["browser_navigate", "browser_open_pdf_in_onhand_viewer"].includes(String(trace?.toolName || "")) && traceTargetTabId(trace) === targetTabId
+    (trace) => trace?.state === "complete" && (["browser_navigate", "browser_open_pdf_in_onhand_viewer"].includes(String(trace?.toolName || "")) || // A scroll that found its mark's page in another tab, or reopened
+    // it, names that tab for the work that follows.
+    trace?.toolName === "browser_scroll_to_annotation" && Boolean(trace?.resultDetails?.restoredAnnotation?.movedTo)) && traceTargetTabId(trace) === targetTabId
   );
 }
 function isSectionNumberOnlyHighlightText(value) {
@@ -96082,10 +96240,13 @@ function extractComparisonEntities(prompt) {
   for (const pattern of patterns) {
     const match2 = text.match(pattern);
     if (!match2) continue;
-    const entities = [cleanComparisonEntity(match2[1]), cleanComparisonEntity(match2[2])].filter(Boolean);
+    const entities = [match2[1], match2[2]].flatMap(splitComparisonList).map(cleanComparisonEntity).filter(Boolean);
     if (entities.length >= 2) return Array.from(new Set(entities));
   }
   return [];
+}
+function splitComparisonList(value) {
+  return String(value || "").split(/\s*,\s*(?:(?:and|or)\s+)?|\s+(?:and|or|vs\.?|versus)\s+/i);
 }
 function sourceTextCoversEntity(sourceText, entity) {
   const source = normalizeEntityText(sourceText);
@@ -96247,7 +96408,7 @@ function buildSurplusTeachingHighlightGuardResult(toolName2, commandName, prompt
       message: [
         `${completedSourceHighlightCount(request2)} source highlights already cover the key concepts for this teaching answer.`,
         `Do not call ${toolName2} again for this turn.`,
-        `Give each interpretive highlight that still lacks one a short browser_show_note under ${ON_PAGE_NOTE_MAX_CHARS} characters, then answer from the marks. Keep the answer concise.`,
+        `Give each interpretive highlight that still lacks one a short browser_show_note under ${ON_PAGE_NOTE_MAX_CHARS} characters, all in one call (the others in its alsoNote), then answer from the marks. Keep the answer concise.`,
         "Do not claim the highlighter failed."
       ].join(" ")
     }
@@ -96334,7 +96495,7 @@ function buildCompactTeachingHighlightBudgetGuardResult(toolName2, commandName, 
       message: [
         `${highlightCount} source highlight${highlightCount === 1 ? "" : "s"} already succeeded and ${errorCount} later highlight attempts failed.`,
         `Do not call ${toolName2} again for this compact teaching answer.`,
-        "Give each interpretive highlight that lacks one a short browser_show_note under 280 characters, then answer from the marks.",
+        "Give each interpretive highlight that lacks one a short browser_show_note under 280 characters, all in one call (the others in its alsoNote), then answer from the marks.",
         "Keep the sidebar answer compact. Do not claim the highlighter failed or describe tool work."
       ].join(" ")
     }
@@ -96781,6 +96942,14 @@ var __browserRuntimeTest = {
   shouldPreserveTrustedWorkspaceTabIdForTest: shouldPreserveTrustedWorkspaceTabId,
   tabIdListedInWorkspaceScanForTest: tabIdListedInWorkspaceScan,
   isTransientProviderErrorForTest: isTransientProviderError,
+  isConnectionErrorForTest: isConnectionError2,
+  describeConnectionErrorForTest: describeConnectionError,
+  formatPdfSearchForModelForTest: formatPdfSearchForModel,
+  highlightResultHintForTest: highlightResultHint,
+  ownHighlightScrollHintForTest: ownHighlightScrollHint,
+  assistantRoundToolCallsForTest: assistantRoundToolCalls,
+  deterministicPdfReviewScopeForTest: deterministicPdfReviewScope,
+  buildUnloadedPdfTabContextForTest: buildUnloadedPdfTabContext,
   providerRetryDelayMsForTest: providerRetryDelayMs,
   withModelStreamIdleTimeoutForTest: withModelStreamIdleTimeout,
   collectResearchScaffoldingTabIdsForTest: collectResearchScaffoldingTabIds,
@@ -97333,9 +97502,74 @@ function createRecordLearningEventTool(recordLearningEvent) {
     }
   };
 }
+function alsoHighlightItems(params) {
+  const list = Array.isArray(params?.alsoHighlight) ? params.alsoHighlight : [];
+  return list.map((item) => typeof item === "string" ? { text: item } : item).filter((item) => item && typeof item === "object" && String(item.text || "").trim());
+}
+function alsoNoteItems(params) {
+  const list = Array.isArray(params?.alsoNote) ? params.alsoNote : [];
+  return list.filter((item) => item && typeof item === "object" && String(item.annotationId || "").trim() && String(item.note || "").trim());
+}
+function alsoHighlightCallId(callId, index) {
+  const splitAt = callId.lastIndexOf("|");
+  return splitAt >= 0 ? `${callId.slice(0, splitAt)}:also:${index}${callId.slice(splitAt)}` : `${callId}:also:${index}`;
+}
+function alsoHighlightBaseCallId(callId) {
+  return String(callId || "").replace(/:also:\d+(?=\||$)/, "");
+}
+function isPassageSpecificHighlightGuard(guardrail) {
+  return /^(?:weak_|named_formula_highlight_mismatch$|untrusted_tab_target$|concept_location_needs_explanatory_highlight$|highlight_timeout_tab$)/.test(String(guardrail?.kind || ""));
+}
+function ownHighlightScrollHint(request2, annotationId = "") {
+  const own = (Array.isArray(request2?.toolTraces) ? request2.toolTraces : []).filter(isCompletedSourceHighlightTrace);
+  if (!own.length) return "";
+  if (!annotationId) return OWN_HIGHLIGHTS_NO_SCROLL_HINT;
+  return own.some((trace) => markerGateAnnotationId(trace) === annotationId) ? OWN_HIGHLIGHT_SCROLL_HINT : "";
+}
+function assistantRoundToolCalls(message) {
+  const content = Array.isArray(message?.content) ? message.content : [];
+  return content.filter((part) => part?.type === "toolCall").map((part) => {
+    const also = String(part?.name || "") === "browser_highlight_text" ? alsoHighlightItems(part?.arguments) : [];
+    return {
+      id: String(part?.id || ""),
+      name: String(part?.name || ""),
+      note: Boolean(String(part?.arguments?.note || "").trim()) || also.some((item) => String(item?.note || "").trim()),
+      passages: 1 + also.length
+    };
+  });
+}
+function pdfAnswerLacksNote(request2, round) {
+  if (!hasCompletedToolTrace(request2, "browser_pdf_read_pages")) return false;
+  if (promptForbidsPageChanges(request2?.displayPrompt)) return false;
+  if (hasCompletedToolTrace(request2, "browser_show_note")) return false;
+  return !round.some((call) => call?.name === "browser_show_note" || call?.name === "browser_highlight_text" && call?.note);
+}
+function highlightResultHint(request2, toolCallId, annotationId = "") {
+  const round = Array.isArray(request2?.roundToolCalls) ? request2.roundToolCalls : [];
+  const highlights = round.filter((call) => call?.name === "browser_highlight_text");
+  const baseId = alsoHighlightBaseCallId(toolCallId);
+  if (!highlights.some((call) => call?.id === baseId)) return "";
+  const hints = [];
+  const repeated = Boolean(annotationId) && (Array.isArray(request2?.toolTraces) ? request2.toolTraces : []).some((trace) => trace?.toolCallId !== toolCallId && isCompletedSourceHighlightTrace(trace) && markerGateAnnotationId(trace) === annotationId);
+  if (repeated) hints.push(REPEATED_HIGHLIGHT_HINT);
+  if (baseId !== toolCallId) return hints.join("");
+  if (pdfAnswerLacksNote(request2, round)) {
+    const roundKey = String(round[0]?.id || "");
+    if (request2.noteReminderRound !== roundKey) {
+      request2.noteReminderRound = roundKey;
+      hints.push(PDF_NOTE_MISSING_HINT);
+    }
+  } else if (highlights.length === 1 && (Number(highlights[0]?.passages) || 1) === 1 && !repeated) {
+    hints.push(SOLO_HIGHLIGHT_HINT);
+  }
+  return hints.join("");
+}
 function createTools(host, artifactHooks, prepareCommandParams = (params) => params, recordLearningEvent = async (event) => applyLearningEvent(createEmptyLearnerState("learning"), event, { mode: "learning" }), recordEffectiveCommandParams = () => {
 }, guardCommand = () => null, runHighlightScanFallback = async () => null, recordCompanionToolCall = () => {
-}, restoreMissingAnnotation = async () => null) {
+}, restoreMissingAnnotation = async () => null, highlightFollowUpHint = () => "", carriedCalls = { begin() {
+}, end() {
+}, credit() {
+} }) {
   const addCompanionNote = async (highlightCallId, params, highlighted) => {
     const note = String(params?.note || "").trim();
     const annotationId = compactActionText(highlighted?.annotation?.annotationId);
@@ -97360,154 +97594,277 @@ function createTools(host, artifactHooks, prepareCommandParams = (params) => par
       return ` Note not added: ${message}`;
     }
   };
-  const commandTool = (name, label, description, parameters, commandName, options = {}) => ({
-    name,
-    label,
-    description,
-    parameters,
-    executionMode: options.sequential ? "sequential" : void 0,
-    async execute(_toolCallId, params) {
-      const companionNoteParams = commandName === "highlight_text" && params?.note ? { ...params } : null;
-      if (commandName === "highlight_text" && (params?.note !== void 0 || params?.noteTitle !== void 0)) {
-        params = { ...params };
-        delete params.note;
-        delete params.noteTitle;
-      }
-      const executeCommand = async () => {
-        let result;
-        const scanDeadline = Date.now() + HIGHLIGHT_SCAN_DEADLINE_MS;
-        const runCommandWithParams = async (requestedParams) => {
-          const effectiveParams = prepareCommandParams(requestedParams, commandName);
-          recordEffectiveCommandParams(name, String(_toolCallId || name), requestedParams, effectiveParams, commandName);
-          const runEffectiveCommand = async () => guardCommand(name, commandName, effectiveParams) || await host.runCommand(commandName, effectiveParams);
-          const timeoutMs = annotationCommandTimeoutMs(commandName);
-          return timeoutMs ? await withToolCommandTimeout(name, timeoutMs, runEffectiveCommand) : await runEffectiveCommand();
-        };
-        const rejectWeakApproximateLanding = async (highlighted2, attemptParams) => {
-          const weakLanding = weakApproximateRetryLanding(String(params?.text || ""), highlighted2);
-          if (!weakLanding) return;
-          const annotationId = String(highlighted2?.annotation?.annotationId || "");
-          const tabId = Number(highlighted2?.tab?.id || attemptParams?.tabId || 0);
-          if (annotationId && tabId) await host.runCommand("remove_annotations", { tabId, annotationIds: [annotationId] }).catch(() => {
-          });
-          throw new Error(weakLanding);
-        };
-        const runHighlightCandidate = async (candidate) => {
-          const retryParams = { ...params, text: candidate };
-          const highlighted2 = await runCommandWithParams(retryParams);
-          await rejectWeakApproximateLanding(highlighted2, retryParams);
-          return {
-            ...highlighted2,
-            highlightRetry: {
-              originalText: String(params?.text || ""),
-              usedText: candidate
+  const commandTool = (name, label, description, parameters, commandName, options = {}) => {
+    const tool = {
+      name,
+      label,
+      description,
+      parameters,
+      executionMode: options.sequential ? "sequential" : void 0,
+      async execute(_toolCallId, params, signal) {
+        const companionNoteParams = commandName === "highlight_text" && params?.note ? { ...params } : null;
+        const alsoHighlight = commandName === "highlight_text" ? alsoHighlightItems(params) : [];
+        const alsoNote = commandName === "show_note" ? alsoNoteItems(params) : [];
+        if (commandName === "show_note" && params?.alsoNote !== void 0) {
+          params = { ...params };
+          delete params.alsoNote;
+        }
+        if (commandName === "highlight_text" && (params?.note !== void 0 || params?.noteTitle !== void 0 || params?.alsoHighlight !== void 0)) {
+          params = { ...params };
+          delete params.note;
+          delete params.noteTitle;
+          delete params.alsoHighlight;
+        }
+        const executeCommand = async () => {
+          let result;
+          const scanDeadline = Date.now() + HIGHLIGHT_SCAN_DEADLINE_MS;
+          const runCommandWithParams = async (requestedParams) => {
+            const effectiveParams = prepareCommandParams(requestedParams, commandName);
+            recordEffectiveCommandParams(name, String(_toolCallId || name), requestedParams, effectiveParams, commandName);
+            const runEffectiveCommand = async () => guardCommand(name, commandName, effectiveParams) || await host.runCommand(commandName, effectiveParams);
+            const timeoutMs = annotationCommandTimeoutMs(commandName);
+            return timeoutMs ? await withToolCommandTimeout(name, timeoutMs, runEffectiveCommand) : await runEffectiveCommand();
+          };
+          const rejectWeakApproximateLanding = async (highlighted2, attemptParams) => {
+            const weakLanding = weakApproximateRetryLanding(String(params?.text || ""), highlighted2);
+            if (!weakLanding) return;
+            const annotationId = String(highlighted2?.annotation?.annotationId || "");
+            const tabId = Number(highlighted2?.tab?.id || attemptParams?.tabId || 0);
+            if (annotationId && tabId) await host.runCommand("remove_annotations", { tabId, annotationIds: [annotationId] }).catch(() => {
+            });
+            throw new Error(weakLanding);
+          };
+          const runHighlightCandidate = async (candidate) => {
+            const retryParams = { ...params, text: candidate };
+            const highlighted2 = await runCommandWithParams(retryParams);
+            await rejectWeakApproximateLanding(highlighted2, retryParams);
+            return {
+              ...highlighted2,
+              highlightRetry: {
+                originalText: String(params?.text || ""),
+                usedText: candidate
+              }
+            };
+          };
+          const runScrollToAnnotation = async (requestedParams) => {
+            try {
+              return await runCommandWithParams(requestedParams);
+            } catch (error2) {
+              if (!MISSING_ANNOTATION_ERROR_PATTERN.test(String(error2?.message || error2))) throw error2;
+              const effectiveParams = prepareCommandParams(requestedParams, commandName);
+              if (effectiveParams?.__onhandUntrustedTabId != null) throw error2;
+              let restored = null;
+              try {
+                restored = await withToolCommandTimeout(name, MISSING_ANNOTATION_RESTORE_TIMEOUT_MS, () => restoreMissingAnnotation(effectiveParams));
+              } catch (restoreError) {
+                if (MISSING_ANNOTATION_ERROR_PATTERN.test(String(restoreError?.message || restoreError))) throw restoreError;
+              }
+              if (!restored) throw error2;
+              return restored;
             }
           };
-        };
-        const runScrollToAnnotation = async (requestedParams) => {
-          try {
-            return await runCommandWithParams(requestedParams);
-          } catch (error2) {
-            if (!MISSING_ANNOTATION_ERROR_PATTERN.test(String(error2?.message || error2))) throw error2;
+          let lastHighlightError = null;
+          const tryHighlightScanFallback = async (requestedParams, lastError) => {
+            if (commandName !== "highlight_text") return null;
             const effectiveParams = prepareCommandParams(requestedParams, commandName);
-            if (effectiveParams?.__onhandUntrustedTabId != null) throw error2;
-            const restored = await withToolCommandTimeout(name, HIGHLIGHT_TOOL_CALL_TIMEOUT_MS, () => restoreMissingAnnotation(effectiveParams)).catch(() => null);
-            if (!restored) throw error2;
-            return restored;
-          }
-        };
-        let lastHighlightError = null;
-        const tryHighlightScanFallback = async (requestedParams, lastError) => {
-          if (commandName !== "highlight_text") return null;
-          const effectiveParams = prepareCommandParams(requestedParams, commandName);
-          if (!effectiveParams?.scanPage) return null;
-          if (effectiveParams?.__onhandUntrustedTabId != null) return null;
-          recordEffectiveCommandParams(name, String(_toolCallId || name), requestedParams, effectiveParams, commandName);
-          return await runHighlightScanFallback({ ...effectiveParams, scanDeadline }, lastError);
-        };
-        let attemptedCandidateCount = 0;
-        const retryBudgetSpent = (lastError) => Boolean(lastError) && highlightRetryBudgetSpent(scanDeadline);
-        try {
-          if (commandName === "highlight_text" && shouldTryHighlightScanFallbackBeforeOriginal(params?.text)) {
-            try {
-              result = await tryHighlightScanFallback(params, null);
-            } catch (scanError) {
-              lastHighlightError = scanError;
+            if (!effectiveParams?.scanPage) return null;
+            if (effectiveParams?.__onhandUntrustedTabId != null) return null;
+            recordEffectiveCommandParams(name, String(_toolCallId || name), requestedParams, effectiveParams, commandName);
+            return await runHighlightScanFallback({ ...effectiveParams, scanDeadline }, lastError);
+          };
+          let attemptedCandidateCount = 0;
+          const retryBudgetSpent = (lastError) => Boolean(lastError) && highlightRetryBudgetSpent(scanDeadline);
+          try {
+            if (commandName === "highlight_text" && shouldTryHighlightScanFallbackBeforeOriginal(params?.text)) {
+              try {
+                result = await tryHighlightScanFallback(params, null);
+              } catch (scanError) {
+                lastHighlightError = scanError;
+              }
             }
-          }
-          if (!result && commandName === "highlight_text" && shouldTryHighlightRetryCandidatesBeforeOriginal(params?.text)) {
-            const preflightCandidates = buildHighlightRetryCandidates(params?.text);
-            for (const candidate of preflightCandidates) {
-              if (retryBudgetSpent(lastHighlightError)) break;
-              attemptedCandidateCount += 1;
+            if (!result && commandName === "highlight_text" && shouldTryHighlightRetryCandidatesBeforeOriginal(params?.text)) {
+              const preflightCandidates = buildHighlightRetryCandidates(params?.text);
+              for (const candidate of preflightCandidates) {
+                if (retryBudgetSpent(lastHighlightError)) break;
+                attemptedCandidateCount += 1;
+                try {
+                  result = await runHighlightCandidate(candidate);
+                  break;
+                } catch (candidateError) {
+                  lastHighlightError = candidateError;
+                }
+              }
+            }
+            if (!result) {
+              if (commandName === "highlight_text" && (retryBudgetSpent(lastHighlightError) || shouldSkipOriginalHighlightAttempt(params?.text, attemptedCandidateCount))) {
+                throw lastHighlightError || new Error(`No visible text matched: ${params?.text || ""}`);
+              }
+              result = commandName === "scroll_to_annotation" ? await runScrollToAnnotation(params) : await runCommandWithParams(params);
+              if (commandName === "highlight_text") await rejectWeakApproximateLanding(result, params);
+            }
+          } catch (error2) {
+            if (commandName !== "highlight_text") throw error2;
+            if (isFormulaOnlyHighlightText(params?.text) && /No visible text matched/i.test(String(error2?.message || error2))) {
+              throw new Error(FORMULA_HIGHLIGHT_MISS_MESSAGE);
+            }
+            if (HIDDEN_HIGHLIGHT_TEXT_PATTERN.test(String(error2?.message || error2))) {
+              throw new Error(HIDDEN_HIGHLIGHT_MISS_MESSAGE);
+            }
+            const attemptedCandidateKeys = /* @__PURE__ */ new Set();
+            for (const candidate of buildHighlightRetryCandidates(params?.text)) {
+              attemptedCandidateKeys.add(candidate.toLowerCase());
+            }
+            const candidates = buildHighlightRetryCandidates(params?.text).filter((candidate) => {
+              if (!attemptedCandidateCount) return true;
+              const key = candidate.toLowerCase();
+              if (!attemptedCandidateKeys.has(key)) return true;
+              attemptedCandidateKeys.delete(key);
+              return false;
+            });
+            let lastError = error2 || lastHighlightError;
+            for (const candidate of candidates) {
+              if (retryBudgetSpent(lastError)) break;
               try {
                 result = await runHighlightCandidate(candidate);
                 break;
               } catch (candidateError) {
-                lastHighlightError = candidateError;
+                lastError = candidateError;
               }
             }
-          }
-          if (!result) {
-            if (commandName === "highlight_text" && (retryBudgetSpent(lastHighlightError) || shouldSkipOriginalHighlightAttempt(params?.text, attemptedCandidateCount))) {
-              throw lastHighlightError || new Error(`No visible text matched: ${params?.text || ""}`);
+            if (!result && !retryBudgetSpent(lastError)) {
+              try {
+                result = await tryHighlightScanFallback(params, lastError);
+              } catch (fallbackError) {
+                lastError = preferredHighlightMissError(lastError, fallbackError);
+              }
             }
-            result = commandName === "scroll_to_annotation" ? await runScrollToAnnotation(params) : await runCommandWithParams(params);
-            if (commandName === "highlight_text") await rejectWeakApproximateLanding(result, params);
+            if (!result) throw lastError;
           }
-        } catch (error2) {
-          if (commandName !== "highlight_text") throw error2;
-          if (isFormulaOnlyHighlightText(params?.text) && /No visible text matched/i.test(String(error2?.message || error2))) {
-            throw new Error(FORMULA_HIGHLIGHT_MISS_MESSAGE);
-          }
-          if (HIDDEN_HIGHLIGHT_TEXT_PATTERN.test(String(error2?.message || error2))) {
-            throw new Error(HIDDEN_HIGHLIGHT_MISS_MESSAGE);
-          }
-          const attemptedCandidateKeys = /* @__PURE__ */ new Set();
-          for (const candidate of buildHighlightRetryCandidates(params?.text)) {
-            attemptedCandidateKeys.add(candidate.toLowerCase());
-          }
-          const candidates = buildHighlightRetryCandidates(params?.text).filter((candidate) => {
-            if (!attemptedCandidateCount) return true;
-            const key = candidate.toLowerCase();
-            if (!attemptedCandidateKeys.has(key)) return true;
-            attemptedCandidateKeys.delete(key);
-            return false;
-          });
-          let lastError = error2 || lastHighlightError;
-          for (const candidate of candidates) {
-            if (retryBudgetSpent(lastError)) break;
-            try {
-              result = await runHighlightCandidate(candidate);
-              break;
-            } catch (candidateError) {
-              lastError = candidateError;
-            }
-          }
-          if (!result && !retryBudgetSpent(lastError)) {
-            try {
-              result = await tryHighlightScanFallback(params, lastError);
-            } catch (fallbackError) {
-              lastError = preferredHighlightMissError(lastError, fallbackError);
-            }
-          }
-          if (!result) throw lastError;
-        }
-        if (commandName === "highlight_text" && isLooseHighlightLanding(params?.text, result)) result = { ...result, looseLanding: true };
-        return {
-          content: [{ type: "text", text: toolResultTextForModel(name, result) }],
-          details: result
+          if (commandName === "highlight_text" && isLooseHighlightLanding(params?.text, result)) result = { ...result, looseLanding: true };
+          return {
+            content: [{ type: "text", text: toolResultTextForModel(name, result) }],
+            details: result
+          };
         };
-      };
-      if (commandName !== "highlight_text") return await executeCommand();
-      const highlighted = await withToolCommandTimeout(`${name} tool call`, HIGHLIGHT_TOOL_CALL_TIMEOUT_MS, executeCommand);
-      if (!companionNoteParams || highlighted?.details?.guardrail) return highlighted;
-      const noteStatus = await addCompanionNote(String(_toolCallId || name), companionNoteParams, highlighted?.details);
-      if (!noteStatus) return highlighted;
-      const content = Array.isArray(highlighted?.content) ? highlighted.content : [];
-      return { ...highlighted, content: content.map((part, index) => index === 0 && part?.type === "text" ? { ...part, text: `${part.text}${noteStatus}` } : part) };
-    }
-  });
+        const callId = String(_toolCallId || name);
+        if (commandName === "show_note" && alsoNote.length) {
+          let noted = null;
+          let failed = null;
+          try {
+            noted = await executeCommand();
+          } catch (error2) {
+            failed = error2;
+          }
+          const noteGuardrail = noted?.details?.guardrail || null;
+          const others2 = await placeCarried(callId, params, alsoNote, {
+            landed: Boolean(noted) && !noteGuardrail,
+            held: Boolean(noteGuardrail) && !isPassageSpecificHighlightGuard(noteGuardrail),
+            signal,
+            noun: "note",
+            ownKey: String(params?.annotationId || "").trim(),
+            key: (item) => String(item.annotationId || "").trim(),
+            params: (item) => ({ annotationId: String(item.annotationId).trim(), note: String(item.note), ...String(item.label || "").trim() ? { label: String(item.label).trim() } : {} })
+          });
+          if (failed) throw new Error(`${failed?.message || String(failed)}${others2}`);
+          const noteContent = Array.isArray(noted?.content) ? noted.content : [];
+          return { ...noted, content: noteContent.map((part, index) => index === 0 && part?.type === "text" ? { ...part, text: `${part.text}${others2}` } : part) };
+        }
+        if (commandName === "scroll_to_annotation") {
+          try {
+            const scrolled = await executeCommand();
+            const scrollHint = scrolled?.details?.guardrail ? "" : highlightFollowUpHint(callId, String(params?.annotationId || "").trim(), commandName);
+            if (!scrollHint) return scrolled;
+            const scrollContent = Array.isArray(scrolled?.content) ? scrolled.content : [];
+            return { ...scrolled, content: scrollContent.map((part, index) => index === 0 && part?.type === "text" ? { ...part, text: `${part.text}${scrollHint}` } : part) };
+          } catch (error2) {
+            const scrollHint = highlightFollowUpHint(callId, "", commandName);
+            if (!scrollHint) throw error2;
+            throw new Error(`${error2?.message || String(error2)}${scrollHint}`);
+          }
+        }
+        if (commandName !== "highlight_text") return await executeCommand();
+        let highlighted = null;
+        let missed = null;
+        try {
+          highlighted = await withToolCommandTimeout(`${name} tool call`, HIGHLIGHT_TOOL_CALL_TIMEOUT_MS, executeCommand);
+        } catch (error2) {
+          if (!alsoHighlight.length) throw error2;
+          missed = error2;
+        }
+        const guardrail = highlighted?.details?.guardrail || null;
+        if (guardrail && !alsoHighlight.length) return highlighted;
+        const landed = Boolean(highlighted) && !guardrail;
+        const noteStatus = landed && companionNoteParams ? await addCompanionNote(callId, companionNoteParams, highlighted?.details) : "";
+        const soloHint = landed ? highlightFollowUpHint(callId, compactActionText(highlighted?.details?.annotation?.annotationId)) : "";
+        const others = alsoHighlight.length ? await placeCarried(callId, params, alsoHighlight, {
+          landed,
+          held: Boolean(guardrail) && !isPassageSpecificHighlightGuard(guardrail),
+          signal,
+          noun: "passage",
+          ownKey: passageKey(params?.text),
+          key: (item) => passageKey(item.text),
+          params: (item) => {
+            const note = String(item.note || "").trim();
+            const noteTitle = String(item.noteTitle || "").trim();
+            return { text: String(item.text), ...note ? { note } : {}, ...note && noteTitle ? { noteTitle } : {} };
+          }
+        }) : "";
+        if (missed) throw new Error(`${missed?.message || String(missed)}${others}`);
+        if (!noteStatus && !soloHint && !others) return highlighted;
+        const content = Array.isArray(highlighted?.content) ? highlighted.content : [];
+        return { ...highlighted, content: content.map((part, index) => index === 0 && part?.type === "text" ? { ...part, text: `${part.text}${noteStatus || ""}${others}${soloHint}` } : part) };
+      }
+    };
+    const passageKey = (text) => String(text || "").replace(/\s+/g, " ").trim().toLowerCase();
+    const placeCarried = async (callId, params, items, state2) => {
+      const done = /* @__PURE__ */ new Set([state2.ownKey]);
+      const lines = [];
+      let held = state2.held;
+      let skipped = 0;
+      carriedCalls.credit(name, state2.landed ? 1 : 0);
+      try {
+        for (let index = 0; index < items.length; index += 1) {
+          const item = items[index];
+          if (held || index >= ALSO_HIGHLIGHT_MAX || state2.signal?.aborted) {
+            skipped += 1;
+            continue;
+          }
+          const key = state2.key(item);
+          if (done.has(key)) {
+            lines.push(`${index + 2}. Not ${state2.noun === "note" ? "added" : "placed"} a second time: the same ${state2.noun === "note" ? "highlight" : "passage"} as an earlier one in this call.`);
+            continue;
+          }
+          done.add(key);
+          const target = item.tabId !== void 0 && item.tabId !== null && item.tabId !== "" ? { tabId: item.tabId } : Object.fromEntries(["tabId", "windowId", "titleContains", "urlContains"].filter((field) => params?.[field] !== void 0).map((field) => [field, params[field]]));
+          const itemParams = { ...target, ...state2.params(item) };
+          const itemCallId = alsoHighlightCallId(callId, index + 1);
+          carriedCalls.begin(name, itemCallId, itemParams);
+          try {
+            const result = await tool.execute(itemCallId, itemParams, state2.signal);
+            carriedCalls.end(name, itemCallId, result, false);
+            const text = (Array.isArray(result?.content) ? result.content : []).find((part) => part?.type === "text")?.text || "Done.";
+            lines.push(`${index + 2}. ${text}`);
+            const itemGuardrail = result?.details?.guardrail;
+            if (itemGuardrail && !isPassageSpecificHighlightGuard(itemGuardrail)) held = true;
+          } catch (error2) {
+            const message = error2?.message || String(error2);
+            carriedCalls.end(name, itemCallId, message, true);
+            lines.push(`${index + 2}. ${state2.noun === "note" ? "Note not added" : "Not highlighted"}: ${message}`);
+          }
+        }
+      } finally {
+        carriedCalls.credit(name, 0);
+      }
+      const plural = skipped === 1 ? "" : "s";
+      const unattempted = skipped ? `${skipped} ${lines.length ? "more" : "other"} ${state2.noun}${plural} in this call ${skipped === 1 ? "was" : "were"} not attempted.` : "";
+      if (!lines.length) return unattempted ? ` ${unattempted}` : "";
+      return `
+The other ${state2.noun}s in this call:
+${[...lines, unattempted].filter(Boolean).join("\n")}
+`;
+    };
+    return tool;
+  };
   return [
     createRecordLearningEventTool(recordLearningEvent),
     {
@@ -97562,7 +97919,7 @@ function createTools(host, artifactHooks, prepareCommandParams = (params) => par
     commandTool(
       "browser_pdf_search",
       "Browser PDF Search",
-      "Search the full extracted text of the current Onhand PDF viewer, including pages that are not currently visible. Use this before answering PDF questions that ask where a topic is discussed.",
+      "Search the full extracted text of the current Onhand PDF viewer, including pages that are not currently visible. Use this before answering PDF questions that ask where a topic is discussed. Pass every wording you want to try in one call (query plus alsoSearch). A phrase that is not in the PDF as typed still returns the passages that hold its words, in any word form, so one call is usually enough.",
       PDF_SEARCH_SCHEMA,
       "pdf_search"
     ),
@@ -97687,7 +98044,7 @@ function createTools(host, artifactHooks, prepareCommandParams = (params) => par
     commandTool(
       "browser_highlight_text",
       "Browser Highlight Text",
-      `Highlight exact visible/readable text that supports a material claim. The text argument must be copied from page text, not paraphrased from your answer. Use short, distinctive explanatory spans, usually one sentence or phrase under 180 characters. Avoid page-title, course-title, reading-list, and heading-only highlights unless that heading alone answers the user's question. On comment threads and forums, copy only the comment's own sentences; never include usernames, timestamps, or navigation chrome such as '2 minutes ago', '| parent | next', or 'reply'. For cross-tab work after browser_list_tabs, pass the source tab's tabId to highlight in that tab directly; do not activate or switch tabs to place a highlight. For broad teach/review/summarize prompts, highlight the key concepts the answer actually rests on \u2014 ${MARK_POLICY.teachBudgetPhrase} meaningful highlights; do not mark every section or every sentence you mention. For compare/contrast prompts, prefer one concise support highlight per side, plus at most one direct contrast/conclusion sentence; do not highlight full algorithms or every sub-step unless asked. If the answer names multiple roadmap/list/navigation items, mark every required top-level item the answer names unless one exact visible span literally contains the full named list. Mark top-level sibling items before nested children; after marking a parent/top-level item, move to the next sibling item instead of marking child headings, examples, usage patterns, or subfeatures under the same parent unless the user asks for that breakdown. For list items, send the item words, not a heading-plus-list block; Markdown markers in tool output are structure cues. If the user explicitly asks to highlight a formula/equation, use the selected formula text when available or the closest visible formula label; rendered math matches are promoted to block highlights. For ordinary source grounding where rendered math extraction is collapsed or fragmented, prefer the nearby explanatory sentence, label, or caption instead of copying broken formula text. If an item cannot be highlighted successfully, do not claim it as page-supported. For simple non-list questions, use this at most once before answering.`,
+      `Highlight exact visible/readable text that supports a material claim. The text argument must be copied from page text, not paraphrased from your answer. Use short, distinctive explanatory spans, usually one sentence or phrase under 180 characters. Avoid page-title, course-title, reading-list, and heading-only highlights unless that heading alone answers the user's question. On comment threads and forums, copy only the comment's own sentences; never include usernames, timestamps, or navigation chrome such as '2 minutes ago', '| parent | next', or 'reply'. For cross-tab work after browser_list_tabs, pass the source tab's tabId to highlight in that tab directly; do not activate or switch tabs to place a highlight. For broad teach/review/summarize prompts, highlight the key concepts the answer actually rests on \u2014 ${MARK_POLICY.teachBudgetPhrase} meaningful highlights; do not mark every section or every sentence you mention. For compare/contrast prompts, prefer one concise support highlight per side, plus at most one direct contrast/conclusion sentence; do not highlight full algorithms or every sub-step unless asked. If the answer names multiple roadmap/list/navigation items, mark every required top-level item the answer names unless one exact visible span literally contains the full named list. Mark top-level sibling items before nested children; after marking a parent/top-level item, move to the next sibling item instead of marking child headings, examples, usage patterns, or subfeatures under the same parent unless the user asks for that breakdown. For list items, send the item words, not a heading-plus-list block; Markdown markers in tool output are structure cues. If the user explicitly asks to highlight a formula/equation, use the selected formula text when available or the closest visible formula label; rendered math matches are promoted to block highlights. For ordinary source grounding where rendered math extraction is collapsed or fragmented, prefer the nearby explanatory sentence, label, or caption instead of copying broken formula text. If an item cannot be highlighted successfully, do not claim it as page-supported. A simple one-point answer needs one highlight. An answer that needs several places them all with one call: the first passage in text and the others in alsoHighlight, each with its own note; do not call this once per passage.`,
       HIGHLIGHT_TEXT_SCHEMA,
       "highlight_text",
       { sequential: true }
@@ -97695,7 +98052,7 @@ function createTools(host, artifactHooks, prepareCommandParams = (params) => par
     commandTool(
       "browser_show_note",
       "Browser Show Note",
-      `Attach a short marginal note to a highlight. The note carries the explanation for its mark: ${MARK_POLICY.noteShapePhrase}, ${MARK_POLICY.noteJobPhrase} \u2014 not a summary or detached answer. Do not paraphrase the highlight. Give each interpretive highlight its note; skip notes on purely confirmatory marks.`,
+      `Attach a short marginal note to a highlight. The note carries the explanation for its mark: ${MARK_POLICY.noteShapePhrase}, ${MARK_POLICY.noteJobPhrase} \u2014 not a summary or detached answer. Do not paraphrase the highlight. Give each interpretive highlight its note; skip notes on purely confirmatory marks. Several notes go in one call: the first as annotationId and note, the others in alsoNote; do not call this once per note.`,
       SHOW_NOTE_SCHEMA,
       "show_note",
       { sequential: true }
@@ -98431,7 +98788,9 @@ function createOnhandBrowserRuntime(host) {
   let sentryInitialized = false;
   let sentryDiagnosticsAllowed = false;
   let sentryExplicitEventAllowance = 0;
-  let sentryInstallTypePromise = null;
+  let installTypePromise = null;
+  let diagnosticsQueueWork = Promise.resolve();
+  let diagnosticsRetryTimer = null;
   async function loadStore() {
     if (storePromise) return await storePromise;
     storePromise = (async () => {
@@ -98698,9 +99057,9 @@ function createOnhandBrowserRuntime(host) {
   function sentryEventsAllowed() {
     return IS_FIREFOX_RUNTIME ? firefoxTechnicalDataGranted : sentryDiagnosticsAllowed;
   }
-  function sentryInstallType() {
-    sentryInstallTypePromise ||= Promise.resolve().then(() => host.getInstallType?.() || "").then((installType) => compactTelemetryValue(installType, 40)).catch(() => "");
-    return sentryInstallTypePromise;
+  function extensionInstallType() {
+    installTypePromise ||= Promise.resolve().then(() => host.getInstallType?.() || "").then((installType) => compactTelemetryValue(installType, 40)).catch(() => "");
+    return installTypePromise;
   }
   function scrubSentryEvent(event) {
     if (!sentryEventsAllowed()) {
@@ -98766,7 +99125,7 @@ function createOnhandBrowserRuntime(host) {
       beforeSend: async (event) => {
         const scrubbed = scrubSentryEvent(event);
         if (!scrubbed) return null;
-        scrubbed.environment = sentryEnvironmentFor(scrubbed.tags?.request_source, await sentryInstallType());
+        scrubbed.environment = sentryEnvironmentFor(scrubbed.tags?.request_source, await extensionInstallType());
         return scrubbed;
       },
       tracesSampleRate: 0,
@@ -98883,6 +99242,43 @@ function createOnhandBrowserRuntime(host) {
       })).filter((activity) => activity.kind || activity.tool_name || activity.state)
     };
   }
+  async function findAnswerFeedbackTurn(turnId) {
+    const store2 = await loadStore();
+    const session = store2.sessions[store2.currentSessionId];
+    const id = String(turnId || "").trim();
+    const turn = (Array.isArray(session?.turns) ? session.turns : []).find((candidate) => String(candidate?.id || "") === id);
+    if (!turn) throw new Error("Could not find that answer.");
+    if (turn.pending || turn.error) throw new Error("Only a finished answer can be reported.");
+    return { store: store2, session, turn };
+  }
+  async function buildAnswerFeedbackReport(turn, reason, comment) {
+    const answeredWith = turn.answeredWith;
+    const reliability = summarizeToolReliability(turn.activities || [], turn.pageActions || [], turn.toolTraces || [], {
+      pdf: answeredWith?.pageKind === "pdf"
+    });
+    return {
+      reason,
+      comment: String(comment || "").trim().slice(0, ANSWER_FEEDBACK_COMMENT_MAX_CHARS),
+      extension_version: compactTelemetryValue(host.extensionVersion || chrome.runtime?.getManifest?.()?.version || "", 40),
+      runtime_revision: compactTelemetryValue(host.runtimeRevision || "", 80),
+      auth_mode: answeredWith?.authMode || "",
+      ai_provider: answeredWith?.aiProvider || "",
+      ai_model: answeredWith?.aiModel || "",
+      learning_mode: Boolean(answeredWith?.learningMode),
+      page_kind: answeredWith?.pageKind || "",
+      duration_ms: Math.max(0, Math.round(Number(turn.durationMs) || 0)),
+      question_chars: String(turn.userPrompt || "").length,
+      answer_chars: String(turn.reply || "").length,
+      action_count: Array.isArray(turn.pageActions) ? turn.pageActions.length : 0,
+      tool_failure_reasons: reliability.tool_failure_reasons,
+      activity_summary: getPublicActivities(turn.activities || []).filter((activity) => activity?.kind === "tool").slice(-16).map((activity) => ({
+        kind: "tool",
+        tool_name: compactTelemetryValue(activity?.toolName, 80),
+        state: compactTelemetryValue(activity?.state, 32)
+      })),
+      dev_build: await extensionInstallType() === "development"
+    };
+  }
   async function ensureDiagnosticsClientId(store2) {
     const settings2 = store2.settings;
     if (settings2.diagnosticsClientId) return settings2.diagnosticsClientId;
@@ -98891,10 +99287,102 @@ function createOnhandBrowserRuntime(host) {
     await saveStore(store2, {});
     return settings2.diagnosticsClientId;
   }
+  async function postDiagnosticsEvent(baseUrl, payload) {
+    try {
+      const response = await fetch(`${baseUrl}/telemetry`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(DIAGNOSTICS_SEND_TIMEOUT_MS)
+      });
+      const body = response.ok ? await response.json().catch(() => null) : null;
+      if (body?.ok !== true) return "retry";
+      if (body.accepted !== false) return "sent";
+      return body.reason === "temporarily_unavailable" ? "retry" : "refused";
+    } catch {
+      return "retry";
+    }
+  }
+  async function readDiagnosticsQueue() {
+    const stored = (await chrome.storage.local.get({ [DIAGNOSTICS_QUEUE_STORAGE_KEY]: null }))[DIAGNOSTICS_QUEUE_STORAGE_KEY];
+    const events = (Array.isArray(stored?.events) ? stored.events : []).filter(
+      (entry) => entry?.payload && typeof entry.payload === "object" && typeof entry.payload.event_id === "string"
+    );
+    return { events, failures: Number(stored?.failures) || 0, retryAt: Number(stored?.retryAt) || 0 };
+  }
+  async function writeDiagnosticsQueue(queue) {
+    if (queue.events.length) await chrome.storage.local.set({ [DIAGNOSTICS_QUEUE_STORAGE_KEY]: queue });
+    else await chrome.storage.local.remove(DIAGNOSTICS_QUEUE_STORAGE_KEY);
+  }
+  function withDiagnosticsQueue(work) {
+    const result = diagnosticsQueueWork.then(work, work);
+    diagnosticsQueueWork = result.catch(() => {
+    });
+    return result;
+  }
+  function scheduleDiagnosticsRetry(retryAt) {
+    if (diagnosticsRetryTimer) clearTimeout(diagnosticsRetryTimer);
+    diagnosticsRetryTimer = setTimeout(() => {
+      diagnosticsRetryTimer = null;
+      void sendQueuedDiagnostics().catch(() => {
+      });
+    }, Math.max(1e3, retryAt - Date.now()));
+    diagnosticsRetryTimer?.unref?.();
+  }
+  async function queueDiagnosticsEvent(payload) {
+    await withDiagnosticsQueue(async () => {
+      const queue = await readDiagnosticsQueue();
+      queue.events.push({ payload, queuedAt: Date.now(), tries: 1 });
+      queue.events.splice(0, Math.max(0, queue.events.length - DIAGNOSTICS_QUEUE_MAX_EVENTS));
+      if (!queue.retryAt) queue.retryAt = Date.now() + DIAGNOSTICS_RETRY_DELAYS_MS[0];
+      await writeDiagnosticsQueue(queue);
+      scheduleDiagnosticsRetry(queue.retryAt);
+    });
+  }
+  async function sendQueuedDiagnostics({ connected = false } = {}) {
+    return await withDiagnosticsQueue(async () => {
+      const queue = await readDiagnosticsQueue();
+      if (!queue.events.length) return { sent: 0, waiting: 0 };
+      await firefoxTechnicalDataConsentReady;
+      const store2 = await loadStore();
+      if (!diagnosticsSharingAllowed(store2.settings)) {
+        await writeDiagnosticsQueue({ events: [], failures: 0, retryAt: 0 });
+        return { sent: 0, waiting: 0 };
+      }
+      const now = Date.now();
+      queue.events = queue.events.filter((entry) => now - entry.queuedAt < DIAGNOSTICS_QUEUE_MAX_AGE_MS && entry.tries < DIAGNOSTICS_MAX_TRIES);
+      if (!connected && now < queue.retryAt) {
+        await writeDiagnosticsQueue(queue);
+        if (queue.events.length) scheduleDiagnosticsRetry(queue.retryAt);
+        return { sent: 0, waiting: queue.events.length };
+      }
+      const baseUrl = await getFreeTierBaseUrl();
+      let sent = 0;
+      while (queue.events.length) {
+        const entry = queue.events[0];
+        const outcome = await postDiagnosticsEvent(baseUrl, { ...entry.payload, attempt: entry.tries });
+        if (outcome === "retry") {
+          entry.tries += 1;
+          queue.failures += 1;
+          queue.retryAt = Date.now() + DIAGNOSTICS_RETRY_DELAYS_MS[Math.min(queue.failures, DIAGNOSTICS_RETRY_DELAYS_MS.length - 1)];
+          break;
+        }
+        queue.events.shift();
+        if (outcome === "sent") sent += 1;
+        queue.failures = 0;
+        queue.retryAt = 0;
+        await writeDiagnosticsQueue(queue);
+      }
+      await writeDiagnosticsQueue(queue);
+      if (queue.events.length) scheduleDiagnosticsRetry(queue.retryAt);
+      return { sent, waiting: queue.events.length };
+    });
+  }
   async function trackExtensionEvent(eventName, data = {}) {
     const name = compactTelemetryValue(eventName, 80);
     if (!ONHAND_DIAGNOSTICS_EVENT_NAMES.has(name)) return false;
     if (name === "feature_used" && !ONHAND_FEATURE_NAMES.has(String(data.result || ""))) return false;
+    await firefoxTechnicalDataConsentReady;
     const store2 = await loadStore();
     const settings2 = store2.settings;
     if (!diagnosticsSharingAllowed(settings2)) return false;
@@ -98908,9 +99396,11 @@ function createOnhandBrowserRuntime(host) {
     const telemetrySource = data.source || (requestSource && requestSource !== "sidebar" ? `extension-${requestSource}` : freeTierBypassActive ? "extension-free-tier-bypass" : "extension");
     const payload = {
       event_name: name,
+      event_id: crypto.randomUUID(),
       client_id: clientId,
       extension_version: compactTelemetryValue(manifest.version, 40),
       runtime_revision: compactTelemetryValue(host.runtimeRevision || "", 80),
+      dev_build: await extensionInstallType() === "development",
       data: telemetryEventData(settings2, {
         ...data,
         turn_id: currentTurnId,
@@ -98918,11 +99408,10 @@ function createOnhandBrowserRuntime(host) {
         source: telemetrySource
       })
     };
-    await fetch(`${baseUrl}/telemetry`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
-    }).catch(() => {
+    const outcome = await postDiagnosticsEvent(baseUrl, payload);
+    if (outcome === "retry") await queueDiagnosticsEvent(payload).catch(() => {
+    });
+    else if (outcome === "sent") void sendQueuedDiagnostics({ connected: true }).catch(() => {
     });
     return true;
   }
@@ -99778,6 +100267,21 @@ function createOnhandBrowserRuntime(host) {
     entry.args = serializeTraceValue(args, { depth: 4, maxStringLength: 2400, maxArrayItems: 18, maxObjectKeys: 36 });
     if (!existing) activeRequest.toolTraces.push(entry);
   }
+  function carriedCallRecorder(session) {
+    return {
+      begin: (toolName2, toolCallId, args) => {
+        if (activeRequest) handleAgentEvent(session, activeRequest.id, { type: "tool_execution_start", toolCallId, toolName: toolName2, args });
+      },
+      end: (toolName2, toolCallId, result, isError2) => {
+        if (activeRequest) handleAgentEvent(session, activeRequest.id, { type: "tool_execution_end", toolCallId, toolName: toolName2, result, isError: isError2 });
+      },
+      credit: (toolName2, count) => {
+        if (!activeRequest) return;
+        if (toolName2 === "browser_show_note") activeRequest.inCallNoteCredit = count;
+        else activeRequest.inCallHighlightCredit = count;
+      }
+    };
+  }
   function recordCompanionToolCall(session, toolName2, toolCallId, args, effectiveArgs, result, isError2) {
     if (!activeRequest) return;
     handleAgentEvent(session, activeRequest.id, { type: "tool_execution_start", toolCallId, toolName: toolName2, args });
@@ -99887,6 +100391,9 @@ function createOnhandBrowserRuntime(host) {
       return result;
     } catch (error2) {
       recordToolTraceEnd(toolName2, activityId, { details: { error: error2?.message || String(error2) } }, true);
+      if (activeRequest) {
+        activeRequest.pdfHandoffFailure = { message: String(error2?.message || error2 || ""), tabId: Number(params?.tabId || 0) || options.tabId || 0 };
+      }
       appendActivity({
         id: activityId,
         kind: "tool",
@@ -99929,7 +100436,8 @@ function createOnhandBrowserRuntime(host) {
         targetWindowId,
         {
           activityId: "tool:preflight:browser_open_pdf_in_onhand_viewer:auto",
-          failRequest: false
+          failRequest: false,
+          tabId: Number(activeTab?.id || 0)
         },
         requestHost
       );
@@ -100020,15 +100528,49 @@ function createOnhandBrowserRuntime(host) {
       const lastRead = Math.max(...readPages);
       const pageCount = Number(pages.pageCount || 0);
       const coverage = pages.truncated ? `the start of this PDF (up to page ${lastRead}${pageCount ? ` of ${pageCount}` : ""})` : pageCount && lastRead >= pageCount ? `all ${pageCount} page${pageCount === 1 ? "" : "s"} of this PDF` : `pages 1-${lastRead}${pageCount ? ` of ${pageCount}` : ""} of this PDF`;
+      const restOfPdf = pages.truncated || pageCount > 0 && lastRead < pageCount ? await runPdfPassagePreflight(prompt, tabId, lastRead, targetWindowId, requestHost) : "";
       return [
         `Onhand already read ${coverage} in its viewer for you (a completed browser_pdf_read_pages call on tabId ${tabId}). The PDF reader notes above describe the browser's own viewer before the handoff; this is the text.`,
         toolResultTextForModel(toolName2, result),
-        "Answer and mark from this text. Call browser_pdf_search or browser_pdf_read_pages only for pages beyond it, and do that reading before your first highlight."
-      ].join("\n");
+        restOfPdf,
+        restOfPdf ? "Answer and mark from this text and these passages when they hold the answer. If they do not, search once with browser_pdf_search, with every wording you want to try in that one call (query plus alsoSearch), and do that reading before your first highlight." : "Answer and mark from this text. Call browser_pdf_search or browser_pdf_read_pages only for pages beyond it, and do that reading before your first highlight.",
+        // The end-of-answer check requires a note on a PDF answer; said
+        // here, it arrives with the highlight instead of in a later round.
+        promptForbidsPageChanges(prompt) ? "" : PDF_NOTE_UP_FRONT_RULE
+      ].filter(Boolean).join("\n");
     } catch (error2) {
       host.log?.("PDF read preflight failed", error2);
       recordToolTraceEnd(toolName2, activityId, { details: { error: error2?.message || String(error2) } }, true);
       appendActivity({ id: activityId, kind: "tool", label: getToolStatusMessage(toolName2), toolName: toolName2, state: "error" });
+      return "";
+    }
+  }
+  async function runPdfPassagePreflight(prompt, tabId, fromPage, targetWindowId, requestHost = host) {
+    if (!activeRequest) return "";
+    const query = truncate2(ownWordsPromptText(prompt).replace(/\s+/g, " ").trim(), PDF_PASSAGE_PREFLIGHT_MAX_QUERY_CHARS);
+    if (!query) return "";
+    const toolName2 = "browser_pdf_search";
+    const activityId = `tool:preflight:${toolName2}:passages:${tabId}`;
+    const requested = { tabId, query, passagesOnly: true, minPageNumber: fromPage, maxMatches: PDF_PASSAGE_PREFLIGHT_MAX_PASSAGES, maxContextChars: PDF_PASSAGE_PREFLIGHT_CONTEXT_CHARS };
+    const params = withTargetWindowId(requested, targetWindowId);
+    recordToolTraceStart(toolName2, activityId, requested);
+    recordToolTraceEffectiveArgs(toolName2, activityId, params);
+    try {
+      const result = await requestHost.runCommand("pdf_search", params);
+      recordToolTraceEnd(toolName2, activityId, { details: result }, false);
+      const passages = Array.isArray(result?.search?.wordMatches) ? result.search.wordMatches : [];
+      if (!passages.length) return "";
+      const text = [
+        `Onhand also looked through the rest of this PDF (page ${fromPage} on) for the question's words. These passages hold the most of them, best first; they are the PDF's own text, and some may be beside the point:`,
+        ...formatPdfWordMatchesForModel(passages, PDF_PASSAGE_PREFLIGHT_MAX_PASSAGES, PDF_PASSAGE_PREFLIGHT_PASSAGE_CHARS)
+      ].join("\n");
+      const notice = pageInjectionNotice(text);
+      return notice ? `${text}
+
+${notice}` : text;
+    } catch (error2) {
+      host.log?.("PDF passage preflight failed", error2);
+      recordToolTraceEnd(toolName2, activityId, { details: { error: error2?.message || String(error2) } }, true);
       return "";
     }
   }
@@ -100141,7 +100683,9 @@ function createOnhandBrowserRuntime(host) {
           });
         },
         (...call) => recordCompanionToolCall(session, ...call),
-        (effectiveParams) => restoreMissingSessionAnnotation(session, effectiveParams)
+        (effectiveParams) => restoreMissingSessionAnnotation(session, effectiveParams),
+        void 0,
+        carriedCallRecorder(session)
       ),
       prompt,
       attachments,
@@ -100174,18 +100718,24 @@ function createOnhandBrowserRuntime(host) {
     let finalError = activeRequest.aborted ? null : error2 || extractAssistantFailure(agentMessages);
     let assistantText = activeRequest.reply.trim() || extractAssistantText(agentMessages).trim();
     const toolsAreOff = turnLengthToolsAreOff(activeRequest);
-    if (finalError && !activeRequest.aborted && !activeRequest.transientProviderRetry && activeAgent && isTransientProviderError(finalError)) {
-      activeRequest.transientProviderRetry = true;
+    const connectionLost = Boolean(finalError) && isConnectionError2(finalError);
+    const connectionRetries = Number(activeRequest.connectionRetryCount || 0);
+    const lastConnectionRetryHung = connectionRetries > 0 && Date.now() - Number(activeRequest.connectionRetryStartedAt || 0) > CONNECTION_RETRY_HUNG_MS;
+    const mayRetryFailure = connectionLost ? connectionRetries < CONNECTION_RETRY_DELAYS_MS.length && !lastConnectionRetryHung : !activeRequest.transientProviderRetry && isTransientProviderError(finalError);
+    if (finalError && !activeRequest.aborted && activeAgent && mayRetryFailure) {
+      if (connectionLost) activeRequest.connectionRetryCount = connectionRetries + 1;
+      else activeRequest.transientProviderRetry = true;
       resetAssistantDraftText(activeRequest);
       blankSupersededAssistantDraft(requestId);
       const providerDelayMs = providerRetryDelayMs(String(finalError?.message || finalError));
-      const retryDelayMs = providerDelayMs !== null ? providerDelayMs + 1e3 : 1500;
+      const retryDelayMs = connectionLost ? CONNECTION_RETRY_DELAYS_MS[connectionRetries] : providerDelayMs !== null ? providerDelayMs + 1e3 : 1500;
       await publishState({
-        status: retryDelayMs > 5e3 ? `Model provider rate limit \u2014 retrying in ${Math.ceil(retryDelayMs / 1e3)} s...` : "Model provider is busy \u2014 retrying..."
+        status: connectionLost ? "Connection lost \u2014 trying again..." : retryDelayMs > 5e3 ? `Model provider rate limit \u2014 retrying in ${Math.ceil(retryDelayMs / 1e3)} s...` : "Model provider is busy \u2014 retrying..."
       });
       await sleepUnlessAborted(retryDelayMs, activeRequest.abortController?.signal);
       if (!activeRequest.aborted) {
-        queueBlankReplyRetry(activeAgent, "The previous model call failed with a temporary provider error. Continue now and answer the user's question.", (retryError) => {
+        if (connectionLost) activeRequest.connectionRetryStartedAt = Date.now();
+        queueBlankReplyRetry(activeAgent, connectionLost ? "The previous model call was cut off by a lost connection. Continue now and answer the user's question." : "The previous model call failed with a temporary provider error. Continue now and answer the user's question.", (retryError) => {
           void finalizeRequest(session, requestId, retryError);
         }, activeRequest.abortController?.signal);
         return;
@@ -100374,6 +100924,8 @@ function createOnhandBrowserRuntime(host) {
     await autoPersistReviewSnapshot(session, activeRequest, finalError);
     const publicActivities = finalizePublicActivities(uiState?.activities || [], finalError);
     const askedOnPdf = askFeatureNames({ url: activeRequest.initialActiveUrl }).includes("ask_on_pdf") || (activeRequest.toolTraces || []).some((trace) => /^browser_(?:pdf_|open_pdf_)/.test(String(trace?.toolName || "")));
+    const askedOnDoc = !askedOnPdf && askFeatureNames({ url: activeRequest.initialActiveUrl }).includes("ask_on_doc");
+    const turnSettings = activeRequest.settings || store.settings;
     const toolReliability = summarizeToolReliability(publicActivities, activeRequest.pageActions || [], activeRequest.toolTraces || [], { pdf: askedOnPdf });
     const errorReport = finalError ? buildErrorReportSnapshot(finalError, activeRequest, publicActivities) : null;
     const startedAtMs = Date.parse(activeRequest.createdAt || "");
@@ -100399,7 +100951,14 @@ function createOnhandBrowserRuntime(host) {
       ...activeRequest.modelIntentClassification ? { modelIntentClassification: activeRequest.modelIntentClassification } : {},
       ...activeRequest.modelIntentClassifierError ? { modelIntentClassifierError: activeRequest.modelIntentClassifierError } : {},
       ...activeRequest.preparationTiming && Object.keys(activeRequest.preparationTiming).length ? { preparationTiming: { ...activeRequest.preparationTiming } } : {},
-      ...errorReport ? { errorReport } : {}
+      ...errorReport ? { errorReport } : {},
+      answeredWith: {
+        authMode: compactTelemetryValue(turnSettings.authMode, 40),
+        aiProvider: compactTelemetryValue(turnSettings.aiProvider, 80),
+        aiModel: compactTelemetryValue(turnSettings.aiModel, 120),
+        learningMode: Boolean(activeRequest.learningMode ?? turnSettings.learningMode),
+        pageKind: askedOnPdf ? "pdf" : askedOnDoc ? "doc" : "web"
+      }
     };
     session.turns = activeRequest.priorManagedTurn ? session.turns.map((previous) => previous.id === requestId ? turn : previous) : [...session.turns || [], turn];
     session.messages = createStoredConversationMessages(session.turns);
@@ -100492,6 +101051,9 @@ function createOnhandBrowserRuntime(host) {
         break;
       case "message_start":
         if (event.message?.role === "assistant") startAssistantDraftMessage(activeRequest);
+        break;
+      case "message_end":
+        if (event.message?.role === "assistant") activeRequest.roundToolCalls = assistantRoundToolCalls(event.message);
         break;
       case "message_update": {
         const assistantEvent = event.assistantMessageEvent;
@@ -101015,12 +101577,12 @@ function createOnhandBrowserRuntime(host) {
     const viewerUrl = String(pdfAnchor?.document?.viewerUrl || pdfAnchor?.document?.url || "");
     return viewer === "onhand-pdf-viewer" || /\/pdf-viewer\.html(?:[?#]|$)/i.test(viewerUrl);
   }
-  async function waitForPdfRestoreSurface(tabId, artifact, annotations) {
+  async function waitForPdfRestoreSurface(tabId, artifact, annotations, options = {}) {
     if (!artifactHasPdfAnnotations(artifact, annotations) && !artifactLooksLikePdfViewer(artifact)) return;
     try {
       await host.runCommand("open_pdf_in_onhand_viewer", {
         tabId,
-        active: true,
+        active: options.active !== false,
         newTab: false,
         waitForLoad: true,
         timeoutMs: 2e4
@@ -101924,9 +102486,10 @@ function createOnhandBrowserRuntime(host) {
     if (changed) session.updatedAt = nowIso();
     return changed;
   }
-  async function openRestoredSourceTab(url) {
+  async function openRestoredSourceTab(url, options = {}) {
     const target = String(url || "").trim();
     if (!target) return null;
+    const background = options.active === false ? { active: false } : {};
     const isExtensionViewerUrl = (() => {
       try {
         const parsed = new URL(target);
@@ -101938,11 +102501,11 @@ function createOnhandBrowserRuntime(host) {
     if (isExtensionViewerUrl || /^file:/i.test(target)) {
       const reopened = await host.runCommand(
         "reopen_onhand_pdf_viewer",
-        isExtensionViewerUrl ? { viewerUrl: onhandPdfViewerOpenUrl(onhandPdfViewerSourceUrl(target), target) || target } : { pdfUrl: target }
+        isExtensionViewerUrl ? { viewerUrl: onhandPdfViewerOpenUrl(onhandPdfViewerSourceUrl(target), target) || target, ...background } : { pdfUrl: target, ...background }
       );
       return reopened?.tab || reopened;
     }
-    const navigated = await host.runCommand("navigate", { url: target, newTab: true, waitForLoad: true });
+    const navigated = await host.runCommand("navigate", { url: target, newTab: true, waitForLoad: true, ...background });
     return navigated?.tab || navigated;
   }
   async function resolveActionTab(action, params = {}) {
@@ -102073,9 +102636,41 @@ function createOnhandBrowserRuntime(host) {
     const annotation = buildReplayAnnotationsFromPageActions(actions).find((candidate) => (candidate.actionKeys || []).includes(source.key));
     if (!annotation?.matchedText) return null;
     const state2 = await host.snapshotState();
+    const tabs = flattenTabs(state2);
     const requestedTabId = Number(params?.tabId || 0);
-    const tab = requestedTabId > 0 ? flattenTabs(state2).find((candidate) => candidate.id === requestedTabId) : pickActiveTab(state2, typeof params?.windowId === "number" ? params.windowId : void 0);
-    if (!tab || !tabMatchesSavedTarget(tab, String(annotation.url || "").trim(), String(annotation.title || "").trim().toLowerCase())) return null;
+    const savedUrl = String(annotation.url || "").trim();
+    const savedTitle = String(annotation.title || "").trim().toLowerCase();
+    let tab = requestedTabId > 0 ? tabs.find((candidate) => candidate.id === requestedTabId) : pickActiveTab(state2, typeof params?.windowId === "number" ? params.windowId : void 0);
+    let movedTo = "";
+    if (!tab || !tabMatchesSavedTarget(tab, savedUrl, savedTitle)) {
+      if (!savedUrl && !savedTitle) return null;
+      const elsewhere = () => new Error(missingAnnotationElsewhereMessage(staleAnnotationId, annotation.title));
+      tab = findReplayTab(tabs, annotation);
+      movedTo = tab ? "other_tab" : "reopened";
+      if (!tab) {
+        if (!savedUrl) throw elsewhere();
+        try {
+          tab = await openRestoredSourceTab(savedUrl, { active: false });
+        } catch (error2) {
+          host.log?.("reopening a highlight's page failed", error2);
+          throw elsewhere();
+        }
+        if (typeof tab?.id === "number") {
+          await waitForPdfRestoreSurface(tab.id, buildReplayArtifact(session, replayTargetKey(annotation), tab, [annotation]), [annotation], { active: false });
+        }
+      }
+      if (typeof tab?.id !== "number" || !isRestorablePageTab(tab)) throw elsewhere();
+      try {
+        const scrolled2 = await host.runCommand("scroll_to_annotation", {
+          tabId: tab.id,
+          annotationId: staleAnnotationId,
+          ...params?.block ? { block: params.block } : {},
+          ...params?.target ? { target: params.target } : {}
+        });
+        return { ...scrolled2, restoredAnnotation: { previousAnnotationId: staleAnnotationId, annotationId: staleAnnotationId, movedTo } };
+      } catch {
+      }
+    }
     const highlighted = await highlightTextWithReplayCandidates(tab.id, annotation.matchedText, {
       scrollIntoView: false,
       pdfAnchor: annotation.pdfAnchor,
@@ -102099,7 +102694,7 @@ function createOnhandBrowserRuntime(host) {
       ...params?.block ? { block: params.block } : {},
       ...params?.target ? { target: params.target } : {}
     });
-    return { ...scrolled, restoredAnnotation: { previousAnnotationId: staleAnnotationId, annotationId } };
+    return { ...scrolled, restoredAnnotation: { previousAnnotationId: staleAnnotationId, annotationId, ...movedTo ? { movedTo } : {} } };
   }
   function restoredTargetToReplayAnnotation(target) {
     return {
@@ -102266,6 +102861,11 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
     async trackEvent(eventName, data = {}) {
       return { tracked: await trackExtensionEvent(eventName, data) };
     },
+    // Called when the background starts: events an earlier run could not
+    // deliver go out now, if their wait is over.
+    async sendQueuedDiagnostics() {
+      return await sendQueuedDiagnostics();
+    },
     async startErrorReporting() {
       await firefoxTechnicalDataConsentReady;
       const store2 = await loadStore();
@@ -102331,6 +102931,38 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
         artifact_count: report.artifact_count
       });
       return { reportId: turn.errorReport.report_id, alreadySubmitted: false };
+    },
+    // The side panel shows the report first (previewAnswerFeedback) and sends
+    // it only when the reader presses Send. It goes out whether or not
+    // diagnostics are on: sending it is the reader's own act, each time.
+    async previewAnswerFeedback(request2 = {}) {
+      const { turn } = await findAnswerFeedbackTurn(request2?.turnId);
+      return { report: await buildAnswerFeedbackReport(turn, "", "") };
+    },
+    async submitAnswerFeedback(request2 = {}) {
+      const { store: store2, session, turn } = await findAnswerFeedbackTurn(request2?.turnId);
+      if (turn.answerFeedback?.sentAt) return { sent: true, alreadySent: true };
+      const reason = String(request2?.reason || "");
+      if (!ANSWER_FEEDBACK_REASONS.has(reason)) throw new Error("Choose what went wrong, then send.");
+      const report = await buildAnswerFeedbackReport(turn, reason, request2?.comment);
+      const baseUrl = await getFreeTierBaseUrl();
+      const response = await fetch(`${baseUrl}/answer-feedback`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(report),
+        signal: AbortSignal.timeout(15e3)
+      }).catch(() => null);
+      const body = response?.ok ? await response.json().catch(() => null) : null;
+      if (!body?.accepted) {
+        throw new Error(body?.reason === "rate_limited" ? "Onhand has had a lot of feedback from this network today. Try again tomorrow." : "Could not send feedback. Check your connection and try again.");
+      }
+      turn.answerFeedback = { reason, sentAt: nowIso() };
+      session.turns = session.turns.map((candidate) => String(candidate?.id || "") === turn.id ? turn : candidate);
+      await saveStore(store2, { sessions: [session] });
+      await publishState({ currentSession: buildSessionState(session), turns: session.turns });
+      void trackExtensionEvent("feature_used", { result: "feedback_sent" }).catch(() => {
+      });
+      return { sent: true, alreadySent: false };
     },
     async getOpenAIRealtimeCredential() {
       const store2 = await loadStore();
@@ -102445,6 +103077,8 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
         void trackExtensionEvent("diagnostics_enabled", { result: "ok" }).catch(() => {
         });
       }
+      if (wasDiagnosticsEnabled && !store2.settings.diagnosticsEnabled) void sendQueuedDiagnostics().catch(() => {
+      });
       void trackExtensionEvent("settings_saved", { result: "ok" }).catch(() => {
       });
       return await getPublicSettings();
@@ -102995,11 +103629,12 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
           }
           requestContext.abortController.signal.throwIfAborted();
           const reasoningProfile = buildReasoningProfile(requestSettings, prompt, attachments, learningMode);
-          const pdfVisualCapture = await runPdfVisualCapturePreflight(prompt, browserContextDetails, targetWindowId, pdfHandoff, preparationHost);
+          const unloadedPdfTabContext = pdfHandoff ? "" : buildUnloadedPdfTabContext(activeRequest.pdfHandoffFailure);
+          const pdfVisualCapture = unloadedPdfTabContext ? null : await runPdfVisualCapturePreflight(prompt, browserContextDetails, targetWindowId, pdfHandoff, preparationHost);
           requestContext.abortController.signal.throwIfAborted();
-          const readablePage = pdfHandoff ? "" : await runReadablePagePreflight(prompt, browserContextDetails, targetWindowId, preparationHost);
+          const readablePage = pdfHandoff || unloadedPdfTabContext ? "" : await runReadablePagePreflight(prompt, browserContextDetails, targetWindowId, preparationHost);
           requestContext.abortController.signal.throwIfAborted();
-          const pdfPagesContext = await runPdfReadPreflight(prompt, browserContextDetails, pdfHandoff, targetWindowId, preparationHost);
+          const pdfPagesContext = unloadedPdfTabContext ? "" : await runPdfReadPreflight(prompt, browserContextDetails, pdfHandoff, targetWindowId, preparationHost);
           requestContext.abortController.signal.throwIfAborted();
           const readablePageContext = readablePage ? `Onhand already read this page for you (a completed browser_extract_content call):
 ${readablePage}
@@ -103008,7 +103643,7 @@ Mark and answer from this text. Call browser_extract_content again only to conti
           const responseFormatRequirement = buildVisualResponseFormatRequirement(prompt, browserContextDetails, pdfVisualCapture);
           const pdfHandoffTabId = Number(pdfHandoff?.tab?.id || 0);
           const pdfHandoffContext = pdfHandoffTabId > 0 ? `Onhand already opened this PDF in its viewer (tabId ${pdfHandoffTabId}). Do not call browser_open_pdf_in_onhand_viewer again; use browser_pdf_search, browser_pdf_read_pages, and browser_highlight_text with tabId ${pdfHandoffTabId}.` : "";
-          const browserContext = [browserContextDetails.text, pageInjectionNotice(browserContextDetails.text), pdfHandoffContext, pdfVisualCaptureContext, readablePageContext, pdfPagesContext].filter(Boolean).join("\n\n");
+          const browserContext = [browserContextDetails.text, pageInjectionNotice(browserContextDetails.text), pdfHandoffContext, unloadedPdfTabContext, pdfVisualCaptureContext, readablePageContext, pdfPagesContext].filter(Boolean).join("\n\n");
           const priorPageContext = buildPriorExtractedPageContext(session, browserContextDetails.activeTab, prompt);
           const existingAnchorContext = buildExistingAnchorContext(session);
           const liveVoiceContext = rawSource === "live-voice" ? 'This answer will also be spoken. Ground it exactly as you would a typed answer: the same reading, highlights, notes and inline citations. Speech changes only how the reply opens. Start with a self-contained paragraph of at most 45 words, including essential qualifications, and write any math or symbols in that paragraph as spoken words ("x squared", "a over b"), never LaTeX. In Learning Mode, put the single learning question or evaluation first without revealing an unrequested solution. Citation markers are removed from speech, so cite the opening paragraph as usual; further detail can follow in the sidebar.\nLive conversation reference data (fragments may be incomplete; apply the latest correction and keep speaker roles distinct):\n' + JSON.stringify((Array.isArray(request2.voiceContext) ? request2.voiceContext : []).slice(-40).map((entry) => ({ role: entry.role === "assistant" ? "assistant" : "user", text: String(entry.text || "").slice(0, 350) }))) : "";
@@ -103062,7 +103697,9 @@ Mark and answer from this text. Call browser_extract_content again only to conti
                 });
               },
               (...call) => recordCompanionToolCall(session, ...call),
-              (effectiveParams) => restoreMissingSessionAnnotation(session, effectiveParams)
+              (effectiveParams) => restoreMissingSessionAnnotation(session, effectiveParams),
+              (toolCallId, annotationId, commandName) => commandName === "scroll_to_annotation" ? ownHighlightScrollHint(activeRequest, annotationId) : highlightResultHint(activeRequest, toolCallId, annotationId),
+              carriedCallRecorder(session)
             ),
             prompt,
             attachments,
@@ -103462,7 +104099,7 @@ Mark and answer from this text. Call browser_extract_content again only to conti
       let anchorPage = Number(recoveredPdfAnchor?.pageNumber) || 0;
       if (anchorPage <= 0 && matchedText && typeof tabId === "number") {
         try {
-          const searched = await host.runCommand("pdf_search", { query: matchedText, text: matchedText, maxMatches: 1 });
+          const searched = await host.runCommand("pdf_search", { query: matchedText, text: matchedText, maxMatches: 1, exactOnly: true });
           const match2 = (searched?.search?.matches || searched?.matches || [])[0];
           anchorPage = Number(match2?.pageNumber) || 0;
         } catch (error2) {

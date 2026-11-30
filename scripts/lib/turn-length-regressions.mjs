@@ -71,7 +71,7 @@ export async function runTurnLengthRegressions({ installChromeStorageStub }) {
 		refused("browser_navigate", "turn_length_answer_now"),
 		refused("browser_highlight_text", "weak_highlight"),
 	]).tool_failure_reasons;
-	assert.equal(reasons, "extract_content:turn_limit*2,navigate:turn_limit*1,highlight_text:guard*1");
+	assert.equal(reasons, "extract_content:turn_limit*2,navigate:turn_limit*1,highlight_text:guard_weak*1");
 
 	// A long turn's refusals are steering, not page failures: they must not
 	// also trip the repeated-failure limit.

@@ -17,6 +17,7 @@ SELECT
   if(blob8 = '', 'unknown', blob8) AS user_agent,
   blob9 AS extension_version,
   blob6 AS country,
+  MAX(double19) AS dev_build,
   SUM(_sample_interval) AS events,
   MIN(timestamp) AS first_seen,
   MAX(timestamp) AS last_seen
@@ -38,6 +39,7 @@ WHERE timestamp >= NOW() - INTERVAL '${days}' DAY
     'extension_installed',
     'extension_updated',
     'sidepanel_opened',
+    'extension_active',
     'decisions_response'
   )
 GROUP BY device_hash, source, event, auth_mode, ai_provider, ai_model, turn_id, session_id, user_agent, extension_version, country
@@ -53,6 +55,7 @@ SELECT
   blob14 AS device_hash,
   if(blob2 = '', 'unknown', blob2) AS source,
   if(blob13 = '', 'unknown', blob13) AS ai_model,
+  MAX(double19) AS dev_build,
   SUM(_sample_interval) AS uses
 FROM ${dataset}
 WHERE timestamp >= NOW() - INTERVAL '${days}' DAY
@@ -119,6 +122,7 @@ export function isFreeTierUsageRow(row) {
 			"extension_installed",
 			"extension_updated",
 			"sidepanel_opened",
+			"extension_active",
 		].includes(event);
 	}
 	return false;
@@ -132,8 +136,15 @@ export function isExtensionPromptSucceededUsageRow(row) {
 	return rowSource(row) === "extension" && rowAiProvider(row) === "onhand-free" && String(row?.event || "") === "prompt_succeeded";
 }
 
+// Events that only say the install exists: the daily extension_active event
+// (Onhand 0.4.22 and later) and an automatic update. Everything else is use.
+const PASSIVE_EVENTS = new Set(["extension_active", "extension_updated"]);
+
 export function isLikelyTestUsageRow(row, testDeviceHashes = []) {
 	if (rowHasKnownTestDevice(row, testDeviceHashes)) return true;
+	// An unpacked build of the extension marks its events (0.4.22 and later).
+	// The install's Worker rows are tied to it by turn and session ids.
+	if (Number(row?.dev_build) > 0) return true;
 	if (isProbeDiagnosticRow(row)) return true;
 	// Debug-CLI asks tag their turns (cli, acceptance, agent-trajectory, prompt-eval:<variant>).
 	if (/(^|[-_:])(cli|acceptance|bypass|smoke|test|trajectory|eval|probe)([-_:]|$)/i.test(rowSource(row))) return true;
@@ -245,9 +256,11 @@ export function summarizeRealInstalls(rows, testDeviceHashes = []) {
 			if (isWorkerChatCompletionUsageRow(row)) testAnswers += events;
 			continue;
 		}
-		const install = installs.get(id) || { id, firstSeen: "", lastSeen: "", answers: 0, questions: 0, os: new Set(), countries: new Set(), versions: new Set(), events: new Set() };
+		const install = installs.get(id) || { id, firstSeen: "", lastSeen: "", lastUsed: "", answers: 0, questions: 0, os: new Set(), countries: new Set(), versions: new Set(), events: new Set() };
 		if (!install.firstSeen || String(row.first_seen) < install.firstSeen) install.firstSeen = String(row.first_seen || "");
 		if (String(row.last_seen || "") > install.lastSeen) install.lastSeen = String(row.last_seen || "");
+		// lastSeen includes days the install was only there; lastUsed does not.
+		if (!PASSIVE_EVENTS.has(String(row.event || "")) && String(row.last_seen || "") > install.lastUsed) install.lastUsed = String(row.last_seen || "");
 		if (isWorkerChatCompletionUsageRow(row)) install.answers += events;
 		if (isExtensionPromptSucceededUsageRow(row)) install.questions += events;
 		const os = String(row.user_agent || "").split("/")[1];

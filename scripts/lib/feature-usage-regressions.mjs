@@ -20,7 +20,7 @@ export async function runFeatureUsageRegressions({ installChromeStorageStub, cre
 	globalThis.chrome.storage.local.data.onhandFreeTierBaseUrl = "https://free.test/v1";
 	globalThis.fetch = async (url, init = {}) => {
 		if (String(url) === "https://free.test/v1/telemetry") sent.push(JSON.parse(String(init.body || "{}")));
-		return new Response("", { status: 202 });
+		return Response.json({ ok: true, accepted: true }, { status: 202 });
 	};
 	try {
 		const settings = globalThis.chrome.storage.local.data.onhandBrowserRuntime.settings;

@@ -589,6 +589,23 @@ GROUP BY source, event, result, ai_model, turn_id, session_id
 ORDER BY final_tool_failures DESC, recovered_tool_failures DESC, prompts DESC
 LIMIT ${limit}`,
 		},
+		{
+			name: "event_delivery",
+			description: "Extension diagnostics events by how many tries it took to deliver them (Onhand 0.4.22 and later; unpacked builds left out).",
+			sql: `
+SELECT
+  blob9 AS extension_version,
+  double20 AS earlier_tries,
+  SUM(_sample_interval) AS events
+FROM ${dataset}
+WHERE ${where}
+  AND blob2 LIKE 'extension%'
+  AND blob14 != ''
+  AND double19 = 0
+GROUP BY extension_version, earlier_tries
+ORDER BY extension_version DESC, earlier_tries
+LIMIT ${limit}`,
+		},
 	];
 	return queryList.map((query) => ({
 		...query,
@@ -1016,6 +1033,8 @@ function renderMarkdown(report) {
 		"avg_recovered_failures",
 		"avg_final_failures",
 	]);
+
+	addTable(lines, "Event Delivery", report.sections.event_delivery, ["extension_version", "earlier_tries", "events"]);
 
 	lines.push("## SQL");
 	lines.push("");

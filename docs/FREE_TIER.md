@@ -68,6 +68,7 @@ key's OpenAI project and draws from its applicable API credits.
 - `REGISTRATIONS_PER_IP_PER_DAY` (default 5)
 - `TELEMETRY_EVENTS_PER_IP_PER_DAY` (default 1000 diagnostics events/day)
 - `ERROR_REPORTS_PER_IP_PER_DAY` (default 50 explicit error reports/day)
+- `ANSWER_FEEDBACK_PER_IP_PER_DAY` (default 30 "Not helpful" reports/day)
 - request body capped at ~2.5MB; either client output limit becomes
   `max_completion_tokens`, clamped to 16384
 - `POST /v1/decisions` (the extension's request classifier, about 3,500 input
@@ -254,7 +255,10 @@ Extension-side events:
 - `extension_updated`
 - `options_opened`
 - `settings_saved`
-- `sidepanel_opened`
+- `sidepanel_opened` (Chrome and Edge report it through the side panel's
+  own event; Firefox and Opera have none, so from 0.4.22 the panel page
+  reports itself when it loads. Before that, a Firefox or Opera install never
+  sent this event, whether or not the panel was opened)
 - `sidepanel_closed`
 - `prompt_submitted`
 - `prompt_succeeded`
@@ -263,6 +267,25 @@ Extension-side events:
 - `session_started`
 - `session_restored`
 - `session_restore_failed`
+- `feature_used` (the feature's name is the result, `blob3`)
+- `extension_active` (once a UTC day while the browser runs with Onhand
+  installed, from 0.4.22; the result is the bucket of answered questions:
+  `answered_0`, `answered_1`, `answered_2_5` or `answered_6_plus`)
+
+Every event carries an `event_id` (a random UUID). An event the extension
+could not deliver waits in extension storage and is sent again with the
+same id and an `attempt` count: after 30 seconds, then 2, 10 and 30 minutes,
+for at most six tries or one day, 40 events at most. Waiting events are
+discarded when diagnostics are turned off. The Worker keeps the ids it has
+counted beside the sender's daily counter (deleted with it after seven
+days) and answers a repeat with `duplicate: true` without writing it again.
+A repeat that arrives from another IP address or on another UTC day is not
+recognised and is written twice. The Worker reads the id before counting
+only when the request states a `Content-Length` no larger than the body
+limit, which browsers always do.
+
+Events from an unpacked build (`chrome.management` reports
+`installType: "development"`) carry `dev_build: true`, stored as `double19`.
 
 Explicit error reports go to `POST /v1/error-reports`. These reports do
 not require diagnostics to be enabled; they are only sent after the user
@@ -278,6 +301,22 @@ The Worker stores accepted reports in `FREE_TIER_KV` under
 `error_report_submitted` aggregate event to Analytics Engine. Use the
 Cloudflare dashboard or KV listing tools to inspect keys with the
 `error-report:` prefix.
+
+"Not helpful" under an answer goes to `POST /v1/answer-feedback`, with or
+without diagnostics, and only after the reader picks a reason and presses
+Send in the card that shows the report. A report holds the reason (`wrong`,
+`off_topic`, `unclear`, `marks`, `slow` or `other`), an optional note (1,000
+characters at most), extension version, runtime revision, the auth mode,
+provider and model that answered, Learning Mode, the page kind (`web`,
+`pdf` or `doc`), the turn's duration, the lengths of the question and the
+answer, the count of page marks, coarse tool-failure reasons, and up to 16
+tool names with their outcomes. It has no question, answer, page text,
+address, and no install, session or turn id, so it cannot be joined to
+diagnostics events. The Worker keeps each report in `FREE_TIER_KV` under
+`answer-feedback:<received ISO time>:<id>` for 90 days, with the country
+but no IP, and writes an `answer_feedback` event (reason in `blob3`, page
+kind in `blob15`, model in `blob13`). The weekly digest lists the week's
+reports and leaves out those from unpacked builds.
 
 Removing a store install opens `useonhand.com/uninstalled.html`
 (`chrome.runtime.setUninstallURL` in `background.js`; unpacked builds skip
@@ -320,18 +359,34 @@ like a PDF and was a web page), `pdf_load` (the viewer could not load or
 read the PDF), `expired_link` (a PDF's download link had stopped working
 and the browser held no copy of the file to open instead) and `download` (an
 address the browser saved as a file instead of opening, where the file was not
-a PDF Onhand could open). Two more name a turn's own state: `turn_limit` (the turn had
+a PDF Onhand could open). Four name a tab that shows something other than the
+page: `error_page` (the browser's own error or warning page, because the site
+could not be reached or its certificate was refused; before 0.4.22 this was
+filed under `bad_args` for an https address and `other` for an http one),
+`tab_loading` (the tab's site had not answered: the open step waits up to 20
+seconds for it, and for the next minute other calls on that tab are refused at
+once instead of each waiting out its own limit; before 0.4.22 these were
+`timeout`), `bot_wall` (a bot check) and `unresponsive` (a dialog on the page
+stops scripts). Two more name a turn's own state: `turn_limit` (the turn had
 made more than 30 model calls, so page reads and navigation were refused and
 the model was told to answer; past 40 calls the next model call goes out
 without tools) and `stale_mark` (a highlight asked for by id was no longer on
 the page, usually after a reload, and could not be put back from the
-session's saved text). They never contain page text or error messages; the Worker
+session's saved text, on its own page or after reopening that page). A call
+refused by one of Onhand's own rules says which kind: `guard_budget` (the
+highlight or note budget for that kind of answer was reached), `guard_fails`
+(refused after calls of the same kind kept failing), `guard_tab` (a tab id the
+turn had not seen), `guard_weak` (words too thin to be a source, such as a
+heading), `guard_held` (marks are held this turn), `guard_repeat` (the same
+open, navigation or read again), and plain `guard` for the rest. They never contain page text or error messages; the Worker
 drops any entry that is not in that shape. Numeric fields are timestamp, status, duration, body bytes,
 quota current, quota cap, prompt tokens, completion tokens, total tokens,
 cost, action count, artifact count, tool step count, tool failure count,
-recovered tool failure count, final tool failure count, tool time, and
-failed tool time (`double1` through `double18`; the two tool times are
-summed per call, so parallel calls can add up to more than the turn).
+recovered tool failure count, final tool failure count, tool time,
+failed tool time, unpacked build (1 or 0) and earlier delivery tries
+(`double1` through `double20`; the two tool times are summed per call, so
+parallel calls can add up to more than the turn). Analytics Engine takes 20
+strings and 20 numbers per event, and both are now full.
 
 For free-tier chat events, `action count` is reused as the model-call count
 inside the current Onhand turn. `chat_turn_quota_denied` stops a runaway turn
@@ -347,9 +402,10 @@ free-tier chats. The Worker hashes the Free token and the extension hashes its
 diagnostics client id, so one install has two device hashes; the report joins
 them through the turn and session ids both sides record. An install is a test
 when any of its turns carries a debug-CLI source tag (`cli`, `acceptance`,
-`agent-trajectory`, `prompt-eval:<variant>`, smoke, probe, bypass), when a
-script called the Worker without a browser user agent, or when its hash is
-passed with `--test-device-hashes`. Their cap hits are classified as test cap
+`agent-trajectory`, `prompt-eval:<variant>`, smoke, probe, bypass), when any
+of its extension events is marked as coming from an unpacked build
+(`double19`, from 0.4.22), when a script called the Worker without a browser
+user agent, or when its hash is passed with `--test-device-hashes`. Their cap hits are classified as test cap
 hits, not health alerts, except a script's: it is not a user, but an unknown
 script hitting caps still alerts. Manual sidebar testing in a fresh profile carries no
 tag; pass that profile's hash with `--test-device-hashes`. Installs that only

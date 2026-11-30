@@ -2967,6 +2967,9 @@
 					margin-top: 9px;
 				}
 				.onhand-copy-button,
+				.onhand-feedback-button,
+				.onhand-feedback-reason,
+				.onhand-feedback-actions button,
 				.onhand-error-report-button {
 					border: 1px solid var(--rm-surface-2);
 					background: transparent;
@@ -2978,12 +2981,18 @@
 					-webkit-user-select: none;
 					user-select: none;
 				}
+				.onhand-feedback-note,
 				.onhand-error-report-note {
 					color: var(--rm-subtext);
 					font: 10.5px/1.25 var(--rm-font-mono);
 				}
 				.onhand-copy-button:hover,
 				.onhand-copy-button.copied,
+				.onhand-feedback-button:hover,
+				.onhand-feedback-button[aria-expanded="true"],
+				.onhand-feedback-reason:hover,
+				.onhand-feedback-reason[aria-pressed="true"],
+				.onhand-feedback-actions button:hover:not(:disabled),
 				.onhand-error-report-button:hover,
 				.onhand-error-report-button.sent {
 					border-color: var(--rm-pine);
@@ -2995,6 +3004,99 @@
 					border-color: var(--rm-love);
 					color: var(--rm-love);
 					background: color-mix(in srgb, var(--rm-love) 8%, transparent);
+				}
+				.onhand-feedback-card {
+					display: grid;
+					gap: 8px;
+					margin-top: 9px;
+					padding: 10px 11px;
+					border: 1px solid var(--rm-surface-2);
+					border-radius: 6px;
+				}
+				.onhand-feedback-title {
+					margin: 0;
+					color: var(--rm-text);
+					font: 600 12.5px/1.3 var(--rm-font-serif);
+				}
+				.onhand-feedback-reasons,
+				.onhand-feedback-actions {
+					display: flex;
+					flex-wrap: wrap;
+					align-items: center;
+					gap: 6px;
+				}
+				/* Named through the card so they outrank ".onhand-sidebar button { font: inherit }". */
+				.onhand-feedback-card .onhand-feedback-reason {
+					padding: 5px 8px;
+					font: 11px/1 var(--rm-font-mono);
+				}
+				.onhand-feedback-card .onhand-feedback-reason[aria-pressed="true"] {
+					font-weight: 700;
+				}
+				.onhand-feedback-card .onhand-feedback-comment {
+					box-sizing: border-box;
+					width: 100%;
+					min-height: 46px;
+					resize: vertical;
+					border: 1px solid var(--rm-surface-2);
+					border-radius: 4px;
+					background: transparent;
+					color: var(--rm-text);
+					padding: 6px 7px;
+					font: 12.5px/1.4 var(--rm-font-serif);
+				}
+				.onhand-feedback-comment:focus-visible,
+				.onhand-feedback-reason:focus-visible,
+				.onhand-feedback-button:focus-visible,
+				.onhand-feedback-actions button:focus-visible {
+					outline: 2px solid var(--rm-pine);
+					outline-offset: 1px;
+				}
+				.onhand-feedback-note {
+					margin: 0;
+				}
+				.onhand-feedback-sent summary {
+					cursor: pointer;
+					color: var(--rm-subtext);
+					font: 10.5px/1.25 var(--rm-font-mono);
+				}
+				.onhand-feedback-sent pre {
+					margin: 6px 0 0;
+					max-height: 180px;
+					overflow: auto;
+					white-space: pre-wrap;
+					overflow-wrap: anywhere;
+					color: var(--rm-subtext);
+					font: 10.5px/1.4 var(--rm-font-mono);
+				}
+				.onhand-feedback-sent pre::-webkit-scrollbar {
+					width: 8px;
+				}
+				.onhand-feedback-sent pre::-webkit-scrollbar-thumb {
+					background: var(--rm-surface-2);
+					border-radius: 999px;
+				}
+				.onhand-feedback-actions button {
+					padding: 5px 9px;
+				}
+				.onhand-feedback-actions button[data-feedback-send]:not(:disabled) {
+					border-color: var(--rm-pine);
+					background: var(--rm-pine);
+					color: var(--rm-base);
+					font-weight: 700;
+				}
+				.onhand-feedback-actions button[data-feedback-send]:hover:not(:disabled) {
+					background: color-mix(in srgb, var(--rm-pine) 88%, var(--rm-text));
+					color: var(--rm-base);
+				}
+				.onhand-feedback-actions button:disabled {
+					cursor: default;
+					opacity: 0.55;
+				}
+				.onhand-feedback-error {
+					margin: 0;
+					color: var(--rm-love);
+					font: 11px/1.3 var(--rm-font-mono);
 				}
 				.onhand-a p,
 				.onhand-a ul,
@@ -4234,7 +4336,7 @@
 				<input id="authDiagnosticsInput" type="checkbox" ${diagnosticsChecked ? "checked" : ""} />
 				<span>
 					<span class="onhand-auth-diagnostics-title">Share anonymous usage data</span>
-					<span class="onhand-auth-diagnostics-copy">Event names, counts and crash reports that help improve Onhand. Never prompts, pages, URLs or keys. Onhand Free always shares them. Change this anytime in options.</span>
+					<span class="onhand-auth-diagnostics-copy">Event names, counts and crash reports that help improve Onhand, under a random ID for this install. Never prompts, pages, URLs or keys. Onhand Free always shares them. Change this anytime in options.</span>
 				</span>
 			</label>`
 					: ""
@@ -6337,8 +6439,18 @@
 			return `
 				<div class="onhand-copy-row">
 					<button class="onhand-copy-button" data-copy-turn-id="${escapeAttribute(turnId)}" type="button" aria-label="Copy Onhand response">Copy</button>
+					${renderAnswerFeedbackControl(turn, turnId)}
 				</div>
 			`;
+		}
+
+		// "Not helpful" opens a card (openAnswerFeedbackCard) where the reader says
+		// what went wrong and sees what would be sent before sending it. Failed
+		// turns have the error report instead.
+		function renderAnswerFeedbackControl(turn, turnId) {
+			if (turn?.error || turn?.interrupted) return "";
+			if (turn?.answerFeedback?.sentAt) return '<span class="onhand-feedback-note">Feedback sent. Thank you.</span>';
+			return `<button class="onhand-feedback-button" data-feedback-turn-id="${escapeAttribute(turnId)}" type="button" aria-expanded="false" aria-label="Report that this answer was not helpful">Not helpful</button>`;
 		}
 
 		function findCopyTurnById(turnId) {
@@ -6430,6 +6542,181 @@
 				},
 				true,
 			);
+		}
+
+		const ANSWER_FEEDBACK_REASONS = [
+			["wrong", "Wrong or made up"],
+			["off_topic", "Didn't answer my question"],
+			["unclear", "Hard to follow"],
+			["marks", "Highlights were off"],
+			["slow", "Too slow"],
+			["other", "Something else"],
+		];
+		// The card being filled in: { turnId, reason, comment, report, sending, error }.
+		// Kept here, not only in the DOM, so a re-rendered answer gets its card back.
+		let answerFeedbackDraft = null;
+
+		function answerFeedbackTurnNode(turnId) {
+			return [...messagesEl.querySelectorAll("[data-onhand-turn-id]")].find((node) => node.dataset.onhandTurnId === turnId) || null;
+		}
+
+		function answerFeedbackPayloadText() {
+			if (!answerFeedbackDraft?.report) return "";
+			return JSON.stringify({ ...answerFeedbackDraft.report, reason: answerFeedbackDraft.reason || "", comment: answerFeedbackDraft.comment.trim() }, null, 2);
+		}
+
+		function renderAnswerFeedbackCard() {
+			const draft = answerFeedbackDraft;
+			return `
+				<div class="onhand-feedback-card" data-feedback-card="${escapeAttribute(draft.turnId)}" role="group" aria-label="Report this answer">
+					<p class="onhand-feedback-title">What went wrong?</p>
+					<div class="onhand-feedback-reasons">
+						${ANSWER_FEEDBACK_REASONS.map(([value, label]) => `<button class="onhand-feedback-reason" data-feedback-reason="${value}" type="button" aria-pressed="${draft.reason === value}">${escapeHtml(label)}</button>`).join("")}
+					</div>
+					<textarea class="onhand-feedback-comment" data-feedback-comment maxlength="1000" rows="2" placeholder="Anything to add? (optional)" aria-label="Anything to add? Optional.">${escapeHtml(draft.comment)}</textarea>
+					<p class="onhand-feedback-note">Sends your choice and note, the model, how long the question and the answer were, and which tools ran. Not your question, the answer, or the page.</p>
+					<details class="onhand-feedback-sent">
+						<summary>See exactly what is sent</summary>
+						<pre data-feedback-payload>${escapeHtml(answerFeedbackPayloadText() || "Loading…")}</pre>
+					</details>
+					${draft.error ? `<p class="onhand-feedback-error" role="alert">${escapeHtml(draft.error)}</p>` : ""}
+					<div class="onhand-feedback-actions">
+						<button data-feedback-send type="button" ${draft.reason && !draft.sending ? "" : "disabled"}>${draft.sending ? "Sending…" : "Send"}</button>
+						<button data-feedback-cancel type="button" ${draft.sending ? "disabled" : ""}>Cancel</button>
+					</div>
+				</div>
+			`;
+		}
+
+		// Draws the open card under its answer, or removes cards that no longer
+		// have a draft. Typing does not come through here, so the caret stays put.
+		function syncAnswerFeedbackCard({ redraw = false } = {}) {
+			const draft = answerFeedbackDraft;
+			for (const card of messagesEl.querySelectorAll("[data-feedback-card]")) {
+				if (!draft || card.dataset.feedbackCard !== draft.turnId || redraw) card.remove();
+			}
+			for (const button of messagesEl.querySelectorAll("[data-feedback-turn-id]")) {
+				button.setAttribute("aria-expanded", String(Boolean(draft) && button.dataset.feedbackTurnId === draft.turnId));
+			}
+			if (!draft) return;
+			const node = answerFeedbackTurnNode(draft.turnId);
+			const row = node?.querySelector(".onhand-copy-row");
+			// The answer is gone, or its feedback was sent from another window.
+			if (!row || !row.querySelector("[data-feedback-turn-id]")) {
+				answerFeedbackDraft = null;
+				return;
+			}
+			if (node.querySelector("[data-feedback-card]")) return;
+			const template = document.createElement("template");
+			template.innerHTML = renderAnswerFeedbackCard();
+			row.after(template.content.firstElementChild);
+		}
+
+		async function openAnswerFeedbackCard(turnId) {
+			if (sidebarConnectionError || !turnId) return;
+			if (answerFeedbackDraft?.turnId === turnId) {
+				closeAnswerFeedbackCard();
+				return;
+			}
+			answerFeedbackDraft = { turnId, reason: "", comment: "", report: null, sending: false, error: "" };
+			syncAnswerFeedbackCard({ redraw: true });
+			trackFeature("feedback_opened");
+			const draft = answerFeedbackDraft;
+			try {
+				const response = await chrome.runtime.sendMessage({ type: "sidebar:preview-answer-feedback", turnId });
+				if (!response?.ok) throw new Error(response?.error || "Could not prepare the report.");
+				draft.report = response.result?.report || null;
+			} catch (error) {
+				draft.error = error?.message || String(error);
+			}
+			if (answerFeedbackDraft !== draft) return;
+			if (draft.error) syncAnswerFeedbackCard({ redraw: true });
+			else updateAnswerFeedbackPayload();
+		}
+
+		function closeAnswerFeedbackCard() {
+			const turnId = answerFeedbackDraft?.turnId;
+			answerFeedbackDraft = null;
+			syncAnswerFeedbackCard();
+			if (turnId) answerFeedbackTurnNode(turnId)?.querySelector("[data-feedback-turn-id]")?.focus();
+		}
+
+		function updateAnswerFeedbackPayload() {
+			const pre = messagesEl.querySelector("[data-feedback-card] [data-feedback-payload]");
+			const text = answerFeedbackPayloadText();
+			if (pre && text) pre.textContent = text;
+		}
+
+		function chooseAnswerFeedbackReason(reason) {
+			if (!answerFeedbackDraft || answerFeedbackDraft.sending) return;
+			answerFeedbackDraft.reason = reason;
+			const card = messagesEl.querySelector("[data-feedback-card]");
+			for (const chip of card?.querySelectorAll("[data-feedback-reason]") || []) chip.setAttribute("aria-pressed", String(chip.dataset.feedbackReason === reason));
+			const send = card?.querySelector("[data-feedback-send]");
+			if (send) send.disabled = false;
+			updateAnswerFeedbackPayload();
+		}
+
+		async function sendAnswerFeedback() {
+			const draft = answerFeedbackDraft;
+			if (!draft?.reason || draft.sending || sidebarConnectionError) return;
+			draft.sending = true;
+			draft.error = "";
+			syncAnswerFeedbackCard({ redraw: true });
+			try {
+				const response = await chrome.runtime.sendMessage({
+					type: "sidebar:submit-answer-feedback",
+					turnId: draft.turnId,
+					reason: draft.reason,
+					comment: draft.comment,
+				});
+				if (!response?.ok) throw new Error(response?.error || "Could not send feedback.");
+				if (answerFeedbackDraft === draft) answerFeedbackDraft = null;
+				// The answer now says "Feedback sent" where the button was.
+				await requestState();
+				syncAnswerFeedbackCard();
+			} catch (error) {
+				draft.sending = false;
+				draft.error = error?.message || String(error);
+				if (answerFeedbackDraft === draft) syncAnswerFeedbackCard({ redraw: true });
+			}
+		}
+
+		function bindAnswerFeedback(root) {
+			if (!(root instanceof Element) || root.dataset.onhandFeedbackDelegationBound === "true") return;
+			root.dataset.onhandFeedbackDelegationBound = "true";
+			const controlFromEvent = (event) => {
+				const target = event.target instanceof Element ? event.target : null;
+				const control = target?.closest("[data-feedback-turn-id], [data-feedback-reason], [data-feedback-send], [data-feedback-cancel]");
+				return control instanceof HTMLElement && root.contains(control) ? control : null;
+			};
+			root.addEventListener(
+				"click",
+				(event) => {
+					const control = controlFromEvent(event);
+					if (!control) return;
+					consumeCopyButtonPointer(event);
+					if (control.dataset.feedbackTurnId) void openAnswerFeedbackCard(control.dataset.feedbackTurnId);
+					else if (control.dataset.feedbackReason) chooseAnswerFeedbackReason(control.dataset.feedbackReason);
+					else if (Object.hasOwn(control.dataset, "feedbackSend")) void sendAnswerFeedback();
+					else closeAnswerFeedbackCard();
+				},
+				true,
+			);
+			root.addEventListener("input", (event) => {
+				const field = event.target instanceof HTMLTextAreaElement && Object.hasOwn(event.target.dataset, "feedbackComment") ? event.target : null;
+				if (!field || !answerFeedbackDraft) return;
+				answerFeedbackDraft.comment = field.value;
+				updateAnswerFeedbackPayload();
+			});
+			root.addEventListener("keydown", (event) => {
+				if (event.key !== "Escape" || !answerFeedbackDraft || answerFeedbackDraft.sending) return;
+				const target = event.target instanceof Element ? event.target : null;
+				if (!target?.closest("[data-feedback-card]")) return;
+				event.preventDefault();
+				event.stopPropagation();
+				closeAnswerFeedbackCard();
+			});
 		}
 
 		function errorReportButtonFromEvent(root, event) {
@@ -6599,7 +6886,10 @@
 			bindActionButtons(messagesEl);
 			bindCopyButtons(messagesEl);
 			bindErrorReportButtons(messagesEl);
+			bindAnswerFeedback(messagesEl);
 		}
+		// A re-rendered answer lost its open feedback card; put it back.
+		if (answerFeedbackDraft) syncAnswerFeedbackCard();
 	}
 
 	function renderReplayAnnotations(annotations) {
@@ -6924,6 +7214,7 @@
 			"#headerNewSessionButton", "#newSessionButton", "#deleteSessionButton", "#restoreSessionButton",
 			"#openPdfViewerButton", "#learningModeToggle", "#realtimeVoiceButton", "[data-action-key]",
 			"[data-annotation-id]", "[data-learner-annotation-id]", "[data-error-report-turn-id]",
+			"[data-feedback-turn-id]", "[data-feedback-send]",
 			"[data-review-start]", "[data-review-snooze]", "[data-replay-restore]",
 		].join(","))) {
 			if (!("disabled" in control)) continue;
