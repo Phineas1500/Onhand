@@ -17,7 +17,7 @@ export function featureDigestSql(dataset) {
 }
 
 // What each feature_used name means (ONHAND_FEATURE_NAMES in browser-runtime.ts).
-const FEATURE_LABELS = {
+export const FEATURE_LABELS = {
 	ask_starter: "asked a starter question",
 	ask_followup: "sent the suggested follow-up",
 	ask_context_menu: "used right-click Explain",
@@ -77,7 +77,7 @@ function activity(install) {
 // "Not helpful" reports readers sent on answers (handleAnswerFeedback in the
 // free-tier Worker). They carry no install, so they cannot be matched to the
 // installs above; reports from unpacked builds are ours and are left out.
-const ANSWER_FEEDBACK_REASON_LABELS = {
+export const ANSWER_FEEDBACK_REASON_LABELS = {
 	wrong: "wrong or made up",
 	off_topic: "didn't answer the question",
 	unclear: "hard to follow",
@@ -115,7 +115,7 @@ function answerFeedbackLines(reports) {
 }
 
 // Answers from the uninstall survey (website/uninstalled.html).
-const UNINSTALL_REASON_LABELS = {
+export const UNINSTALL_REASON_LABELS = {
 	not_working: "didn't work on their page or PDF",
 	answers: "answers not good enough",
 	slow: "too slow",
@@ -126,7 +126,7 @@ const UNINSTALL_REASON_LABELS = {
 	trying: "only trying it out",
 	other: "something else",
 };
-const QUESTION_BUCKET_LABELS = { 0: "0 questions", 1: "1 question", "2-5": "2-5 questions", "6+": "6+ questions" };
+export const QUESTION_BUCKET_LABELS = { 0: "0 questions", 1: "1 question", "2-5": "2-5 questions", "6+": "6+ questions" };
 
 function feedbackLines(feedback) {
 	if (!feedback.length) return ["Uninstall survey: no answers this week.", ""];
