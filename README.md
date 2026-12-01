@@ -21,7 +21,10 @@ The intended experience is:
 - [Chat with a PDF in Chrome and see the exact passage highlighted](https://useonhand.com/chat-with-pdf-chrome.html)
 - [An AI research paper reader that explains papers and follows citations](https://useonhand.com/ai-research-paper-reader.html)
 - [An AI study tool that quizzes you on what you're reading](https://useonhand.com/ai-study-quiz-extension.html)
-- Compared with [ChatPDF](https://useonhand.com/chatpdf-alternative.html), [NotebookLM](https://useonhand.com/notebooklm-alternative.html), [Sider](https://useonhand.com/sider-alternative.html), [SciSpace](https://useonhand.com/scispace-alternative.html) and [Sidenote](https://useonhand.com/sidenote-alternative.html); or see [AI Chrome extensions for reading PDFs, compared](https://useonhand.com/best-ai-pdf-chrome-extensions.html)
+- [An AI that highlights the answer in the PDF or page you're reading](https://useonhand.com/ai-that-highlights-the-answer.html)
+- [An AI tutor in your browser that guides you to the answer](https://useonhand.com/ai-tutor-chrome-extension.html)
+- [Ask AI about the PDF you have open, without uploading it](https://useonhand.com/ask-pdf-without-uploading.html)
+- Compared with [ChatPDF](https://useonhand.com/chatpdf-alternative.html), [NotebookLM](https://useonhand.com/notebooklm-alternative.html), [Sider](https://useonhand.com/sider-alternative.html), [SciSpace](https://useonhand.com/scispace-alternative.html) and [Sidenote](https://useonhand.com/sidenote-alternative.html); or see [AI PDF reader extensions for Chrome, compared](https://useonhand.com/best-ai-pdf-chrome-extensions.html)
 
 ## Current status
 

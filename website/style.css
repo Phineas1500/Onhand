@@ -362,6 +362,8 @@ footer{border-top:1px solid var(--border-subtle);padding:48px 0 56px;background:
 .guide-figure{margin:0 0 34px}
 .guide-figure img{display:block;width:100%;height:auto;border:1px solid var(--border-subtle);border-radius:4px}
 .guide-figure figcaption{margin-top:10px;font-size:14px;line-height:1.5;color:var(--fg-muted)}
+.guide-faq{display:grid;gap:26px;margin-top:6px}
+.guide-faq .faq-item p{margin:0;max-width:74ch}
 .guide-more{margin:26px 0 0;font-size:15px;line-height:1.7;color:var(--fg-muted)}
 .compare-wrap{overflow-x:auto;margin:0 0 14px}
 .compare-table{width:100%;min-width:520px;border-collapse:collapse;font-size:15px;line-height:1.5;color:var(--fg)}
