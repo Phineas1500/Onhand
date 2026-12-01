@@ -12,6 +12,10 @@ Onhand is an AI Chrome extension for reading webpages and PDFs. Ask about the pa
 
 Free to start. No account needed. Open source. Also on [Firefox](https://addons.mozilla.org/firefox/addon/onhand-ai/) and [Edge](https://microsoftedge.microsoft.com/addons/detail/icbhigkjjhkcheejmdfkfhiljnkommoj).
 
+> Extremely useful! Perfect for extracting key insights or a specific cite in a particularly long book (without having to upload it elsewhere).
+
+[Chrome Web Store review, 5 stars](https://chromewebstore.google.com/detail/ogjmncmkpgdkkcibdiacmagaehjohljb/reviews)
+
 > The **manicule**, a small pointing hand in the margin, has meant *"look here, this part matters"* in books since the twelfth century. Onhand brings the gesture back, with the model holding the pen.
 
 ## Four ways it helps you read.
@@ -39,10 +43,6 @@ Turn on Voice in Onhand's options (it needs an OpenAI API key), then press Voice
 A real session: Onhand checks a physics textbook's account of the Tacoma Narrows Bridge collapse, highlights the claim that doesn't hold up, and finds the 1991 paper on why so many textbooks get it wrong.
 
 [Watch the demo video: Fact-checking my physics textbook with AI (Tacoma Narrows Bridge)](https://www.youtube.com/watch?v=bdaY4gJIGsY)
-
-> Extremely useful! Perfect for extracting key insights or a specific cite in a particularly long book (without having to upload it elsewhere).
-
-[Chrome Web Store review, 5 stars](https://chromewebstore.google.com/detail/ogjmncmkpgdkkcibdiacmagaehjohljb/reviews)
 
 ## Up and running in a minute.
 
