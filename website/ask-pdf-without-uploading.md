@@ -12,6 +12,10 @@ Onhand is a free AI Chrome extension that reads the PDF in the tab where you ope
 
 Free to start. No account needed. Open source. Also on [Firefox](https://addons.mozilla.org/firefox/addon/onhand-ai/) and [Edge](https://microsoftedge.microsoft.com/addons/detail/icbhigkjjhkcheejmdfkfhiljnkommoj).
 
+> Extremely useful! Perfect for extracting key insights or a specific cite in a particularly long book (without having to upload it elsewhere).
+
+[Chrome Web Store review, 5 stars](https://chromewebstore.google.com/detail/ogjmncmkpgdkkcibdiacmagaehjohljb/reviews)
+
 ## How it works
 
 1.  Open the PDF in Chrome: a paper online, a reading on your course site, or a file on your computer.

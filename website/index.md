@@ -40,6 +40,10 @@ A real session: Onhand checks a physics textbook's account of the Tacoma Narrows
 
 [Watch the demo video: Fact-checking my physics textbook with AI (Tacoma Narrows Bridge)](https://www.youtube.com/watch?v=bdaY4gJIGsY)
 
+> Extremely useful! Perfect for extracting key insights or a specific cite in a particularly long book (without having to upload it elsewhere).
+
+[Chrome Web Store review, 5 stars](https://chromewebstore.google.com/detail/ogjmncmkpgdkkcibdiacmagaehjohljb/reviews)
+
 ## Up and running in a minute.
 
 1.  **Add Onhand to Chrome** from the Chrome Web Store.

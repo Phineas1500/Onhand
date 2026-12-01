@@ -244,6 +244,16 @@ section:first-of-type{border-top:0}
 .meta-quote blockquote{margin:0;font-family:var(--font-serif);font-style:italic;font-size:clamp(24px,3.2vw,38px);line-height:1.25;color:var(--fg);letter-spacing:-0.01em;text-wrap:balance}
 .meta-quote blockquote strong{color:var(--rp-love);font-weight:500;font-style:italic}
 
+/* USER QUOTE */
+.user-quote{padding:clamp(44px,6vw,72px) 0}
+.quote-card{margin:0;max-width:780px;border-left:3px solid var(--rp-gold);padding:2px 0 2px clamp(18px,2.4vw,28px)}
+.quote-card blockquote{margin:0}
+.quote-card blockquote p{margin:0;max-width:none;font-family:var(--font-serif);font-size:clamp(20px,2.3vw,27px);line-height:1.38;color:var(--fg);letter-spacing:-0.005em}
+.quote-card figcaption{margin-top:14px;font-family:var(--font-mono);font-size:11.5px;letter-spacing:0.06em;text-transform:uppercase;color:var(--fg-muted);display:flex;flex-wrap:wrap;align-items:baseline;gap:10px}
+.quote-card .quote-stars{color:var(--rp-gold);font-size:13px;letter-spacing:0.12em}
+.legal-card .quote-card{margin:0 0 34px}
+.legal-card .quote-card blockquote p{font-size:clamp(19px,2vw,23px)}
+
 /* FEATURES */
 .features-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:1px;background:var(--border-subtle);border:1px solid var(--border-subtle);border-radius:4px;overflow:hidden}
 @media (max-width:720px){.features-grid{grid-template-columns:1fr}}
