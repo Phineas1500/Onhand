@@ -61,8 +61,12 @@ The listing is translated into Spanish (`es` for Spain, `es_419` for Latin
 America, same text), Brazilian Portuguese (`pt_BR`), French (`fr`), German
 (`de`), Japanese (`ja`), Turkish (`tr`) and Arabic (`ar`). The store shows a
 visitor the listing in their own language, and searches in that language
-match it. Onhand's own interface is still English, and each translated
-description says so in its third paragraph.
+match it. Onhand's own interface is still English. Each translated
+description says so in its third paragraph, and says that a question asked in
+that language is answered in it, whatever language the page is in.
+`evals/non-english/answer-language-cases.json` checks that claim: one question
+per language about an English page, each of which must be answered in the
+question's language (7 of 7 on Onhand Free, 2026-12-01).
 
 For each language:
 

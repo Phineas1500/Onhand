@@ -2,7 +2,7 @@ Onhand ist ein kostenloser KI-Leseassistent für deinen Browser. Stell eine Frag
 
 Kostenlos ausprobieren: ohne API-Schlüssel, ohne Konto. Wähle in der Seitenleiste Onhand Free und leg los – es gilt ein tägliches Nutzungslimit. Für mehr meldest du dich mit deinem ChatGPT-Abo an oder nutzt deinen eigenen API-Schlüssel (OpenAI, Anthropic, Google Gemini oder ein beliebiges OpenRouter-Modell).
 
-Die Menüs und Schaltflächen von Onhand sind vorerst auf Englisch. Deine Fragen kannst du auf Deutsch stellen, zu Seiten in jeder Sprache.
+Die Menüs und Schaltflächen von Onhand sind vorerst auf Englisch. Deine Fragen kannst du auf Deutsch stellen, zu Seiten in jeder Sprache, und Onhand antwortet auf Deutsch.
 
 DAS KANN ONHAND
 

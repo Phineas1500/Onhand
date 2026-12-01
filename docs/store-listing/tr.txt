@@ -2,7 +2,7 @@ Onhand, tarayıcınız için ücretsiz, yapay zekâ destekli bir okuma asistanı
 
 Denemesi ücretsiz: API anahtarı da hesap da gerekmez. Yan panelde Onhand Free'yi seçip sormaya başlayın; günlük bir kullanım sınırı vardır. Daha fazlası için ChatGPT planınızla oturum açın veya kendi API anahtarınızı kullanın (OpenAI, Anthropic, Google Gemini ya da herhangi bir OpenRouter modeli).
 
-Onhand'in menüleri ve düğmeleri şimdilik İngilizcedir. Sorularınızı Türkçe sorabilirsiniz; sayfanın hangi dilde olduğu fark etmez.
+Onhand'in menüleri ve düğmeleri şimdilik İngilizcedir. Sorularınızı Türkçe sorabilirsiniz; sayfanın hangi dilde olduğu fark etmez. Onhand da Türkçe yanıt verir.
 
 NELER YAPAR
 

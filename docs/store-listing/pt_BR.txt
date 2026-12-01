@@ -2,7 +2,7 @@ O Onhand é um assistente de leitura com IA, gratuito, para o seu navegador. Fa�
 
 Experimente grátis: sem chave de API e sem conta. Escolha Onhand Free no painel lateral e comece a perguntar, com um limite diário de uso. Para ir além, faça login com o seu plano do ChatGPT ou use a sua própria chave de API (OpenAI, Anthropic, Google Gemini ou qualquer modelo do OpenRouter).
 
-Os menus e botões do Onhand estão em inglês por enquanto. Você pode fazer suas perguntas em português, sobre páginas em qualquer idioma.
+Os menus e botões do Onhand estão em inglês por enquanto. Você pode fazer suas perguntas em português sobre páginas em qualquer idioma, e o Onhand responde em português.
 
 O QUE ELE FAZ
 
