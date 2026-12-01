@@ -1,0 +1,10 @@
+{
+	"extName": {
+		"message": "Onhand: Chat with PDFs & Webpages, Answers Highlighted",
+		"description": "The extension's name in the store and in the browser. At most 75 characters; keep \"Onhand\" first."
+	},
+	"extDescription": {
+		"message": "Ask about any webpage, PDF or research paper: Onhand highlights the answer on the page and can quiz you on it. Free, no sign-up.",
+		"description": "The one-line summary under the name in the store. At most 132 characters."
+	}
+}

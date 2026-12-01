@@ -1,0 +1,34 @@
+Onhand, tarayıcınız için ücretsiz, yapay zekâ destekli bir okuma asistanıdır. Okuduğunuz web sayfası, PDF veya bilimsel makale hakkında bir soru sorun; Onhand soruyu yanıtlayan kısmı vurgular, kenar boşluğuna bir not bırakır ve yan panelde açıklar.
+
+Denemesi ücretsiz: API anahtarı da hesap da gerekmez. Yan panelde Onhand Free'yi seçip sormaya başlayın; günlük bir kullanım sınırı vardır. Daha fazlası için ChatGPT planınızla oturum açın veya kendi API anahtarınızı kullanın (OpenAI, Anthropic, Google Gemini ya da herhangi bir OpenRouter modeli).
+
+Onhand'in menüleri ve düğmeleri şimdilik İngilizcedir. Sorularınızı Türkçe sorabilirsiniz; sayfanın hangi dilde olduğu fark etmez.
+
+NELER YAPAR
+
+— Herhangi bir PDF veya web sayfasıyla sohbet edin ve kaynağı görün. Her yanıt, kendisini destekleyen kısmı gösterir; bu kısım sayfada vurgulanır ve kenar boşluğuna bir not eklenir. Böylece bir sohbet dökümüne güvenmek yerine kendiniz kontrol edebilirsiniz.
+
+— Bilimsel makaleleri düzgün okur. Yerleşik PDF görüntüleyici makaleleri, ders kitaplarını ve uzun belgeleri açar; vurgular ve notlar web sayfalarındakiyle aynıdır.
+
+— Atıfların izini sürer. "[14] aslında ne diyor?" diye sorun; Onhand kaynağı bulur, atıf yapılan makaleyi açar ve yanıtı o makalede vurgular.
+
+— Kaynakları karşılaştırır. Okuduğunuz makalenin başka bir açık sekmeyle ilişkisini sorun; her iddia, alındığı kaynakta vurgulanır.
+
+— Ders çalışırken sizi sınar. Learning (öğrenme) modu, okurken kısa anlama soruları ekler ve işlediğiniz kavramları takip eder; yalnızca yanıtları önünüze koymakla yetinmez.
+
+— Sesli mod. Gözünüzü sayfadan ayırmadan sesli olarak sorun (OpenAI API anahtarı gerektirir).
+
+Çalışma oturumları tarayıcınızda yerel olarak kaydedilir; bir makaleyi kapatıp sohbete daha sonra kaldığınız yerden devam edebilirsiniz.
+
+KİMLER İÇİN
+
+Öğrenciler, araştırmacılar ve zor bir metin okuyan herkes için: dergi makaleleri ve ön baskılar, ders kitapları ve ders slaytları, dokümantasyon, uzun raporlar. Onhand sizi başka bir sekmedeki sohbet botuna göndermek yerine önünüzdeki kaynağı açıklar.
+
+GİZLİLİK
+
+Onhand etkin sayfayla başlar. İsteğinizi yanıtlamak için uygun açık sekmelerin başlıklarını ve URL'lerini ilgi düzeyine göre sıralayabilir ve isteğinizle belirgin biçimde ilgili açık sekmeleri okuyabilir; bunu her modda, görünümünüzü değiştirmeden yapar. İlgisiz sekmeler yalnızca açık oldukları için okunmaz.
+
+API anahtarı ve ChatGPT ile oturum açma modlarında, isteğin ve sayfanın ilgili içeriği seçtiğiniz sağlayıcıya gönderilir. Onhand Free modunda isteğin içeriği, Onhand'in barındırdığı Cloudflare Worker üzerinden OpenAI API'sine iletilir; güvenilirlik, kota, maliyet ve kötüye kullanım takibi için anonim tanılama verileri zorunludur. Tanılama verileri ve sizin açıkça gönderdiğiniz hata raporları; istemleri, sayfa içeriğini, URL'leri, ekran görüntülerini, konuşma dökümlerini, kayıtlı oturumları veya anahtarları içermez.
+
+Açık kaynak (Apache 2.0): github.com/Phineas1500/Onhand
+Kılavuzlar ve karşılaştırmalar: useonhand.com
