@@ -71,6 +71,23 @@ Setup, from `workers/weekly-digest`:
 
 The OS comes from the Worker's user-agent field, recorded since 2026-10-18. Installs whose network blocks Onhand Free never reach the Worker, so compare the digest with installs in the Chrome Web Store dashboard.
 
+## Usage dashboard
+
+The same Worker serves a private page with the day-to-day picture, read live from Analytics Engine each time it loads:
+- how many people asked, how many questions, and how those ended, per day and per install;
+- who asked for the first time and who came back on a later day;
+- questions that failed or were stopped, and the page actions that failed;
+- Onhand Free calls, cost and limit use per UTC day, with sign-ups and refusals;
+- installs that opened Onhand without asking, features used, uninstall survey answers and "Not helpful" reports;
+- the version each store serves and its user count.
+
+Ranges are today, 3, 7, 14 or 30 days, counted midnight to midnight in `DASHBOARD_TIME_ZONE`. The page shows event names, counts, timings and the first 8 characters of each install's anonymous id; usage events carry no page or prompt text. Our own installs are left out the same way the digest leaves them out, and listed apart at the bottom of the page.
+
+- **On this computer:** `npm run usage:dashboard`, then open `http://127.0.0.1:8791/`. It needs `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` (Account Analytics Read; Workers KV Storage Read adds the survey answers) in the environment, answers only on this computer, and asks for no password. `TEST_DEVICE_HASHES` lists our own installs.
+- **Deployed:** the page is served at `https://stats.useonhand.com/` (`DASHBOARD_HOST` in `wrangler.toml`) once the `DASHBOARD_PASSWORD` secret is set, 16 characters or more: `npx wrangler secret put DASHBOARD_PASSWORD`, then `npx wrangler deploy`. Signing in sets a cookie for 30 days; changing the password signs everyone out. Without the secret, and on any other host, the Worker answers 404 as before.
+- **Leaving our own installs out:** `TEST_DEVICE_HASHES` takes whole hashes or the first 8 or more characters of each, which is how the dashboard shows an install. Add an install's code there when it turns up under "Who asked" and is ours.
+- **Code:** `scripts/lib/usage-dashboard.mjs` builds the data, `workers/weekly-digest/src/dashboard-page.mjs` draws it, and `workers/weekly-digest/src/dashboard.mjs` handles sign-in and the queries. `npm run test:usage-dashboard` covers all three.
+
 ## What To Watch
 
 - `chat_stream_complete` and `chat_response_complete` volume: successful streaming and JSON free-tier calls.
