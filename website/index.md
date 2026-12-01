@@ -40,6 +40,10 @@ A real session: Onhand checks a physics textbook's account of the Tacoma Narrows
 
 [Watch the demo video: Fact-checking my physics textbook with AI (Tacoma Narrows Bridge)](https://www.youtube.com/watch?v=bdaY4gJIGsY)
 
+> Extremely useful! Perfect for extracting key insights or a specific cite in a particularly long book (without having to upload it elsewhere).
+
+[Chrome Web Store review, 5 stars](https://chromewebstore.google.com/detail/ogjmncmkpgdkkcibdiacmagaehjohljb/reviews)
+
 ## Up and running in a minute.
 
 1.  **Add Onhand to Chrome** from the Chrome Web Store.
@@ -152,7 +156,7 @@ It works on articles, docs, course pages and PDFs. Chrome doesn't let extensions
 
 Onhand starts with the page you ask about and may read clearly related open tabs. It sends your question and the relevant page content to the AI provider you chose; with Onhand Free, that goes through Onhand's server to OpenAI. Saved sessions stay in your browser. [Privacy details](https://useonhand.com/privacy.html)
 
-Guides: [Chat with a PDF in Chrome](https://useonhand.com/chat-with-pdf-chrome.html) · [AI research paper reader](https://useonhand.com/ai-research-paper-reader.html) · [AI study quizzes](https://useonhand.com/ai-study-quiz-extension.html)  
+Guides: [Chat with a PDF in Chrome](https://useonhand.com/chat-with-pdf-chrome.html) · [AI research paper reader](https://useonhand.com/ai-research-paper-reader.html) · [AI study quizzes](https://useonhand.com/ai-study-quiz-extension.html) · [AI that highlights the answer](https://useonhand.com/ai-that-highlights-the-answer.html) · [AI tutor](https://useonhand.com/ai-tutor-chrome-extension.html) · [Ask a PDF without uploading](https://useonhand.com/ask-pdf-without-uploading.html)  
 Compare: [AI PDF extensions](https://useonhand.com/best-ai-pdf-chrome-extensions.html) · [ChatPDF](https://useonhand.com/chatpdf-alternative.html) · [NotebookLM](https://useonhand.com/notebooklm-alternative.html) · [Sider](https://useonhand.com/sider-alternative.html) · [SciSpace](https://useonhand.com/scispace-alternative.html) · [Sidenote](https://useonhand.com/sidenote-alternative.html)
 
 Onhand
