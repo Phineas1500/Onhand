@@ -7812,9 +7812,10 @@ async function assertFetchStateSkipsPageCaptureDuringActiveRequest() {
 	const source = await readFile(new URL("../packages/browser-extension/background.js", import.meta.url), "utf8");
 	const handlerStart = source.indexOf('message?.type === "sidebar:fetch-state"');
 	assert.notEqual(handlerStart, -1, "fetch-state handler not found in background.js");
-	const handlerBlock = source.slice(handlerStart, handlerStart + 2600);
+	const handlerBlock = source.slice(handlerStart, handlerStart + 3200);
 	const gateIndex = handlerBlock.indexOf("if (state.activeRequestId)");
-	const captureIndex = handlerBlock.indexOf('handleCommand("capture_state"');
+	// The capture itself is taken through panel-page-capture.js.
+	const captureIndex = handlerBlock.indexOf("panelPageCapture.look(");
 	assert.notEqual(
 		gateIndex,
 		-1,
@@ -7822,6 +7823,7 @@ async function assertFetchStateSkipsPageCaptureDuringActiveRequest() {
 	);
 	assert.notEqual(captureIndex, -1, "fetch-state page capture not found");
 	assert.ok(gateIndex < captureIndex, "the active-request gate must come before the capture_state call");
+	assert.match(handlerBlock.slice(gateIndex, captureIndex), /panelPageCapture\.cached\(/, "while a request is active only the last capture is served");
 }
 
 async function assertGateAwareDraftBuffering() {
@@ -14060,79 +14062,190 @@ async function assertConnectorMarksBecomeAHistorySession() {
 // chat, hours after the first, became a session of its own. Second: two chats
 // that mark up the same page, each about its own topic, must not share marks.
 // So each conversation has a code, which its later calls carry.
-// Every page a chat app reads through the connector is listed for the reader
-// in a session of that app's: before this, only the highlights an app made
-// left a trace, and an app could read any open page unseen.
-async function assertConnectorReadsAreListedForTheReader() {
+// For one day, development builds kept the pages a chat app read as a session
+// of its own ("ChatGPT: pages it read"). The owner found it in the way: a
+// session with nothing to talk to, listed above the conversation it belonged
+// with. The list is in Onhand's settings now (connector.js: addRead), and a
+// session of that kind left in storage is removed.
+async function assertRetiredReadListSessionsAreRemoved() {
 	installChromeStorageStub();
-	const runtime = await configureSmokeRuntime(createReplayHost({}));
-	const tab = replaySmokeTab();
-	const ownSessionId = (await runtime.getState()).currentSession.sessionId;
-	const listBefore = (await runtime.getSidebarState()).state.sessionListRevision;
-	const bees = { client: "Claude", kind: "page", title: "Bees [[cite:x]] <b>*bold*</b>", address: "example.com/a" };
-	const first = await runtime.recordConnectorRead(bees);
-	assert.notEqual(first.sessionId, ownSessionId);
-	assert.equal((await runtime.getState()).currentSession.sessionId, ownSessionId, "the reader's own session stays the open one");
-	assert.notEqual((await runtime.getSidebarState()).state.sessionListRevision, listBefore, "an open panel is told to list sessions again");
-	await runtime.recordConnectorRead({ client: "Claude", kind: "pdf", title: "A paper", address: "example.com/paper.pdf" });
-	// A page in a private window is listed without its title or address, even if the caller sends them.
-	await runtime.recordConnectorRead({ client: "Claude", kind: "page", private: true, title: "My accounts", address: "bank.example/accounts" });
-	await runtime.recordConnectorRead({ client: "Claude", kind: "tabs", count: 12 });
-	// The same page read again is one line, with its latest time, at the end.
-	const again = await runtime.recordConnectorRead(bees);
-	assert.equal(again.sessionId, first.sessionId);
-	// Each app has its own list.
-	const other = await runtime.recordConnectorRead({ client: "ChatGPT", kind: "page", title: "Zest", address: "example.org/zest" });
-	assert.notEqual(other.sessionId, first.sessionId);
+	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+	const stamp = "2026-12-02T19:48:00.000Z";
+	const record = (id, extra) => ({ id, name: id, createdAt: stamp, updatedAt: stamp, messages: [], turns: [], pageActions: [], artifactIds: [], learnerState: null, ...extra });
+	globalThis.chrome.storage.local.data.onhandBrowserSessions = {
+		reads_session: record("reads_session", {
+			name: "ChatGPT: pages it read",
+			connector: { client: "ChatGPT", titled: true, reads: true },
+			turns: [{ id: "connector-reads:1", connectorOrigin: "ChatGPT", connectorReads: [{ at: stamp, kind: "page", title: "A repository", address: "github.com/a/b" }], userPrompt: "", reply: "ChatGPT read through Onhand:\n\n- “A repository”", createdAt: stamp, activities: [], pageActions: [] }],
+		}),
+		marks_session: record("marks_session", { name: "ChatGPT: what is this repository about?", connector: { client: "ChatGPT", titled: true, chat: "abc" } }),
+	};
+	// It was the session the panel had open.
+	Object.assign(globalThis.chrome.storage.local.data.onhandBrowserRuntime, { currentSessionId: "reads_session" });
+	const runtime = createOnhandBrowserRuntime(createReplayHost({}));
+	const listed = (await runtime.listSessions()).sessions;
+	assert.equal(listed.some((session) => session.id === "reads_session" || /pages it read/.test(session.title)), false, "the list of reads is no longer a session");
+	assert.equal(listed.some((session) => session.id === "marks_session"), true, "a conversation's marks are kept");
+	assert.equal(getStoredSessions().reads_session, undefined, "and it is gone from storage");
+	const state = await runtime.getState();
+	assert.notEqual(state.currentSession.sessionId, "reads_session");
+	assert.equal(state.turns.length, 0, "the panel opens on an empty session in its place");
+	assert.equal(typeof runtime.recordConnectorRead, "undefined", "the runtime no longer keeps reads");
+	console.log("Connector reads: a session that only listed the pages an app read is removed, and marks sessions are kept passed");
+}
 
-	const listed = (await runtime.listSessions()).sessions.find((session) => session.id === first.sessionId);
-	assert.equal(listed.title, "Claude: pages it read");
-	assert.equal(listed.connectorClient, "Claude");
-	assert.equal(listed.highlightCount, 0);
-	assert.equal(listed.canRestore, false, "there are no pages to restore in a list of reads");
+// The owner: "do we need to always show the last session, too? maybe if it's
+// been a while since the sidebar was last open, it just shows a blank new
+// session, and you can choose to load an old session if you want".
+async function assertPanelOpensOnAFreshSessionAfterAWhile() {
+	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+	const HOUR = 60 * 60 * 1000;
+	const now = Date.parse("2026-12-02T20:00:00.000Z");
+	const turn = { id: "turn-1", userPrompt: "What is this page about?", reply: "It is about bees.", createdAt: new Date(now - 3 * HOUR).toISOString(), activities: [], pageActions: [], pending: false, error: false };
+	// A saved conversation last touched `sessionAgeMs` ago, and a panel last
+	// open `seenAgeMs` ago (null: this browser never recorded one).
+	const start = ({ sessionAgeMs, seenAgeMs = null, turns = [turn] }) => {
+		installChromeStorageStub();
+		const stamp = new Date(now - sessionAgeMs).toISOString();
+		globalThis.chrome.storage.local.data.onhandBrowserSessions = {
+			earlier: { id: "earlier", name: "Bees", createdAt: stamp, updatedAt: stamp, messages: [], turns, pageActions: [], artifactIds: [], learnerState: null },
+		};
+		Object.assign(globalThis.chrome.storage.local.data.onhandBrowserRuntime, { currentSessionId: "earlier" });
+		if (seenAgeMs !== null) globalThis.chrome.storage.local.data.onhandPanelSeenAt = now - seenAgeMs;
+		const host = createReplayHost({});
+		return { host, runtime: createOnhandBrowserRuntime(host) };
+	};
 
-	let saved = getStoredStore().sessions[first.sessionId];
-	assert.equal(saved.turns.length, 1, "reads close together share a turn");
-	const [turn] = saved.turns;
-	assert.equal(turn.connectorOrigin, "Claude");
-	assert.deepEqual(turn.connectorReads.map((read) => read.kind), ["pdf", "page", "tabs", "page"]);
-	assert.deepEqual(turn.pageActions, []);
-	// One line per page. A title is the page's own text: it cannot draw markup, a link or a chip in the panel.
-	assert.match(
-		turn.reply,
-		/^Claude read through Onhand:\n\n- [^\n]*the PDF “A paper” · example\.com\/paper\.pdf\n- [^\n]*a page in a private window\n- [^\n]*the list of your open pages \(12 pages: titles and sites, not what the pages say\)\n- [^\n]*“Bees cite:x b bold \/b” · example\.com\/a$/,
-	);
-	assert.doesNotMatch(turn.reply, /\[\[|<b>|\*/);
-	assert.doesNotMatch(JSON.stringify(saved), /My accounts|bank\.example/);
+	// Hours later: an empty session, with the conversation still in history and the page left alone.
+	let { host, runtime } = start({ sessionAgeMs: 3 * HOUR, seenAgeMs: 3 * HOUR });
+	const [first, second] = await Promise.all([runtime.panelOpened({ now }), runtime.panelOpened({ now })]);
+	assert.deepEqual([first, second], [{ fresh: true }, { fresh: true }], "the panel's two first requests settle on the same answer");
+	let state = (await runtime.getSidebarState({ now })).state;
+	assert.notEqual(state.currentSession.sessionId, "earlier");
+	assert.equal(state.turns.length, 0);
+	let listed = (await runtime.listSessions()).sessions;
+	assert.equal(listed.filter((session) => session.id !== "earlier").length, 1, "one empty session was started, not one per request");
+	assert.equal(listed.some((session) => session.id === "earlier"), true, "the earlier conversation is still in history");
+	assert.equal(getStoredSessions().earlier.turns.length, 1);
+	assert.equal(host.calls.some((call) => call.name === "clear_annotations"), false, "marks on the page are left as they are");
+	// Chosen from history, it opens as before, and stays while the panel is in use.
+	await runtime.switchSession("earlier");
+	assert.deepEqual(await runtime.panelOpened({ now: now + 1000 }), { fresh: false }, "the panel was just seen");
+	assert.equal((await runtime.getState()).currentSession.sessionId, "earlier");
+	// The time a panel was last seen is kept for after the background sleeps.
+	assert.equal(globalThis.chrome.storage.local.data.onhandPanelSeenAt, now);
 
-	// Marks the same app makes afterwards are a conversation of their own, not part of the list.
-	const marked = await runtime.recordConnectorMarks({ client: "Claude", marks: [{ highlight: { tab, annotation: { annotationId: "r1", matchedText: "Bees are insects." } }, note: null }] });
-	assert.notEqual(marked.sessionId, first.sessionId);
-	saved = getStoredStore().sessions[first.sessionId];
-	assert.equal(saved.turns.length, 1);
-	assert.deepEqual(saved.pageActions, []);
-	assert.match(saved.turns[0].reply, /^Claude read through Onhand:/, "the list is not rewritten as a list of marks");
+	// Closed and reopened within the hour: the conversation is still there.
+	({ runtime } = start({ sessionAgeMs: 3 * HOUR, seenAgeMs: 20 * 60 * 1000 }));
+	assert.deepEqual(await runtime.panelOpened({ now }), { fresh: false });
+	assert.equal((await runtime.getState()).currentSession.sessionId, "earlier");
 
-	// A read after a long quiet stretch starts a new turn, with its own time in the panel.
-	const realNow = Date.now;
-	Date.now = () => realNow() + 31 * 60 * 1000;
-	try {
-		await runtime.recordConnectorRead({ client: "Claude", kind: "page", title: "Wasps", address: "example.com/b" });
-	} finally {
-		Date.now = realNow;
-	}
-	saved = getStoredStore().sessions[first.sessionId];
-	assert.equal(saved.turns.length, 2);
-	assert.match(saved.turns[1].reply, /“Wasps” · example\.com\/b$/);
+	// The panel was shut for hours, but the conversation changed a moment ago
+	// (an answer that finished after the panel was shut): it is what the
+	// reader is opening the panel to see.
+	({ runtime } = start({ sessionAgeMs: 2 * 60 * 1000, seenAgeMs: 5 * HOUR }));
+	assert.deepEqual(await runtime.panelOpened({ now }), { fresh: false });
+	assert.equal((await runtime.getState()).currentSession.sessionId, "earlier");
 
-	// The list is a record: nothing in it goes to Onhand's own model, and a question asked while it is open starts a new session.
-	await runtime.switchSession(first.sessionId);
-	assert.equal((await runtime.getState()).currentSession.connectorClient, "Claude");
-	assert.equal((await runtime.getState()).turns.length, 2);
-	// A read that arrives while the list is open shows up in the open panel.
-	await runtime.recordConnectorRead({ client: "Claude", kind: "page", title: "Hornets", address: "example.com/c" });
-	assert.match((await runtime.getState()).turns.at(-1).reply, /“Hornets” · example\.com\/c$/);
-	console.log("Connector reads: each page an app reads is listed in that app's own session, without page text, and marks stay apart passed");
+	// A browser that never recorded a panel goes by the conversation's age.
+	({ runtime } = start({ sessionAgeMs: 26 * HOUR }));
+	assert.deepEqual(await runtime.panelOpened({ now }), { fresh: true });
+	({ runtime } = start({ sessionAgeMs: 10 * 60 * 1000 }));
+	assert.deepEqual(await runtime.panelOpened({ now }), { fresh: false });
+
+	// An empty session is already a fresh start: no second one is made.
+	({ runtime } = start({ sessionAgeMs: 30 * HOUR, seenAgeMs: 30 * HOUR, turns: [] }));
+	assert.deepEqual(await runtime.panelOpened({ now }), { fresh: false });
+	assert.equal((await runtime.listSessions()).sessions.length, 1);
+
+	// Only an opening panel starts one. A panel left open overnight keeps
+	// asking for its state when the computer wakes, and keeps its conversation.
+	({ runtime } = start({ sessionAgeMs: 12 * HOUR, seenAgeMs: 12 * HOUR }));
+	state = (await runtime.getSidebarState({ now })).state;
+	assert.equal(state.currentSession.sessionId, "earlier");
+	assert.equal(state.turns.length, 1);
+	console.log("Side panel: opens on an empty session after an hour away, keeps the conversation otherwise, and leaves it in history passed");
+}
+
+// The owner: "it took about 7 seconds for onhand to load the last session it
+// was on when i opened the sidebar". The conversation was there in a third of
+// a second; the answer to the panel was waiting for a snapshot of the page in
+// front, which that page was slow to give.
+async function assertPanelStateDoesNotWaitForASlowPage() {
+	const { createPanelPageCapture } = await import("../packages/browser-extension/panel-page-capture.js");
+	const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+	let clock = 1000;
+	const captures = [];
+	// A page that answers when the test lets it.
+	const make = () =>
+		createPanelPageCapture({
+			capture: ({ windowId }) => new Promise((resolve, reject) => captures.push({ windowId, resolve, reject })),
+			ttlMs: 2500,
+			waitMs: 20,
+			now: () => clock,
+		});
+
+	// A page that answers at once is in the first answer, as before.
+	let panel = make();
+	let look = panel.look({ windowId: 3, tabId: 7 });
+	await sleep(1);
+	captures.at(-1).resolve({ tab: { id: 7 }, page: { title: "Bees" } });
+	assert.deepEqual(await look, { tab: { id: 7 }, page: { title: "Bees" } });
+	// A poll soon after reuses it without asking the page again.
+	const before = captures.length;
+	clock += 900;
+	assert.deepEqual(await panel.look({ windowId: 3, tabId: 7 }), { tab: { id: 7 }, page: { title: "Bees" } });
+	assert.equal(captures.length, before);
+
+	// A page that does not answer: the panel is answered anyway, and told the
+	// snapshot is still coming.
+	panel = make();
+	const asked = captures.length;
+	const startedAt = Date.now();
+	const waiting = await panel.look({ windowId: 3, tabId: 7 });
+	assert.deepEqual(waiting, { pending: true });
+	assert.ok(Date.now() - startedAt < 500, "the answer did not wait for the page");
+	assert.equal(captures.length, asked + 1);
+	// Polls while it is being taken do not queue more work on the page.
+	assert.deepEqual(await panel.look({ windowId: 3, tabId: 7 }), { pending: true });
+	assert.deepEqual(await panel.look({ windowId: 3, tabId: 7 }), { pending: true });
+	assert.equal(captures.length, asked + 1, "one snapshot at a time for a tab");
+	assert.equal(panel.cached(7), null);
+	// When the page finally answers, the next poll carries the snapshot.
+	clock += 7000;
+	captures.at(-1).resolve({ tab: { id: 7 }, page: { title: "Slow page" } });
+	await sleep(1);
+	assert.deepEqual(await panel.look({ windowId: 3, tabId: 7 }), { tab: { id: 7 }, page: { title: "Slow page" } });
+	assert.equal(captures.length, asked + 1);
+
+	// Once that snapshot is old, a slow retake shows what was last seen of
+	// the same tab meanwhile, and nothing of another tab's.
+	clock += 5000;
+	assert.deepEqual(await panel.look({ windowId: 3, tabId: 7 }), { pending: true, tab: { id: 7 }, page: { title: "Slow page" } });
+	assert.deepEqual(await panel.look({ windowId: 3, tabId: 8 }), { pending: true });
+	assert.deepEqual(panel.cached(7), { tab: { id: 7 }, page: { title: "Slow page" } });
+	assert.equal(panel.cached(8), null);
+
+	// A page that cannot be read says so, and the next poll tries again.
+	panel = make();
+	look = panel.look({ windowId: 3, tabId: 9 });
+	await sleep(1);
+	captures.at(-1).reject(new Error("Onhand page tools only run on web or local-file tabs"));
+	assert.match((await look).error.message, /only run on web/);
+	const retried = captures.length;
+	void panel.look({ windowId: 3, tabId: 9 });
+	await sleep(1);
+	assert.equal(captures.length, retried + 1);
+
+	// The background answers the panel through it, and still asks the page
+	// nothing while Onhand is working.
+	const { readFile } = await import("node:fs/promises");
+	const source = await readFile(new URL("../packages/browser-extension/background.js", import.meta.url), "utf8");
+	const handler = source.slice(source.indexOf('message?.type === "sidebar:fetch-state"'));
+	const handlerBlock = handler.slice(0, handler.indexOf("sendResponse({"));
+	assert.doesNotMatch(handlerBlock, /handleCommand\("capture_state"/, "the handler must not wait on a capture of its own");
+	assert.match(handlerBlock, /panelPageCapture\.look\(/);
+	console.log("Side panel: its state is answered without waiting for a slow page, one snapshot at a time, carried by a later poll passed");
 }
 
 async function assertConnectorMarksStayWithTheirConversation() {
@@ -15063,7 +15176,9 @@ async function main() {
 	await assertConnectorMarksBecomeAHistorySession();
 	await assertConnectorMarksStayWithTheirConversation();
 	await assertConnectorMarksAcrossTabsShareATurn();
-	await assertConnectorReadsAreListedForTheReader();
+	await assertRetiredReadListSessionsAreRemoved();
+	await assertPanelOpensOnAFreshSessionAfterAWhile();
+	await assertPanelStateDoesNotWaitForASlowPage();
 	await assertConnectorSavesHighlightsForPagesNotOpen();
 	await assertRestorePagesOpensSavedConnectorPages();
 	await assertMarksDroppedByAPageAreMadeAgain();

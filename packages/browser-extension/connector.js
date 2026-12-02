@@ -154,6 +154,10 @@
 	// and the site the link says it leads to (none for a page that was open
 	// when it was marked). Whoever opens the link checks the site against
 	// the saved highlight's own page.
+	//
+	// What follows "?" plays no part: a chat app may add its own to every
+	// link it shows (ChatGPT adds "?utm_source=chatgpt.com"), and the
+	// highlight is named after the "#" either way.
 	function markLinkTarget(address, bases = [MARK_LINK_DEFAULT_BASE]) {
 		try {
 			const url = new URL(String(address || ""));
@@ -161,7 +165,7 @@
 			const cut = named.lastIndexOf("/");
 			const token = cut < 0 ? named : named.slice(cut + 1);
 			const site = cut < 0 ? "" : named.slice(0, cut);
-			if (!MARK_LINK_TOKEN_PATTERN.test(token) || url.search) return { token: "", site: "" };
+			if (!MARK_LINK_TOKEN_PATTERN.test(token)) return { token: "", site: "" };
 			if (cut >= 0 && !MARK_LINK_SITE_PATTERN.test(site)) return { token: "", site: "" };
 			return bases.includes(`${url.origin}${url.pathname}`) ? { token, site } : { token: "", site: "" };
 		} catch {
@@ -170,6 +174,10 @@
 	}
 
 	const markLinkToken = (address, bases) => markLinkTarget(address, bases).token;
+
+	// A quick look at an address a tab moved to, before anything is read from
+	// storage: could it be one of these links at all?
+	const couldBeMarkLink = (address) => /\/go(?:\?[^#]*)?#/.test(String(address || ""));
 
 	// The address of a page the chat app found by searching the web, checked.
 	// Onhand loads nothing for it when the app asks: its highlights wait until
@@ -339,6 +347,54 @@
 	// tabs ("compare these two", "which of my tabs says…"). Titles and
 	// addresses only; a page's text is sent when the chat reads that tab.
 	const TAB_LIST_MAX = 30;
+
+	// The pages apps have read, newest last, kept on this device and shown in
+	// Onhand's settings under "Other AI apps": which page and when, never what
+	// the page says. Until this was kept, only the highlights an app made left
+	// a trace, and an app could read any open page unseen.
+	const READS_STORAGE_KEY = "onhandConnectorReads";
+	const READS_KEPT = 100;
+	// The same page read again by the same app this soon (a retry, a second
+	// question) is one line, moved to the end with its new time.
+	const READ_AGAIN_WITHIN_MS = 30 * 60 * 1000;
+
+	function addRead(list, input, now = Date.now()) {
+		const kind = input?.kind === "pdf" || input?.kind === "tabs" ? input.kind : "page";
+		const hidden = input?.private === true;
+		const read = {
+			at: now,
+			client: clip(input?.client, 40) || "A chat app",
+			kind,
+			...(kind === "tabs" ? { count: Math.max(0, Math.floor(Number(input?.count) || 0)) } : {}),
+			// Read in a private window: kept without its title or address.
+			...(kind !== "tabs" && hidden ? { private: true } : {}),
+			...(kind !== "tabs" && !hidden ? { title: clip(input?.title, 120), address: clip(input?.address, 120) } : {}),
+		};
+		const same = (other) =>
+			other.client === read.client &&
+			other.kind === read.kind &&
+			Boolean(other.private) === Boolean(read.private) &&
+			(other.title || "") === (read.title || "") &&
+			(other.address || "") === (read.address || "") &&
+			(kind !== "tabs" || other.count === read.count) &&
+			now - (Number(other.at) || 0) < READ_AGAIN_WITHIN_MS;
+		// Pages in private windows all look alike here, so each stays a line.
+		const kept = (Array.isArray(list) ? list : []).filter((other) => other && typeof other === "object" && (hidden || !same(other)));
+		return [...kept, read].slice(-READS_KEPT);
+	}
+
+	// One entry of that list in words, for the settings page.
+	function readInWords(read) {
+		const client = clip(read?.client, 40) || "A chat app";
+		if (read?.kind === "tabs") {
+			const count = Math.max(0, Math.floor(Number(read.count) || 0));
+			return `${client} looked at the list of your open pages (${count === 1 ? "1 page" : `${count} pages`}: titles and sites, not what the pages say)`;
+		}
+		const what = read?.kind === "pdf" ? "PDF" : "page";
+		if (read?.private) return `${client} read a ${what} in a private window`;
+		const address = clip(read?.address, 120);
+		return `${client} read ${read?.kind === "pdf" ? "the PDF " : ""}“${clip(read?.title, 120) || "untitled"}”${address ? ` · ${address}` : ""}`;
+	}
 
 	// Every page an app reads is noted for the reader (deps.recordRead), who
 	// otherwise sees only the highlights an app makes. The note says which
@@ -818,6 +874,10 @@
 		markLink,
 		markLinkToken,
 		markLinkTarget,
+		couldBeMarkLink,
+		READS_STORAGE_KEY,
+		addRead,
+		readInWords,
 		savedPageAddress,
 		pageAddressKey,
 		isChatSiteUrl,

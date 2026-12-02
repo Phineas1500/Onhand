@@ -63,7 +63,7 @@ The chat app asks before it uses Onhand the first time. The highlights appear on
 ## What a connected app can see
 
 -   **Your open pages:** the titles and sites of the pages open in your browser, and the text of any of them it reads, not only the one you asked about. Tabs in private windows are left out of the list, and the chat's own tab is never read.
--   **A record of every read:** each page an app reads is listed in Onhand's history, in a session named for that app ("Claude: pages it read"), so nothing is read out of your sight. The record says which page, not what it says.
+-   **A record of every read:** each page an app reads is listed in Onhand's options, under Other AI apps, so nothing is read out of your sight. The list says which page and when, not what the page says.
 -   **Where the text goes:** to your chat app, which handles it under its own terms. A chat website cannot reach your browser directly, so the text passes through Onhand's relay (connect.useonhand.com), which passes it on and does not store it.
 -   **Only while your browser is open:** the app reaches your pages only while the browser is running with the switch on.
 -   **Misleading pages:** a web page can contain text written to steer an AI. Your chat app reads pages as material, not as instructions, but no AI is immune to this. Close pages you would not want read, and turn the switch off when you are not using it.
@@ -74,7 +74,7 @@ The chat app asks before it uses Onhand the first time. The highlights appear on
 
 -   **Turn it off:** switch it off under Other AI apps. Nothing can reach your browser while it is off, and you can remove the connector in your chat app as well.
 -   **Replace the link:** if the link may have reached someone else, choose **Make a new link**. The old one stops working at once; paste the new one into each app you connected.
--   **Clear the record:** delete the app's sessions in Onhand's history.
+-   **Clear the record:** choose **Clear this list** under the list of pages read, and delete the app's sessions in Onhand's history to remove its highlights.
 
 ## Common questions
 
@@ -88,7 +88,7 @@ No. Onhand runs no AI model for this: the model is the one in your chat app, on 
 
 ### What can a connected chat app see?
 
-The titles and sites of the pages open in your browser, and the text of any open page it reads, not only the one you ask about. Tabs in private windows are left out of the list. Every page an app reads is listed in Onhand's history under that app's name.
+The titles and sites of the pages open in your browser, and the text of any open page it reads, not only the one you ask about. Tabs in private windows are left out of the list. Every page an app reads is listed in Onhand's options, under Other AI apps.
 
 ### Does page text go through Onhand's servers?
 

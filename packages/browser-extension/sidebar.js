@@ -4093,8 +4093,11 @@
 		syncPageLayout(open);
 		if (open) {
 			startPolling();
-			void requestState();
-			void requestSessions().catch(() => {});
+			// The first two requests of a panel that has just opened say so:
+			// after a while away the background starts it on an empty session.
+			const opening = !wasOpen;
+			void requestState({ opening });
+			void requestSessions(undefined, { opening }).catch(() => {});
 			if (!wasOpen) schedulePanelComposerFocus();
 		} else {
 			stopPolling();
@@ -4425,11 +4428,11 @@
 		return [trimmedPrompt, attachmentLine].filter(Boolean).join("\n\n") || attachmentLine;
 	}
 
-	async function requestSessions(limit) {
+	async function requestSessions(limit, { opening = false } = {}) {
 		sessionLoading = true;
 		renderState(currentState || {});
 		try {
-			const message = { type: "sidebar:list-sessions" };
+			const message = { type: "sidebar:list-sessions", ...(opening ? { panelOpening: true } : {}) };
 			if (typeof limit === "number" && Number.isFinite(limit) && limit > 0) message.limit = Math.floor(limit);
 			const response = await chrome.runtime.sendMessage(message);
 			if (!response?.ok) {
@@ -6178,7 +6181,7 @@
 					<span class="dot"></span>
 					<span>${fromChatApp ? escapeHtml(turn.connectorOrigin || "A chat app") : "Onhand"}</span>
 					${turn?.voiceOrigin === "live" ? '<span class="dot"></span><span>Voice answer</span>' : ""}
-					${fromChatApp ? `<span class="dot"></span><span>${Array.isArray(turn.connectorReads) ? "Pages it read" : "Marked from a chat"}</span>` : Array.isArray(turn?.pageActions) && turn.pageActions.length ? '<span class="dot"></span><span>Page-grounded</span>' : ""}
+					${fromChatApp ? `<span class="dot"></span><span>Marked from a chat</span>` : Array.isArray(turn?.pageActions) && turn.pageActions.length ? '<span class="dot"></span><span>Page-grounded</span>' : ""}
 				</div>
 				${turn?.userPrompt ? `<p class="onhand-q">${escapeHtml(turn.userPrompt)}</p>` : ""}
 				<div class="onhand-a ${turn?.pending ? "pending" : ""}">
@@ -7334,7 +7337,7 @@
 		renderConnectionNotice();
 	}
 
-	async function requestState({ poll = false, afterSessionChange = false, forceFull = false } = {}) {
+	async function requestState({ poll = false, afterSessionChange = false, forceFull = false, opening = false } = {}) {
 		if (!open || (!afterSessionChange && (creatingSession || sessionSwitching || deletingSession))) return;
 		if (poll && stateRequestsInFlight) return;
 		if (afterSessionChange) invalidateSidebarSessionSnapshot();
@@ -7349,6 +7352,7 @@
 				type: "sidebar:fetch-state",
 				windowId: await ensureCurrentWindowId(),
 				...(historyBase ? { knownHistoryRevision: historyBase.revision } : {}),
+				...(opening ? { panelOpening: true } : {}),
 			});
 		} catch (error) {
 			response = { ok: false, error: error?.message || String(error) };

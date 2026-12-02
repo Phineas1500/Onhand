@@ -697,6 +697,46 @@ await test("conversations: the first highlights come back with a code, later cal
 	assert.doesNotMatch(still.text, /code for this conversation/);
 });
 
+await test("reads: the list for the settings page keeps which page and when, never a private page's title, and one line for a page read again", () => {
+	const t0 = Date.parse("2026-12-02T19:48:00.000Z");
+	const minutes = (n) => t0 + n * 60 * 1000;
+	let list = connector.addRead(undefined, { client: "ChatGPT", kind: "page", title: "  acme/widgets \n", address: "github.com/acme/widgets" }, t0);
+	assert.deepEqual(list, [{ at: t0, client: "ChatGPT", kind: "page", title: "acme/widgets", address: "github.com/acme/widgets" }]);
+	list = connector.addRead(list, { client: "ChatGPT", kind: "pdf", title: "A paper", address: "example.com/paper.pdf" }, minutes(1));
+	// A page in a private window is kept without its title or address, even if the caller sends them.
+	list = connector.addRead(list, { client: "ChatGPT", kind: "page", private: true, title: "My accounts", address: "bank.example/accounts" }, minutes(2));
+	list = connector.addRead(list, { client: "ChatGPT", kind: "page", private: true, title: "My accounts", address: "bank.example/accounts" }, minutes(3));
+	list = connector.addRead(list, { client: "ChatGPT", kind: "tabs", count: 12 }, minutes(4));
+	assert.doesNotMatch(JSON.stringify(list), /My accounts|bank\.example/);
+	assert.equal(list.filter((read) => read.private).length, 2, "pages in private windows all look alike, so each stays a line");
+	// The same page read again soon is one line, at the end, with its new time.
+	list = connector.addRead(list, { client: "ChatGPT", kind: "page", title: "acme/widgets", address: "github.com/acme/widgets" }, minutes(5));
+	assert.deepEqual(list.map((read) => read.kind), ["pdf", "page", "page", "tabs", "page"]);
+	assert.equal(list.at(-1).at, minutes(5));
+	// Another app reading it is its own line, and so is the same app much later.
+	list = connector.addRead(list, { client: "Claude", kind: "page", title: "acme/widgets", address: "github.com/acme/widgets" }, minutes(6));
+	list = connector.addRead(list, { client: "ChatGPT", kind: "page", title: "acme/widgets", address: "github.com/acme/widgets" }, minutes(90));
+	assert.equal(list.filter((read) => read.title === "acme/widgets").length, 3);
+	// A name the app did not give, and what a broken stored list holds, do no harm.
+	assert.equal(connector.addRead("not a list", { kind: "page", title: "T" }, t0)[0].client, "A chat app");
+	assert.equal(connector.addRead([null, 3, { at: 1, client: "X", kind: "page", title: "Old" }], { client: "Y", kind: "page", title: "New" }, t0).length, 2);
+	// The oldest are dropped past a hundred.
+	let long = [];
+	for (let i = 0; i < 130; i += 1) long = connector.addRead(long, { client: "Claude", kind: "page", title: `Page ${i}`, address: "example.com" }, minutes(i));
+	assert.equal(long.length, 100);
+	assert.equal(long[0].title, "Page 30");
+	assert.equal(long.at(-1).title, "Page 129");
+
+	// In words, for the settings page.
+	assert.equal(connector.readInWords(list[0]), "ChatGPT read the PDF “A paper” · example.com/paper.pdf");
+	assert.equal(connector.readInWords(list[1]), "ChatGPT read a page in a private window");
+	assert.equal(connector.readInWords(list[3]), "ChatGPT looked at the list of your open pages (12 pages: titles and sites, not what the pages say)");
+	assert.equal(connector.readInWords({ client: "Claude", kind: "tabs", count: 1 }), "Claude looked at the list of your open pages (1 page: titles and sites, not what the pages say)");
+	assert.equal(connector.readInWords(list.at(-1)), "ChatGPT read “acme/widgets” · github.com/acme/widgets");
+	assert.equal(connector.readInWords({ kind: "page" }), "A chat app read “untitled”");
+	assert.equal(connector.READS_STORAGE_KEY, "onhandConnectorReads");
+});
+
 await test("mark links: only an address on the relay's own link page with a highlight's name after the # is one", () => {
 	const token = "0123456789abcdef0123456789abcdef";
 	assert.equal(connector.markLinkBase(""), "https://connect.useonhand.com/go");
@@ -710,7 +750,7 @@ await test("mark links: only an address on the relay's own link page with a high
 	for (const other of [
 		`https://connect.useonhand.com/go#${token.slice(1)}`,
 		`https://connect.useonhand.com/go#${token.toUpperCase()}`,
-		`https://connect.useonhand.com/go?x=1#${token}`,
+		`https://connect.useonhand.com/go?x=${token}`,
 		`https://connect.useonhand.com/gone#${token}`,
 		`https://connect.useonhand.com.evil.example/go#${token}`,
 		`https://evil.example/go#${token}`,
@@ -719,6 +759,31 @@ await test("mark links: only an address on the relay's own link page with a high
 		"",
 	]) {
 		assert.equal(connector.markLinkToken(other), "", other);
+	}
+});
+
+await test("mark links: what a chat app adds after the ? is ignored, so ChatGPT's own tag on every link does not break them", () => {
+	const token = "0123456789abcdef0123456789abcdef";
+	// ChatGPT shows every link in an answer with "?utm_source=chatgpt.com" added.
+	const tagged = `https://connect.useonhand.com/go?utm_source=chatgpt.com#${token}`;
+	assert.deepEqual(connector.markLinkTarget(tagged), { token, site: "" });
+	assert.equal(connector.markLinkToken(tagged), token);
+	assert.deepEqual(connector.markLinkTarget(`https://connect.useonhand.com/go?utm_source=chatgpt.com#en.wikipedia.org/${token}`), { token, site: "en.wikipedia.org" });
+	assert.equal(connector.markLinkToken(`http://127.0.0.1:8898/go?a=1&b=2#${token}`, ["http://127.0.0.1:8898/go"]), token);
+	// The page and the name after the # are still held to the same rules.
+	for (const other of [
+		`https://connect.useonhand.com/gone?utm_source=chatgpt.com#${token}`,
+		`https://evil.example/go?utm_source=chatgpt.com#${token}`,
+		`https://connect.useonhand.com/go?utm_source=chatgpt.com#${token.slice(1)}`,
+		`https://connect.useonhand.com/go?utm_source=chatgpt.com#en.wikipedia.org@evil.example/${token}`,
+		`https://connect.useonhand.com/go?next=%23${token}`,
+	]) {
+		assert.deepEqual(connector.markLinkTarget(other), { token: "", site: "" }, other);
+	}
+	// The quick look the tab listener takes before reading anything.
+	for (const address of [`https://connect.useonhand.com/go#${token}`, tagged, `http://127.0.0.1:8898/go?a=1&b=2#x`]) assert.equal(connector.couldBeMarkLink(address), true, address);
+	for (const address of ["https://connect.useonhand.com/go", "https://connect.useonhand.com/go?utm_source=chatgpt.com", "https://example.com/gone#x", "https://example.com/page#/go", ""]) {
+		assert.equal(connector.couldBeMarkLink(address), false, address);
 	}
 });
 
