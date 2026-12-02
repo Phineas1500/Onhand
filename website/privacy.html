@@ -69,7 +69,7 @@
         you are reading. Sessions stay on your device, and content only goes to an
         AI provider when you ask Onhand to help.
       </p>
-      <p class="legal-updated">Last updated: November 29, 2026</p>
+      <p class="legal-updated">Last updated: December 2, 2026</p>
     </div>
   </section>
 
@@ -81,6 +81,7 @@
         <a href="#data">Data Onhand handles</a>
         <a href="#storage">Local storage</a>
         <a href="#providers">AI providers</a>
+        <a href="#connector">Other AI apps</a>
         <a href="#retention">Retention and security</a>
         <a href="#permissions">Permissions</a>
         <a href="#choices">Your choices</a>
@@ -249,6 +250,7 @@
             <li>Personal communications if you choose to use Onhand on pages such as webmail, chat, or messaging apps.</li>
             <li>Optional screenshots or visible-region captures used for visual grounding.</li>
             <li>Highlights, margin notes, saved sessions, and replay artifacts.</li>
+            <li>If you turn on the connector for other AI apps: the titles and sites of your open pages and the text of pages a connected app reads, sent to that app through Onhand's relay, and a pairing code that identifies your browser to the relay.</li>
             <li>OpenAI Codex sign-in state or provider API keys if you choose to save them.</li>
             <li>An anonymous Onhand Free token, request IP-derived rate-limit counters, and aggregate location/network metadata if you choose Onhand Free or send diagnostics, error reports or answer feedback.</li>
           </ul>
@@ -323,6 +325,59 @@
           </p>
         </section>
 
+        <section id="connector" class="legal-section">
+          <h2>Other AI apps (the connector)</h2>
+          <p>
+            Onhand has an optional connector, off unless you turn it on in the
+            options page under "Other AI apps". With it on, a chat app you
+            have given your connector link (for example ChatGPT or Claude) can
+            see the titles and sites of the pages open in your browser, read
+            the text of those pages and PDFs, and have Onhand highlight
+            passages and add notes on them. Tabs in private windows are left
+            out of the list of open pages.
+          </p>
+          <p>
+            The chat app's model does the answering, not Onhand's, and the
+            page text it reads is handled by that app's provider under its
+            own terms. A chat website cannot reach your browser directly, so
+            its requests and the page text sent back pass through an Onhand
+            relay (connect.useonhand.com, a Cloudflare Worker). The relay
+            passes them on in memory. It does not store or log page text, page
+            titles, page addresses, your notes or your connector link.
+          </p>
+          <p>
+            For reliability and to prevent abuse, the relay counts each
+            request from a chat app and each connection from your browser:
+            the kind of request, which of Onhand's three tools it used, which
+            app made it (Claude, ChatGPT or other), the country it came from,
+            how it turned out, and how long it took. These counts are kept
+            for three months. The relay also keeps rate-limit counters, for
+            about a minute, based on the IP address a request came from and
+            on a one-way hash of your pairing code. Neither holds page text,
+            page titles, page addresses or your connector link.
+          </p>
+          <p>
+            Your connector link contains a pairing code that tells the relay
+            which browser is yours. Anyone who has the link can read the pages
+            open in your browser while the connector is on, so treat it like a
+            password. You can replace it at any time in the options page; the
+            old link stops working at once.
+          </p>
+          <p>
+            On your device, Onhand's history keeps a record of each page a
+            connected app reads (the page's title and site, not its text) and
+            of the highlights and notes the app makes. If you share
+            diagnostics, each use of the connector is also counted by tool and
+            by app (Claude, ChatGPT, Claude Code, Codex or other); the count
+            carries nothing about the page or the request.
+          </p>
+          <p>
+            Developers can connect a program on their own computer instead.
+            Onhand then talks to that program on the computer only, and the
+            relay is not used.
+          </p>
+        </section>
+
         <section id="retention" class="legal-section">
           <h2>Retention and security</h2>
           <p>
@@ -378,6 +433,7 @@
             <li>You can disable anonymous diagnostics unless you are using Onhand Free.</li>
             <li>You can disable advanced runtime inspection to prevent model-requested JavaScript inspection on active pages.</li>
             <li>You choose whether to send a one-time anonymized error report after an Onhand error.</li>
+            <li>You choose whether to turn on the connector for other AI apps, which apps get your connector link, and when to turn it off or replace the link.</li>
             <li>You can delete saved sessions from the extension UI or by clearing extension storage.</li>
             <li>You can remove provider credentials from the Onhand options page.</li>
             <li>You can uninstall the extension at any time from your browser's extensions page, and skip or close the removal survey.</li>

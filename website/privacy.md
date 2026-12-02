@@ -8,9 +8,9 @@ url: https://useonhand.com/privacy.html
 
 Onhand is a browser extension that helps you ask questions about the page you are reading. Sessions stay on your device, and content only goes to an AI provider when you ask Onhand to help.
 
-Last updated: November 29, 2026
+Last updated: December 2, 2026
 
-[Summary](https://useonhand.com/privacy.html#summary) [Analytics and diagnostics](https://useonhand.com/privacy.html#analytics) [Data Onhand handles](https://useonhand.com/privacy.html#data) [Local storage](https://useonhand.com/privacy.html#storage) [AI providers](https://useonhand.com/privacy.html#providers) [Retention and security](https://useonhand.com/privacy.html#retention) [Permissions](https://useonhand.com/privacy.html#permissions) [Your choices](https://useonhand.com/privacy.html#choices) [Contact](https://useonhand.com/privacy.html#contact)
+[Summary](https://useonhand.com/privacy.html#summary) [Analytics and diagnostics](https://useonhand.com/privacy.html#analytics) [Data Onhand handles](https://useonhand.com/privacy.html#data) [Local storage](https://useonhand.com/privacy.html#storage) [AI providers](https://useonhand.com/privacy.html#providers) [Other AI apps](https://useonhand.com/privacy.html#connector) [Retention and security](https://useonhand.com/privacy.html#retention) [Permissions](https://useonhand.com/privacy.html#permissions) [Your choices](https://useonhand.com/privacy.html#choices) [Contact](https://useonhand.com/privacy.html#contact)
 
 ## Summary
 
@@ -51,6 +51,7 @@ When you remove Onhand installed from a browser's add-on store, the browser open
 -   Personal communications if you choose to use Onhand on pages such as webmail, chat, or messaging apps.
 -   Optional screenshots or visible-region captures used for visual grounding.
 -   Highlights, margin notes, saved sessions, and replay artifacts.
+-   If you turn on the connector for other AI apps: the titles and sites of your open pages and the text of pages a connected app reads, sent to that app through Onhand's relay, and a pairing code that identifies your browser to the relay.
 -   OpenAI Codex sign-in state or provider API keys if you choose to save them.
 -   An anonymous Onhand Free token, request IP-derived rate-limit counters, and aggregate location/network metadata if you choose Onhand Free or send diagnostics, error reports or answer feedback.
 
@@ -69,6 +70,20 @@ Onhand uses the provider you configure in the extension options page. Current mo
 In direct-provider modes, the extension sends the content needed for your request to the provider you configured. When that provider is OpenAI (Codex sign-in or an OpenAI API key) and you have saved an OpenAI platform API key, Onhand also sends your request text and the open page's title and URL to OpenAI's Decisions API with that key, to decide quickly how to handle the request (for example, whether it is about the open page). Page content is not included. In Onhand Free mode the same request goes to the Decisions API through Onhand's Cloudflare Worker. With any other provider, the configured model makes that decision instead. In voice calls, Onhand also sends each spoken request Live hands it, with the open page's title, the PDF page number, and recent conversation, to the Decisions API with your platform key, to recognize simple page commands such as "next page". In Onhand Free mode, the extension sends the content needed for your request to Onhand's Cloudflare Worker, which forwards the model request directly to OpenAI's official API (GPT-6 Luna). OpenAI doesn't offer its API in Hong Kong or Macau, so for requests from there the Worker sends the model request through OpenRouter to DeepSeek V4.1 Flash instead. It is restricted to US-based hosts that OpenRouter lists as not collecting prompts, and the Decisions request is skipped. The hosted Worker streams the response and enforces quota limits; it does not store prompts, page content, screenshots, transcripts, or model responses as part of normal chat handling.
 
 Content sent to an AI provider or to Onhand Free is handled under the relevant provider's terms and privacy policy. This may include content from clearly related tabs Onhand automatically inspects for the request in any mode. Do not use Onhand with open pages whose relevant contents you do not want sent to your configured provider or, for Onhand Free, through the hosted Onhand Worker.
+
+## Other AI apps (the connector)
+
+Onhand has an optional connector, off unless you turn it on in the options page under "Other AI apps". With it on, a chat app you have given your connector link (for example ChatGPT or Claude) can see the titles and sites of the pages open in your browser, read the text of those pages and PDFs, and have Onhand highlight passages and add notes on them. Tabs in private windows are left out of the list of open pages.
+
+The chat app's model does the answering, not Onhand's, and the page text it reads is handled by that app's provider under its own terms. A chat website cannot reach your browser directly, so its requests and the page text sent back pass through an Onhand relay (connect.useonhand.com, a Cloudflare Worker). The relay passes them on in memory. It does not store or log page text, page titles, page addresses, your notes or your connector link.
+
+For reliability and to prevent abuse, the relay counts each request from a chat app and each connection from your browser: the kind of request, which of Onhand's three tools it used, which app made it (Claude, ChatGPT or other), the country it came from, how it turned out, and how long it took. These counts are kept for three months. The relay also keeps rate-limit counters, for about a minute, based on the IP address a request came from and on a one-way hash of your pairing code. Neither holds page text, page titles, page addresses or your connector link.
+
+Your connector link contains a pairing code that tells the relay which browser is yours. Anyone who has the link can read the pages open in your browser while the connector is on, so treat it like a password. You can replace it at any time in the options page; the old link stops working at once.
+
+On your device, Onhand's history keeps a record of each page a connected app reads (the page's title and site, not its text) and of the highlights and notes the app makes. If you share diagnostics, each use of the connector is also counted by tool and by app (Claude, ChatGPT, Claude Code, Codex or other); the count carries nothing about the page or the request.
+
+Developers can connect a program on their own computer instead. Onhand then talks to that program on the computer only, and the relay is not used.
 
 ## Retention and security
 
@@ -92,6 +107,7 @@ The extension uses powerful browser APIs, including debugging and scripting APIs
 -   You can disable anonymous diagnostics unless you are using Onhand Free.
 -   You can disable advanced runtime inspection to prevent model-requested JavaScript inspection on active pages.
 -   You choose whether to send a one-time anonymized error report after an Onhand error.
+-   You choose whether to turn on the connector for other AI apps, which apps get your connector link, and when to turn it off or replace the link.
 -   You can delete saved sessions from the extension UI or by clearing extension storage.
 -   You can remove provider credentials from the Onhand options page.
 -   You can uninstall the extension at any time from your browser's extensions page, and skip or close the removal survey.

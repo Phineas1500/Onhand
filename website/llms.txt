@@ -21,6 +21,7 @@
 - [AI that highlights the answer](https://useonhand.com/ai-that-highlights-the-answer.html): how Onhand marks the passage behind each answer in a PDF or webpage, where that works, and how to keep the highlights.
 - [AI tutor for Chrome](https://useonhand.com/ai-tutor-chrome-extension.html): Learning mode asks guiding questions, gives hints from the page, and on homework helps with the steps instead of giving the final answer.
 - [Ask AI about a PDF without uploading it](https://useonhand.com/ask-pdf-without-uploading.html): no upload step and no account; what is sent to the AI provider and what stays in your browser.
+- [Use Onhand with ChatGPT and Claude](https://useonhand.com/use-onhand-with-chatgpt-and-claude.html): connect the chat you already use so it can read the page you have open and highlight the passages behind its answer; setup steps and what is shared.
 
 ## Comparisons
 
