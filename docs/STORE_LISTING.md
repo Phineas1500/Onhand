@@ -7,14 +7,16 @@ into the Chrome Web Store dashboard when updating the listing.
 
 Onhand: Chat with PDFs & Webpages, Answers Highlighted
 
-The store name is the manifest `name`, so it changes only with a release.
+The store name is `extName` in `packages/browser-extension/_locales/en/messages.json`
+(the manifest `name` points at it), so it changes only with a release.
 Chrome also shows it in its extensions menu and side panel picker.
 
 ## Summary (132-character field)
 
 Ask about any webpage, PDF or research paper: Onhand highlights the answer on the page and can quiz you on it. Free, no sign-up.
 
-The summary is the manifest `description`, so it also changes only with a release.
+The summary is `extDescription` in the same file (the manifest `description`
+points at it), so it also changes only with a release.
 
 ## Detailed description
 
@@ -52,6 +54,55 @@ In API-key and ChatGPT sign-in modes, relevant request and page content goes to 
 
 Open source (Apache 2.0): github.com/Phineas1500/Onhand
 Guides and comparisons: useonhand.com
+
+## Other languages
+
+The listing is translated into Spanish (`es` for Spain, `es_419` for Latin
+America, same text), Brazilian Portuguese (`pt_BR`), French (`fr`), German
+(`de`), Japanese (`ja`), Turkish (`tr`) and Arabic (`ar`). The store shows a
+visitor the listing in their own language, and searches in that language
+match it. Onhand's own interface is still English. Each translated
+description says so in its third paragraph, and says that a question asked in
+that language is answered in it, whatever language the page is in.
+`evals/non-english/answer-language-cases.json` checks that claim: one question
+per language about an English page, each of which must be answered in the
+question's language (7 of 7 on Onhand Free, 2026-12-01).
+
+For each language:
+
+- **Name and summary:** `packages/browser-extension/_locales/<locale>/messages.json`.
+  They ship inside the package, so they change only with a release. Same
+  limits as English: 75 and 132 characters.
+- **Detailed description:** `docs/store-listing/<locale>.txt`, one paragraph
+  per line. Paste it into the dashboard after uploading the package:
+  `pbcopy < docs/store-listing/fr.txt` copies one.
+
+Where to paste:
+
+- **Chrome Web Store:** Store listing tab, language dropdown at the top. Pick
+  each language and paste its description. Screenshots and the video can stay
+  as they are; a language without its own uses the English ones.
+- **Edge Add-ons (Partner Center):** Store listings. Every language in the
+  package gets a row, and **Publish stays disabled until each row has a
+  description and a logo**. Paste the description, and use "Duplicate" under
+  the logo to copy it from English to every other language.
+- **Firefox (AMO):** the Firefox package is English only (see
+  `docs/FIREFOX.md`). AMO keeps translations in its own listing editor.
+
+The translated descriptions say "for your browser" where English says "for
+Chrome", so the same file works in both stores.
+
+When the English name, summary or description changes, change every language
+with it: the stores ask for the same content in each one. `npm run
+test:preflight` and both `package:*` scripts fail if a language is missing a
+piece or runs over a limit (`scripts/lib/store-locales.mjs`). The Chrome Web
+Store doesn't fall back from a regional language to its parent (a listing with
+only `es` shows English to a visitor browsing in Latin American Spanish), so a
+new language may need more than one folder.
+
+The translations were written by Claude and reviewed by a second pass of the
+same kind, not by native speakers. A correction from a native speaker is
+welcome.
 
 ## Chrome Web Store privacy fields
 

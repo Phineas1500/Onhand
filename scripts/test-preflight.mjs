@@ -1,5 +1,6 @@
 import { access, readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { checkStoreLocales } from "./lib/store-locales.mjs";
 import { inspectBrowserToolManifest, syncBrowserToolWebsite } from "./sync-browser-tools.mjs";
 
 const PROJECT_ROOT = process.cwd();
@@ -147,6 +148,10 @@ async function main() {
 	if (!hasOperaSidebar) failures.push("Manifest is missing the Opera sidebar action.");
 	printCheck("Local file host permission", hasFileHostPermission, "host_permissions includes file:///*");
 	if (!hasFileHostPermission) failures.push("Manifest is missing local file host permission.");
+
+	const storeLocales = await checkStoreLocales(PROJECT_ROOT);
+	printCheck("Store listing languages", storeLocales.problems.length === 0, storeLocales.problems.length ? storeLocales.problems.join("; ") : storeLocales.locales.join(", "));
+	if (storeLocales.problems.length) failures.push("The store name, summary or description is missing or too long in some language.");
 
 	const backgroundSource = await readFile(join(PROJECT_ROOT, "packages/browser-extension/background.js"), "utf8");
 	const liveVoiceSource = await readFile(join(PROJECT_ROOT, "packages/browser-extension/live-voice.js"), "utf8");

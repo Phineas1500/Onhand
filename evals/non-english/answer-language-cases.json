@@ -1,0 +1,47 @@
+{
+	"description": "Questions asked in seven languages about an English page. The store listing in each of these languages says Onhand answers in the language of the question whatever language the page is in; each case fails unless the reply is in the question's language.",
+	"cases": [
+		{
+			"id": "es-on-english",
+			"url": "https://en.wikipedia.org/wiki/Photosynthesis",
+			"prompt": "¿Cuáles son las fases de la fotosíntesis? Resalta lo más importante.",
+			"expect": { "minHighlights": 1, "requiredReplyPatterns": ["fotosíntesis"], "forbiddenToolPatterns": ["^browser_navigate$"] }
+		},
+		{
+			"id": "pt-on-english",
+			"url": "https://en.wikipedia.org/wiki/Photosynthesis",
+			"prompt": "O que é a fotossíntese? Destaque os pontos principais.",
+			"expect": { "minHighlights": 1, "requiredReplyPatterns": ["fotossíntese"], "forbiddenToolPatterns": ["^browser_navigate$"] }
+		},
+		{
+			"id": "fr-on-english",
+			"url": "https://en.wikipedia.org/wiki/Photosynthesis",
+			"prompt": "Qu'est-ce que la photosynthèse ? Surligne les points clés.",
+			"expect": { "minHighlights": 1, "requiredReplyPatterns": ["photosynthèse"], "forbiddenToolPatterns": ["^browser_navigate$"] }
+		},
+		{
+			"id": "de-on-english",
+			"url": "https://en.wikipedia.org/wiki/Photosynthesis",
+			"prompt": "Was passiert bei der Lichtreaktion? Markiere die wichtigsten Sätze.",
+			"expect": { "minHighlights": 1, "requiredReplyPatterns": ["\\b(wird|werden|und)\\b"], "forbiddenToolPatterns": ["^browser_navigate$"] }
+		},
+		{
+			"id": "ja-on-english",
+			"url": "https://en.wikipedia.org/wiki/Photosynthesis",
+			"prompt": "光合成とは何ですか？重要なポイントをハイライトしてください。",
+			"expect": { "minHighlights": 1, "requiredReplyPatterns": ["[\\u3040-\\u30ff]"], "forbiddenToolPatterns": ["^browser_navigate$"] }
+		},
+		{
+			"id": "tr-on-english",
+			"url": "https://en.wikipedia.org/wiki/Photosynthesis",
+			"prompt": "Fotosentez nedir? Önemli noktaları vurgula.",
+			"expect": { "minHighlights": 1, "requiredReplyPatterns": ["fotosentez"], "forbiddenToolPatterns": ["^browser_navigate$"] }
+		},
+		{
+			"id": "ar-on-english",
+			"url": "https://en.wikipedia.org/wiki/Photosynthesis",
+			"prompt": "ما هو التمثيل الضوئي؟ ظلّل النقاط الرئيسية.",
+			"expect": { "minHighlights": 1, "requiredReplyPatterns": ["[\\u0600-\\u06ff]"], "forbiddenToolPatterns": ["^browser_navigate$"] }
+		}
+	]
+}

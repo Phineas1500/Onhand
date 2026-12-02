@@ -22,6 +22,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
+import { checkStoreLocales, DEFAULT_LOCALE, readStoreLocales } from "./lib/store-locales.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const EXTENSION_DIR = join(ROOT, "packages/browser-extension");
@@ -60,9 +61,14 @@ const FIREFOX_ADDON_ID = "onhand@useonhand.com";
 // that used an offscreen document is skipped.
 const FIREFOX_UNSUPPORTED_PERMISSIONS = new Set(["debugger", "sidePanel", "offscreen"]);
 
-function toFirefoxManifest(manifest) {
+function toFirefoxManifest(manifest, english) {
 	const firefox = structuredClone(manifest);
 	firefox.name = FIREFOX_EXTENSION_NAME;
+	// AMO keeps its own listing text for each language and its name limit is
+	// shorter than the translated names, so the Firefox package stays English and
+	// ships without the _locales folder.
+	firefox.description = english.summary;
+	delete firefox.default_locale;
 	firefox.background = { scripts: [manifest.background.service_worker], type: manifest.background.type };
 	firefox.permissions = manifest.permissions.filter((permission) => !FIREFOX_UNSUPPORTED_PERMISSIONS.has(permission));
 	// tabs.captureVisibleTab needs <all_urls> in Firefox. Firefox can't read
@@ -139,6 +145,8 @@ async function main() {
 	const args = parseArgs(process.argv.slice(2));
 	const manifest = JSON.parse(await readFile(join(EXTENSION_DIR, "manifest.json"), "utf8"));
 	await assertWhatsNewCoversVersion(manifest.version);
+	const storeLocales = await checkStoreLocales(ROOT);
+	if (storeLocales.problems.length) throw new Error(`The store listing languages need fixing before packaging:\n- ${storeLocales.problems.join("\n- ")}`);
 	const zipPath = join(args.outDir, `onhand-v${manifest.version}-${args.browser}.zip`);
 	if (existsSync(zipPath) && !args.force) throw new Error(`${zipPath} already exists; bump the manifest version or pass --force.`);
 	const freeTierBaseUrl = await resolveFreeTierBaseUrl();
@@ -167,7 +175,9 @@ async function main() {
 		if (!(await readFile(stagedBundle, "utf8")).includes(freeTierBaseUrl)) throw new Error("The staged runtime bundle is missing the free-tier URL.");
 		const sourceMapDir = await writeSentrySourceMap(stagedBundle, join(args.outDir, "sentry-sourcemaps", `onhand-v${manifest.version}-${args.browser}`));
 		if (args.browser === "firefox") {
-			await writeFile(join(stagedExtension, "manifest.json"), `${JSON.stringify(toFirefoxManifest(manifest), null, "\t")}\n`);
+			const english = (await readStoreLocales(ROOT))[DEFAULT_LOCALE];
+			await writeFile(join(stagedExtension, "manifest.json"), `${JSON.stringify(toFirefoxManifest(manifest, english), null, "\t")}\n`);
+			await rm(join(stagedExtension, "_locales"), { recursive: true });
 			const { size: bundleSize } = await stat(stagedBundle);
 			if (bundleSize > 5 * 1024 * 1024) throw new Error(`The minified runtime bundle is ${(bundleSize / 1024 / 1024).toFixed(1)} MiB; addons.mozilla.org won't parse files over 5 MB.`);
 		}
