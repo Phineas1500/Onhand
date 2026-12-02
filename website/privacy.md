@@ -73,7 +73,7 @@ Content sent to an AI provider or to Onhand Free is handled under the relevant p
 
 ## Other AI apps (the connector)
 
-Onhand has an optional connector, off unless you turn it on in the options page under "Other AI apps". With it on, a chat app you have given your connector link (for example ChatGPT or Claude) can see the titles and sites of the pages open in your browser, read the text of those pages and PDFs, and have Onhand highlight passages and add notes on them. Tabs in private windows are left out of the list of open pages.
+Onhand has an optional connector, off unless you turn it on in the options page under "Other AI apps". With it on, a chat app you have given your connector link (for example ChatGPT or Claude) can see the titles and sites of the pages open in your browser, read the text of those pages and PDFs, and have Onhand highlight passages and add notes on them. Tabs in private windows are left out of the list of open pages. The connector is in Onhand for Chrome and Edge; Onhand for Firefox does not have it.
 
 The chat app's model does the answering, not Onhand's, and the page text it reads is handled by that app's provider under its own terms. A chat website cannot reach your browser directly, so its requests and the page text sent back pass through an Onhand relay (connect.useonhand.com, a Cloudflare Worker). The relay passes them on in memory. It does not store or log page text, page titles, page addresses, your notes or your connector link.
 

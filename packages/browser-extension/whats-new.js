@@ -8,6 +8,14 @@
 // releases sees the newest few lines.
 globalThis.ONHAND_WHATS_NEW = Object.freeze([
 	{
+		version: "0.5.0",
+		items: [
+			"New in Chrome and Edge (experimental): ChatGPT and Claude can read and highlight your open pages. Turn it on in options, “Other AI apps”.",
+			"The side panel opens right away, and starts on an empty session when you have been away for an hour. Earlier sessions stay in history.",
+			"PDF answers start sooner and find more passages to highlight. “Not helpful” under an answer tells us when one missed.",
+		],
+	},
+	{
 		version: "0.4.21",
 		items: [
 			"PDFs from course sites such as Canvas and Gradescope open in Onhand's viewer, including download links and links that have expired.",

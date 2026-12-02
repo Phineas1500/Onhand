@@ -190,6 +190,14 @@ the user has selected text. Clicking it opens the side panel and asks
 about the selected passage. The entry can be turned off in Onhand's
 options.
 
+`alarms`
+
+Used only by the optional connector under "Other AI apps", which is off
+until the user turns it on. While it is on, a timer wakes the extension
+every half minute to restore its connection to Onhand's relay when the
+browser has put the extension to sleep. No timer is set while the
+connector is off.
+
 Host permissions: `http://*/*`, `https://*/*`, `http://localhost/*`,
 `http://127.0.0.1/*`, `file:///*`
 

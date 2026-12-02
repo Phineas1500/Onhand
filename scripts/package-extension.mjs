@@ -60,6 +60,10 @@ const FIREFOX_ADDON_ID = "onhand@useonhand.com";
 // scripting, the sidebar comes from sidebar_action, and the clipboard probe
 // that used an offscreen document is skipped.
 const FIREFOX_UNSUPPORTED_PERMISSIONS = new Set(["debugger", "sidePanel", "offscreen"]);
+// Permissions the Firefox build has no use for. "alarms" wakes the extension
+// to restore the connector's connection, and the Firefox build has no
+// connector: its settings section is hidden and nothing turns it on.
+const FIREFOX_UNUSED_PERMISSIONS = new Set(["alarms"]);
 
 function toFirefoxManifest(manifest, english) {
 	const firefox = structuredClone(manifest);
@@ -70,7 +74,7 @@ function toFirefoxManifest(manifest, english) {
 	firefox.description = english.summary;
 	delete firefox.default_locale;
 	firefox.background = { scripts: [manifest.background.service_worker], type: manifest.background.type };
-	firefox.permissions = manifest.permissions.filter((permission) => !FIREFOX_UNSUPPORTED_PERMISSIONS.has(permission));
+	firefox.permissions = manifest.permissions.filter((permission) => !FIREFOX_UNSUPPORTED_PERMISSIONS.has(permission) && !FIREFOX_UNUSED_PERMISSIONS.has(permission));
 	// tabs.captureVisibleTab needs <all_urls> in Firefox. Firefox can't read
 	// file:// URLs from an extension, so the file:///* pattern adds nothing.
 	firefox.host_permissions = ["<all_urls>"];

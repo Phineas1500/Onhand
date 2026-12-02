@@ -137,12 +137,12 @@ export function isExtensionPromptSucceededUsageRow(row) {
 }
 
 // Events that only say the install exists: the daily extension_active event
-// (Onhand 0.4.22 and later) and an automatic update. Everything else is use.
+// (Onhand 0.5.0 and later) and an automatic update. Everything else is use.
 const PASSIVE_EVENTS = new Set(["extension_active", "extension_updated"]);
 
 export function isLikelyTestUsageRow(row, testDeviceHashes = []) {
 	if (rowHasKnownTestDevice(row, testDeviceHashes)) return true;
-	// An unpacked build of the extension marks its events (0.4.22 and later).
+	// An unpacked build of the extension marks its events (0.5.0 and later).
 	// The install's Worker rows are tied to it by turn and session ids.
 	if (Number(row?.dev_build) > 0) return true;
 	if (isProbeDiagnosticRow(row)) return true;

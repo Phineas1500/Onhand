@@ -202,7 +202,7 @@ export function buildDigest(rows, { now = new Date(), testDeviceHashes = [], fee
 		`Left out as tests: ${testInstalls} installs, ${testAnswers} answers.`,
 		"",
 		"OS is known for events since 2026-10-18; older ones show \"unknown OS\". Installs that never pick Onhand Free, or whose network blocks it, don't appear here: compare with installs in the Chrome Web Store dashboard.",
-		"\"Only still installed\" counts the once-a-day event Onhand 0.4.22 and later send while the browser runs, and automatic updates. Older versions are seen only when they do something.",
+		"\"Only still installed\" counts the once-a-day event Onhand 0.5.0 and later send while the browser runs, and automatic updates. Older versions are seen only when they do something.",
 		"Full report: npm run ops:free-tier -- --days=7",
 	);
 	return { subject, text: lines.join("\n") };

@@ -591,7 +591,7 @@ LIMIT ${limit}`,
 		},
 		{
 			name: "event_delivery",
-			description: "Extension diagnostics events by how many tries it took to deliver them (Onhand 0.4.22 and later; unpacked builds left out).",
+			description: "Extension diagnostics events by how many tries it took to deliver them (Onhand 0.5.0 and later; unpacked builds left out).",
 			sql: `
 SELECT
   blob9 AS extension_version,

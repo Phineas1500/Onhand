@@ -256,7 +256,7 @@ Extension-side events:
 - `options_opened`
 - `settings_saved`
 - `sidepanel_opened` (Chrome and Edge report it through the side panel's
-  own event; Firefox and Opera have none, so from 0.4.22 the panel page
+  own event; Firefox and Opera have none, so from 0.5.0 the panel page
   reports itself when it loads. Before that, a Firefox or Opera install never
   sent this event, whether or not the panel was opened)
 - `sidepanel_closed`
@@ -269,7 +269,7 @@ Extension-side events:
 - `session_restore_failed`
 - `feature_used` (the feature's name is the result, `blob3`)
 - `extension_active` (once a UTC day while the browser runs with Onhand
-  installed, from 0.4.22; the result is the bucket of answered questions:
+  installed, from 0.5.0; the result is the bucket of answered questions:
   `answered_0`, `answered_1`, `answered_2_5` or `answered_6_plus`)
 
 Every event carries an `event_id` (a random UUID). An event the extension
@@ -361,11 +361,11 @@ and the browser held no copy of the file to open instead) and `download` (an
 address the browser saved as a file instead of opening, where the file was not
 a PDF Onhand could open). Four name a tab that shows something other than the
 page: `error_page` (the browser's own error or warning page, because the site
-could not be reached or its certificate was refused; before 0.4.22 this was
+could not be reached or its certificate was refused; before 0.5.0 this was
 filed under `bad_args` for an https address and `other` for an http one),
 `tab_loading` (the tab's site had not answered: the open step waits up to 20
 seconds for it, and for the next minute other calls on that tab are refused at
-once instead of each waiting out its own limit; before 0.4.22 these were
+once instead of each waiting out its own limit; before 0.5.0 these were
 `timeout`), `bot_wall` (a bot check) and `unresponsive` (a dialog on the page
 stops scripts). Two more name a turn's own state: `turn_limit` (the turn had
 made more than 30 model calls, so page reads and navigation were refused and
@@ -404,7 +404,7 @@ them through the turn and session ids both sides record. An install is a test
 when any of its turns carries a debug-CLI source tag (`cli`, `acceptance`,
 `agent-trajectory`, `prompt-eval:<variant>`, smoke, probe, bypass), when any
 of its extension events is marked as coming from an unpacked build
-(`double19`, from 0.4.22), when a script called the Worker without a browser
+(`double19`, from 0.5.0), when a script called the Worker without a browser
 user agent, or when its hash is passed with `--test-device-hashes`. Their cap hits are classified as test cap
 hits, not health alerts, except a script's: it is not a user, but an unknown
 script hitting caps still alerts. Manual sidebar testing in a fresh profile carries no
