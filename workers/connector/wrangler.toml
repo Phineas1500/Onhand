@@ -21,5 +21,36 @@ class_name = "ConnectorRelay"
 tag = "v1-connector-relay"
 new_sqlite_classes = ["ConnectorRelay"]
 
+# Limits (src/index.mjs says where each is checked). Cloudflare counts them
+# per location and approximately; a period is 10 or 60 seconds. Each
+# namespace_id is a number of our own choosing, unique within the account.
+
+# Requests to /mcp/<code> from one address. Generous: a chat app's servers
+# share a few addresses among all of its users.
+[[ratelimits]]
+name = "MCP_CALLER_LIMIT"
+namespace_id = "8101"
+simple = { limit = 600, period = 60 }
+
+# Connections to /socket/<code> from one address.
+[[ratelimits]]
+name = "SOCKET_CALLER_LIMIT"
+namespace_id = "8102"
+simple = { limit = 30, period = 60 }
+
+# Tool calls for one pairing code, whoever sends them.
+[[ratelimits]]
+name = "CODE_LIMIT"
+namespace_id = "8103"
+simple = { limit = 120, period = 60 }
+
+# Counters: one data point per /mcp request and per connection outcome, made
+# of fixed words, the caller's country and a duration. No pairing code, caller
+# address, page text or page address (the list is in src/index.mjs).
+[[analytics_engine_datasets]]
+binding = "EVENTS"
+dataset = "onhand_connector_events"
+
+# Request logs stay off: a request's address contains the pairing code.
 [observability]
 enabled = false

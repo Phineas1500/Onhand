@@ -83,6 +83,8 @@
     "eval:intent-classifier": "node ./scripts/run-lane-classifier-eval.mjs",
     "test:agent-trajectory-eval": "node ./scripts/run-agent-trajectory-eval-regressions.mjs",
     "test:weekly-digest": "node ./scripts/run-weekly-digest-regressions.mjs",
+    "test:connector": "node ./scripts/run-connector-regressions.mjs",
+    "test:connector-relay": "node ./scripts/run-connector-relay-regressions.mjs",
     "test:usage-dashboard": "node ./scripts/run-usage-dashboard-regressions.mjs"
   },
   "dependencies": {
