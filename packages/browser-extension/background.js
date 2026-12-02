@@ -18101,16 +18101,24 @@ chrome.windows.onRemoved.addListener(async (windowId) => {
 
 // --- Connector (connector.js) ------------------------------------------------
 //
-// Lets a chat app or agent the reader already uses read the page they have
-// open and highlight passages on it, through a connector program on this
-// computer or a relay. Off unless turned on in settings; with it off nothing
-// here connects anywhere and no alarm is set.
+// Lets a chat app or agent the reader already uses read the pages they have
+// open and highlight passages on them: chat websites through Onhand's relay,
+// a program on this computer directly. Each has its own switch in settings,
+// both off unless turned on; with both off nothing here connects anywhere and
+// no alarm is set.
 const ONHAND_CONNECTOR_ALARM = "onhand-connector-reconnect";
 const ONHAND_CONNECTOR_SETTING_KEYS = [
 	globalThis.OnhandConnector.ENABLED_STORAGE_KEY,
+	globalThis.OnhandConnector.LOCAL_ENABLED_STORAGE_KEY,
 	globalThis.OnhandConnector.TOKEN_STORAGE_KEY,
 	globalThis.OnhandConnector.RELAY_URL_STORAGE_KEY,
 ];
+// The relay in use: Onhand's own unless a development address is stored.
+async function connectorRelayUrl() {
+	const key = globalThis.OnhandConnector.RELAY_URL_STORAGE_KEY;
+	const stored = await chrome.storage.local.get({ [key]: "" });
+	return globalThis.OnhandConnector.relayUrlInUse(stored[key]);
+}
 let connectorLinks = [];
 let connectorConfigKey = "";
 let connectorSyncChain = Promise.resolve();
@@ -18147,8 +18155,7 @@ const connectorToolDeps = {
 		const actionKeys = Array.isArray(saved?.actionKeys) ? saved.actionKeys : [];
 		const sites = Array.isArray(saved?.sites) ? saved.sites : [];
 		if (!sessionId) return [];
-		const stored = await chrome.storage.local.get({ [globalThis.OnhandConnector.RELAY_URL_STORAGE_KEY]: "" });
-		const base = globalThis.OnhandConnector.markLinkBase(stored[globalThis.OnhandConnector.RELAY_URL_STORAGE_KEY]);
+		const base = globalThis.OnhandConnector.markLinkBase(await connectorRelayUrl());
 		const tokens = await connectorMarkLinkTokens(sessionId, actionKeys, sites);
 		return tokens.map((token, index) => (token ? globalThis.OnhandConnector.markLink(base, token, String(sites[index] || "")) : ""));
 	},
@@ -18156,8 +18163,19 @@ const connectorToolDeps = {
 	// in use is itself on this computer: a development setup, whose test
 	// pages are local. Everyone else's saved pages are on the public web.
 	async allowLocalPages() {
-		const stored = await chrome.storage.local.get({ [globalThis.OnhandConnector.RELAY_URL_STORAGE_KEY]: "" });
-		return /^ws:\/\/(127\.0\.0\.1|localhost)[:/]/i.test(String(stored[globalThis.OnhandConnector.RELAY_URL_STORAGE_KEY] || "").trim());
+		return globalThis.OnhandConnector.isLocalRelayUrl(await connectorRelayUrl());
+	},
+	// A page an app read, or a look at the list of open pages, noted in
+	// history so the reader can see it: which page, never what it says.
+	async recordRead(read) {
+		await getOnhandBrowserRuntime().recordConnectorRead(read);
+	},
+	// One use of a connector tool, by its fixed name. Sent only where the
+	// reader shares usage data, like every other feature count.
+	countUse(feature) {
+		void getOnhandBrowserRuntime()
+			.trackEvent("feature_used", { result: feature })
+			.catch(() => {});
 	},
 };
 
@@ -18258,8 +18276,8 @@ function connectorMarkLinkTokens(sessionId, actionKeys, sites = []) {
 // and the page it loads explains itself.
 async function openConnectorMarkLink(linkTabId, address) {
 	const connector = globalThis.OnhandConnector;
-	const stored = await chrome.storage.local.get({ [connector.RELAY_URL_STORAGE_KEY]: "", [CONNECTOR_MARK_LINKS_STORAGE_KEY]: {} });
-	const bases = [...new Set([connector.MARK_LINK_DEFAULT_BASE, connector.markLinkBase(stored[connector.RELAY_URL_STORAGE_KEY])])];
+	const stored = await chrome.storage.local.get({ [CONNECTOR_MARK_LINKS_STORAGE_KEY]: {} });
+	const bases = [...new Set([connector.MARK_LINK_DEFAULT_BASE, connector.markLinkBase(await connectorRelayUrl())])];
 	const { token, site } = connector.markLinkTarget(address, bases);
 	const entry = token ? stored[CONNECTOR_MARK_LINKS_STORAGE_KEY]?.[token] : null;
 	if (!Array.isArray(entry)) return { opened: false, reason: token ? "unknown" : "not-a-link" };
@@ -18295,15 +18313,22 @@ async function syncConnectorNow() {
 	const connector = globalThis.OnhandConnector;
 	const stored = await chrome.storage.local.get({
 		[connector.ENABLED_STORAGE_KEY]: false,
+		[connector.LOCAL_ENABLED_STORAGE_KEY]: null,
 		[connector.TOKEN_STORAGE_KEY]: "",
 		[connector.RELAY_URL_STORAGE_KEY]: "",
 	});
 	const token = String(stored[connector.TOKEN_STORAGE_KEY] || "");
-	const enabled = stored[connector.ENABLED_STORAGE_KEY] === true && connector.PAIRING_CODE_PATTERN.test(token);
-	const relayUrl = String(stored[connector.RELAY_URL_STORAGE_KEY] || "").trim();
-	const targets = enabled
-		? [{ kind: "local", baseUrl: connector.DEFAULT_LOCAL_URL }, ...(/^wss:\/\//i.test(relayUrl) || /^ws:\/\/(127\.0\.0\.1|localhost)[:/]/i.test(relayUrl) ? [{ kind: "relay", baseUrl: relayUrl }] : [])]
+	const paired = connector.PAIRING_CODE_PATTERN.test(token);
+	const switches = connector.switchesFromStored(stored);
+	// Each switch opens its own link: a program on this computer is dialed
+	// only when its switch is on, and the relay only when chat websites are.
+	const targets = paired
+		? [
+				...(switches.local ? [{ kind: "local", baseUrl: connector.DEFAULT_LOCAL_URL }] : []),
+				...(switches.web ? [{ kind: "relay", baseUrl: connector.relayUrlInUse(stored[connector.RELAY_URL_STORAGE_KEY]) }] : []),
+			]
 		: [];
+	const enabled = targets.length > 0;
 	const configKey = JSON.stringify([token, targets]);
 	if (configKey === connectorConfigKey) {
 		for (const entry of connectorLinks) entry.link.nudge();

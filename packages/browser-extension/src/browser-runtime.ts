@@ -96,7 +96,22 @@ interface RuntimeSession {
 	// context, and a question asked while it is open starts a new session.
 	// chat: the code that names the conversation in the chat app (see
 	// recordConnectorMarks).
-	connector?: { client: string; titled?: boolean; chat?: string };
+	// reads: the session lists the pages that app read (recordConnectorRead)
+	// and holds no marks; there is one per app.
+	connector?: { client: string; titled?: boolean; chat?: string; reads?: boolean };
+}
+
+// One page a chat app read through the connector, or one look at the list of
+// open pages: which page and when, never what the page says.
+interface ConnectorRead {
+	at: string;
+	kind: "page" | "pdf" | "tabs";
+	title?: string;
+	address?: string;
+	// Read in a private window: kept without its title or address.
+	private?: boolean;
+	// For "tabs": how many pages the list showed.
+	count?: number;
 }
 
 interface RuntimeSettings {
@@ -178,6 +193,8 @@ interface UiTurn {
 	// The chat app that made this turn's marks through the connector ("Claude").
 	// Present (possibly as the generic "A chat app") only on such turns.
 	connectorOrigin?: string;
+	// Set on a turn that lists pages a chat app read, not marks it made.
+	connectorReads?: ConnectorRead[];
 	userPrompt: string;
 	reply: string;
 	activities: UiActivity[];
@@ -685,6 +702,9 @@ const ONHAND_FEATURE_NAMES = new Set([
 	"rating_snoozed",
 	"feedback_opened",
 	"feedback_sent",
+	// Another AI app used Onhand through the connector: which tool, and which
+	// app (connector.js, usageFeatureName).
+	...["read", "highlight", "tabs"].flatMap((tool) => ["claude", "chatgpt", "claude_code", "codex", "other"].map((app) => `connector_${tool}_${app}`)),
 ]);
 // What a reader can say went wrong with an answer. The side panel shows the
 // choices (sidebar.js) and the Worker accepts only these.
@@ -4595,6 +4615,28 @@ function createEmptyState(session: RuntimeSession | null, settings: RuntimeSetti
 }
 
 const CONNECTOR_GENERIC_CLIENT = "A chat app";
+
+// What the side panel shows for a turn that lists the pages a chat app read.
+// Titles and addresses come from the pages: markup characters are taken out,
+// so a title cannot draw a link, a chip or formatting in the panel.
+function buildConnectorReadsReply(client: string, reads: ConnectorRead[]) {
+	const plain = (value: unknown, max: number) => truncate(compactActionText(value).replace(/[*_`[\]<>()|\\]/g, " ").replace(/\s+/g, " ").trim(), max);
+	const clock = (iso: string) => {
+		const time = new Date(iso);
+		return Number.isNaN(time.getTime()) ? "" : time.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+	};
+	const lines = reads.map((read) => {
+		const when = clock(read.at);
+		const what =
+			read.kind === "tabs"
+				? `the list of your open pages (${read.count === 1 ? "1 page" : `${Number(read.count) || 0} pages`}: titles and sites, not what the pages say)`
+				: read.private
+					? `a ${read.kind === "pdf" ? "PDF" : "page"} in a private window`
+					: `${read.kind === "pdf" ? "the PDF " : ""}“${plain(read.title, 90) || "untitled"}”${plain(read.address, 80) ? ` · ${plain(read.address, 80)}` : ""}`;
+		return `- ${when ? `${when}: ` : ""}${what}`;
+	});
+	return `${client} read through Onhand:\n\n${lines.join("\n")}`;
+}
 
 // What the side panel shows for a turn of marks a chat app made: one line per
 // mark, each ending in the marker the panel turns into a chip that jumps to
@@ -16176,7 +16218,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		Array.from(crypto.getRandomValues(new Uint8Array(8)), (value) => CONNECTOR_CHAT_CODE_ALPHABET[value % CONNECTOR_CHAT_CODE_ALPHABET.length]).join("");
 
 	function findConnectorSession(store: any, call: { client: string; chat: string; question: string }) {
-		const sessions = (Object.values(store.sessions) as RuntimeSession[]).filter((candidate) => candidate?.connector);
+		// The list of pages an app read is a session of its own and takes no marks.
+		const sessions = (Object.values(store.sessions) as RuntimeSession[]).filter((candidate) => candidate?.connector && !candidate.connector.reads);
 		if (call.chat) return sessions.find((candidate) => candidate.connector!.chat === call.chat) || null;
 		const latest = sessions
 			.filter((candidate) => candidate.connector!.client === call.client)
@@ -16370,7 +16413,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 
 	const refreshConnectorTurnReplies = (session: RuntimeSession) => {
 		for (const turn of session.turns || []) {
-			if (typeof turn.connectorOrigin === "string") turn.reply = buildConnectorTurnReply(turn.connectorOrigin, turn.pageActions || []);
+			if (typeof turn.connectorOrigin === "string" && !turn.connectorReads) turn.reply = buildConnectorTurnReply(turn.connectorOrigin, turn.pageActions || []);
 		}
 		session.messages = createStoredConversationMessages(session.turns);
 	};
@@ -16792,6 +16835,63 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				sites: marks.map((mark) => (mark?.highlight.savedUrl ? savedPageSite(mark.highlight.savedUrl) : "")),
 				chat,
 			};
+		};
+		const result = connectorRecordQueue.then(save);
+		connectorRecordQueue = result.catch(() => {});
+		return await result;
+	}
+
+	// A chat app read a page through the connector, or looked at the list of
+	// open pages. Until this was kept, only the highlights an app made left a
+	// trace, and an app could read any open page unseen. Each app has one
+	// session, "<App>: pages it read", that lists them: reads close together
+	// share a turn, and the oldest are dropped. It is a record like a session
+	// of marks: nothing in it reaches Onhand's own model, and deleting the
+	// session clears the list.
+	const CONNECTOR_READ_STRETCH_MS = 30 * 60 * 1000;
+	const CONNECTOR_READS_PER_TURN = 60;
+	const CONNECTOR_READ_TURNS_KEPT = 30;
+
+	async function recordConnectorRead(input: any = {}) {
+		const save = async () => {
+			const client = compactActionText(input.client).slice(0, 40) || CONNECTOR_GENERIC_CLIENT;
+			const kind: ConnectorRead["kind"] = input.kind === "pdf" || input.kind === "tabs" ? input.kind : "page";
+			const hidden = input.private === true;
+			const read: ConnectorRead = {
+				at: nowIso(),
+				kind,
+				...(kind === "tabs" ? { count: Math.max(0, Math.floor(Number(input.count) || 0)) } : {}),
+				...(kind !== "tabs" && hidden ? { private: true } : {}),
+				...(kind !== "tabs" && !hidden ? { title: truncate(compactActionText(input.title), 120), address: truncate(compactActionText(input.address), 120) } : {}),
+			};
+			const store = await loadStore();
+			let session = (Object.values(store.sessions) as RuntimeSession[]).find((candidate) => candidate?.connector?.reads && candidate.connector.client === client) || null;
+			if (!session) {
+				session = createSession(`${client}: pages it read`);
+				session.connector = { client, titled: true, reads: true };
+				store.sessions[session.id] = session;
+			}
+			const last = session.turns[session.turns.length - 1];
+			const lastRead = last?.connectorReads?.[last.connectorReads.length - 1];
+			const continues = Boolean(lastRead && Date.now() - (Date.parse(lastRead.at) || 0) < CONNECTOR_READ_STRETCH_MS);
+			const turn: UiTurn = continues
+				? last
+				: { id: `connector-reads:${crypto.randomUUID()}`, connectorOrigin: client, connectorReads: [], userPrompt: "", reply: "", createdAt: nowIso(), activities: [], pageActions: [], pending: false, error: false };
+			// The same page read again within the stretch (a retry, a second
+			// question) is one line, moved to the end with its new time.
+			const same = (other: ConnectorRead) =>
+				other.kind === read.kind && Boolean(other.private) === Boolean(read.private) && (other.title || "") === (read.title || "") && (other.address || "") === (read.address || "") && (kind !== "tabs" || other.count === read.count);
+			turn.connectorReads = [...(turn.connectorReads || []).filter((other) => hidden || !same(other)), read].slice(-CONNECTOR_READS_PER_TURN);
+			turn.reply = buildConnectorReadsReply(client, turn.connectorReads);
+			if (!continues) session.turns = [...session.turns, turn].slice(-CONNECTOR_READ_TURNS_KEPT);
+			session.messages = createStoredConversationMessages(session.turns);
+			session.updatedAt = nowIso();
+			await saveStore(store, { sessions: [session] });
+			sessionListRevision += 1;
+			if (store.currentSessionId === session.id && !activeRequest) {
+				await publishState({ currentSession: buildSessionState(session), turns: session.turns, messages: buildConversationMessages(session.messages), pageActions: session.pageActions });
+			}
+			return { sessionId: session.id };
 		};
 		const result = connectorRecordQueue.then(save);
 		connectorRecordQueue = result.catch(() => {});
@@ -20225,6 +20325,9 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		},
 		async recordConnectorMarks(request: any) {
 			return await recordConnectorMarks(request);
+		},
+		async recordConnectorRead(request: any) {
+			return await recordConnectorRead(request);
 		},
 
 		async getSettings() {

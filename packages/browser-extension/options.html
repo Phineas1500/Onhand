@@ -404,6 +404,11 @@
         margin: 0 0 0 22px;
       }
 
+      .help a {
+        color: inherit;
+        text-decoration: underline;
+      }
+
       details {
         margin-top: 14px;
         border-top: 1px solid var(--rm-surface-2);
@@ -588,28 +593,50 @@
         </div>
       </section>
 
-      <section>
+      <section id="connectorSection">
         <h2>Other AI apps</h2>
         <div class="toggle-field">
           <label class="toggle-row" for="connectorEnabled">
             <input id="connectorEnabled" type="checkbox" />
-            <span>Let an AI app I use read and highlight my open pages (experimental)</span>
+            <span>Let chat websites I connect (ChatGPT, Claude) read and highlight my open pages (experimental)</span>
           </label>
-          <p class="help">Claude Code, Codex and similar apps can then see which pages you have open, read them and highlight passages on them. They can also save highlights for pages they found by searching the web: Onhand opens such a page only when you follow a highlight's link, or choose Restore pages for that conversation. The model is theirs: Onhand only reads and marks the pages, and sends nothing to Onhand's own service.</p>
+          <p class="help">A chat website you give the link below can see which pages you have open, read them and highlight passages on them, so its answers can point at the page. It can also save highlights for pages it found by searching the web: Onhand opens such a page only when you follow a highlight's link, or choose Restore pages for that conversation. The model is the chat app's, not Onhand's. Page text reaches the chat app through Onhand's relay (connect.useonhand.com), which passes it on and does not store it. Every page an app reads is listed in Onhand's history, under that app's name.</p>
         </div>
         <div id="connectorDetails" hidden>
           <p id="connectorStatus" class="help" role="status"></p>
-          <div class="field">
-            <label>Pairing code</label>
-            <button id="copyConnectorToken" type="button">Copy pairing code</button>
-            <p class="help">The connector program needs this code. Anyone who has it can read pages open in this browser, so treat it like a password.</p>
-          </div>
-          <div id="connectorLinkField" class="field" hidden>
+          <div id="connectorLinkField" class="field">
             <label>Link for chat websites</label>
             <button id="copyConnectorLink" type="button">Copy connector link</button>
-            <p class="help">Paste it where ChatGPT or Claude asks for a connector's address. The link contains your pairing code.</p>
+            <p class="help">Paste it where ChatGPT or Claude asks for a custom connector's address. <a href="https://useonhand.com/use-onhand-with-chatgpt-and-claude.html" target="_blank" rel="noopener">Setup steps</a>. Anyone who has this link can read the pages open in this browser, so treat it like a password.</p>
+          </div>
+          <div class="field">
+            <label>Replace the link</label>
+            <button id="newConnectorLink" type="button">Make a new link</button>
+            <span id="newConnectorLinkConfirm" hidden>
+              <button id="confirmNewConnectorLink" type="button" class="danger">Replace it</button>
+              <button id="cancelNewConnectorLink" type="button">Keep it</button>
+            </span>
+            <p id="newConnectorLinkHelp" class="help">Use this if the link may have reached someone else. The old link stops working at once, so each app you connected needs the new one.</p>
           </div>
         </div>
+        <details id="connectorLocalOptions">
+          <summary>For developers: a program on this computer</summary>
+          <div class="toggle-field">
+            <label class="toggle-row" for="connectorLocalEnabled">
+              <input id="connectorLocalEnabled" type="checkbox" />
+              <span>Let a program on this computer (Claude Code, Codex) read and highlight my open pages</span>
+            </label>
+            <p class="help">For Onhand's connector program, which you run from <a href="https://github.com/Phineas1500/Onhand/tree/main/connector" target="_blank" rel="noopener">Onhand's source code</a>. Onhand talks to it on this computer only, and the relay is not used.</p>
+          </div>
+          <div id="connectorLocalDetails" hidden>
+            <p id="connectorLocalStatus" class="help" role="status"></p>
+            <div class="field">
+              <label>Pairing code</label>
+              <button id="copyConnectorToken" type="button">Copy pairing code</button>
+              <p class="help">The connector program needs this code. Anyone who has it can read pages open in this browser, so treat it like a password. It is the same code the link above carries: making a new link makes a new code.</p>
+            </div>
+          </div>
+        </details>
       </section>
 
       <section>

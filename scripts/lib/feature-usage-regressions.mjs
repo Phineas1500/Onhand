@@ -36,6 +36,11 @@ export async function runFeatureUsageRegressions({ installChromeStorageStub, cre
 		assert.equal(sent.length, 1);
 		assert.equal(sent[0].event_name, "feature_used");
 		assert.equal(sent[0].data.result, "notes_copied");
+		// Use of the connector is counted under the fixed names connector.js makes, and no others.
+		assert.deepEqual(await runtime.trackEvent("feature_used", { result: "connector_read_claude" }), { tracked: true });
+		assert.deepEqual(await runtime.trackEvent("feature_used", { result: "connector_highlight_claude_code" }), { tracked: true });
+		assert.deepEqual(await runtime.trackEvent("feature_used", { result: "connector_read_my_private_agent" }), { tracked: false });
+		assert.deepEqual(sent.slice(1).map((event) => event.data.result), ["connector_read_claude", "connector_highlight_claude_code"]);
 	} finally {
 		globalThis.fetch = originalFetch;
 		delete globalThis.chrome.storage.local.data.onhandFreeTierBaseUrl;

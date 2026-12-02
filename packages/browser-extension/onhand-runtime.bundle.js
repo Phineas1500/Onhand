@@ -88052,7 +88052,10 @@ var ONHAND_FEATURE_NAMES = /* @__PURE__ */ new Set([
   "rating_clicked",
   "rating_snoozed",
   "feedback_opened",
-  "feedback_sent"
+  "feedback_sent",
+  // Another AI app used Onhand through the connector: which tool, and which
+  // app (connector.js, usageFeatureName).
+  ...["read", "highlight", "tabs"].flatMap((tool) => ["claude", "chatgpt", "claude_code", "codex", "other"].map((app) => `connector_${tool}_${app}`))
 ]);
 var ANSWER_FEEDBACK_REASONS = /* @__PURE__ */ new Set(["wrong", "off_topic", "unclear", "marks", "slow", "other"]);
 var ANSWER_FEEDBACK_COMMENT_MAX_CHARS = 1e3;
@@ -91299,6 +91302,21 @@ function createEmptyState(session, settings2) {
   };
 }
 var CONNECTOR_GENERIC_CLIENT = "A chat app";
+function buildConnectorReadsReply(client, reads) {
+  const plain = (value, max) => truncate2(compactActionText(value).replace(/[*_`[\]<>()|\\]/g, " ").replace(/\s+/g, " ").trim(), max);
+  const clock = (iso) => {
+    const time = new Date(iso);
+    return Number.isNaN(time.getTime()) ? "" : time.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  };
+  const lines = reads.map((read) => {
+    const when = clock(read.at);
+    const what = read.kind === "tabs" ? `the list of your open pages (${read.count === 1 ? "1 page" : `${Number(read.count) || 0} pages`}: titles and sites, not what the pages say)` : read.private ? `a ${read.kind === "pdf" ? "PDF" : "page"} in a private window` : `${read.kind === "pdf" ? "the PDF " : ""}\u201C${plain(read.title, 90) || "untitled"}\u201D${plain(read.address, 80) ? ` \xB7 ${plain(read.address, 80)}` : ""}`;
+    return `- ${when ? `${when}: ` : ""}${what}`;
+  });
+  return `${client} read through Onhand:
+
+${lines.join("\n")}`;
+}
 function buildConnectorTurnReply(client, actions) {
   const pages = /* @__PURE__ */ new Map();
   for (const highlight of actions.filter((action) => action?.type === "annotation" && String(action.key || "").startsWith("highlight:"))) {
@@ -99778,7 +99796,7 @@ function createOnhandBrowserRuntime(host) {
   };
   const newConnectorChatCode = () => Array.from(crypto.getRandomValues(new Uint8Array(8)), (value) => CONNECTOR_CHAT_CODE_ALPHABET[value % CONNECTOR_CHAT_CODE_ALPHABET.length]).join("");
   function findConnectorSession(store2, call) {
-    const sessions = Object.values(store2.sessions).filter((candidate) => candidate?.connector);
+    const sessions = Object.values(store2.sessions).filter((candidate) => candidate?.connector && !candidate.connector.reads);
     if (call.chat) return sessions.find((candidate) => candidate.connector.chat === call.chat) || null;
     const latest = sessions.filter((candidate) => candidate.connector.client === call.client).sort((left, right) => String(right.updatedAt || "").localeCompare(String(left.updatedAt || "")))[0];
     const last = latest?.turns[latest.turns.length - 1];
@@ -99914,7 +99932,7 @@ function createOnhandBrowserRuntime(host) {
   }
   const refreshConnectorTurnReplies = (session) => {
     for (const turn of session.turns || []) {
-      if (typeof turn.connectorOrigin === "string") turn.reply = buildConnectorTurnReply(turn.connectorOrigin, turn.pageActions || []);
+      if (typeof turn.connectorOrigin === "string" && !turn.connectorReads) turn.reply = buildConnectorTurnReply(turn.connectorOrigin, turn.pageActions || []);
     }
     session.messages = createStoredConversationMessages(session.turns);
   };
@@ -100277,6 +100295,50 @@ function createOnhandBrowserRuntime(host) {
         sites: marks.map((mark) => mark?.highlight.savedUrl ? savedPageSite(mark.highlight.savedUrl) : ""),
         chat
       };
+    };
+    const result = connectorRecordQueue.then(save);
+    connectorRecordQueue = result.catch(() => {
+    });
+    return await result;
+  }
+  const CONNECTOR_READ_STRETCH_MS = 30 * 60 * 1e3;
+  const CONNECTOR_READS_PER_TURN = 60;
+  const CONNECTOR_READ_TURNS_KEPT = 30;
+  async function recordConnectorRead(input = {}) {
+    const save = async () => {
+      const client = compactActionText(input.client).slice(0, 40) || CONNECTOR_GENERIC_CLIENT;
+      const kind = input.kind === "pdf" || input.kind === "tabs" ? input.kind : "page";
+      const hidden = input.private === true;
+      const read = {
+        at: nowIso(),
+        kind,
+        ...kind === "tabs" ? { count: Math.max(0, Math.floor(Number(input.count) || 0)) } : {},
+        ...kind !== "tabs" && hidden ? { private: true } : {},
+        ...kind !== "tabs" && !hidden ? { title: truncate2(compactActionText(input.title), 120), address: truncate2(compactActionText(input.address), 120) } : {}
+      };
+      const store2 = await loadStore();
+      let session = Object.values(store2.sessions).find((candidate) => candidate?.connector?.reads && candidate.connector.client === client) || null;
+      if (!session) {
+        session = createSession(`${client}: pages it read`);
+        session.connector = { client, titled: true, reads: true };
+        store2.sessions[session.id] = session;
+      }
+      const last = session.turns[session.turns.length - 1];
+      const lastRead = last?.connectorReads?.[last.connectorReads.length - 1];
+      const continues = Boolean(lastRead && Date.now() - (Date.parse(lastRead.at) || 0) < CONNECTOR_READ_STRETCH_MS);
+      const turn = continues ? last : { id: `connector-reads:${crypto.randomUUID()}`, connectorOrigin: client, connectorReads: [], userPrompt: "", reply: "", createdAt: nowIso(), activities: [], pageActions: [], pending: false, error: false };
+      const same = (other) => other.kind === read.kind && Boolean(other.private) === Boolean(read.private) && (other.title || "") === (read.title || "") && (other.address || "") === (read.address || "") && (kind !== "tabs" || other.count === read.count);
+      turn.connectorReads = [...(turn.connectorReads || []).filter((other) => hidden || !same(other)), read].slice(-CONNECTOR_READS_PER_TURN);
+      turn.reply = buildConnectorReadsReply(client, turn.connectorReads);
+      if (!continues) session.turns = [...session.turns, turn].slice(-CONNECTOR_READ_TURNS_KEPT);
+      session.messages = createStoredConversationMessages(session.turns);
+      session.updatedAt = nowIso();
+      await saveStore(store2, { sessions: [session] });
+      sessionListRevision += 1;
+      if (store2.currentSessionId === session.id && !activeRequest) {
+        await publishState({ currentSession: buildSessionState(session), turns: session.turns, messages: buildConversationMessages(session.messages), pageActions: session.pageActions });
+      }
+      return { sessionId: session.id };
     };
     const result = connectorRecordQueue.then(save);
     connectorRecordQueue = result.catch(() => {
@@ -103257,6 +103319,9 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
     },
     async recordConnectorMarks(request2) {
       return await recordConnectorMarks(request2);
+    },
+    async recordConnectorRead(request2) {
+      return await recordConnectorRead(request2);
     },
     async getSettings() {
       return await getPublicSettings();

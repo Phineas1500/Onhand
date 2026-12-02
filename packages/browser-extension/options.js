@@ -689,56 +689,83 @@ contextMenuEnabledInput.addEventListener("change", async () => {
 		reportError(error);
 	}
 });
-// The connector (connector.js): another AI app reads and highlights the open
-// page through a program on this computer, or through a relay when one is
-// configured. The background connects when these keys change.
+// The connector (connector.js): another AI app reads and highlights the
+// reader's open pages. Two switches: chat websites, which reach this browser
+// through Onhand's relay, and a program on this computer. The background
+// connects when these keys change.
 const connector = globalThis.OnhandConnector;
+const connectorSectionEl = document.getElementById("connectorSection");
 const connectorEnabledInput = document.getElementById("connectorEnabled");
+const connectorLocalEnabledInput = document.getElementById("connectorLocalEnabled");
 const connectorDetailsEl = document.getElementById("connectorDetails");
 const connectorStatusEl = document.getElementById("connectorStatus");
-const connectorLinkFieldEl = document.getElementById("connectorLinkField");
+const connectorLocalOptionsEl = document.getElementById("connectorLocalOptions");
+const connectorLocalDetailsEl = document.getElementById("connectorLocalDetails");
+const connectorLocalStatusEl = document.getElementById("connectorLocalStatus");
+const newConnectorLinkButton = document.getElementById("newConnectorLink");
+const newConnectorLinkConfirmEl = document.getElementById("newConnectorLinkConfirm");
 let connectorStatusTimer = null;
+let connectorRenderedOnce = false;
 async function readConnectorSettings() {
 	const stored = await chrome.storage.local.get({
 		[connector.ENABLED_STORAGE_KEY]: false,
+		[connector.LOCAL_ENABLED_STORAGE_KEY]: null,
 		[connector.TOKEN_STORAGE_KEY]: "",
 		[connector.RELAY_URL_STORAGE_KEY]: "",
 	});
 	return {
-		enabled: stored[connector.ENABLED_STORAGE_KEY] === true,
+		...connector.switchesFromStored(stored),
 		token: String(stored[connector.TOKEN_STORAGE_KEY] || ""),
-		relayUrl: String(stored[connector.RELAY_URL_STORAGE_KEY] || "").trim(),
+		relayUrl: connector.relayUrlInUse(stored[connector.RELAY_URL_STORAGE_KEY]),
 	};
 }
-function connectorStatusText(links) {
-	const connected = (links || []).filter((entry) => entry.state === "connected").map((entry) => entry.kind);
-	if (connected.includes("local") && connected.includes("relay")) return "Connected to a program on this computer and to the relay for chat websites.";
-	if (connected.includes("local")) return "Connected to a program on this computer.";
-	if (connected.includes("relay")) return "Connected to the relay for chat websites. No program on this computer is connected.";
-	return "On, and waiting. No connector program is running on this computer yet.";
+const connectorLinkState = (links, kind) => (links || []).find((entry) => entry.kind === kind)?.state || "";
+function connectorWebStatusText(links) {
+	return connectorLinkState(links, "relay") === "connected"
+		? "On. A chat website that has your link can reach this browser while it is open."
+		: "On, but not connected yet. Onhand keeps trying to reach its relay (connect.useonhand.com).";
+}
+function connectorLocalStatusText(links) {
+	return connectorLinkState(links, "local") === "connected" ? "Connected to a program on this computer." : "On, and waiting. No connector program is running on this computer.";
 }
 async function refreshConnectorStatus() {
 	const response = await chrome.runtime.sendMessage({ type: "connector:status" }).catch(() => null);
-	if (response?.ok) connectorStatusEl.textContent = connectorStatusText(response.links);
+	if (!response?.ok) return;
+	connectorStatusEl.textContent = connectorWebStatusText(response.links);
+	connectorLocalStatusEl.textContent = connectorLocalStatusText(response.links);
+}
+function showNewConnectorLinkConfirm(shown) {
+	newConnectorLinkButton.hidden = shown;
+	newConnectorLinkConfirmEl.hidden = !shown;
 }
 async function renderConnector() {
 	const settings = await readConnectorSettings();
-	connectorEnabledInput.checked = settings.enabled;
-	connectorDetailsEl.hidden = !settings.enabled;
-	connectorLinkFieldEl.hidden = !settings.relayUrl;
+	connectorEnabledInput.checked = settings.web;
+	connectorLocalEnabledInput.checked = settings.local;
+	connectorDetailsEl.hidden = !settings.web;
+	connectorLocalDetailsEl.hidden = !settings.local;
+	// The developer part opens by itself only for someone already using it.
+	if (!connectorRenderedOnce && settings.local) connectorLocalOptionsEl.open = true;
+	connectorRenderedOnce = true;
+	showNewConnectorLinkConfirm(false);
 	clearInterval(connectorStatusTimer);
 	connectorStatusTimer = null;
-	if (!settings.enabled) return;
+	if (!settings.web && !settings.local) return;
 	await refreshConnectorStatus();
 	connectorStatusTimer = setInterval(() => refreshConnectorStatus().catch(() => {}), 2000);
 }
-connectorEnabledInput.addEventListener("change", async () => {
+async function saveConnectorSwitches() {
 	try {
 		const settings = await readConnectorSettings();
-		const update = { [connector.ENABLED_STORAGE_KEY]: Boolean(connectorEnabledInput.checked) };
-		// The code is made the first time the connector is turned on and kept
-		// after that, so turning it off and on doesn't break a paired app.
-		if (connectorEnabledInput.checked && !connector.PAIRING_CODE_PATTERN.test(settings.token)) {
+		// Both switches are stored each time, so an install from before there
+		// were two stops following the one old switch.
+		const update = {
+			[connector.ENABLED_STORAGE_KEY]: Boolean(connectorEnabledInput.checked),
+			[connector.LOCAL_ENABLED_STORAGE_KEY]: Boolean(connectorLocalEnabledInput.checked),
+		};
+		// The code is made the first time either switch is turned on and kept
+		// after that, so turning one off and on doesn't break a paired app.
+		if ((connectorEnabledInput.checked || connectorLocalEnabledInput.checked) && !connector.PAIRING_CODE_PATTERN.test(settings.token)) {
 			update[connector.TOKEN_STORAGE_KEY] = connector.generatePairingCode();
 		}
 		await chrome.storage.local.set(update);
@@ -747,7 +774,9 @@ connectorEnabledInput.addEventListener("change", async () => {
 	} catch (error) {
 		reportError(error);
 	}
-});
+}
+connectorEnabledInput.addEventListener("change", saveConnectorSwitches);
+connectorLocalEnabledInput.addEventListener("change", saveConnectorSwitches);
 document.getElementById("copyConnectorToken").addEventListener("click", async () => {
 	try {
 		await navigator.clipboard.writeText((await readConnectorSettings()).token);
@@ -759,14 +788,29 @@ document.getElementById("copyConnectorToken").addEventListener("click", async ()
 document.getElementById("copyConnectorLink").addEventListener("click", async () => {
 	try {
 		const settings = await readConnectorSettings();
-		const link = `${settings.relayUrl.replace(/^ws/i, "http").replace(/\/+$/, "")}/mcp/${settings.token}`;
-		await navigator.clipboard.writeText(link);
+		await navigator.clipboard.writeText(connector.connectorLink(settings.relayUrl, settings.token));
 		showToast("Connector link copied");
 	} catch (error) {
 		reportError(error);
 	}
 });
-renderConnector().catch(reportError);
+// A new link is a new pairing code. The background closes its connections
+// and opens them again with the new code, so the old link and code stop
+// working at once.
+newConnectorLinkButton.addEventListener("click", () => showNewConnectorLinkConfirm(true));
+document.getElementById("cancelNewConnectorLink").addEventListener("click", () => showNewConnectorLinkConfirm(false));
+document.getElementById("confirmNewConnectorLink").addEventListener("click", async () => {
+	try {
+		await chrome.storage.local.set({ [connector.TOKEN_STORAGE_KEY]: connector.generatePairingCode() });
+		await renderConnector();
+		showToast("New link made. Copy it into each app you connected.");
+	} catch (error) {
+		reportError(error);
+	}
+});
+// Firefox builds leave the connector out for now: it has not been run there.
+if (IS_FIREFOX) connectorSectionEl.hidden = true;
+else renderConnector().catch(reportError);
 // Chrome lets Onhand read file:// pages only after the reader turns on file
 // access for it. Changing that restarts Onhand, which closes this page, so the
 // state is read once. Firefox can't grant it; its viewer asks for a local PDF.

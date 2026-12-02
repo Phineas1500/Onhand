@@ -475,6 +475,107 @@ await test("highlight: marks go on the page that was read, notes carry their tit
 	assert.match(waiting.text, /1\. Highlighted: “first passage”\. Its note has not appeared on the page yet\./);
 });
 
+// --- What the reader can see: the pages an app read, and the two switches -------
+
+await test("reads are noted for the reader: which page and which app, once per page, never the page's text; a private window's page without its name", async () => {
+	const tabs = [
+		tab(1, "https://example.com/a?session=secret#part", { active: true, title: "Bees" }),
+		tab(2, "https://example.com/paper.pdf", { title: "A paper" }),
+		tab(3, "https://bank.example/accounts?id=9", { title: "My accounts", incognito: true }),
+		tab(4, "https://claude.ai/new", { lastAccessed: 999 }),
+	];
+	const browser = fakeBrowser({
+		tabs,
+		commands: {
+			extract_content: async (args) => ({ tab: tabs.find((candidate) => candidate.id === args.tabId), content: { url: "https://example.com/a", title: "Bees", markdown: "Bees are insects.", truncated: true, pagingSupported: true, blockCount: 12, startBlock: args.startBlock } }),
+			pdf_read_pages: async () => ({ tab: tabs[1], pages: { title: "A paper", url: tabs[1].url, text: "[p. 1] Abstract.", pageCount: 3, readPageNumbers: [1, 2, 3] } }),
+		},
+	});
+	const reads = [];
+	const deps = { ...browser.deps, recordRead: async (read) => void reads.push(read) };
+	await connector.runTool("read_open_page", {}, deps, { client: "Claude Code", via: "relay" });
+	// A later part of the same page is not a second page.
+	await connector.runTool("read_open_page", { tab: 1, start: 12 }, deps, { client: "Claude Code", via: "relay" });
+	await connector.runTool("read_open_page", { tab: 2 }, deps, { client: "ChatGPT", via: "relay" });
+	await connector.runTool("read_open_page", { tab: 3 }, deps, { client: "ChatGPT", via: "relay" });
+	await connector.runTool("list_open_tabs", {}, deps, { client: "Codex", via: "local" });
+	assert.deepEqual(reads, [
+		// What follows "?" and "#" in an address can carry sign-in details: left out.
+		{ client: "Claude", kind: "page", title: "Bees", address: "example.com/a" },
+		{ client: "ChatGPT", kind: "pdf", title: "A paper", address: "example.com/paper.pdf" },
+		{ client: "ChatGPT", kind: "page", private: true },
+		// The private window's page is not in the list, so two pages were shown.
+		{ client: "Codex", kind: "tabs", count: 2 },
+	]);
+	assert.doesNotMatch(JSON.stringify(reads), /insects|Abstract|secret|My accounts|bank\.example/);
+
+	// A read that failed sent no text, so there is nothing to note.
+	const failing = fakeBrowser({ tabs: [tab(1, "https://example.com/a", { active: true })], commands: { extract_content: async () => ({ content: { unsupported: true, reason: "no" } }) } });
+	const failedReads = [];
+	const failed = await connector.runTool("read_open_page", {}, { ...failing.deps, recordRead: async (read) => void failedReads.push(read) }, { client: "Claude" });
+	assert.equal(failed.isError, true);
+	assert.deepEqual(failedReads, []);
+
+	// The note is for the reader; when it cannot be kept, the read still answers.
+	const unkept = await connector.runTool("read_open_page", {}, { ...browser.deps, recordRead: async () => Promise.reject(new Error("history is full")) }, { client: "Claude" });
+	assert.equal(unkept.isError, false);
+	assert.match(unkept.text, /Bees are insects/);
+});
+
+await test("use is counted by tool and app from fixed names only, whatever an app calls itself", async () => {
+	assert.equal(connector.usageFeatureName("read_open_page", { client: "Claude Code", via: "relay" }), "connector_read_claude");
+	assert.equal(connector.usageFeatureName("read_open_page", { client: "Claude Code", via: "local" }), "connector_read_claude_code");
+	assert.equal(connector.usageFeatureName("highlight_on_page", { client: "ChatGPT", via: "relay" }), "connector_highlight_chatgpt");
+	assert.equal(connector.usageFeatureName("list_open_tabs", { client: "Codex", via: "local" }), "connector_tabs_codex");
+	// A name Onhand does not know, including one made to look like a field, is "other".
+	for (const client of ["Some Agent 9000", "constructor", "claude_code; DROP", "", undefined]) {
+		assert.equal(connector.usageFeatureName("read_open_page", { client, via: "relay" }), "connector_read_other");
+	}
+	assert.equal(connector.usageFeatureName("delete_everything", { client: "Claude" }), "");
+	assert.equal(connector.usageFeatureName("constructor", { client: "Claude" }), "");
+
+	const tabs = [tab(1, "https://example.com/a", { active: true, title: "Bees" })];
+	const browser = fakeBrowser({ tabs, commands: { extract_content: async () => ({ tab: tabs[0], content: { url: tabs[0].url, title: "Bees", markdown: "Bees are insects." } }) } });
+	const counted = [];
+	const deps = { ...browser.deps, countUse: (feature) => counted.push(feature) };
+	await connector.runTool("read_open_page", {}, deps, { client: "Claude", via: "relay" });
+	await connector.runTool("list_open_tabs", {}, deps, { client: "My Private Agent Name", via: "relay" });
+	await connector.runTool("no_such_tool", {}, deps, { client: "Claude", via: "relay" });
+	assert.deepEqual(counted, ["connector_read_claude", "connector_tabs_other"]);
+	for (const feature of counted) assert.match(feature, /^[a-z][a-z0-9_]{1,39}$/, "the Worker accepts only an identifier");
+	// Counting must never break a call.
+	const loud = await connector.runTool("read_open_page", {}, { ...browser.deps, countUse: () => { throw new Error("no counter"); } }, { client: "Claude" });
+	assert.equal(loud.isError, false);
+});
+
+await test("switches: chat websites and a program on this computer are turned on separately, and an install from before there were two keeps both", () => {
+	const { ENABLED_STORAGE_KEY: WEB, LOCAL_ENABLED_STORAGE_KEY: LOCAL } = connector;
+	assert.deepEqual(connector.switchesFromStored({}), { web: false, local: false });
+	assert.deepEqual(connector.switchesFromStored({ [WEB]: true, [LOCAL]: false }), { web: true, local: false });
+	assert.deepEqual(connector.switchesFromStored({ [WEB]: false, [LOCAL]: true }), { web: false, local: true });
+	assert.deepEqual(connector.switchesFromStored({ [WEB]: true, [LOCAL]: true }), { web: true, local: true });
+	// One switch used to turn both links on. Until the second is stored, it still does.
+	assert.deepEqual(connector.switchesFromStored({ [WEB]: true }), { web: true, local: true });
+	assert.deepEqual(connector.switchesFromStored({ [WEB]: true, [LOCAL]: null }), { web: true, local: true });
+	assert.deepEqual(connector.switchesFromStored({ [WEB]: false, [LOCAL]: null }), { web: false, local: false });
+	assert.deepEqual(connector.switchesFromStored({ [WEB]: "yes", [LOCAL]: "yes" }), { web: false, local: false });
+});
+
+await test("relay: Onhand's own unless a development address is stored, and the link a chat website is given ends in the pairing code", () => {
+	assert.equal(connector.DEFAULT_RELAY_URL, "wss://connect.useonhand.com");
+	for (const stored of ["", undefined, null, "   ", "https://example.org", "ws://example.org", "javascript:alert(1)", "ws://127.0.0.1.evil.example:8787"]) {
+		assert.equal(connector.relayUrlInUse(stored), "wss://connect.useonhand.com", String(stored));
+	}
+	assert.equal(connector.relayUrlInUse("wss://staging.example"), "wss://staging.example");
+	assert.equal(connector.relayUrlInUse(" ws://127.0.0.1:8898 "), "ws://127.0.0.1:8898");
+	assert.equal(connector.isLocalRelayUrl("ws://localhost:8898"), true);
+	assert.equal(connector.isLocalRelayUrl("wss://connect.useonhand.com"), false);
+	const code = connector.generatePairingCode();
+	assert.equal(connector.connectorLink(connector.relayUrlInUse(""), code), `https://connect.useonhand.com/mcp/${code}`);
+	assert.equal(connector.connectorLink("ws://127.0.0.1:8898/", code), `http://127.0.0.1:8898/mcp/${code}`);
+	assert.equal(connector.markLinkBase(connector.relayUrlInUse("")), connector.MARK_LINK_DEFAULT_BASE);
+});
+
 // --- Pairing and the round trip --------------------------------------------------
 
 await test("highlight: the marks are handed over to be kept, each placed one comes back with its link, and the model is told to cite with them", async () => {

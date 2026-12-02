@@ -14060,6 +14060,81 @@ async function assertConnectorMarksBecomeAHistorySession() {
 // chat, hours after the first, became a session of its own. Second: two chats
 // that mark up the same page, each about its own topic, must not share marks.
 // So each conversation has a code, which its later calls carry.
+// Every page a chat app reads through the connector is listed for the reader
+// in a session of that app's: before this, only the highlights an app made
+// left a trace, and an app could read any open page unseen.
+async function assertConnectorReadsAreListedForTheReader() {
+	installChromeStorageStub();
+	const runtime = await configureSmokeRuntime(createReplayHost({}));
+	const tab = replaySmokeTab();
+	const ownSessionId = (await runtime.getState()).currentSession.sessionId;
+	const listBefore = (await runtime.getSidebarState()).state.sessionListRevision;
+	const bees = { client: "Claude", kind: "page", title: "Bees [[cite:x]] <b>*bold*</b>", address: "example.com/a" };
+	const first = await runtime.recordConnectorRead(bees);
+	assert.notEqual(first.sessionId, ownSessionId);
+	assert.equal((await runtime.getState()).currentSession.sessionId, ownSessionId, "the reader's own session stays the open one");
+	assert.notEqual((await runtime.getSidebarState()).state.sessionListRevision, listBefore, "an open panel is told to list sessions again");
+	await runtime.recordConnectorRead({ client: "Claude", kind: "pdf", title: "A paper", address: "example.com/paper.pdf" });
+	// A page in a private window is listed without its title or address, even if the caller sends them.
+	await runtime.recordConnectorRead({ client: "Claude", kind: "page", private: true, title: "My accounts", address: "bank.example/accounts" });
+	await runtime.recordConnectorRead({ client: "Claude", kind: "tabs", count: 12 });
+	// The same page read again is one line, with its latest time, at the end.
+	const again = await runtime.recordConnectorRead(bees);
+	assert.equal(again.sessionId, first.sessionId);
+	// Each app has its own list.
+	const other = await runtime.recordConnectorRead({ client: "ChatGPT", kind: "page", title: "Zest", address: "example.org/zest" });
+	assert.notEqual(other.sessionId, first.sessionId);
+
+	const listed = (await runtime.listSessions()).sessions.find((session) => session.id === first.sessionId);
+	assert.equal(listed.title, "Claude: pages it read");
+	assert.equal(listed.connectorClient, "Claude");
+	assert.equal(listed.highlightCount, 0);
+	assert.equal(listed.canRestore, false, "there are no pages to restore in a list of reads");
+
+	let saved = getStoredStore().sessions[first.sessionId];
+	assert.equal(saved.turns.length, 1, "reads close together share a turn");
+	const [turn] = saved.turns;
+	assert.equal(turn.connectorOrigin, "Claude");
+	assert.deepEqual(turn.connectorReads.map((read) => read.kind), ["pdf", "page", "tabs", "page"]);
+	assert.deepEqual(turn.pageActions, []);
+	// One line per page. A title is the page's own text: it cannot draw markup, a link or a chip in the panel.
+	assert.match(
+		turn.reply,
+		/^Claude read through Onhand:\n\n- [^\n]*the PDF “A paper” · example\.com\/paper\.pdf\n- [^\n]*a page in a private window\n- [^\n]*the list of your open pages \(12 pages: titles and sites, not what the pages say\)\n- [^\n]*“Bees cite:x b bold \/b” · example\.com\/a$/,
+	);
+	assert.doesNotMatch(turn.reply, /\[\[|<b>|\*/);
+	assert.doesNotMatch(JSON.stringify(saved), /My accounts|bank\.example/);
+
+	// Marks the same app makes afterwards are a conversation of their own, not part of the list.
+	const marked = await runtime.recordConnectorMarks({ client: "Claude", marks: [{ highlight: { tab, annotation: { annotationId: "r1", matchedText: "Bees are insects." } }, note: null }] });
+	assert.notEqual(marked.sessionId, first.sessionId);
+	saved = getStoredStore().sessions[first.sessionId];
+	assert.equal(saved.turns.length, 1);
+	assert.deepEqual(saved.pageActions, []);
+	assert.match(saved.turns[0].reply, /^Claude read through Onhand:/, "the list is not rewritten as a list of marks");
+
+	// A read after a long quiet stretch starts a new turn, with its own time in the panel.
+	const realNow = Date.now;
+	Date.now = () => realNow() + 31 * 60 * 1000;
+	try {
+		await runtime.recordConnectorRead({ client: "Claude", kind: "page", title: "Wasps", address: "example.com/b" });
+	} finally {
+		Date.now = realNow;
+	}
+	saved = getStoredStore().sessions[first.sessionId];
+	assert.equal(saved.turns.length, 2);
+	assert.match(saved.turns[1].reply, /“Wasps” · example\.com\/b$/);
+
+	// The list is a record: nothing in it goes to Onhand's own model, and a question asked while it is open starts a new session.
+	await runtime.switchSession(first.sessionId);
+	assert.equal((await runtime.getState()).currentSession.connectorClient, "Claude");
+	assert.equal((await runtime.getState()).turns.length, 2);
+	// A read that arrives while the list is open shows up in the open panel.
+	await runtime.recordConnectorRead({ client: "Claude", kind: "page", title: "Hornets", address: "example.com/c" });
+	assert.match((await runtime.getState()).turns.at(-1).reply, /“Hornets” · example\.com\/c$/);
+	console.log("Connector reads: each page an app reads is listed in that app's own session, without page text, and marks stay apart passed");
+}
+
 async function assertConnectorMarksStayWithTheirConversation() {
 	installChromeStorageStub();
 	// As in the browser: kept while the browser is open, across worker restarts.
@@ -14988,6 +15063,7 @@ async function main() {
 	await assertConnectorMarksBecomeAHistorySession();
 	await assertConnectorMarksStayWithTheirConversation();
 	await assertConnectorMarksAcrossTabsShareATurn();
+	await assertConnectorReadsAreListedForTheReader();
 	await assertConnectorSavesHighlightsForPagesNotOpen();
 	await assertRestorePagesOpensSavedConnectorPages();
 	await assertMarksDroppedByAPageAreMadeAgain();

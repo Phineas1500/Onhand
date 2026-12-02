@@ -6178,7 +6178,7 @@
 					<span class="dot"></span>
 					<span>${fromChatApp ? escapeHtml(turn.connectorOrigin || "A chat app") : "Onhand"}</span>
 					${turn?.voiceOrigin === "live" ? '<span class="dot"></span><span>Voice answer</span>' : ""}
-					${fromChatApp ? '<span class="dot"></span><span>Marked from a chat</span>' : Array.isArray(turn?.pageActions) && turn.pageActions.length ? '<span class="dot"></span><span>Page-grounded</span>' : ""}
+					${fromChatApp ? `<span class="dot"></span><span>${Array.isArray(turn.connectorReads) ? "Pages it read" : "Marked from a chat"}</span>` : Array.isArray(turn?.pageActions) && turn.pageActions.length ? '<span class="dot"></span><span>Page-grounded</span>' : ""}
 				</div>
 				${turn?.userPrompt ? `<p class="onhand-q">${escapeHtml(turn.userPrompt)}</p>` : ""}
 				<div class="onhand-a ${turn?.pending ? "pending" : ""}">
