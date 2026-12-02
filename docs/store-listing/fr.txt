@@ -1,0 +1,34 @@
+Onhand est un assistant de lecture IA gratuit pour votre navigateur. Posez une question sur la page web, le PDF ou l'article scientifique que vous lisez : Onhand surligne le passage qui y répond, laisse une note dans la marge et vous l'explique dans le panneau latéral.
+
+Essayez gratuitement : ni clé API ni compte. Choisissez Onhand Free dans le panneau latéral et posez vos questions, dans la limite d'un quota quotidien. Pour aller plus loin, connectez-vous avec votre abonnement ChatGPT ou utilisez votre propre clé API (OpenAI, Anthropic, Google Gemini ou n'importe quel modèle OpenRouter).
+
+Les menus et boutons d'Onhand sont en anglais pour le moment. Vous pouvez poser vos questions en français sur des pages dans n'importe quelle langue, et Onhand répond en français.
+
+CE QU'IL FAIT
+
+— Discutez avec vos PDF et vos pages web, source à l'appui. Chaque réponse renvoie au passage qui l'appuie, surligné dans la page avec une note dans la marge : vous pouvez vérifier par vous-même au lieu de vous fier à une conversation de chatbot.
+
+— Lit correctement les articles scientifiques. Un lecteur PDF intégré ouvre les articles, les manuels et les longs documents, avec les mêmes surlignages et notes que sur les pages web.
+
+— Remonte aux sources citées. Demandez « Que dit vraiment [14] ? » : Onhand retrouve la référence, ouvre l'article cité et y surligne la réponse.
+
+— Compare les sources. Demandez quel est le lien entre l'article que vous lisez et un autre onglet ouvert : chaque affirmation est surlignée dans la source dont elle provient.
+
+— Vous interroge pendant que vous révisez. Le mode Learning (apprentissage) ajoute de courtes questions de compréhension au fil de la lecture et suit les notions déjà vues, au lieu de simplement vous donner les réponses.
+
+— Mode vocal. Posez vos questions à voix haute sans quitter la page des yeux (nécessite une clé API OpenAI).
+
+Les sessions d'étude sont enregistrées localement dans votre navigateur : vous pouvez fermer un article et reprendre la conversation plus tard.
+
+POUR QUI
+
+Étudiants, chercheurs et toute personne qui lit un texte difficile : articles de revues et prépublications, manuels et supports de cours, documentation, longs rapports. Onhand explique la source que vous avez sous les yeux au lieu de vous renvoyer vers un chatbot dans un autre onglet.
+
+CONFIDENTIALITÉ
+
+Onhand part de la page active. Pour répondre à votre demande, il peut classer par pertinence les titres et les URL des onglets ouverts éligibles et lire les onglets ouverts qui s'y rapportent clairement, quel que soit le mode et sans changer ce que vous voyez ; les onglets sans rapport ne sont pas lus du seul fait qu'ils sont ouverts.
+
+Dans les modes clé API et connexion ChatGPT, le contenu pertinent de la demande et de la page est envoyé au fournisseur que vous avez choisi. En mode Onhand Free, le contenu de la demande passe par le Cloudflare Worker hébergé par Onhand jusqu'à l'API d'OpenAI ; des données de diagnostic anonymes sont obligatoires pour le suivi de la fiabilité, des quotas, des coûts et des abus. Les données de diagnostic, tout comme les rapports d'erreur que vous envoyez vous-même, ne contiennent ni demandes, ni contenu de page, ni URL, ni captures d'écran, ni transcriptions, ni sessions enregistrées, ni clés.
+
+Open source (Apache 2.0) : github.com/Phineas1500/Onhand
+Guides et comparatifs : useonhand.com

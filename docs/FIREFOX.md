@@ -7,6 +7,7 @@ Onhand runs in Firefox from the same source as Chrome. `npm run package:firefox`
 `scripts/package-extension.mjs` stages the extension and rewrites the manifest (`toFirefoxManifest`):
 
 - **Name:** "Onhand: Chat with PDFs, Answers Highlighted". AMO caps names at 45 characters, and the Chrome name is longer.
+- **Language:** English only. The Chrome package carries translated store names and summaries in `_locales` (see `docs/STORE_LISTING.md`); the Firefox package drops that folder and gets the English summary written into its manifest, because AMO keeps listing translations in its own editor and the translated names are longer than AMO allows.
 - **Add-on ID:** `onhand@useonhand.com`. It is permanent once the add-on is published on AMO.
 - **Background:** a module background script (`background.scripts`) instead of a service worker.
 - **Data collection:** `data_collection_permissions`, which AMO requires. Page content and browsing activity (the addresses and titles of pages Onhand reads) are required, because they go to the chosen AI provider. Technical data is optional, because Mozilla doesn't allow it to be required.

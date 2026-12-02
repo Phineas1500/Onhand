@@ -194,10 +194,26 @@ export function linkDeviceInstalls(rows) {
 	return find;
 }
 
+// A listed test device may be a whole hash or its first characters (8 or more,
+// as the usage dashboard shows them). Returns the whole hashes seen in rows.
+export function expandTestDeviceHashes(rows, testDeviceHashes = []) {
+	const listed = [...new Set((testDeviceHashes || []).map((hash) => String(hash || "").trim().toLowerCase()).filter(Boolean))];
+	const known = new Set(listed);
+	const prefixes = listed.filter((hash) => hash.length >= 8);
+	if (!prefixes.length) return [...known];
+	for (const row of Array.isArray(rows) ? rows : []) {
+		const deviceHash = rowDeviceHash(row).toLowerCase();
+		if (deviceHash && !known.has(deviceHash) && prefixes.some((prefix) => deviceHash.startsWith(prefix))) known.add(rowDeviceHash(row));
+	}
+	return [...known];
+}
+
 // Scripts are not users, but an unknown script hitting caps still deserves an
 // alert, so health classification passes { scripts: false }.
-export function findLikelyTestDevices(rows, testDeviceHashes = [], { scripts = true } = {}) {
+export function findLikelyTestDevices(rows, listedTestDeviceHashes = [], { scripts = true } = {}) {
 	const allRows = Array.isArray(rows) ? rows : [];
+	// One Set for every row below, not one per row.
+	const testDeviceHashes = new Set(expandTestDeviceHashes(allRows, listedTestDeviceHashes));
 	const installOf = linkDeviceInstalls(allRows);
 	const testInstalls = new Set();
 	const scriptInstalls = new Set();
@@ -224,7 +240,8 @@ export function isUnknownIdentifier(value) {
 }
 
 export function rowHasKnownTestDevice(row, testDeviceHashes = []) {
-	return new Set(testDeviceHashes || []).has(rowDeviceHash(row));
+	const known = testDeviceHashes instanceof Set ? testDeviceHashes : new Set(testDeviceHashes || []);
+	return known.has(rowDeviceHash(row));
 }
 
 export function isProbeDiagnosticRow(row) {

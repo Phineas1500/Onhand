@@ -1,0 +1,34 @@
+Onhand ist ein kostenloser KI-Leseassistent für deinen Browser. Stell eine Frage zu der Webseite, dem PDF oder dem Fachartikel, den du gerade liest: Onhand markiert die Stelle, die sie beantwortet, setzt eine Notiz an den Rand und erklärt dir die Stelle in der Seitenleiste.
+
+Kostenlos ausprobieren: ohne API-Schlüssel, ohne Konto. Wähle in der Seitenleiste Onhand Free und leg los – es gilt ein tägliches Nutzungslimit. Für mehr meldest du dich mit deinem ChatGPT-Abo an oder nutzt deinen eigenen API-Schlüssel (OpenAI, Anthropic, Google Gemini oder ein beliebiges OpenRouter-Modell).
+
+Die Menüs und Schaltflächen von Onhand sind vorerst auf Englisch. Deine Fragen kannst du auf Deutsch stellen, zu Seiten in jeder Sprache, und Onhand antwortet auf Deutsch.
+
+DAS KANN ONHAND
+
+— Mit jedem PDF und jeder Webseite chatten und die Quelle sehen. Jede Antwort verweist auf die Stelle, die sie stützt, markiert auf der Seite und mit einer Notiz am Rand. So prüfst du selbst nach, statt einem Chatverlauf zu vertrauen.
+
+— Liest Fachartikel richtig. Der integrierte PDF-Viewer öffnet Paper, Lehrbücher und lange Dokumente, mit denselben Markierungen und Notizen wie auf Webseiten.
+
+— Geht Quellenverweisen nach. Frag „Was steht wirklich in [14]?“, und Onhand sucht die Quellenangabe, öffnet das zitierte Paper und markiert die Antwort darin.
+
+— Vergleicht Quellen. Frag, wie das Paper, das du liest, mit einem anderen offenen Tab zusammenhängt, und jede Aussage wird in der Quelle markiert, aus der sie stammt.
+
+— Fragt dich beim Lernen ab. Der Modus Learning (Lernen) stellt beim Lesen kurze Verständnisfragen und merkt sich, welche Konzepte du schon behandelt hast, statt dir nur Antworten zu liefern.
+
+— Sprachmodus. Frag laut und behalte dabei die Seite im Blick (benötigt einen OpenAI-API-Schlüssel).
+
+Lernsitzungen werden lokal in deinem Browser gespeichert. Du kannst ein Paper schließen und das Gespräch später fortsetzen.
+
+FÜR WEN
+
+Studierende, Forschende und alle, die etwas Schwieriges lesen: Zeitschriftenartikel und Preprints, Lehrbücher und Vorlesungsfolien, Dokumentation, lange Berichte. Onhand erklärt die Quelle, die du vor dir hast, statt dich zu einem Chatbot in einem anderen Tab zu schicken.
+
+DATENSCHUTZ
+
+Onhand beginnt mit der aktiven Seite. Um deine Anfrage zu beantworten, kann es Titel und URLs infrage kommender offener Tabs nach Relevanz ordnen und offene Tabs mit eindeutigem Bezug lesen, in jedem Modus und ohne deine Ansicht zu wechseln. Tabs ohne Bezug werden nicht allein deshalb gelesen, weil sie offen sind.
+
+In den Modi mit API-Schlüssel und mit ChatGPT-Anmeldung gehen die relevanten Inhalte der Anfrage und der Seite an den Anbieter, den du gewählt hast. Im Modus Onhand Free laufen die Inhalte der Anfrage über den von Onhand betriebenen Cloudflare Worker zur API von OpenAI; anonyme Diagnosedaten sind dabei Pflicht, um Zuverlässigkeit, Kontingente, Kosten und Missbrauch zu überwachen. Diagnosedaten sowie von dir ausdrücklich gesendete Fehlerberichte enthalten keine Prompts, Seiteninhalte, URLs, Screenshots, Transkripte, gespeicherten Sitzungen oder Schlüssel.
+
+Open Source (Apache 2.0): github.com/Phineas1500/Onhand
+Anleitungen und Vergleiche: useonhand.com

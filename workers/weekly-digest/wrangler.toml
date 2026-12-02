@@ -1,8 +1,12 @@
 name = "onhand-weekly-digest"
 main = "src/index.mjs"
 compatibility_date = "2026-05-01"
-# The URL only serves the manual trigger, which answers 404 without the secret.
+# The workers.dev URL only serves the manual trigger, which answers 404 without
+# the secret. Keep it on explicitly (adding routes can otherwise turn it off).
 workers_dev = true
+# The usage dashboard (src/dashboard.mjs) is served on this host only, and only
+# once the DASHBOARD_PASSWORD secret is set.
+routes = [{ pattern = "stats.useonhand.com", custom_domain = true }]
 
 [triggers]
 # Mondays 13:00 UTC: 9 am Eastern in summer, 8 am in winter.
@@ -22,8 +26,14 @@ id = "7b951e234331464bb18b2d62c2d80266"
 [vars]
 DIGEST_FROM = "digest@useonhand.com"
 ANALYTICS_DATASET = "onhand_events"
+DASHBOARD_HOST = "stats.useonhand.com"
+# Days on the dashboard run midnight to midnight in this time zone.
+DASHBOARD_TIME_ZONE = "America/New_York"
 
 # Secrets (npx wrangler secret put <NAME>):
 #   CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN (Account Analytics Read),
-#   DIGEST_TO, DIGEST_TRIGGER_SECRET, and optionally TEST_DEVICE_HASHES
-#   (comma-separated hashes of untagged manual test devices).
+#   DIGEST_TO, DIGEST_TRIGGER_SECRET, DASHBOARD_PASSWORD (16 characters or
+#   more; the dashboard stays off without it), and optionally
+#   TEST_DEVICE_HASHES (comma-separated hashes of our own installs and untagged
+#   manual test devices, or the first 8 or more characters of each, as the
+#   dashboard shows them).

@@ -42,6 +42,7 @@
     "sentry:sourcemaps": "node ./scripts/upload-sentry-sourcemaps.mjs",
     "sentry:smoke": "node ./scripts/run-sentry-source-map-smoke.mjs",
     "ops:free-tier": "node ./scripts/run-free-tier-ops-report.mjs",
+    "usage:dashboard": "node ./scripts/run-usage-dashboard.mjs",
     "ops:free-tier:check": "node ./scripts/run-free-tier-ops-report.mjs --days=1 --check --fail-on-critical --test-device-hashes=auto",
     "free-tier:bypass": "node ./scripts/free-tier-bypass.mjs",
     "debug:sessions": "node ./scripts/dump-onhand-sessions.mjs",
@@ -81,7 +82,8 @@
     "eval:agent-trajectories:live": "node ./scripts/run-agent-trajectory-baseline.mjs",
     "eval:intent-classifier": "node ./scripts/run-lane-classifier-eval.mjs",
     "test:agent-trajectory-eval": "node ./scripts/run-agent-trajectory-eval-regressions.mjs",
-    "test:weekly-digest": "node ./scripts/run-weekly-digest-regressions.mjs"
+    "test:weekly-digest": "node ./scripts/run-weekly-digest-regressions.mjs",
+    "test:usage-dashboard": "node ./scripts/run-usage-dashboard-regressions.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "^1.4.0",

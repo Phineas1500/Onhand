@@ -18,10 +18,13 @@
 - [Chat with a PDF in Chrome](https://useonhand.com/chat-with-pdf-chrome.html): ask questions about a PDF, online or on your computer, and see the exact passage highlighted, without uploading it.
 - [AI research paper reader](https://useonhand.com/ai-research-paper-reader.html): explain papers, follow citations, compare papers in two tabs.
 - [AI study tool that quizzes you](https://useonhand.com/ai-study-quiz-extension.html): Learning mode, quizzes on the page, flashcards and summaries.
+- [AI that highlights the answer](https://useonhand.com/ai-that-highlights-the-answer.html): how Onhand marks the passage behind each answer in a PDF or webpage, where that works, and how to keep the highlights.
+- [AI tutor for Chrome](https://useonhand.com/ai-tutor-chrome-extension.html): Learning mode asks guiding questions, gives hints from the page, and on homework helps with the steps instead of giving the final answer.
+- [Ask AI about a PDF without uploading it](https://useonhand.com/ask-pdf-without-uploading.html): no upload step and no account; what is sent to the AI provider and what stays in your browser.
 
 ## Comparisons
 
-- [AI Chrome extensions for reading PDFs, compared](https://useonhand.com/best-ai-pdf-chrome-extensions.html): Onhand, Gemini in Chrome, Adobe Acrobat, Sider, SciSpace, Sidenote, Glasp and PDF.ai, with when to pick each.
+- [AI PDF reader extensions for Chrome, compared](https://useonhand.com/best-ai-pdf-chrome-extensions.html): Onhand, Gemini in Chrome, Adobe Acrobat, Sider, SciSpace, Sidenote, Glasp and PDF.ai, with when to pick each.
 - [ChatPDF alternative](https://useonhand.com/chatpdf-alternative.html): free with no sign-up, and works on the webpage or PDF you're reading, including pages you're signed in to, instead of files you upload.
 - [NotebookLM (Gemini Notebook) alternative](https://useonhand.com/notebooklm-alternative.html): works on the page you're reading instead of uploaded sources. Google renamed NotebookLM to Gemini Notebook in July 2026.
 - [Sider alternative](https://useonhand.com/sider-alternative.html): focused on reading and studying.

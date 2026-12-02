@@ -1,8 +1,9 @@
-// Weekly email digest of real Onhand Free usage (see docs/FREE_TIER_OPS.md).
+// Weekly email digest of real Onhand Free usage, and the usage dashboard (see
+// docs/FREE_TIER_OPS.md).
 import { EmailMessage } from "cloudflare:email";
+import { handleDashboardRequest } from "./dashboard.mjs";
 import { buildDigest, digestSql, featureDigestSql } from "./digest.mjs";
-
-const MAX_FEEDBACK = 50;
+import { listFeedback } from "./feedback.mjs";
 
 async function queryUsage(env, sql) {
 	const response = await fetch(`https://api.cloudflare.com/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/analytics_engine/sql`, {
@@ -14,24 +15,6 @@ async function queryUsage(env, sql) {
 	if (!response.ok) throw new Error(`Analytics Engine SQL failed (${response.status}): ${text.replace(/\s+/g, " ").slice(0, 300)}`);
 	const parsed = JSON.parse(text);
 	return Array.isArray(parsed.data) ? parsed.data : [];
-}
-
-// Answers a reader chose to send since the start of the week, oldest first:
-// the uninstall survey ("uninstall-feedback") and "Not helpful" on an answer
-// ("answer-feedback"). Keys sort by the time they arrived (see
-// handleUninstallFeedback and handleAnswerFeedback in the free-tier Worker).
-async function listFeedback(env, kind, since) {
-	if (!env.FREE_TIER_KV) return [];
-	const startKey = `${kind}:${since.toISOString()}`;
-	const names = [];
-	let cursor;
-	do {
-		const page = await env.FREE_TIER_KV.list({ prefix: `${kind}:`, cursor });
-		names.push(...page.keys.map((key) => key.name).filter((name) => name >= startKey));
-		cursor = page.list_complete ? undefined : page.cursor;
-	} while (cursor);
-	const values = await Promise.all(names.sort().slice(-MAX_FEEDBACK).map((name) => env.FREE_TIER_KV.get(name, "json")));
-	return values.filter(Boolean);
 }
 
 function mimeMessage({ from, to, subject, text }) {
@@ -57,8 +40,8 @@ async function sendDigest(env) {
 		queryUsage(env, digestSql(dataset)),
 		// The digest still goes out if this newer query fails.
 		queryUsage(env, featureDigestSql(dataset)).catch(() => []),
-		listFeedback(env, "uninstall-feedback", weekStart),
-		listFeedback(env, "answer-feedback", weekStart).catch(() => []),
+		listFeedback(env.FREE_TIER_KV, "uninstall-feedback", weekStart),
+		listFeedback(env.FREE_TIER_KV, "answer-feedback", weekStart).catch(() => []),
 	]);
 	const testDeviceHashes = String(env.TEST_DEVICE_HASHES || "").split(",").map((hash) => hash.trim()).filter(Boolean);
 	const { subject, text } = buildDigest(rows, { now, testDeviceHashes, feedback, answerFeedback, featureRows });
@@ -70,10 +53,11 @@ export default {
 	async scheduled(event, env, ctx) {
 		ctx.waitUntil(sendDigest(env));
 	},
-	// Sends a digest now, for testing: POST with the trigger secret.
+	// Sends a digest now, for testing: POST with the trigger secret. Anything
+	// else is the usage dashboard on its own host, or nothing at all.
 	async fetch(request, env) {
 		const authorized = request.method === "POST" && env.DIGEST_TRIGGER_SECRET && request.headers.get("Authorization") === `Bearer ${env.DIGEST_TRIGGER_SECRET}`;
-		if (!authorized) return new Response("Not found", { status: 404 });
+		if (!authorized) return (await handleDashboardRequest(request, env)) || new Response("Not found", { status: 404 });
 		try {
 			return Response.json({ ok: true, subject: await sendDigest(env) });
 		} catch (error) {
