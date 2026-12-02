@@ -1,0 +1,56 @@
+# Relay for the Onhand connector (prototype). It runs no model and holds no
+# key: a chat site's servers call /mcp/<pairing code>, and the relay passes
+# each tool call to that person's Onhand extension over the WebSocket the
+# extension opened at /socket/<pairing code>. Page text passes through in
+# memory and is never stored or logged.
+name = "onhand-connector"
+main = "src/index.mjs"
+compatibility_date = "2026-05-01"
+# Answers only on Onhand's own domain. The account's workers.dev address and
+# the per-version preview addresses are off, so the link a person pastes into
+# a chat site names Onhand and nothing else.
+workers_dev = false
+preview_urls = false
+routes = [{ pattern = "connect.useonhand.com", custom_domain = true }]
+
+[[durable_objects.bindings]]
+name = "CONNECTOR_RELAY"
+class_name = "ConnectorRelay"
+
+[[migrations]]
+tag = "v1-connector-relay"
+new_sqlite_classes = ["ConnectorRelay"]
+
+# Limits (src/index.mjs says where each is checked). Cloudflare counts them
+# per location and approximately; a period is 10 or 60 seconds. Each
+# namespace_id is a number of our own choosing, unique within the account.
+
+# Requests to /mcp/<code> from one address. Generous: a chat app's servers
+# share a few addresses among all of its users.
+[[ratelimits]]
+name = "MCP_CALLER_LIMIT"
+namespace_id = "8101"
+simple = { limit = 600, period = 60 }
+
+# Connections to /socket/<code> from one address.
+[[ratelimits]]
+name = "SOCKET_CALLER_LIMIT"
+namespace_id = "8102"
+simple = { limit = 30, period = 60 }
+
+# Tool calls for one pairing code, whoever sends them.
+[[ratelimits]]
+name = "CODE_LIMIT"
+namespace_id = "8103"
+simple = { limit = 120, period = 60 }
+
+# Counters: one data point per /mcp request and per connection outcome, made
+# of fixed words, the caller's country and a duration. No pairing code, caller
+# address, page text or page address (the list is in src/index.mjs).
+[[analytics_engine_datasets]]
+binding = "EVENTS"
+dataset = "onhand_connector_events"
+
+# Request logs stay off: a request's address contains the pairing code.
+[observability]
+enabled = false

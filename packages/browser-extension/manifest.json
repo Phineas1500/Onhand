@@ -26,7 +26,8 @@
 		"webNavigation",
 		"clipboardRead",
 		"clipboardWrite",
-		"contextMenus"
+		"contextMenus",
+		"alarms"
 	],
 	"host_permissions": [
 		"http://127.0.0.1/*",
@@ -79,6 +80,7 @@
 				"pdf-viewer.html",
 				"pdf-viewer.bundle.js",
 				"page-error-reporter.js",
+				"note-frame.html",
 				"vendor/*",
 				"vendor/cmaps/*",
 				"vendor/standard_fonts/*",

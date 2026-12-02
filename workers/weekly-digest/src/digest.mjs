@@ -38,6 +38,22 @@ export const FEATURE_LABELS = {
 	rating_snoozed: "clicked Not now on the rating prompt",
 	feedback_opened: "opened Not helpful on an answer",
 	feedback_sent: "sent Not helpful feedback",
+	// Another AI app used Onhand through the connector (connector.js, usageFeatureName).
+	...Object.fromEntries(
+		[
+			["read", "read a page"],
+			["highlight", "highlighted a page"],
+			["tabs", "listed the open pages"],
+		].flatMap(([tool, did]) =>
+			[
+				["claude", "Claude"],
+				["chatgpt", "ChatGPT"],
+				["claude_code", "Claude Code"],
+				["codex", "Codex"],
+				["other", "another app"],
+			].map(([app, name]) => [`connector_${tool}_${app}`, `${name} ${did} through the connector`]),
+		),
+	),
 };
 
 function featureLines(features) {

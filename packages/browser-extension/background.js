@@ -1,5 +1,6 @@
 import "./live-voice.js";
 import "./live-interruptions.js";
+import "./connector.js";
 import { uploadLiveImage, uploadLiveText } from "./live-responses-files.js";
 import { ONHAND_EXTENSION_RUNTIME_REVISION } from "./runtime-revision.js";
 import { createOnhandBrowserRuntime } from "./onhand-runtime.bundle.js";
@@ -94,6 +95,9 @@ function getOnhandBrowserRuntime() {
 			},
 			extensionVersion: chrome.runtime.getManifest().version,
 			runtimeRevision: ONHAND_EXTENSION_RUNTIME_REVISION,
+			// A page that draws itself again after loading drops the highlights
+			// made before: they are looked for at these times and put back.
+			keepMarksChecksMs: [1500, 4000, 8000],
 			getInstallType: async () => (await chrome.management.getSelf())?.installType || "",
 			onPromptFinished: (event) => {
 				void recordAnsweredQuestion(event).catch((error) => log("Could not count the answered question", error?.message || String(error)));
@@ -4821,24 +4825,34 @@ const createPageToolkit = (options = {}) => {
 			}
 		`;
 	};
-	const NOTE_TOKEN_PREFIX = "@@ONHAND_NOTE_TOKEN_";
+	// Code and math are rendered first and stand in the text as markers until
+	// the rest is escaped. The markers are private-use characters that are
+	// stripped from the note before anything else, and each is swapped back
+	// once, without rescanning what was swapped in. A note can therefore never
+	// name a marker and have a rendered piece put where it chooses (inside an
+	// attribute KaTeX wrote, for one).
+	const NOTE_TOKEN_OPEN = "\uE000";
+	const NOTE_TOKEN_CLOSE = "\uE001";
+	const NOTE_TOKEN_MARKERS = /[\uE000\uE001]/g;
+	const NOTE_TOKEN_PATTERN = /\uE000(\d+)\uE001/g;
 	let noteKatexModule = null;
 	let noteKatexLoadPromise = null;
 
 	const createNoteTokenStore = () => {
 		const tokens = [];
 		return {
-			replace(html) {
-				const token = `${NOTE_TOKEN_PREFIX}${tokens.length}@@`;
-				tokens.push(html);
+			replace(html, source = "") {
+				const token = `${NOTE_TOKEN_OPEN}${tokens.length}${NOTE_TOKEN_CLOSE}`;
+				tokens.push({ html, source });
 				return token;
 			},
+			// Math that wraps an earlier piece (a code span inside a formula) is
+			// rendered from the text as written, not from the marker.
+			source(text) {
+				return String(text || "").replace(NOTE_TOKEN_PATTERN, (_match, index) => tokens[Number(index)]?.source ?? "");
+			},
 			restore(text) {
-				let restored = String(text || "");
-				for (let index = 0; index < tokens.length; index += 1) {
-					restored = restored.split(`${NOTE_TOKEN_PREFIX}${index}@@`).join(tokens[index]);
-				}
-				return restored;
+				return String(text || "").replace(NOTE_TOKEN_PATTERN, (_match, index) => tokens[Number(index)]?.html ?? "");
 			},
 		};
 	};
@@ -4866,14 +4880,15 @@ const createPageToolkit = (options = {}) => {
 
 	const renderNoteRichText = (text) => {
 		const store = createNoteTokenStore();
-		let working = String(text || "").replace(/\r\n?/g, "\n");
-		working = working.replace(/`([^`]+)`/g, (_match, code) =>
-			store.replace(`<code data-onhand-note-part="code">${escapeHtml(code)}</code>`),
+		let working = String(text || "").replace(NOTE_TOKEN_MARKERS, "").replace(/\r\n?/g, "\n");
+		working = working.replace(/`([^`]+)`/g, (match, code) =>
+			store.replace(`<code data-onhand-note-part="code">${escapeHtml(code)}</code>`, match),
 		);
-		working = working.replace(/\\\[([\s\S]+?)\\\]/g, (_match, math) => store.replace(renderNoteMathExpression(math, true)));
-		working = working.replace(/\$\$([\s\S]+?)\$\$/g, (_match, math) => store.replace(renderNoteMathExpression(math, true)));
-		working = working.replace(/\\\(([\s\S]+?)\\\)/g, (_match, math) => store.replace(renderNoteMathExpression(math, false)));
-		working = working.replace(/\$(?!\$)([^$\n]+?)\$/g, (_match, math) => store.replace(renderNoteMathExpression(math, false)));
+		const math = (displayMode) => (match, source) => store.replace(renderNoteMathExpression(store.source(source), displayMode), store.source(match));
+		working = working.replace(/\\\[([\s\S]+?)\\\]/g, math(true));
+		working = working.replace(/\$\$([\s\S]+?)\$\$/g, math(true));
+		working = working.replace(/\\\(([\s\S]+?)\\\)/g, math(false));
+		working = working.replace(/\$(?!\$)([^$\n]+?)\$/g, math(false));
 		let html = escapeHtml(working);
 		html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
 		html = html.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
@@ -5672,6 +5687,32 @@ const createPageToolkit = (options = {}) => {
 			[data-onhand-note-part="body"] em {
 			  font-style: italic !important;
 			  color: var(--onhand-text) !important;
+			}
+
+			/* A framed note: Onhand's own frame draws the title and text, so the
+			   page's scripts cannot read them. The card around it stays here. */
+			iframe[data-onhand-note-part="body"] {
+			  display: block !important;
+			  border: 0 !important;
+			  margin: 0 !important;
+			  padding: 0 !important;
+			  min-width: 0 !important;
+			  max-width: 100% !important;
+			  overflow: hidden !important;
+			  background: transparent !important;
+			}
+
+			[data-onhand-note-kind="card"][data-onhand-pdf-note] iframe[data-onhand-note-part="body"] {
+			  width: 100% !important;
+			}
+
+			/* The collapse button sits over the frame's title line. */
+			[data-onhand-note-kind="card"][data-onhand-note-framed="true"]:not([data-onhand-note-collapsed="true"]) [data-onhand-note-part="header"] {
+			  position: absolute !important;
+			  top: 12px !important;
+			  right: 14px !important;
+			  margin: 0 !important;
+			  z-index: 1 !important;
 			}
 
 			[data-onhand-note-part="code"] {
@@ -6597,8 +6638,131 @@ const createPageToolkit = (options = {}) => {
 		return text;
 	};
 
+	// A note's title line and its text, as elements. Shared by a note drawn in
+	// the page and one drawn inside Onhand's own note frame.
+	const buildNoteParts = async (rawNoteText, labelValue) => {
+		const label = document.createElement("div");
+		label.setAttribute("data-onhand-note-part", "label");
+		const labelText = applyNoteLabel(label, labelValue);
+		const body = document.createElement("div");
+		body.setAttribute("data-onhand-note-part", "body");
+		body.setAttribute("data-onhand-note-source", rawNoteText);
+		if (noteMayContainMath(rawNoteText)) {
+			await ensureNoteKatexLoaded();
+		}
+		body.innerHTML = renderNoteRichText(rawNoteText);
+		body.setAttribute("data-onhand-note-renderer", noteKatexModule ? "katex" : "plain");
+		return { label, body, labelText };
+	};
+
+	// A framed note keeps its title and text out of the page. The page gets an
+	// empty card holding a frame from Onhand's own origin; the frame collects
+	// the note from the extension under a random name and draws it, and a
+	// page's scripts cannot read into a frame from another origin. A note in
+	// the page's own DOM (or in a shadow root, which window.find still
+	// searches) can be read by that page. Framing is for notes that may quote
+	// another tab, such as ones an outside app writes through the connector.
+	const NOTE_FRAME_NAME_PATTERN = /^[0-9a-f]{64}$/;
+	const NOTE_FRAME_URL_PATTERN = /^((?:chrome|moz)-extension:\/\/[^/?#]+)\/note-frame\.html$/;
+	const normalizeNoteFrame = (frame) => {
+		if (frame == null) return null;
+		const url = String(frame.url || "");
+		const name = String(frame.token || "");
+		if (!NOTE_FRAME_NAME_PATTERN.test(name) || !NOTE_FRAME_URL_PATTERN.test(url)) {
+			throw new Error("showNote was given a note frame it cannot use");
+		}
+		const waitMs = Number(frame.waitMs);
+		return { url, token: name, waitMs: Number.isFinite(waitMs) && waitMs >= 0 ? Math.min(waitMs, 3000) : 1200 };
+	};
+
+	const createNoteFrameElement = (frame, layout = "fit") => {
+		const element = document.createElement("iframe");
+		element.setAttribute("data-onhand-note-part", "body");
+		element.setAttribute("data-onhand-note-frame", frame.token);
+		element.setAttribute("title", "Onhand note");
+		element.setAttribute("scrolling", "no");
+		// Laid out at the card's full width first, so the first height the frame
+		// reports is already the final one: a hidden tab sends no resize events
+		// to correct it later.
+		if (layout === "fit") element.style.setProperty("width", "32rem");
+		element.style.setProperty("height", "0");
+		const theme = annotationTheme === "system" ? (window.matchMedia?.("(prefers-color-scheme: dark)")?.matches ? "dark" : "light") : annotationTheme;
+		element.src = `${frame.url}?theme=${theme}&layout=${layout === "fill" ? "fill" : "fit"}#${frame.token}`;
+		return element;
+	};
+
+	// The one thing a note frame tells the page is how big its note is.
+	const applyNoteFrameSize = (frameElement, size) => {
+		const width = Math.ceil(Number(size?.width));
+		const height = Math.ceil(Number(size?.height));
+		if (!(width > 0 && width <= 4000 && height > 0 && height <= 20000)) return false;
+		const note = frameElement.closest('[data-onhand-note-kind="card"]');
+		const isPdfNote = Boolean(note?.hasAttribute("data-onhand-pdf-note"));
+		if (!isPdfNote) frameElement.style.setProperty("width", `${width}px`, "important");
+		frameElement.style.setProperty("height", `${height}px`, "important");
+		if (isPdfNote) schedulePdfOverlayPositionSync();
+		return true;
+	};
+
+	const noteFrameWaiters = () => {
+		if (!window.__onhandNoteFrameWaiters) window.__onhandNoteFrameWaiters = new Map();
+		return window.__onhandNoteFrameWaiters;
+	};
+
+	const ensureNoteFrameSizer = (frame) => {
+		if (window.__onhandNoteFrameSizerInstalled) return;
+		window.__onhandNoteFrameSizerInstalled = true;
+		const frameOrigin = frame.url.match(NOTE_FRAME_URL_PATTERN)[1];
+		// When the column a note sits in changes width (the side panel opens),
+		// ask its frame to measure again. A frame that is off screen gets no
+		// resize callbacks of its own, and would keep a stale height until it
+		// is scrolled into view.
+		if (typeof ResizeObserver === "function") {
+			window.__onhandNoteFrameWidthObserver = new ResizeObserver((entries) => {
+				for (const entry of entries) {
+					try {
+						entry.target.contentWindow?.postMessage({ type: "onhand-note-frame-measure" }, frameOrigin);
+					} catch {}
+				}
+			});
+		}
+		window.addEventListener("message", (event) => {
+			const data = event.data;
+			// Only Onhand's own frame is believed; the page's scripts post from
+			// the page's origin.
+			if (event.origin !== frameOrigin || !data || data.type !== "onhand-note-frame-size") return;
+			const name = String(data.token || "");
+			if (!NOTE_FRAME_NAME_PATTERN.test(name)) return;
+			const frameElement = document.querySelector(`iframe[data-onhand-note-frame="${name}"]`);
+			if (!(frameElement instanceof HTMLIFrameElement) || !applyNoteFrameSize(frameElement, data)) return;
+			const waiter = noteFrameWaiters().get(name);
+			if (waiter) waiter(true);
+		});
+	};
+
+	// Resolves true once the frame has drawn its note and reported a size, or
+	// false if it has not within the wait (the card then stays empty; the text
+	// is never drawn in the page instead).
+	const waitForNoteFrame = (frame) =>
+		new Promise((resolve) => {
+			const waiters = noteFrameWaiters();
+			const finish = (ready) => {
+				window.clearTimeout(timeoutId);
+				waiters.delete(frame.token);
+				resolve(ready);
+			};
+			const timeoutId = window.setTimeout(() => finish(false), frame.waitMs);
+			waiters.set(frame.token, finish);
+		});
+
+	const watchNoteFrameWidth = (note) => {
+		const frameElement = note.querySelector("iframe[data-onhand-note-frame]");
+		if (frameElement) window.__onhandNoteFrameWidthObserver?.observe(frameElement);
+	};
+
 	const createPdfNoteElement = (annotationId, noteText, options = {}) => {
 		const noteId = String(options.noteId || nextAnnotationId());
+		const frame = options.frame || null;
 		const note = document.createElement("div");
 		note.setAttribute("data-onhand-note-kind", "card");
 		note.setAttribute("data-onhand-pdf-note", "true");
@@ -6609,14 +6773,23 @@ const createPageToolkit = (options = {}) => {
 		const header = document.createElement("div");
 		header.setAttribute("data-onhand-note-part", "header");
 
-		const label = document.createElement("span");
-		label.setAttribute("data-onhand-note-part", "label");
-		applyNoteLabel(label, options.label);
-
 		const toggle = document.createElement("button");
 		toggle.type = "button";
 		toggle.setAttribute("data-onhand-note-toggle", "true");
 		toggle.textContent = "x";
+
+		if (frame) {
+			// The frame draws the title and the text; the page keeps the button.
+			note.setAttribute("data-onhand-note-framed", "true");
+			header.append(toggle);
+			note.append(header, createNoteFrameElement(frame, "fill"));
+			setPdfNoteCollapsed(note, false);
+			return note;
+		}
+
+		const label = document.createElement("span");
+		label.setAttribute("data-onhand-note-part", "label");
+		applyNoteLabel(label, options.label);
 
 		const body = document.createElement("div");
 		body.setAttribute("data-onhand-note-part", "body");
@@ -6844,16 +7017,18 @@ const createPageToolkit = (options = {}) => {
 				annotationElement = restored?.highlight || null;
 				if (annotationElement) highlights += 1;
 			}
-			if (!(annotationElement instanceof HTMLElement) || !record.note?.text) continue;
+			if (!(annotationElement instanceof HTMLElement) || !(record.note?.text || record.note?.frame)) continue;
 			if (findNoteForAnnotation(annotationId)) continue;
 			const overlayLayer = ensurePdfOverlayLayer(page);
 			if (!overlayLayer) continue;
 			const note = createPdfNoteElement(annotationId, record.note.text, {
 				noteId: record.note.noteId,
 				label: record.note.label || "Onhand",
+				frame: record.note.frame,
 			});
 			overlayLayer.appendChild(note);
 			positionPdfNoteElement(note, annotationElement, page);
+			if (record.note.frame) watchNoteFrameWidth(note);
 			notes += 1;
 		}
 		if (notes > 0) schedulePdfOverlayPositionSync();
@@ -7540,6 +7715,21 @@ const createPageToolkit = (options = {}) => {
 		return widenNarrowNotePlacement({ target: container, position: "afterend" });
 	};
 
+	// A note never goes inside text a reader can edit (a caption the page's
+	// editor left editable can be marked: see isStrayEditableRoot). It follows
+	// the outermost editable element instead, or the table for an editable cell.
+	const keepNoteOutOfEditableText = (placement) => {
+		const target = placement?.target;
+		if (!(target instanceof Element)) return placement;
+		let root = null;
+		for (let current = placement.position === "beforeend" ? target : target.parentElement; current instanceof Element; current = current.parentElement) {
+			if (current.hasAttribute("contenteditable") && isEditableValue(current)) root = current;
+		}
+		if (!root) return placement;
+		const table = root.matches("td, th, tr, tbody, thead, tfoot, caption") ? root.closest("table") : null;
+		return { target: table || root, position: "afterend" };
+	};
+
 	const insertNoteAtPlacement = (note, placement) => {
 		const target = placement?.target;
 		if (!(target instanceof Element)) throw new Error("Could not determine where to place the note");
@@ -7583,7 +7773,7 @@ const createPageToolkit = (options = {}) => {
 						if (highlightKind !== "inline" && highlightKind !== "block") return NodeFilter.FILTER_REJECT;
 					}
 					if (options.excludePdfViewerUi === true && parent.closest(PDF_VIEWER_UI_TEXT_EXCLUDED_SELECTOR)) return NodeFilter.FILTER_REJECT;
-					if (parent.closest('[contenteditable="true"], [contenteditable=true]')) return NodeFilter.FILTER_REJECT;
+					if (options.includeEditable !== true && parent.closest('[contenteditable="true"], [contenteditable=true]')) return NodeFilter.FILTER_REJECT;
 					if (isInsideExcludedAnnotationAncestor(parent)) return NodeFilter.FILTER_REJECT;
 				if (parent.closest(EXCLUDED_HIGHLIGHT_TEXT_ANCESTOR_SELECTOR)) return NodeFilter.FILTER_REJECT;
 				if (isFootnoteReferenceMarker(parent)) return NodeFilter.FILTER_REJECT;
@@ -9221,6 +9411,52 @@ const createPageToolkit = (options = {}) => {
 		return best?.element || null;
 	};
 
+	// Text marked editable that nobody is editing. A published article can
+	// carry contenteditable="true" on its figures and their captions, or on
+	// table cells, left there by the editor it was written in (starlust.org,
+	// 2026-11-30: every photo in the article body is an editable <figure> with
+	// an editable <figcaption>; the sentence a chat app quoted was in one of
+	// those captions and was reported as not on the page). Onhand never puts
+	// its own elements inside text a reader can edit, so such a passage is
+	// marked by its whole block, which only sets attributes on that block.
+	// What tells it from a place where someone writes: the outermost editable
+	// element is a figure, caption, cell, paragraph, list item or heading of
+	// its own (editors are built on <div>s), it is short, it holds no form
+	// fields, it is not inside a form or a text box by role, and the reader's
+	// cursor is not in it.
+	const STRAY_EDITABLE_BLOCK_TAGS = new Set(["FIGCAPTION", "CAPTION", "TD", "TH", "P", "LI", "DD", "DT", "BLOCKQUOTE", "H1", "H2", "H3", "H4", "H5", "H6"]);
+	const STRAY_EDITABLE_MAX_CHARS = 1200;
+	const isEditableValue = (element) => ["", "true", "plaintext-only"].includes(String(element.getAttribute("contenteditable") ?? "false").toLowerCase());
+	const isStrayEditableRoot = (root) => {
+		if (!(root instanceof HTMLElement) || !(root.tagName === "FIGURE" || STRAY_EDITABLE_BLOCK_TAGS.has(root.tagName))) return false;
+		if (document.designMode === "on" || root.parentElement?.closest("[contenteditable]")) return false;
+		if (root.querySelector("input, textarea, select")) return false;
+		if (root.closest('form, [role="textbox"], [role="searchbox"], [role="combobox"], [aria-multiline="true"]')) return false;
+		if (root.contains(document.activeElement)) return false;
+		return (root.textContent || "").length <= STRAY_EDITABLE_MAX_CHARS;
+	};
+
+	// The block of stray editable text that holds the quote word for word, or null.
+	const findStrayEditableBlockHolding = (queries) => {
+		for (const root of document.querySelectorAll("[contenteditable]")) {
+			if (!isEditableValue(root) || !isStrayEditableRoot(root) || !isVisible(root) || isInsideExcludedAnnotationAncestor(root)) continue;
+			const textNodes = collectHighlightTextNodes(root, { includeEditable: true });
+			if (!textNodes.length) continue;
+			const mappedText = buildNormalizedTextMap(textNodes, { blockBoundaries: true });
+			for (const mode of buildExactHighlightModes(mappedText, queries)) {
+				const foundAt = mode.query ? mode.text.indexOf(mode.query) : -1;
+				if (foundAt === -1) continue;
+				// The caption, cell or paragraph the quote starts in; the root
+				// itself when the text sits straight in it.
+				let block = mode.positions[foundAt]?.node?.parentElement || root;
+				while (block !== root && !STRAY_EDITABLE_BLOCK_TAGS.has(block.tagName)) block = block.parentElement || root;
+				if (!root.contains(block)) block = root;
+				return { host: block, fallback: mode.fallback };
+			}
+		}
+		return null;
+	};
+
 	const highlightText = async (query, options = {}) => {
 		const rawQuery = String(query ?? "").trim();
 		const normalizedQuery = lowerText(rawQuery);
@@ -9533,6 +9769,37 @@ const createPageToolkit = (options = {}) => {
 				if (approximate && (!bestApproximateMatch || approximate.score > bestApproximateMatch.score)) {
 					bestApproximateMatch = { ...approximate, mappedText, container: block };
 				}
+			}
+		}
+
+		// The quote may be in text marked editable that nobody is editing (a
+		// caption the page's editor left that way). It is marked by its block.
+		if (matchIndex === 0 && occurrence === 1) {
+			const stray = findStrayEditableBlockHolding(highlightQueries);
+			if (stray) {
+				const existingId = stray.host.getAttribute("data-onhand-highlight-kind") === "block" ? stray.host.getAttribute("data-onhand-annotation-id") : null;
+				if (existingId) {
+					// A second quote from the same block shares its mark: making
+					// another would take the first one's id, and its note with it.
+					if (scrollIntoView) stray.host.scrollIntoView({ behavior: "auto", block: "center", inline: "nearest" });
+					await waitForLayout();
+					return {
+						annotationId: existingId,
+						kind: "block",
+						matchedText: getElementText(stray.host).slice(0, 500) || normalizeText(rawQuery),
+						container: summarizeElement(findAnnotationContainer(stray.host)),
+						rect: rectToObject(stray.host.getBoundingClientRect()),
+						scrollY: window.scrollY,
+						approximate: Boolean(stray.fallback),
+						reusedExisting: true,
+						fallback: stray.fallback || "editable-block",
+					};
+				}
+				return await highlightBlockElement(stray.host, rawQuery, {
+					scrollIntoView,
+					approximate: Boolean(stray.fallback),
+					fallback: stray.fallback || "editable-block",
+				});
 			}
 		}
 
@@ -10225,13 +10492,15 @@ const createPageToolkit = (options = {}) => {
 		const overlayLayer = ensurePdfOverlayLayer(page);
 		if (!overlayLayer) throw new Error(`PDF overlay layer not found for id: ${annotationId}`);
 		const replacedCount = removeNotesForAnnotation(annotationId);
-		const labelText = String(options.label || "").replace(/\s+/g, " ").trim() || NOTE_DEFAULT_LABEL;
-		if (noteMayContainMath(noteText)) {
+		const frame = options.frame || null;
+		const labelText = frame ? "" : String(options.label || "").replace(/\s+/g, " ").trim() || NOTE_DEFAULT_LABEL;
+		if (!frame && noteMayContainMath(noteText)) {
 			await ensureNoteKatexLoaded();
 		}
-		const note = createPdfNoteElement(annotationId, noteText, { label: labelText });
+		const note = createPdfNoteElement(annotationId, noteText, { label: labelText, frame });
 		const noteId = String(note.getAttribute("data-onhand-note-id") || "");
 
+		const frameReady = frame ? waitForNoteFrame(frame) : null;
 		overlayLayer.appendChild(note);
 		positionPdfNoteElement(note, annotationElement, page);
 		const pdfAnchor = parsePdfAnchorFromElement(annotationElement);
@@ -10242,8 +10511,13 @@ const createPageToolkit = (options = {}) => {
 				noteId,
 				label: labelText,
 				text: noteText,
+				...(frame ? { frame } : {}),
 			},
 		});
+		const frameLoaded = frame ? await frameReady : null;
+		// The frame has now reported its height; place the card with it.
+		if (frameLoaded) positionPdfNoteElement(note, annotationElement, page);
+		if (frame) watchNoteFrameWidth(note);
 
 		const scrolled = options.scrollIntoView === false ? null : await scrollToAnnotation(annotationId, { block: options.block, target: "note" });
 		if (!scrolled) await waitForLayout();
@@ -10261,23 +10535,28 @@ const createPageToolkit = (options = {}) => {
 			replacedCount,
 			pdfAnchor,
 			scrolled,
+			...(frame ? { framed: true, frameLoaded } : {}),
 		};
 	};
 
 	const showNote = async (annotationId, noteText, options = {}) => {
 		const rawAnnotationId = String(annotationId ?? "").trim();
-		const rawNoteText = String(noteText ?? "").trim();
+		const frame = normalizeNoteFrame(options.frame);
+		// A framed note's title and text never come to the page: the frame
+		// collects them from the extension.
+		const rawNoteText = frame ? "" : String(noteText ?? "").trim();
 		if (!rawAnnotationId) throw new Error("showNote requires a non-empty annotationId");
-		if (!rawNoteText) throw new Error("showNote requires non-empty note text");
+		if (!frame && !rawNoteText) throw new Error("showNote requires non-empty note text");
 
 		ensureAnnotationStyles();
 		syncPdfOverlayPositions();
+		if (frame) ensureNoteFrameSizer(frame);
 		const annotationElement = findAnnotationElement(rawAnnotationId);
 		if (annotationElement.getAttribute("data-onhand-highlight-kind") === "pdf") {
-			return await showPdfNote(annotationElement, rawAnnotationId, rawNoteText, options);
+			return await showPdfNote(annotationElement, rawAnnotationId, rawNoteText, { ...options, frame });
 		}
 		const container = findAnnotationContainer(annotationElement);
-		const insertionPlacement = findNoteInsertionPlacement(container);
+		const insertionPlacement = keepNoteOutOfEditableText(findNoteInsertionPlacement(container));
 		const replacedCount = removeNotesForAnnotation(rawAnnotationId);
 		const noteId = nextAnnotationId();
 		const note = document.createElement("div");
@@ -10286,22 +10565,23 @@ const createPageToolkit = (options = {}) => {
 		note.setAttribute("data-onhand-note-for", rawAnnotationId);
 		applyAnnotationThemeToElement(note);
 
-		const label = document.createElement("div");
-		label.setAttribute("data-onhand-note-part", "label");
-		const labelText = applyNoteLabel(label, options.label);
-
-		const body = document.createElement("div");
-		body.setAttribute("data-onhand-note-part", "body");
-		body.setAttribute("data-onhand-note-source", rawNoteText);
-		if (noteMayContainMath(rawNoteText)) {
-			await ensureNoteKatexLoaded();
+		let labelText = "";
+		let frameLoaded = null;
+		if (frame) {
+			note.setAttribute("data-onhand-note-framed", "true");
+			note.append(createNoteFrameElement(frame));
+			const frameReady = waitForNoteFrame(frame);
+			insertNoteAtPlacement(note, insertionPlacement);
+			note.style.boxSizing = "border-box";
+			frameLoaded = await frameReady;
+			watchNoteFrameWidth(note);
+		} else {
+			const parts = await buildNoteParts(rawNoteText, options.label);
+			labelText = parts.labelText;
+			note.append(parts.label, parts.body);
+			insertNoteAtPlacement(note, insertionPlacement);
+			note.style.boxSizing = "border-box";
 		}
-		body.innerHTML = renderNoteRichText(rawNoteText);
-		body.setAttribute("data-onhand-note-renderer", noteKatexModule ? "katex" : "plain");
-
-		note.append(label, body);
-		insertNoteAtPlacement(note, insertionPlacement);
-		note.style.boxSizing = "border-box";
 		const scrolled = options.scrollIntoView === false ? null : await scrollToAnnotation(rawAnnotationId, { block: options.block, target: "note" });
 		if (!scrolled) {
 			await waitForLayout();
@@ -10319,7 +10599,22 @@ const createPageToolkit = (options = {}) => {
 			scrollY: window.scrollY,
 			replacedCount,
 			scrolled,
+			...(frame ? { framed: true, frameLoaded } : {}),
 		};
+	};
+
+	// Draws a note's title and text as the whole content of Onhand's own note
+	// frame (note-frame.html). Called by that page, never in a web page.
+	const drawNoteInFrame = async (noteText, options = {}) => {
+		ensureAnnotationStyles();
+		const content = document.createElement("div");
+		content.setAttribute("data-onhand-note-kind", "card");
+		content.setAttribute("data-onhand-note-frame-content", options.layout === "fill" ? "fill" : "fit");
+		applyAnnotationThemeToElement(content);
+		const parts = await buildNoteParts(String(noteText ?? "").trim(), options.label);
+		content.append(parts.label, parts.body);
+		document.body.replaceChildren(content);
+		return content;
 	};
 
 	const capturePrimaryScrollContainer = () => {
@@ -10392,6 +10687,9 @@ const createPageToolkit = (options = {}) => {
 				const note = annotationId ? findNoteForAnnotation(annotationId) : null;
 				const label = note?.querySelector?.('[data-onhand-note-part="label"]');
 				const body = note?.querySelector?.('[data-onhand-note-part="body"]');
+				// A framed note's words are not in this page; whoever asked fills
+				// them in from the extension's side by the frame's name.
+				const frameToken = body?.getAttribute?.("data-onhand-note-frame") || null;
 				let pdfAnchor = null;
 				try {
 					pdfAnchor = JSON.parse(annotationElement.getAttribute("data-onhand-pdf-anchor") || "null");
@@ -10410,8 +10708,9 @@ const createPageToolkit = (options = {}) => {
 						? {
 							noteId: note.getAttribute("data-onhand-note-id") || null,
 							label: normalizeText(label?.textContent || "") || null,
-							text: normalizeText(body?.getAttribute?.("data-onhand-note-source") || body?.textContent || note.textContent || "").slice(0, 1000),
+							text: frameToken ? "" : normalizeText(body?.getAttribute?.("data-onhand-note-source") || body?.textContent || note.textContent || "").slice(0, 1000),
 							rect: rectToObject(note.getBoundingClientRect()),
+							...(frameToken ? { frameToken } : {}),
 						}
 						: null,
 				};
@@ -10437,6 +10736,7 @@ const createPageToolkit = (options = {}) => {
 						label: record.note.label || null,
 						text: normalizeText(record.note.text || "").slice(0, 1000),
 						rect: null,
+						...(record.note.frame ? { frameToken: record.note.frame.token } : {}),
 					}
 					: null,
 				virtualized: true,
@@ -10577,6 +10877,7 @@ const createPageToolkit = (options = {}) => {
 		getScrollState,
 		scrollToAnnotation,
 		showNote,
+		drawNoteInFrame,
 		captureState,
 		clearAnnotations,
 		removeAnnotations,
@@ -10652,6 +10953,76 @@ async function getPageToolkitOptions(tab = null) {
 	if (typeof tab?.url === "string" && tab.url) options.sourceTabUrl = tab.url;
 	if (typeof tab?.title === "string" && tab.title) options.sourceTabTitle = tab.title;
 	return options;
+}
+
+// A framed note's title and text wait here, under a random name, for Onhand's
+// own note frame (note-frame.html) to collect. The page the note sits on is
+// given only that name, and a page cannot ask the extension for anything, so
+// its scripts never see the words. Session storage outlives a sleeping
+// service worker: a frame the page moves is loaded again and collects its
+// note again.
+const NOTE_FRAME_STORAGE_PREFIX = "onhandNoteFrame:";
+const NOTE_FRAME_NAME_PATTERN = /^[0-9a-f]{64}$/;
+const NOTE_FRAME_MAX_TEXT_CHARS = 8000;
+const NOTE_FRAME_MAX_LABEL_CHARS = 200;
+const NOTE_FRAME_KEEP = 300;
+const NOTE_FRAME_WAIT_MS = 1200;
+let noteFramesSincePrune = 0;
+
+async function createNoteFrame(tabId, noteText, label) {
+	const name = Array.from(crypto.getRandomValues(new Uint8Array(32)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+	const { fontUrls, katexUrl } = await getPageToolkitOptions();
+	await chrome.storage.session.set({
+		[`${NOTE_FRAME_STORAGE_PREFIX}${name}`]: {
+			text: String(noteText || "").trim().slice(0, NOTE_FRAME_MAX_TEXT_CHARS),
+			label: String(label || "").replace(/\s+/g, " ").trim().slice(0, NOTE_FRAME_MAX_LABEL_CHARS),
+			tabId,
+			createdAt: Date.now(),
+			fontUrls,
+			katexUrl,
+		},
+	});
+	// Also right after the worker wakes, when the count starts again at zero.
+	if (noteFramesSincePrune === 0) pruneNoteFrames().catch(() => {});
+	noteFramesSincePrune = (noteFramesSincePrune + 1) % 20;
+	return { url: chrome.runtime.getURL("note-frame.html"), token: name, waitMs: NOTE_FRAME_WAIT_MS };
+}
+
+async function readNoteFrames(names) {
+	const keys = names.filter((name) => NOTE_FRAME_NAME_PATTERN.test(String(name || ""))).map((name) => `${NOTE_FRAME_STORAGE_PREFIX}${name}`);
+	if (!keys.length) return new Map();
+	const stored = await chrome.storage.session.get(keys);
+	return new Map(Object.entries(stored).map(([key, record]) => [key.slice(NOTE_FRAME_STORAGE_PREFIX.length), record]));
+}
+
+// Drops the notes of a closed tab, and the oldest ones past the number kept.
+async function pruneNoteFrames(closedTabId = null) {
+	const stored = await chrome.storage.session.get(null);
+	const records = Object.entries(stored)
+		.filter(([key]) => key.startsWith(NOTE_FRAME_STORAGE_PREFIX))
+		.sort((left, right) => Number(right[1]?.createdAt || 0) - Number(left[1]?.createdAt || 0));
+	const open = records.filter(([, record]) => closedTabId == null || record?.tabId !== closedTabId);
+	const drop = [...records.filter((entry) => !open.includes(entry)), ...open.slice(NOTE_FRAME_KEEP)].map(([key]) => key);
+	if (drop.length) await chrome.storage.session.remove(drop);
+}
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+	pruneNoteFrames(tabId).catch(() => {});
+});
+
+// A page's own account of its notes has no words for a framed one; put them
+// back for callers on the extension's side.
+async function fillFramedNoteText(page) {
+	const framed = (Array.isArray(page?.annotations) ? page.annotations : []).map((annotation) => annotation?.note).filter((note) => note?.frameToken);
+	if (!framed.length) return page;
+	const records = await readNoteFrames(framed.map((note) => note.frameToken));
+	for (const note of framed) {
+		const record = records.get(note.frameToken);
+		if (!record) continue;
+		note.text = String(record.text || "").replace(/\s+/g, " ").trim().slice(0, 1000);
+		note.label = record.label || null;
+	}
+	return page;
 }
 
 async function executePageToolkitMethodViaScripting(tabId, methodName, args = [], toolkitOptions = {}) {
@@ -14712,7 +15083,11 @@ async function extractReadableContentInPage(options = {}) {
 		root: selectorFor(root),
 		blockCount: blocks.length,
 		charCount: markdown.length,
-		truncated: markdown.length >= maxChars,
+		// The size count includes the gaps between blocks, so a part can be full
+		// (and later blocks left out) while the joined text is a character or
+		// two under the limit. Going by the joined text reported such a part as
+		// the whole page.
+		truncated: usedChars >= maxChars,
 		pagingSupported: true,
 		startBlock,
 		queryUsed: queryTokens.length > 0,
@@ -15926,11 +16301,26 @@ async function handleCommandInner(name, args = {}) {
 			}
 			const tab = await resolveTargetTab(args);
 			return await withTabCommand(tab.id, async () => {
-				const note = await runPageToolkitMethod(tab.id, "showNote", args.annotationId, args.note, {
-					label: args.label,
-					scrollIntoView: args.scrollIntoView,
-					block: args.block,
-				});
+				// framed: the note may quote another tab (an outside app wrote it),
+				// so its title and text must not be readable by this page. They go
+				// to Onhand's own frame; the page gets an empty card around it.
+				const frame = args.framed === true ? await createNoteFrame(tab.id, args.note, args.label) : null;
+				let note;
+				try {
+					note = await runPageToolkitMethod(tab.id, "showNote", args.annotationId, frame ? "" : args.note, {
+						label: frame ? "" : args.label,
+						scrollIntoView: args.scrollIntoView,
+						block: args.block,
+						...(frame ? { frame } : {}),
+					});
+				} catch (error) {
+					if (frame) await chrome.storage.session.remove(`${NOTE_FRAME_STORAGE_PREFIX}${frame.token}`).catch(() => {});
+					throw error;
+				}
+				if (frame && note && typeof note === "object") {
+					note.text = args.note.trim().slice(0, 500);
+					note.label = String(args.label || "").replace(/\s+/g, " ").trim() || "Onhand";
+				}
 				return {
 					tab: simplifyTab(tab),
 					note,
@@ -16002,7 +16392,7 @@ async function handleCommandInner(name, args = {}) {
 						page: googleDocsCaptureStatePayload(tab),
 					};
 				}
-				const page = await runPageToolkitMethod(tab.id, "captureState");
+				const page = await fillFramedNoteText(await runPageToolkitMethod(tab.id, "captureState"));
 				return {
 					tab: simplifyTab(tab),
 					page,
@@ -16262,6 +16652,26 @@ async function handleCommandInner(name, args = {}) {
 				};
 			});
 		}
+		case "show_page_notice": {
+			// A short message from Onhand in the corner of a page. The words are
+			// fixed, chosen by `kind`; only the chat app's name and a count are
+			// filled in. Used when highlights saved for the page could not be
+			// found on it. It says what happened and where the quote is, and
+			// gives no reason: the page may have changed, the app may have
+			// reworded the passage, or the words may sit where Onhand cannot mark.
+			const tab = await resolveTargetTab(args);
+			if (!canRunPageToolkitOnTab(tab)) return { tab: simplifyTab(tab), shown: false };
+			const toolkitOptions = await getPageToolkitOptions(tab);
+			const app = String(args.app || "").replace(/\s+/g, " ").trim().slice(0, 40);
+			const count = Number.isInteger(args.count) && args.count > 1 ? Math.min(args.count, 99) : 1;
+			const message =
+				args.kind === "passage_not_found"
+					? `Onhand could not find ${count > 1 ? `${count} passages` : "the passage"} ${app || "the chat app"} quoted from this page. ${count > 1 ? "The quotes are" : "The quote is"} in Onhand's panel.`
+					: "";
+			if (!message) throw new Error("show_page_notice requires a known 'kind'");
+			const [injected] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: showOnhandPageNotice, args: [message, String(toolkitOptions?.theme || "system")] });
+			return { tab: simplifyTab(tab), shown: injected?.result === true };
+		}
 		case "clear_annotations": {
 			const tab = await resolveTargetTab(args);
 			return await withTabCommand(tab.id, async () => {
@@ -16477,6 +16887,9 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
 	}
 	if (changes[ONHAND_CONTEXT_MENU_STORAGE_KEY]) {
 		syncContextMenu().catch((error) => log("Could not update the right-click menu", error?.message || String(error)));
+	}
+	if (ONHAND_CONNECTOR_SETTING_KEYS.some((key) => changes[key])) {
+		syncConnector().catch((error) => log("Could not update the connector", error?.message || String(error)));
 	}
 });
 
@@ -16752,6 +17165,17 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 				stack: message.stack,
 			});
 			sendResponse({ ok: true, captured: Boolean(result?.captured) });
+			return;
+		}
+
+		// Options page: is the connector on, and has a program connected to it?
+		if (message?.type === "connector:status") {
+			if (!String(_sender?.url || "").startsWith(chrome.runtime.getURL(""))) {
+				sendResponse({ ok: false, error: "Only Onhand pages can read the connector's status." });
+				return;
+			}
+			await syncConnector();
+			sendResponse({ ok: true, links: connectorLinks.map((entry) => ({ kind: entry.kind, state: entry.link.state() })) });
 			return;
 		}
 
@@ -17251,6 +17675,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 			const runtime = getOnhandBrowserRuntime();
 			const response = await runtime.startNewSession({
 				targetWindowId: typeof message.windowId === "number" ? message.windowId : undefined,
+				keepPageMarks: message.keepPageMarks === true,
 			});
 			sendResponse({
 				ok: true,
@@ -17674,4 +18099,265 @@ chrome.windows.onRemoved.addListener(async (windowId) => {
 	await setSidebarWindowOpen(windowId, false);
 });
 
+// --- Connector (connector.js) ------------------------------------------------
+//
+// Lets a chat app or agent the reader already uses read the pages they have
+// open and highlight passages on them: chat websites through Onhand's relay,
+// a program on this computer directly. Each has its own switch in settings,
+// both off unless turned on; with both off nothing here connects anywhere and
+// no alarm is set.
+const ONHAND_CONNECTOR_ALARM = "onhand-connector-reconnect";
+const ONHAND_CONNECTOR_SETTING_KEYS = [
+	globalThis.OnhandConnector.ENABLED_STORAGE_KEY,
+	globalThis.OnhandConnector.LOCAL_ENABLED_STORAGE_KEY,
+	globalThis.OnhandConnector.TOKEN_STORAGE_KEY,
+	globalThis.OnhandConnector.RELAY_URL_STORAGE_KEY,
+];
+// The relay in use: Onhand's own unless a development address is stored.
+async function connectorRelayUrl() {
+	const key = globalThis.OnhandConnector.RELAY_URL_STORAGE_KEY;
+	const stored = await chrome.storage.local.get({ [key]: "" });
+	return globalThis.OnhandConnector.relayUrlInUse(stored[key]);
+}
+let connectorLinks = [];
+let connectorConfigKey = "";
+let connectorSyncChain = Promise.resolve();
+
+const connectorSessionStorage = () => chrome.storage.session || chrome.storage.local;
+
+const connectorToolDeps = {
+	async listTabs() {
+		const [tabs, focusedWindow] = await Promise.all([chrome.tabs.query({}), chrome.windows.getLastFocused().catch(() => null)]);
+		return { tabs, focusedWindowId: focusedWindow?.id ?? null };
+	},
+	runCommand: (name, args) => handleCommand(name, args),
+	isPdfTab: (tab) => isOwnExtensionPdfViewerUrl(tab?.url) || isLikelyPdfResourceUrl(tab?.url),
+	isOwnViewerUrl: (url) => isOwnExtensionPdfViewerUrl(url),
+	pdfSourceUrl: (url) => extractPdfSourceUrlFromViewerLikeUrl(url) || "",
+	async getLastReadTabId() {
+		const key = globalThis.OnhandConnector.LAST_READ_TAB_STORAGE_KEY;
+		const stored = await connectorSessionStorage().get({ [key]: null });
+		return typeof stored[key] === "number" ? stored[key] : null;
+	},
+	async setLastReadTabId(tabId) {
+		await connectorSessionStorage().set({ [globalThis.OnhandConnector.LAST_READ_TAB_STORAGE_KEY]: tabId });
+	},
+	// Keeps a chat app's marks as a session in history and gives each mark a
+	// link the app can cite. Returns one link per mark, in order.
+	// Which conversation in the chat app a call belongs to, with the tab made
+	// ready for it (another conversation's marks are cleared from it).
+	async beginMarks({ client, chat, question, tab }) {
+		return await getOnhandBrowserRuntime().beginConnectorMarks({ client, chat, question, tabId: tab?.id });
+	},
+	async recordMarks({ client, chat, question, marks }) {
+		const saved = await getOnhandBrowserRuntime().recordConnectorMarks({ client, chat, question, marks });
+		const sessionId = String(saved?.sessionId || "");
+		const actionKeys = Array.isArray(saved?.actionKeys) ? saved.actionKeys : [];
+		const sites = Array.isArray(saved?.sites) ? saved.sites : [];
+		if (!sessionId) return [];
+		const base = globalThis.OnhandConnector.markLinkBase(await connectorRelayUrl());
+		const tokens = await connectorMarkLinkTokens(sessionId, actionKeys, sites);
+		return tokens.map((token, index) => (token ? globalThis.OnhandConnector.markLink(base, token, String(sites[index] || "")) : ""));
+	},
+	// Highlights can be saved for a page on this computer only when the relay
+	// in use is itself on this computer: a development setup, whose test
+	// pages are local. Everyone else's saved pages are on the public web.
+	async allowLocalPages() {
+		return globalThis.OnhandConnector.isLocalRelayUrl(await connectorRelayUrl());
+	},
+	// A page an app read, or a look at the list of open pages, noted in
+	// history so the reader can see it: which page, never what it says.
+	async recordRead(read) {
+		await getOnhandBrowserRuntime().recordConnectorRead(read);
+	},
+	// One use of a connector tool, by its fixed name. Sent only where the
+	// reader shares usage data, like every other feature count.
+	countUse(feature) {
+		void getOnhandBrowserRuntime()
+			.trackEvent("feature_used", { result: feature })
+			.catch(() => {});
+	},
+};
+
+// Runs in the page (Onhand's isolated world): a small card in the corner
+// that says one thing and goes away. Its words are Onhand's own.
+function showOnhandPageNotice(message, theme) {
+	const HOST_ATTRIBUTE = "data-onhand-page-notice";
+	for (const old of document.querySelectorAll(`[${HOST_ATTRIBUTE}]`)) old.remove();
+	const dark = theme === "dark" || (theme !== "light" && window.matchMedia?.("(prefers-color-scheme: dark)")?.matches === true);
+	const host = document.createElement("div");
+	host.setAttribute(HOST_ATTRIBUTE, "");
+	host.style.cssText = "all: initial !important; position: fixed !important; top: 16px !important; right: 16px !important; z-index: 2147483647 !important;";
+	const root = host.attachShadow({ mode: "closed" });
+	const card = document.createElement("div");
+	card.setAttribute("role", "status");
+	card.style.cssText = [
+		"box-sizing: border-box",
+		"max-width: min(22rem, calc(100vw - 32px))",
+		"padding: 12px 14px 13px",
+		`background: ${dark ? "#1f1d2e" : "#e6dbd1"}`,
+		`color: ${dark ? "#e0def4" : "#575279"}`,
+		`border: 1px solid ${dark ? "#44415a" : "#cac1b9"}`,
+		`border-left: 3px solid ${dark ? "#f6c177" : "#ea9d34"}`,
+		"border-radius: 3px",
+		"box-shadow: 0 6px 24px rgba(0, 0, 0, 0.18)",
+		'font: 15px/1.45 "New York", "Iowan Old Style", Charter, Georgia, serif',
+	].join(";");
+	const head = document.createElement("div");
+	head.style.cssText = `display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 6px; font: 600 11px/1 "Ioskeley Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: 0.08em; text-transform: uppercase; color: ${dark ? "#908caa" : "#797593"};`;
+	const name = document.createElement("span");
+	name.textContent = "Onhand";
+	const close = document.createElement("button");
+	close.type = "button";
+	close.setAttribute("aria-label", "Dismiss");
+	close.textContent = "×";
+	close.style.cssText = "all: unset; cursor: pointer; font: 16px/1 system-ui, sans-serif; padding: 0 2px; color: inherit;";
+	const body = document.createElement("div");
+	body.textContent = message;
+	head.append(name, close);
+	card.append(head, body);
+	root.append(card);
+	const remove = () => host.remove();
+	close.addEventListener("click", remove);
+	setTimeout(remove, 20000);
+	(document.body || document.documentElement).append(host);
+	return true;
+}
+
+// Which saved mark each link names: token → [session id, page action key,
+// time made] and, for a highlight saved for a page that was not open, the
+// site its link shows. A token is random and says nothing about the mark, and it is
+// not the id the mark carries in the page, which the page's own scripts can
+// read. Kept on this device only; the oldest go first past the limit.
+const CONNECTOR_MARK_LINKS_STORAGE_KEY = "onhandConnectorMarkLinks";
+const CONNECTOR_MARK_LINKS_KEEP = 2000;
+let connectorMarkLinkChain = Promise.resolve();
+
+// sites: for a highlight saved for a page that was not open, the site its
+// link shows and must lead to; "" for a mark made on an open page.
+function connectorMarkLinkTokens(sessionId, actionKeys, sites = []) {
+	const run = async () => {
+		const stored = await chrome.storage.local.get({ [CONNECTOR_MARK_LINKS_STORAGE_KEY]: {} });
+		const index = stored[CONNECTOR_MARK_LINKS_STORAGE_KEY] && typeof stored[CONNECTOR_MARK_LINKS_STORAGE_KEY] === "object" ? stored[CONNECTOR_MARK_LINKS_STORAGE_KEY] : {};
+		const known = new Map(
+			Object.entries(index)
+				.filter(([, entry]) => Array.isArray(entry) && entry[0] === sessionId)
+				.map(([token, entry]) => [entry[1], token]),
+		);
+		const now = Date.now();
+		const tokens = actionKeys.map((actionKey) => {
+			if (!actionKey) return "";
+			// The same mark sent again keeps the link it already has.
+			let token = known.get(actionKey);
+			if (!token) {
+				token = Array.from(crypto.getRandomValues(new Uint8Array(16)), (value) => value.toString(16).padStart(2, "0")).join("");
+				known.set(actionKey, token);
+			}
+			const site = String(sites[actionKeys.indexOf(actionKey)] || "");
+			index[token] = site ? [sessionId, actionKey, now, site] : [sessionId, actionKey, now];
+			return token;
+		});
+		const entries = Object.entries(index);
+		if (entries.length > CONNECTOR_MARK_LINKS_KEEP) {
+			entries.sort((left, right) => (Number(right[1]?.[2]) || 0) - (Number(left[1]?.[2]) || 0));
+			for (const [token] of entries.slice(CONNECTOR_MARK_LINKS_KEEP)) delete index[token];
+		}
+		await chrome.storage.local.set({ [CONNECTOR_MARK_LINKS_STORAGE_KEY]: index });
+		return tokens;
+	};
+	const result = connectorMarkLinkChain.then(run, run);
+	connectorMarkLinkChain = result.catch(() => {});
+	return result;
+}
+
+// A mark's link was opened in this browser: show the mark in its own tab
+// (reopening the page and putting the mark back if need be) and close the
+// tab the link opened in. An address that names no saved mark is left alone,
+// and the page it loads explains itself.
+async function openConnectorMarkLink(linkTabId, address) {
+	const connector = globalThis.OnhandConnector;
+	const stored = await chrome.storage.local.get({ [CONNECTOR_MARK_LINKS_STORAGE_KEY]: {} });
+	const bases = [...new Set([connector.MARK_LINK_DEFAULT_BASE, connector.markLinkBase(await connectorRelayUrl())])];
+	const { token, site } = connector.markLinkTarget(address, bases);
+	const entry = token ? stored[CONNECTOR_MARK_LINKS_STORAGE_KEY]?.[token] : null;
+	if (!Array.isArray(entry)) return { opened: false, reason: token ? "unknown" : "not-a-link" };
+	const [sessionId, actionKey, , savedSite = ""] = entry;
+	// A highlight saved for a page the chat app found: its link opens that
+	// page, so it has to say which site that is, and say it truthfully.
+	if (String(savedSite || "") !== site) return { opened: false, reason: "site-mismatch" };
+	await getOnhandBrowserRuntime().activateAction(actionKey, { sessionPath: sessionId });
+	// The link's tab was only a way in. One opened by a click goes away; one
+	// the reader typed the address into goes back to where it was.
+	const linkTab = await chrome.tabs.get(linkTabId).catch(() => null);
+	if (linkTab && connector.markLinkToken(linkTab.url || linkTab.pendingUrl || "", bases) === token) {
+		if (typeof linkTab.openerTabId === "number") await chrome.tabs.remove(linkTabId).catch(() => {});
+		else await chrome.tabs.goBack(linkTabId).catch(() => chrome.tabs.remove(linkTabId).catch(() => {}));
+	}
+	return { opened: true };
+}
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+	const address = String(changeInfo?.url || "");
+	if (!address.includes("/go#")) return;
+	openConnectorMarkLink(tabId, address).catch((error) => log("Could not open a highlight link", error?.message || String(error)));
+});
+
+// Brings the open connections in line with the settings. A wake-up with
+// unchanged settings only retries a connection that is down.
+function syncConnector() {
+	connectorSyncChain = connectorSyncChain.then(syncConnectorNow, syncConnectorNow);
+	return connectorSyncChain;
+}
+
+async function syncConnectorNow() {
+	const connector = globalThis.OnhandConnector;
+	const stored = await chrome.storage.local.get({
+		[connector.ENABLED_STORAGE_KEY]: false,
+		[connector.LOCAL_ENABLED_STORAGE_KEY]: null,
+		[connector.TOKEN_STORAGE_KEY]: "",
+		[connector.RELAY_URL_STORAGE_KEY]: "",
+	});
+	const token = String(stored[connector.TOKEN_STORAGE_KEY] || "");
+	const paired = connector.PAIRING_CODE_PATTERN.test(token);
+	const switches = connector.switchesFromStored(stored);
+	// Each switch opens its own link: a program on this computer is dialed
+	// only when its switch is on, and the relay only when chat websites are.
+	const targets = paired
+		? [
+				...(switches.local ? [{ kind: "local", baseUrl: connector.DEFAULT_LOCAL_URL }] : []),
+				...(switches.web ? [{ kind: "relay", baseUrl: connector.relayUrlInUse(stored[connector.RELAY_URL_STORAGE_KEY]) }] : []),
+			]
+		: [];
+	const enabled = targets.length > 0;
+	const configKey = JSON.stringify([token, targets]);
+	if (configKey === connectorConfigKey) {
+		for (const entry of connectorLinks) entry.link.nudge();
+		return;
+	}
+	connectorConfigKey = configKey;
+	for (const entry of connectorLinks) entry.link.stop();
+	connectorLinks = targets.map(({ kind, baseUrl }) => ({
+		kind,
+		link: connector.createLink({
+			kind,
+			baseUrl,
+			token,
+			version: chrome.runtime.getManifest().version,
+			onCall: (tool, args, meta) => connector.runTool(tool, args, connectorToolDeps, meta),
+			log,
+		}),
+	}));
+	for (const entry of connectorLinks) entry.link.start();
+	// A closed connection can only be retried while the worker is awake, and
+	// the worker sleeps after 30 s without one. The alarm wakes it to try again.
+	if (enabled) await chrome.alarms?.create(ONHAND_CONNECTOR_ALARM, { periodInMinutes: 0.5 });
+	else await chrome.alarms?.clear(ONHAND_CONNECTOR_ALARM);
+}
+
+chrome.alarms?.onAlarm.addListener((alarm) => {
+	if (alarm?.name !== ONHAND_CONNECTOR_ALARM) return;
+	syncConnector().catch((error) => log("Connector retry failed", error?.message || String(error)));
+});
+
 initializeExtensionSurface();
+syncConnector().catch((error) => log("Could not start the connector", error?.message || String(error)));

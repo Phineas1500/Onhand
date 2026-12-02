@@ -73,6 +73,10 @@ interface RuntimeHost {
 	// Called when a prompt finishes. The extension counts answered questions
 	// for the rating prompt and the uninstall page (background.js).
 	onPromptFinished?: (event: { result: "ok" | "error" | "stopped"; source: string }) => void;
+	// When (milliseconds after a highlight is made on a page that was just
+	// opened) to look whether the page still has it: see keepMarksOnTab.
+	// Left out, nothing is looked for again.
+	keepMarksChecksMs?: number[];
 }
 
 interface RuntimeSession {
@@ -86,6 +90,28 @@ interface RuntimeSession {
 	artifactIds: string[];
 	learnerState: LearnerState;
 	liveTranscriptRevisions?: Record<string, number>;
+	// Set on a session that records what a chat app (Claude, ChatGPT) marked
+	// through the connector. Its notes were written by that app, so such a
+	// session is a record only: nothing in it goes into Onhand's own model
+	// context, and a question asked while it is open starts a new session.
+	// chat: the code that names the conversation in the chat app (see
+	// recordConnectorMarks).
+	// reads: the session lists the pages that app read (recordConnectorRead)
+	// and holds no marks; there is one per app.
+	connector?: { client: string; titled?: boolean; chat?: string; reads?: boolean };
+}
+
+// One page a chat app read through the connector, or one look at the list of
+// open pages: which page and when, never what the page says.
+interface ConnectorRead {
+	at: string;
+	kind: "page" | "pdf" | "tabs";
+	title?: string;
+	address?: string;
+	// Read in a private window: kept without its title or address.
+	private?: boolean;
+	// For "tabs": how many pages the list showed.
+	count?: number;
 }
 
 interface RuntimeSettings {
@@ -164,6 +190,11 @@ interface UiTurn {
 	interrupted?: boolean;
 	voiceOrigin?: "live";
 	liveVoiceSessionId?: string;
+	// The chat app that made this turn's marks through the connector ("Claude").
+	// Present (possibly as the generic "A chat app") only on such turns.
+	connectorOrigin?: string;
+	// Set on a turn that lists pages a chat app read, not marks it made.
+	connectorReads?: ConnectorRead[];
 	userPrompt: string;
 	reply: string;
 	activities: UiActivity[];
@@ -304,6 +335,21 @@ interface PageAction {
 	citationText?: string;
 	// A note's own title (the line above it on the page), when it has one.
 	noteLabel?: string;
+	// A note written by a chat app through the connector. When it is put back
+	// on a page it is drawn in Onhand's own frame, where the page's scripts
+	// cannot read it (the app may have quoted another tab in it).
+	framed?: boolean;
+	// A highlight, or its note, that a chat app saved for a page that was not
+	// open: a page it found by searching the web. Nothing was loaded for it.
+	// The highlight is made when the reader first follows its link (see
+	// placeSavedConnectorMark).
+	unopened?: boolean;
+	// The page was opened for a saved highlight and the passage was not found.
+	missed?: boolean;
+	// The address and quote a saved highlight was sent with, kept so that the
+	// same passage sent again is recognised after the page has been opened.
+	savedUrl?: string;
+	savedQuote?: string;
 	pdfAnchor?: any;
 	anchor?: any;
 }
@@ -420,6 +466,7 @@ interface ReplayAnnotation {
 	matchedText: string;
 	noteText?: string;
 	noteLabel?: string;
+	noteFramed?: boolean;
 	pdfAnchor?: any;
 	anchor?: any;
 }
@@ -655,6 +702,9 @@ const ONHAND_FEATURE_NAMES = new Set([
 	"rating_snoozed",
 	"feedback_opened",
 	"feedback_sent",
+	// Another AI app used Onhand through the connector: which tool, and which
+	// app (connector.js, usageFeatureName).
+	...["read", "highlight", "tabs"].flatMap((tool) => ["claude", "chatgpt", "claude_code", "codex", "other"].map((app) => `connector_${tool}_${app}`)),
 ]);
 // What a reader can say went wrong with an answer. The side panel shows the
 // choices (sidebar.js) and the Worker accepts only these.
@@ -4173,13 +4223,17 @@ function mergeReplayTarget(target: ReplayAnnotation, action: PageAction) {
 
 function buildReplayAnnotationsFromPageActions(pageActions: PageAction[] = []): ReplayAnnotation[] {
 	const annotations = new Map<string, ReplayAnnotation>();
-	const notes = new Map<string, { action: PageAction; text: string; label: string }>();
+	const notes = new Map<string, { action: PageAction; text: string; label: string; framed: boolean }>();
 	for (const action of pageActions) {
 		if (!action || typeof action !== "object") continue;
+		// Saved for a page that was never opened, or not found on it: there is
+		// no mark to put back or to export. "Restore pages" looks for these
+		// separately (restoreSavedConnectorPages).
+		if (action.unopened || action.missed) continue;
 		if (action.type === "note") {
 			const noteText = compactActionText(action.citationText || action.detail);
 			if (!noteText) continue;
-			notes.set(replayActionKey(action), { action, text: noteText, label: storedOnPageNoteTitle(action.noteLabel) });
+			notes.set(replayActionKey(action), { action, text: noteText, label: storedOnPageNoteTitle(action.noteLabel), framed: action.framed === true });
 			continue;
 		}
 		const isHighlight = action.type === "annotation" && (String(action.key || "").startsWith("highlight:") || action.label === "Highlighted text");
@@ -4213,6 +4267,7 @@ function buildReplayAnnotationsFromPageActions(pageActions: PageAction[] = []): 
 		if (!annotation) continue;
 		annotation.noteText = note.text;
 		if (note.label) annotation.noteLabel = note.label;
+		if (note.framed) annotation.noteFramed = true;
 		mergeReplayTarget(annotation, note.action);
 	}
 	return Array.from(annotations.values());
@@ -4298,6 +4353,7 @@ function buildSessionNotesMarkdown(session: RuntimeSession, exportedAt: Date = n
 }
 
 function buildExistingAnchorContext(session: RuntimeSession, maxAnchors = 8) {
+	if (session.connector) return "";
 	const annotations = buildReplayAnnotationsFromPageActions(collectSessionPageActions(session));
 	if (!annotations.length) return "";
 	const lines = annotations.slice(-maxAnchors).map((annotation, index) => {
@@ -4558,11 +4614,94 @@ function createEmptyState(session: RuntimeSession | null, settings: RuntimeSetti
 	};
 }
 
+const CONNECTOR_GENERIC_CLIENT = "A chat app";
+
+// What the side panel shows for a turn that lists the pages a chat app read.
+// Titles and addresses come from the pages: markup characters are taken out,
+// so a title cannot draw a link, a chip or formatting in the panel.
+function buildConnectorReadsReply(client: string, reads: ConnectorRead[]) {
+	const plain = (value: unknown, max: number) => truncate(compactActionText(value).replace(/[*_`[\]<>()|\\]/g, " ").replace(/\s+/g, " ").trim(), max);
+	const clock = (iso: string) => {
+		const time = new Date(iso);
+		return Number.isNaN(time.getTime()) ? "" : time.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+	};
+	const lines = reads.map((read) => {
+		const when = clock(read.at);
+		const what =
+			read.kind === "tabs"
+				? `the list of your open pages (${read.count === 1 ? "1 page" : `${Number(read.count) || 0} pages`}: titles and sites, not what the pages say)`
+				: read.private
+					? `a ${read.kind === "pdf" ? "PDF" : "page"} in a private window`
+					: `${read.kind === "pdf" ? "the PDF " : ""}“${plain(read.title, 90) || "untitled"}”${plain(read.address, 80) ? ` · ${plain(read.address, 80)}` : ""}`;
+		return `- ${when ? `${when}: ` : ""}${what}`;
+	});
+	return `${client} read through Onhand:\n\n${lines.join("\n")}`;
+}
+
+// What the side panel shows for a turn of marks a chat app made: one line per
+// mark, each ending in the marker the panel turns into a chip that jumps to
+// it. Rebuilt from the turn's page actions whenever marks are added.
+function buildConnectorTurnReply(client: string, actions: PageAction[]) {
+	const pages = new Map<string, { title: string; lines: string[]; unopened: number; missed: number }>();
+	for (const highlight of actions.filter((action) => action?.type === "annotation" && String(action.key || "").startsWith("highlight:"))) {
+		const annotationId = compactActionText(highlight.annotationId);
+		if (!annotationId) continue;
+		const note = actions.find((action) => action?.type === "note" && compactActionText(action.annotationId) === annotationId);
+		const noteText = note ? compactActionText(note.citationText || note.detail) : "";
+		// The heading is another program's text: keep it from opening markup.
+		const heading = note ? storedOnPageNoteTitle(note.noteLabel).replace(/[*_`[\]<>]/g, "").trim() : "";
+		const body = noteText
+			? `${heading ? `**${heading}.** ` : ""}${noteText}`
+			: `“${truncate(compactActionText(highlight.citationText || highlight.detail), 160)}”`;
+		const pageKey = compactActionText(highlight.url) || compactActionText(highlight.title) || "page";
+		const page = pages.get(pageKey) || { title: compactActionText(highlight.title) || compactActionText(highlight.url) || "the page", lines: [], unopened: 0, missed: 0 };
+		// A saved highlight whose page was opened and did not have the passage.
+		// When the line shows its note, the passage is given too, so the reader
+		// can see what the chat app quoted and look for it themselves.
+		const missedQuote = highlight.missed && noteText ? truncate(compactActionText(highlight.savedQuote || highlight.citationText || highlight.detail), 160).replace(/[*_`[\]<>]/g, "") : "";
+		const missedNote = highlight.missed ? ` *(not found on the page${missedQuote ? `: “${missedQuote}”` : ""})*` : "";
+		page.lines.push(`- ${body} [[cite:${annotationId}]]${missedNote}`);
+		if (highlight.unopened) page.unopened += 1;
+		if (highlight.missed) page.missed += 1;
+		pages.set(pageKey, page);
+	}
+	const count = (passages: number) => `${passages} passage${passages === 1 ? "" : "s"}`;
+	return Array.from(pages.values())
+		.map((page) => {
+			const title = truncate(page.title, 90);
+			const found = page.lines.length - page.missed;
+			// Saved for a page found by searching: nothing is on the page until
+			// the reader opens it, and a passage it turned out not to have is
+			// not counted as marked.
+			const heading =
+				page.unopened === page.lines.length
+					? `${client} saved ${count(page.lines.length)} for “${title}”. The page opens when you follow one:`
+					: found
+						? `${client} marked ${count(found)} on “${title}”:`
+						: `${client} saved ${count(page.lines.length)} for “${title}”:`;
+			return `${heading}\n\n${page.lines.join("\n")}`;
+		})
+		.join("\n\n");
+}
+
+// How a page that has not been opened is named in history: its site and path.
+function savedPageTitle(url: string) {
+	try {
+		const parsed = new URL(url);
+		return truncate(`${parsed.host.replace(/^www\./, "")}${parsed.pathname.replace(/\/+$/, "")}`, 90);
+	} catch {
+		return truncate(url, 90);
+	}
+}
+
 function buildSessionState(session: RuntimeSession) {
 	return {
 		sessionId: session.id,
 		sessionFile: session.id,
 		sessionName: session.name,
+		// Set when the session records a chat app's marks, not a conversation
+		// with Onhand.
+		...(session.connector ? { connectorClient: session.connector.client } : {}),
 	};
 }
 
@@ -4573,6 +4712,10 @@ function buildSessionListItem(session: RuntimeSession, currentSessionId: string)
 	const pageActions = collectSessionPageActions(session);
 	const artifactCount = Array.isArray(session.artifactIds) ? session.artifactIds.length : 0;
 	const replayableCount = buildReplayAnnotationsFromPageActions(pageActions).length;
+	// Passages a chat app saved for pages not opened yet: "Restore pages" opens those too.
+	const savedWaitingCount = session.connector
+		? pageActions.filter((action) => action?.type === "annotation" && String(action.key || "").startsWith("highlight:") && (action.unopened || action.missed)).length
+		: 0;
 	const highlightCount = pageActions.filter(
 		(action) => action?.type === "annotation" && (String(action.key || "").startsWith("highlight:") || action.label === "Highlighted text"),
 	).length;
@@ -4590,10 +4733,11 @@ function buildSessionListItem(session: RuntimeSession, currentSessionId: string)
 		highlightCount,
 		noteCount,
 		replayableCount,
-		canRestore: artifactCount > 0 || replayableCount > 0,
+		canRestore: artifactCount > 0 || replayableCount > 0 || savedWaitingCount > 0,
 		modifiedAt: session.updatedAt || session.createdAt || nowIso(),
 		createdAt: session.createdAt || null,
 		isCurrent: session.id === currentSessionId,
+		...(session.connector ? { connectorClient: session.connector.client } : {}),
 	};
 }
 
@@ -7297,6 +7441,8 @@ function buildAttachmentContext(attachments: any[] = []) {
 }
 
 function buildRecentConversationContext(session: RuntimeSession) {
+	// A chat app's marks and notes are not Onhand's own conversation.
+	if (session.connector) return "";
 	const recentTurns = (Array.isArray(session.turns) ? session.turns : [])
 		.filter((turn) => turn && !turn.pending && !turn.error && (turn.userPrompt || turn.reply))
 		.slice(-RECENT_CONTEXT_TURN_LIMIT);
@@ -15540,6 +15686,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		if (!turn) throw new Error("Could not find that answer.");
 		// A failed turn has its own report (submitErrorReport).
 		if (turn.pending || turn.error) throw new Error("Only a finished answer can be reported.");
+		// Marks a chat app made through the connector: Onhand's model did not answer.
+		if (typeof turn.connectorOrigin === "string") throw new Error("Only Onhand's own answers can be reported.");
 		return { store, session, turn };
 	}
 
@@ -16035,6 +16183,718 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		};
 		const result = liveTranscriptSaveQueue.then(save);
 		liveTranscriptSaveQueue = result.catch(() => {});
+		return await result;
+	}
+
+	// Marks a chat app made on a page through the connector, kept as a session
+	// in history so the reader can find them again and put them back after a
+	// reload. Onhand never sees that app's answer: the record is the page, the
+	// highlights, their notes and (when the app gives one) the question.
+	//
+	// One session per conversation in the chat app, one turn per question.
+	// Onhand cannot see which conversation a call comes from, so it gives each
+	// one a short code with its first highlights and the app's model passes it
+	// back on later calls:
+	//   1. a call that carries a known code joins that conversation's
+	//      session, however long ago it was last used;
+	//   2. a call with no code is a new conversation, except the later calls
+	//      of one answer (same app, within the turn window, and not a
+	//      different question), where a model sometimes leaves the code off;
+	//   3. a code no session has (its session was deleted) starts a session
+	//      under that code.
+	// Two conversations about the same page therefore stay apart, in history
+	// and on the page (see showConnectorChatOnTab). The reader's own session
+	// is never switched: a new one only appears in history.
+	const CONNECTOR_TURN_WINDOW_MS = 3 * 60 * 1000;
+	// Letters and digits that are not mistaken for one another. The code is a
+	// name, not a secret: the pairing code is what lets an app call at all.
+	const CONNECTOR_CHAT_CODE_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789";
+	const CONNECTOR_CHAT_CODE_PATTERN = /^[a-hjkmnp-z2-9]{8}$/;
+	const cleanConnectorChatCode = (value: unknown) => {
+		const code = String(value ?? "").trim().toLowerCase();
+		return CONNECTOR_CHAT_CODE_PATTERN.test(code) ? code : "";
+	};
+	const newConnectorChatCode = () =>
+		Array.from(crypto.getRandomValues(new Uint8Array(8)), (value) => CONNECTOR_CHAT_CODE_ALPHABET[value % CONNECTOR_CHAT_CODE_ALPHABET.length]).join("");
+
+	function findConnectorSession(store: any, call: { client: string; chat: string; question: string }) {
+		// The list of pages an app read is a session of its own and takes no marks.
+		const sessions = (Object.values(store.sessions) as RuntimeSession[]).filter((candidate) => candidate?.connector && !candidate.connector.reads);
+		if (call.chat) return sessions.find((candidate) => candidate.connector!.chat === call.chat) || null;
+		const latest = sessions
+			.filter((candidate) => candidate.connector!.client === call.client)
+			.sort((left, right) => String(right.updatedAt || "").localeCompare(String(left.updatedAt || "")))[0];
+		const last = latest?.turns[latest.turns.length - 1];
+		// Two questions that differ are two answers, and so two conversations.
+		const sameAnswer =
+			last &&
+			typeof last.connectorOrigin === "string" &&
+			Date.now() - (Date.parse(last.createdAt) || 0) < CONNECTOR_TURN_WINDOW_MS &&
+			(!call.question || !last.userPrompt || last.userPrompt === call.question);
+		return sameAnswer ? latest : null;
+	}
+
+	// A tab shows one conversation's marks at a time. Which one is kept per
+	// tab for as long as the browser stays open (the worker sleeps between
+	// calls), under the conversation's code, or the session's id for a
+	// session made before codes.
+	const CONNECTOR_TAB_CHATS_STORAGE_KEY = "onhandConnectorTabChats";
+	let connectorTabChats: Record<string, string> | null = null;
+	const connectorLayerKey = (session: RuntimeSession) => session.connector?.chat || session.id;
+
+	async function loadConnectorTabChats() {
+		if (connectorTabChats) return connectorTabChats;
+		let stored: any = null;
+		try {
+			stored = (await (globalThis as any).chrome?.storage?.session?.get?.({ [CONNECTOR_TAB_CHATS_STORAGE_KEY]: {} }))?.[CONNECTOR_TAB_CHATS_STORAGE_KEY];
+		} catch {}
+		connectorTabChats = stored && typeof stored === "object" ? { ...stored } : {};
+		return connectorTabChats as Record<string, string>;
+	}
+
+	// key "": the tab no longer shows a chat app's marks (the reader put their
+	// own session's marks back on it).
+	async function noteConnectorTabChat(tabId: number, key: string) {
+		const shown = await loadConnectorTabChats();
+		if ((shown[String(tabId)] || "") === key) return;
+		if (key) shown[String(tabId)] = key;
+		else delete shown[String(tabId)];
+		// Tab numbers are never reused in a browser session; the oldest go.
+		const tabIds = Object.keys(shown);
+		if (tabIds.length > 300) for (const stale of tabIds.slice(0, 100)) delete shown[stale];
+		try {
+			await (globalThis as any).chrome?.storage?.session?.set?.({ [CONNECTOR_TAB_CHATS_STORAGE_KEY]: shown });
+		} catch {}
+	}
+
+	// Before a conversation's mark is drawn on a tab (a new highlight, or one
+	// put back by its link): when the tab shows anything else, Onhand's marks
+	// there are removed first, so each conversation marks a fresh copy of the
+	// page. The marks removed stay in history and come back through their own
+	// links or "Restore pages".
+	async function showConnectorChatOnTab(tabId: number, key: string) {
+		const shown = await loadConnectorTabChats();
+		if (shown[String(tabId)] === key) return false;
+		try {
+			await host.runCommand("clear_annotations", { tabId });
+		} catch (error) {
+			host.log?.("connector tab clear failed", error);
+		}
+		await noteConnectorTabChat(tabId, key);
+		return true;
+	}
+
+	let connectorRecordQueue: Promise<unknown> = Promise.resolve();
+	// Starts at the clock so a restarted worker never repeats a value an open
+	// panel has already seen.
+	let sessionListRevision = Date.now();
+
+	// Called before a chat app's highlights are drawn on a tab: says which
+	// conversation the call belongs to (its code, new when it is a new
+	// conversation) and clears the tab when it shows another's marks.
+	// A highlight a chat app saved for a page that is not open. Its id is
+	// Onhand's own until the highlight is made on the page.
+	const SAVED_CONNECTOR_MARK_PREFIX = "saved-";
+	const savedPageSite = (url: string) => {
+		try {
+			return new URL(url).host.toLowerCase();
+		} catch {
+			return "";
+		}
+	};
+	function buildSavedConnectorMark(saved: any): { highlight: PageAction; note: PageAction | null } | null {
+		const url = String(saved?.url || "").trim();
+		const quote = String(saved?.quote || "").trim();
+		if (!/^https?:\/\//i.test(url) || !quote) return null;
+		const id = `${SAVED_CONNECTOR_MARK_PREFIX}${Array.from(crypto.getRandomValues(new Uint8Array(8)), (value) => value.toString(16).padStart(2, "0")).join("")}`;
+		const title = savedPageTitle(url);
+		const noteText = String(saved?.note || "").trim();
+		const noteLabel = storedOnPageNoteTitle(saved?.label);
+		const highlight: PageAction = {
+			key: `highlight:${id}`,
+			type: "annotation",
+			tabId: null,
+			windowId: null,
+			title,
+			url,
+			annotationId: id,
+			label: "Saved highlight",
+			detail: truncate(quote, 72),
+			citationText: quote,
+			unopened: true,
+			savedUrl: url,
+			savedQuote: quote,
+		};
+		const note: PageAction | null = noteText
+			? {
+					key: `note:${id}`,
+					type: "note",
+					tabId: null,
+					windowId: null,
+					title,
+					url,
+					annotationId: id,
+					label: "Added note",
+					detail: truncate(noteText, 72),
+					citationText: noteText,
+					...(noteLabel ? { noteLabel } : {}),
+					framed: true,
+					unopened: true,
+				}
+			: null;
+		return { highlight, note };
+	}
+
+	// A model that marks several pages in one step sends the calls together,
+	// each without a code, before any of them has a result to take one from.
+	// They are one answer: the first is given a new code and the others, for
+	// the next minute, the same one.
+	const CONNECTOR_OPENING_CODE_WINDOW_MS = 60 * 1000;
+	let connectorOpeningCode: { client: string; question: string; chat: string; at: number } | null = null;
+
+	async function beginConnectorMarks(input: any = {}) {
+		const begin = async () => {
+			const client = compactActionText(input.client).slice(0, 40) || CONNECTOR_GENERIC_CLIENT;
+			const question = truncate(compactActionText(input.question), 200);
+			const given = cleanConnectorChatCode(input.chat);
+			const session = findConnectorSession(await loadStore(), { client, chat: given, question });
+			let chat = session?.connector?.chat || given;
+			if (!chat) {
+				const opening = connectorOpeningCode;
+				const together =
+					opening && opening.client === client && Date.now() - opening.at < CONNECTOR_OPENING_CODE_WINDOW_MS && (!question || !opening.question || opening.question === question);
+				chat = together ? opening!.chat : newConnectorChatCode();
+				connectorOpeningCode = { client, question: question || (together ? opening!.question : ""), chat, at: together ? opening!.at : Date.now() };
+			}
+			const cleared = Number.isInteger(input.tabId) ? await showConnectorChatOnTab(input.tabId, chat) : false;
+			return { chat, cleared };
+		};
+		const result = connectorRecordQueue.then(begin);
+		connectorRecordQueue = result.catch(() => {});
+		return await result;
+	}
+
+	// A highlight a chat app saved for a page that was not open, made now: the
+	// reader followed its link (or its chip in the panel) and the page is in
+	// `tab`. The quote was never checked against the page, so it is looked for
+	// the way any quote from a chat app is. When the page does not have it,
+	// the page stays open with a notice and the mark is kept as not found;
+	// following the link again tries again.
+	// A tab can report itself loaded while the page is still drawing its text,
+	// so a passage that is not there yet is looked for again, for about five
+	// seconds in all, before the page is told it does not have it.
+	const SAVED_MARK_PLACE_ATTEMPTS = 5;
+	const SAVED_MARK_RETRY_MS = 1200;
+	// One "Restore pages" opens at most this many pages that were never
+	// opened; the others keep their links.
+	const SAVED_PAGES_PER_RESTORE = 12;
+
+	const isSavedHighlightWaiting = (action: PageAction | null | undefined) =>
+		Boolean(action && action.type === "annotation" && String(action.key || "").startsWith("highlight:") && (action.unopened || action.missed));
+	// The address a chat app gave for a saved highlight. Its `url` moves on to
+	// wherever a visit ended up, which may be a sign-in or consent page.
+	const savedHighlightAddress = (highlight: PageAction) => compactActionText(highlight.savedUrl) || compactActionText(highlight.url);
+	const sessionActionCopies = (session: RuntimeSession): PageAction[] => [
+		...(Array.isArray(session.pageActions) ? session.pageActions : []),
+		...(Array.isArray(session.turns) ? session.turns.flatMap((turn) => turn.pageActions || []) : []),
+	];
+
+	// The open tab that shows a saved highlight's page, if there is one: at the
+	// address the chat app gave, or where an earlier visit to it ended up.
+	function findSavedHighlightTab(tabs: any[], highlight: PageAction) {
+		const addresses = Array.from(new Set([compactActionText(highlight.url), compactActionText(highlight.savedUrl)].filter(Boolean)));
+		const eligible = tabs.filter(isRestorablePageTab);
+		for (const address of addresses) {
+			const tab = eligible.find((candidate) => restorablePageUrlsMatch(candidate.url, address)) || eligible.find((candidate) => restorablePageUrlsMatchRelaxed(candidate.url, address));
+			if (tab) return tab;
+		}
+		return null;
+	}
+
+	const refreshConnectorTurnReplies = (session: RuntimeSession) => {
+		for (const turn of session.turns || []) {
+			if (typeof turn.connectorOrigin === "string" && !turn.connectorReads) turn.reply = buildConnectorTurnReply(turn.connectorOrigin, turn.pageActions || []);
+		}
+		session.messages = createStoredConversationMessages(session.turns);
+	};
+
+	// A page drawn by scripts can draw itself again seconds after it reports
+	// itself loaded, and a highlight made in between goes with the old page:
+	// on a live site (2026-11-30) a highlight was made, reported as made, and
+	// gone six seconds later. So the highlights made on a page that was just
+	// opened are looked for again a few times, and put back, with their notes,
+	// when the page dropped them. It stops when the tab has moved on, shows
+	// another conversation's marks, or a question is being answered (the
+	// answer may be changing the page's marks itself).
+	function keepMarksOnTab(sessionId: string, tab: any, annotationIds: Array<string | null | undefined>) {
+		const checks = (Array.isArray(host.keepMarksChecksMs) ? host.keepMarksChecksMs : []).filter((value) => Number.isFinite(value) && value >= 0);
+		const watched = new Set(annotationIds.map((id) => compactActionText(id)).filter(Boolean));
+		const tabId = tab?.id;
+		const startUrl = compactActionText(tab?.url);
+		if (!checks.length || !watched.size || typeof tabId !== "number" || !startUrl) return;
+		const run = async () => {
+			let waited = 0;
+			for (const at of checks) {
+				await new Promise((resolve) => setTimeout(resolve, Math.max(0, at - waited)));
+				waited = at;
+				if (activeRequest || !watched.size) return;
+				const store = await loadStore();
+				await ensureSessionLoaded(store, sessionId);
+				const session = store.sessions[sessionId] as RuntimeSession;
+				if (!session) return;
+				if (((await loadConnectorTabChats())[String(tabId)] || "") !== (session.connector ? connectorLayerKey(session) : "")) return;
+				let captured: any;
+				try {
+					captured = await host.runCommand("capture_state", { tabId });
+				} catch {
+					return;
+				}
+				const liveTab = captured?.tab;
+				if (!liveTab?.url || !(restorablePageUrlsMatch(liveTab.url, startUrl) || restorablePageUrlsMatchRelaxed(liveTab.url, startUrl))) return;
+				const onPage = new Map<string, any>((Array.isArray(captured?.page?.annotations) ? captured.page.annotations : []).map((entry: any) => [compactActionText(entry?.annotationId), entry]));
+				let changed = false;
+				for (const annotationId of [...watched]) {
+					const copies = sessionActionCopies(session).filter((action) => compactActionText(action.annotationId) === annotationId);
+					const highlight = copies.find(isHighlightPageAction);
+					const text = highlight ? compactActionText(highlight.citationText || highlight.detail) : "";
+					// A PDF's highlights are the viewer's to keep.
+					if (!highlight || !text || highlight.pdfAnchor || highlight.unopened || highlight.missed) {
+						watched.delete(annotationId);
+						continue;
+					}
+					const present = onPage.get(annotationId);
+					let liveId = annotationId;
+					if (!present) {
+						let remade: any;
+						try {
+							remade = await host.runCommand("highlight_text", {
+								tabId,
+								text,
+								clearExisting: false,
+								scrollIntoView: false,
+								reuseExisting: true,
+								...(highlight.anchor ? { anchor: highlight.anchor } : {}),
+							});
+						} catch {
+							// The page may be in the middle of drawing: the next look tries again.
+							continue;
+						}
+						liveId = compactActionText(remade?.annotation?.annotationId);
+						if (!liveId) continue;
+						if (liveId !== annotationId) {
+							updateSessionReplayActionTargets(session, { key: "", actionKeys: copies.map((action) => action.key), annotationId, matchedText: text }, liveTab, remade.annotation);
+							watched.delete(annotationId);
+							watched.add(liveId);
+							changed = true;
+						}
+					}
+					const note = copies.find((action) => action.type === "note");
+					const noteText = note ? compactActionText(note.citationText || note.detail) : "";
+					if (note && noteText && (!present || !present.note)) {
+						await host
+							.runCommand("show_note", {
+								tabId,
+								annotationId: liveId,
+								note: noteText,
+								label: storedOnPageNoteTitle(note.noteLabel) || ON_PAGE_NOTE_DEFAULT_LABEL,
+								scrollIntoView: false,
+								...(note.framed ? { framed: true } : {}),
+							})
+							.catch((error: any) => host.log?.("a note could not be put back", error));
+					}
+				}
+				if (!changed) continue;
+				refreshConnectorTurnReplies(session);
+				session.updatedAt = nowIso();
+				store.sessions[session.id] = session;
+				await saveStore(store, { sessions: [session] });
+				if (store.currentSessionId === session.id && !activeRequest) {
+					await publishState({ currentSession: buildSessionState(session), turns: session.turns || [], messages: buildConversationMessages(session.messages), pageActions: session.pageActions || [] });
+				}
+			}
+		};
+		void run().catch((error) => host.log?.("keeping marks on a tab failed", error));
+	}
+
+	async function resolveSavedHighlightTab(highlight: PageAction) {
+		let tab = findSavedHighlightTab(flattenTabs(await host.snapshotState()), highlight);
+		if (!tab) tab = await openRestoredSourceTab(savedHighlightAddress(highlight));
+		if (typeof tab?.id !== "number" || !isRestorablePageTab(tab)) return null;
+		try {
+			const activated = await host.runCommand("activate_tab", { tabId: tab.id });
+			return activated?.tab || tab;
+		} catch (error) {
+			host.log?.("saved page tab activation failed", error);
+			return tab;
+		}
+	}
+
+	// Saved highlights made on the tab that shows their page. Each quote was
+	// never checked against the page, so it is looked for the way any quote
+	// from a chat app is. The ones the page has become ordinary highlights,
+	// with their notes; the others are kept as not found. Changes the
+	// session's actions and leaves saving them to the caller.
+	async function placeSavedHighlightsOnTab(session: RuntimeSession, highlights: PageAction[], tab: any, options: { scrollTo?: "each" | "first" } = {}) {
+		const tabId = tab.id as number;
+		const waiting = new Map<string, PageAction>();
+		for (const highlight of highlights) {
+			const savedId = compactActionText(highlight.annotationId);
+			if (savedId && !waiting.has(savedId)) waiting.set(savedId, highlight);
+		}
+		const found = new Map<string, any>();
+		let liveTab = tab;
+		// Once the page has shown one of its passages its text is there: the
+		// others get one more look, not the whole wait.
+		let firstFoundAt = -1;
+		for (let attempt = 0; attempt < SAVED_MARK_PLACE_ATTEMPTS && found.size < waiting.size && (firstFoundAt < 0 || attempt <= firstFoundAt + 1); attempt += 1) {
+			if (attempt) await new Promise((resolve) => setTimeout(resolve, SAVED_MARK_RETRY_MS));
+			for (const [savedId, highlight] of waiting) {
+				if (found.has(savedId)) continue;
+				const quote = String(highlight.savedQuote || highlight.citationText || highlight.detail || "").trim();
+				try {
+					const result = await host.runCommand("highlight_text", {
+						tabId,
+						text: quote,
+						clearExisting: false,
+						scrollIntoView: options.scrollTo === "first" ? found.size === 0 : true,
+						reuseExisting: true,
+					});
+					if (!result?.annotation?.annotationId) continue;
+					found.set(savedId, result);
+					if (firstFoundAt < 0) firstFoundAt = attempt;
+					if (result.tab) liveTab = result.tab;
+				} catch {}
+			}
+		}
+		const copies = sessionActionCopies(session);
+		// The page now has a title, and its address may have moved on from the
+		// one saved: every highlight saved for it learns both.
+		const pageUrls = new Set(highlights.map((highlight) => compactActionText(highlight.url)).filter(Boolean));
+		for (const candidate of copies) {
+			if (!pageUrls.has(compactActionText(candidate.url)) || !/^(?:highlight|note):saved-/.test(String(candidate.key || ""))) continue;
+			if (liveTab?.title) candidate.title = liveTab.title;
+			if (liveTab?.url) candidate.url = liveTab.url;
+		}
+		const placed: PageAction[] = [];
+		const missed: PageAction[] = [];
+		let notes = 0;
+		for (const [savedId, highlight] of waiting) {
+			const mine = copies.filter((candidate) => compactActionText(candidate.annotationId) === savedId && /^(?:highlight|note):/.test(String(candidate.key || "")));
+			const result = found.get(savedId);
+			if (!result) {
+				for (const candidate of mine) {
+					delete candidate.unopened;
+					candidate.missed = true;
+				}
+				missed.push(highlight);
+				continue;
+			}
+			const annotationId = String(result.annotation.annotationId);
+			const matched = String(result.annotation.matchedText || "").trim();
+			for (const candidate of mine) {
+				delete candidate.unopened;
+				delete candidate.missed;
+				rebindPageActionAnnotation(candidate, annotationId);
+				candidate.tabId = tabId;
+				if (typeof liveTab?.windowId === "number") candidate.windowId = liveTab.windowId;
+				if (candidate.type !== "annotation") continue;
+				// What the page says, which is what puts the mark back after a reload.
+				if (matched) {
+					candidate.citationText = matched;
+					candidate.detail = truncate(matched, 72);
+				}
+				candidate.label = "Highlighted text";
+				if (result.annotation.pdfAnchor) candidate.pdfAnchor = result.annotation.pdfAnchor;
+				if (result.annotation.anchor) candidate.anchor = result.annotation.anchor;
+			}
+			placed.push(highlight);
+			const note = mine.find((candidate) => candidate.type === "note");
+			const noteText = note ? compactActionText(note.citationText || note.detail) : "";
+			if (!note || !noteText) continue;
+			try {
+				const shown = await host.runCommand("show_note", {
+					tabId,
+					annotationId,
+					note: noteText,
+					label: storedOnPageNoteTitle(note.noteLabel) || ON_PAGE_NOTE_DEFAULT_LABEL,
+					scrollIntoView: options.scrollTo === "first" ? placed.length === 1 : true,
+					framed: true,
+				});
+				notes += 1;
+				const pdfAnchor = shown?.note?.pdfAnchor;
+				if (pdfAnchor) for (const candidate of mine) if (candidate.type === "note") candidate.pdfAnchor = pdfAnchor;
+			} catch (error) {
+				host.log?.("a saved highlight's note could not be shown", error);
+			}
+		}
+		if (placed.length) await noteConnectorTabChat(tabId, connectorLayerKey(session));
+		if (missed.length) {
+			await host.runCommand("show_page_notice", { tabId, kind: "passage_not_found", count: missed.length, app: session.connector?.client || "" }).catch(() => {});
+		}
+		refreshConnectorTurnReplies(session);
+		session.updatedAt = nowIso();
+		keepMarksOnTab(session.id, liveTab, Array.from(found.values()).map((result) => result.annotation.annotationId));
+		return { placed, missed, notes, tab: liveTab };
+	}
+
+	// A highlight a chat app saved for a page that was not open, made now: the
+	// reader followed its link (or its chip in the panel) and the page is in
+	// `tab`. When the page does not have the passage, the page stays open with
+	// a notice; following the link again tries again.
+	async function placeSavedConnectorMark(input: { store: any; session: RuntimeSession; isCurrentSession: boolean; action: PageAction; highlight: PageAction; tab: any }) {
+		const { store, session, isCurrentSession, action, highlight, tab } = input;
+		if (typeof tab?.id !== "number") throw new Error("That page could not be opened.");
+		await placeSavedHighlightsOnTab(session, [highlight], tab, { scrollTo: "each" });
+		store.sessions[session.id] = session;
+		await saveStore(store, { sessions: [session] });
+		sessionListRevision += 1;
+		if (isCurrentSession && !activeRequest) {
+			await publishState({ currentSession: buildSessionState(session), turns: session.turns || [], messages: buildConversationMessages(session.messages), pageActions: session.pageActions || [] });
+		}
+		return action;
+	}
+
+	// "Restore pages" for the passages a chat app saved and nobody has opened
+	// yet, or that their page did not have on an earlier visit. Restoring is
+	// the reader asking for every page of the conversation, so each of these
+	// pages is opened (or found among the open tabs) and all of its passages
+	// are looked for, not only one as when a single link is followed.
+	async function restoreSavedConnectorPages(session: RuntimeSession) {
+		const pending = collectSessionPageActions(session).filter(isSavedHighlightWaiting);
+		if (!session.connector || !pending.length) return [];
+		const pages = new Map<string, PageAction[]>();
+		for (const highlight of pending) {
+			const address = savedHighlightAddress(highlight);
+			const key = relaxedRestorableUrlMatchKey(address) || address;
+			pages.set(key, [...(pages.get(key) || []), highlight]);
+		}
+		const restored: any[] = [];
+		let opened = 0;
+		for (const highlights of pages.values()) {
+			const first = highlights[0];
+			const address = savedHighlightAddress(first);
+			const describe = (tab: any) => ({
+				id: `session_replay_${session.id}_saved_${restored.length}`.replace(/[^a-zA-Z0-9_-]+/g, "_").slice(0, 160),
+				sessionId: session.id,
+				tab,
+				page: { title: tab?.title || compactActionText(first.title) || savedPageTitle(address), url: tab?.url || address, annotations: [] },
+			});
+			const failures: string[] = [];
+			let tab: any = findSavedHighlightTab(flattenTabs(await host.snapshotState()), first);
+			if (!tab) {
+				if (opened >= SAVED_PAGES_PER_RESTORE) {
+					restored.push({ source: "browser-replay", tab: null, artifact: describe(null), artifactId: "", restoredAnnotations: 0, restoredNotes: 0, failures: ["Not opened: this restore had already opened its limit of pages. Follow a highlight's link to open it."] });
+					continue;
+				}
+				opened += 1;
+				try {
+					tab = await openRestoredSourceTab(address);
+				} catch (error: any) {
+					failures.push(error?.message || String(error));
+				}
+			}
+			if (typeof tab?.id !== "number" || !isRestorablePageTab(tab)) {
+				restored.push({ source: "browser-replay", tab: null, artifact: describe(null), artifactId: "", restoredAnnotations: 0, restoredNotes: 0, failures: failures.length ? failures : ["The page could not be opened."] });
+				continue;
+			}
+			try {
+				const activated = await host.runCommand("activate_tab", { tabId: tab.id });
+				tab = activated?.tab || tab;
+			} catch (error) {
+				host.log?.("saved page tab activation failed", error);
+			}
+			// When the tab shows another conversation's marks, or the reader's
+			// own, they go first: each conversation marks a fresh copy of the page.
+			await showConnectorChatOnTab(tab.id, connectorLayerKey(session));
+			const result = await placeSavedHighlightsOnTab(session, highlights, tab, { scrollTo: "first" });
+			for (const highlight of result.missed) {
+				failures.push(`Not found on the page: “${truncate(String(highlight.savedQuote || highlight.citationText || highlight.detail || "").trim(), 90)}”`);
+			}
+			restored.push({
+				source: "browser-replay",
+				tab: result.tab || tab,
+				artifact: describe(result.tab || tab),
+				artifactId: "",
+				restoredAnnotations: result.placed.length,
+				restoredNotes: result.notes,
+				failures,
+			});
+		}
+		sessionListRevision += 1;
+		return restored;
+	}
+
+	async function recordConnectorMarks(input: any = {}) {
+		const save = async () => {
+			const client = compactActionText(input.client).slice(0, 40) || CONNECTOR_GENERIC_CLIENT;
+			const question = truncate(compactActionText(input.question), 200);
+			const given = cleanConnectorChatCode(input.chat);
+			const marks: Array<{ highlight: PageAction; note: PageAction | null } | null> = (Array.isArray(input.marks) ? input.marks : []).map((mark: any) => {
+				// For a page that is not open: kept with its quote and note, and made
+				// on the page when the reader follows its link.
+				if (mark?.saved) return buildSavedConnectorMark(mark.saved);
+				const highlight = mark?.highlight ? buildPageAction("browser_highlight_text", mark.highlight) : null;
+				if (!highlight?.annotationId) return null;
+				const note = mark?.note ? buildPageAction("browser_show_note", mark.note) : null;
+				if (note) {
+					note.framed = true;
+					// The note sits on its highlight's page even when the note's own
+					// result did not say which tab that is.
+					for (const field of ["tabId", "windowId", "title", "url"] as const) {
+						if (note[field] == null && highlight[field] != null) (note as any)[field] = highlight[field];
+					}
+				}
+				return { highlight, note };
+			});
+			const placed = marks.filter(Boolean) as Array<{ highlight: PageAction; note: PageAction | null }>;
+			if (!placed.length) return { sessionId: "", actionKeys: marks.map(() => ""), sites: marks.map(() => ""), chat: given };
+
+			const store = await loadStore();
+			const now = Date.now();
+			const age = (iso: string) => now - (Date.parse(iso) || 0);
+			let session = findConnectorSession(store, { client, chat: given, question }) as RuntimeSession;
+			const chat = session?.connector?.chat || given || newConnectorChatCode();
+			const firstPage = compactActionText(placed[0].highlight.title) || compactActionText(placed[0].highlight.url);
+			if (!session) {
+				session = createSession(`${client}: ${buildSessionTitleFromPrompt(question || firstPage || "highlights")}`);
+				session.connector = { client, chat, titled: Boolean(question) };
+				store.sessions[session.id] = session;
+			} else {
+				// A session from before codes gets one when it is continued.
+				if (!session.connector!.chat) session.connector = { ...session.connector!, chat };
+				if (question && !session.connector!.titled) {
+					// Titled after its page until the app says what was asked.
+					session.name = `${client}: ${buildSessionTitleFromPrompt(question)}`;
+					session.connector = { ...session.connector!, titled: true };
+				}
+			}
+			// The marks are on those tabs now, under this conversation.
+			for (const tabId of new Set(placed.map((mark) => mark.highlight.tabId))) {
+				if (typeof tabId === "number") await noteConnectorTabChat(tabId, chat);
+			}
+
+			// A model often places an answer's highlights over two or three calls
+			// (a quote that missed is sent again): those belong to one turn.
+			const last = session.turns[session.turns.length - 1];
+			const continues = Boolean(
+				last && typeof last.connectorOrigin === "string" && age(last.createdAt) < CONNECTOR_TURN_WINDOW_MS && (!question || !last.userPrompt || last.userPrompt === question),
+			);
+			const turn: UiTurn = continues
+				? last
+				: { id: `connector:${crypto.randomUUID()}`, connectorOrigin: client, userPrompt: question, reply: "", createdAt: nowIso(), activities: [], pageActions: [], pending: false, error: false };
+			if (continues && question && !turn.userPrompt) turn.userPrompt = question;
+			const byKey = new Map<string, PageAction>((turn.pageActions || []).map((action) => [action.key, action]));
+			for (const mark of placed) {
+				// A saved passage sent again for the same page is the one already
+				// kept (it has no id from a page to tell that by): it keeps its link.
+				if (mark.highlight.key.startsWith(`highlight:${SAVED_CONNECTOR_MARK_PREFIX}`)) {
+					const kept = collectSessionPageActions(session).find(
+						(action) =>
+							action.type === "annotation" &&
+							String(action.key || "").startsWith(`highlight:${SAVED_CONNECTOR_MARK_PREFIX}`) &&
+							action.savedQuote === mark.highlight.savedQuote &&
+							action.savedUrl === mark.highlight.savedUrl,
+					);
+					if (kept) {
+						const keptNoteKey = `note:${actionKeySuffix(kept, "highlight:")}`;
+						const keptNote = byKey.get(keptNoteKey) || collectSessionPageActions(session).find((action) => action.key === keptNoteKey) || null;
+						// Its note stays as first saved. One sent only now joins the
+						// highlight where it stands: on its page, waiting, or not found.
+						if (!keptNote && mark.note) {
+							const added: PageAction = { ...mark.note, key: keptNoteKey, annotationId: kept.annotationId, tabId: kept.tabId, windowId: kept.windowId, title: kept.title, url: kept.url };
+							if (!kept.unopened) delete added.unopened;
+							if (kept.missed) added.missed = true;
+							mark.note = added;
+						} else {
+							mark.note = keptNote;
+						}
+						mark.highlight = kept;
+					}
+				}
+				// A passage sent again is the mark already recorded, not a new one.
+				if (!byKey.has(mark.highlight.key)) byKey.set(mark.highlight.key, mark.highlight);
+				if (mark.note) byKey.set(mark.note.key, mark.note);
+			}
+			turn.pageActions = Array.from(byKey.values());
+			turn.reply = buildConnectorTurnReply(client, turn.pageActions);
+			if (!continues) session.turns = [...session.turns, turn];
+			session.pageActions = [...turn.pageActions];
+			session.messages = createStoredConversationMessages(session.turns);
+			session.updatedAt = nowIso();
+			await saveStore(store, { sessions: [session] });
+			sessionListRevision += 1;
+			if (store.currentSessionId === session.id && !activeRequest) {
+				await publishState({ currentSession: buildSessionState(session), turns: session.turns, messages: buildConversationMessages(session.messages), pageActions: session.pageActions });
+			}
+			// A link to a mark opens its note when it has one, so that a mark
+			// lost to a reload comes back whole.
+			return {
+				sessionId: session.id,
+				actionKeys: marks.map((mark) => (mark ? (mark.note || mark.highlight).key : "")),
+				// The site a saved highlight's link shows, and has to lead to.
+				sites: marks.map((mark) => (mark?.highlight.savedUrl ? savedPageSite(mark.highlight.savedUrl) : "")),
+				chat,
+			};
+		};
+		const result = connectorRecordQueue.then(save);
+		connectorRecordQueue = result.catch(() => {});
+		return await result;
+	}
+
+	// A chat app read a page through the connector, or looked at the list of
+	// open pages. Until this was kept, only the highlights an app made left a
+	// trace, and an app could read any open page unseen. Each app has one
+	// session, "<App>: pages it read", that lists them: reads close together
+	// share a turn, and the oldest are dropped. It is a record like a session
+	// of marks: nothing in it reaches Onhand's own model, and deleting the
+	// session clears the list.
+	const CONNECTOR_READ_STRETCH_MS = 30 * 60 * 1000;
+	const CONNECTOR_READS_PER_TURN = 60;
+	const CONNECTOR_READ_TURNS_KEPT = 30;
+
+	async function recordConnectorRead(input: any = {}) {
+		const save = async () => {
+			const client = compactActionText(input.client).slice(0, 40) || CONNECTOR_GENERIC_CLIENT;
+			const kind: ConnectorRead["kind"] = input.kind === "pdf" || input.kind === "tabs" ? input.kind : "page";
+			const hidden = input.private === true;
+			const read: ConnectorRead = {
+				at: nowIso(),
+				kind,
+				...(kind === "tabs" ? { count: Math.max(0, Math.floor(Number(input.count) || 0)) } : {}),
+				...(kind !== "tabs" && hidden ? { private: true } : {}),
+				...(kind !== "tabs" && !hidden ? { title: truncate(compactActionText(input.title), 120), address: truncate(compactActionText(input.address), 120) } : {}),
+			};
+			const store = await loadStore();
+			let session = (Object.values(store.sessions) as RuntimeSession[]).find((candidate) => candidate?.connector?.reads && candidate.connector.client === client) || null;
+			if (!session) {
+				session = createSession(`${client}: pages it read`);
+				session.connector = { client, titled: true, reads: true };
+				store.sessions[session.id] = session;
+			}
+			const last = session.turns[session.turns.length - 1];
+			const lastRead = last?.connectorReads?.[last.connectorReads.length - 1];
+			const continues = Boolean(lastRead && Date.now() - (Date.parse(lastRead.at) || 0) < CONNECTOR_READ_STRETCH_MS);
+			const turn: UiTurn = continues
+				? last
+				: { id: `connector-reads:${crypto.randomUUID()}`, connectorOrigin: client, connectorReads: [], userPrompt: "", reply: "", createdAt: nowIso(), activities: [], pageActions: [], pending: false, error: false };
+			// The same page read again within the stretch (a retry, a second
+			// question) is one line, moved to the end with its new time.
+			const same = (other: ConnectorRead) =>
+				other.kind === read.kind && Boolean(other.private) === Boolean(read.private) && (other.title || "") === (read.title || "") && (other.address || "") === (read.address || "") && (kind !== "tabs" || other.count === read.count);
+			turn.connectorReads = [...(turn.connectorReads || []).filter((other) => hidden || !same(other)), read].slice(-CONNECTOR_READS_PER_TURN);
+			turn.reply = buildConnectorReadsReply(client, turn.connectorReads);
+			if (!continues) session.turns = [...session.turns, turn].slice(-CONNECTOR_READ_TURNS_KEPT);
+			session.messages = createStoredConversationMessages(session.turns);
+			session.updatedAt = nowIso();
+			await saveStore(store, { sessions: [session] });
+			sessionListRevision += 1;
+			if (store.currentSessionId === session.id && !activeRequest) {
+				await publishState({ currentSession: buildSessionState(session), turns: session.turns, messages: buildConversationMessages(session.messages), pageActions: session.pageActions });
+			}
+			return { sessionId: session.id };
+		};
+		const result = connectorRecordQueue.then(save);
+		connectorRecordQueue = result.catch(() => {});
 		return await result;
 	}
 
@@ -19092,9 +19952,11 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			const failures: string[] = [];
 			let tab = findReplayTab(tabs, first);
 			const hasExplicitTarget = typeof first.tabId === "number" || Boolean(first.url || first.title);
+			let openedNow = false;
 			if (!tab && first.url && params.openIfNeeded !== false) {
 				try {
 					tab = await openRestoredSourceTab(first.url);
+					openedNow = Boolean(tab);
 				} catch (error: any) {
 					failures.push(error?.message || String(error));
 				}
@@ -19128,11 +19990,15 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 				} catch (error: any) {
 					failures.push(error?.message || String(error));
 				}
+				// The tab now shows this session's marks: a chat app's
+				// conversation, or the reader's own.
+				await noteConnectorTabChat(tabId, session.connector ? connectorLayerKey(session) : "");
 			}
 
 			let restoredAnnotations = 0;
 			let recoveredAnnotations = 0;
 			let restoredNotes = 0;
+			const restoredIds: string[] = [];
 			for (const annotation of annotations) {
 				try {
 					const highlighted = await highlightTextWithReplayCandidates(tabId, annotation.matchedText, {
@@ -19144,6 +20010,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 					restoredAnnotations += 1;
 					if (String(highlighted?.annotation?.fallback || "") === "context") recoveredAnnotations += 1;
 					const annotationId = highlighted?.annotation?.annotationId;
+					if (annotationId) restoredIds.push(String(annotationId));
 					updateSessionReplayActionTargets(session, annotation, tab, highlighted?.annotation);
 					if (annotation.noteText && annotationId) {
 						await host.runCommand("show_note", {
@@ -19152,6 +20019,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 							note: annotation.noteText,
 							label: annotation.noteLabel || "Onhand",
 							scrollIntoView: false,
+							...(annotation.noteFramed ? { framed: true } : {}),
 						});
 						restoredNotes += 1;
 					}
@@ -19160,6 +20028,8 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 				}
 			}
 
+			// A page this restore opened may not have finished drawing itself.
+			if (openedNow) keepMarksOnTab(session.id, tab, restoredIds);
 			restored.push({
 				source: "browser-replay",
 				tab,
@@ -19252,7 +20122,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		// A mark that was already on the page under another id keeps its own note.
 		if (annotation.noteText && !highlighted.annotation.reusedExisting) {
 			try {
-				await host.runCommand("show_note", { tabId: tab.id, annotationId, note: annotation.noteText, label: annotation.noteLabel || "Onhand", scrollIntoView: false });
+				await host.runCommand("show_note", { tabId: tab.id, annotationId, note: annotation.noteText, label: annotation.noteLabel || "Onhand", scrollIntoView: false, ...(annotation.noteFramed ? { framed: true } : {}) });
 			} catch (error) {
 				host.log?.("restored highlight note failed", error);
 			}
@@ -19364,13 +20234,16 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			}
 			const historyRevision = `${sidebarHistoryEpoch}:${sidebarHistoryRevision}`;
 			const historyUnchanged = params.knownHistoryRevision === historyRevision;
+			// Goes up when a session appears without the panel asking for one (a
+			// chat app's marks), so an open panel knows to list sessions again.
+			const listed = { sessionListRevision };
 			if (historyUnchanged) {
 				// Keep all live context, page actions, settings and status fields.
 				// The caller may reuse only the two explicitly omitted history arrays.
 				const { turns: _turns, messages: _messages, ...partialState } = state;
-				return { state: partialState, historyRevision, historyUnchanged };
+				return { state: { ...partialState, ...listed }, historyRevision, historyUnchanged };
 			}
-			return { state, historyRevision, historyUnchanged };
+			return { state: { ...state, ...listed }, historyRevision, historyUnchanged };
 		},
 
 		invalidateReviewCache() {
@@ -19445,6 +20318,16 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 
 		async recordLiveTranscriptTurns(request: any) {
 			return await recordLiveTranscriptTurns(request);
+		},
+
+		async beginConnectorMarks(request: any) {
+			return await beginConnectorMarks(request);
+		},
+		async recordConnectorMarks(request: any) {
+			return await recordConnectorMarks(request);
+		},
+		async recordConnectorRead(request: any) {
+			return await recordConnectorRead(request);
 		},
 
 		async getSettings() {
@@ -19862,7 +20745,9 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			return await runSessionTransition(async () => {
 				if (activeRequest) throw new Error("Wait for the current Onhand reply to finish before starting a new session.");
 				const targetWindowId = typeof options?.targetWindowId === "number" && Number.isFinite(options.targetWindowId) ? options.targetWindowId : undefined;
-				await clearActivePageAnnotations(targetWindowId);
+				// keepPageMarks: leaving a record of a chat app's marks to talk to
+				// Onhand should not wipe the marks the reader is looking at.
+				if (options?.keepPageMarks !== true) await clearActivePageAnnotations(targetWindowId);
 				const store = await loadStore();
 				const session = createSession();
 				session.learnerState = setLearnerStateMode(session.learnerState, store.settings.learningMode ? "learning" : "answer");
@@ -20007,7 +20892,10 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 					artifactIds.length > 0 && replayCandidates.length > 0 && !restoredResultsCoverReplayAnnotations(restored, replayCandidates);
 				const needsReplayRestore =
 					!artifactIds.length || artifactRestoreMissesReplayTargets || (replayCandidates.length > 0 && restored.some(restoredArtifactNeedsReplayFallback));
-				if (needsReplayRestore && (!snapshotResults.length || replayCandidates.length > 0)) {
+				// Passages a chat app saved for pages nobody has opened yet (or that
+				// their page did not have): restored after the marks already made.
+				const savedWaiting = Boolean(session.connector) && pageActions.some(isSavedHighlightWaiting);
+				if (needsReplayRestore && (!snapshotResults.length || replayCandidates.length > 0) && (replayableAnnotations.length > 0 || !savedWaiting)) {
 					// Replay only the annotations the artifact restore did not
 					// already cover, so a partially successful artifact pass is
 					// not redone (PDF QA Finding 6). When coverage is complete but
@@ -20028,6 +20916,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 						}),
 					);
 				}
+				if (savedWaiting) restored.push(...await restoreSavedConnectorPages(session));
 				const restoredPages = coalesceRestoredPagesByTab(restored.map(summarizeRestoredArtifact));
 				const restoredAnnotations = restored.reduce((total, page) => total + Number(page?.restoredAnnotations || 0), 0);
 				const replayPages = restored.filter((page) => page?.source === "browser-replay");
@@ -20042,7 +20931,14 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 				await saveStore(store, { sessions: [session] });
 				await publishState(
 					targetSessionId === store.currentSessionId
-						? { status, currentSession: buildSessionState(session), turns: session.turns || [], pageActions: session.pageActions || [] }
+						? {
+								status,
+								currentSession: buildSessionState(session),
+								turns: session.turns || [],
+								pageActions: session.pageActions || [],
+								// Saved passages that were found change what the turn says.
+								...(savedWaiting ? { messages: buildConversationMessages(session.messages) } : {}),
+							}
 						: { status },
 				);
 				void trackExtensionEvent("session_restored", {
@@ -20064,8 +20960,18 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			submissionInProgress = true;
 			try {
 				const store = await loadStore();
-				const session = store.sessions[store.currentSessionId] as RuntimeSession;
+				let session = store.sessions[store.currentSessionId] as RuntimeSession;
 				if (request.source === "live-voice" && request.sessionId !== session.id) throw new Error("The voice conversation changed. Start Voice again in this session.");
+				if (session?.connector) {
+					// A record of another app's marks stays a record: its notes are
+					// that app's words, and none of them go into Onhand's model
+					// context. The reader's question gets a session of its own.
+					if (request.source === "live-voice") throw new Error("Start a new session to talk with Onhand; this one keeps another app's highlights.");
+					session = createSession();
+					session.learnerState = setLearnerStateMode(session.learnerState, store.settings.learningMode ? "learning" : "answer");
+					store.sessions[session.id] = session;
+					store.currentSessionId = session.id;
+				}
 				const prompt = String(request?.prompt || "").trim();
 				const displayPrompt = String(request?.displayPrompt || prompt || "").trim() || "Attached files";
 				const attachments = Array.isArray(request?.attachments) ? request.attachments : [];
@@ -20516,8 +21422,19 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			if (!action) throw new Error("Could not find that Onhand page action.");
 			const pairedHighlight = findPairedHighlightAction(action, allActions);
 			const actionPdfAnchor = action.pdfAnchor || pairedHighlight?.pdfAnchor || null;
-			const tab = await resolveActionTab(action);
+			// A highlight saved for a page that was not open: this is the visit
+			// that makes it. Its page is looked for among the open tabs, and
+			// opened at the address the chat app gave when no tab shows it.
+			const savedHighlight = action.type === "note" ? pairedHighlight : action;
+			const savedWaiting = Boolean(session.connector && actionBelongsToSession && savedHighlight && isSavedHighlightWaiting(savedHighlight));
+			const tab = savedWaiting ? await resolveSavedHighlightTab(savedHighlight as PageAction) : await resolveActionTab(action);
 			const tabId = typeof tab?.id === "number" ? tab.id : undefined;
+			// A chat app's mark, opened by its link: when the tab shows another
+			// conversation's marks they go first, and this one is put back below.
+			if (session.connector && actionBelongsToSession && typeof tabId === "number") await showConnectorChatOnTab(tabId, connectorLayerKey(session));
+			if (savedWaiting) {
+				return await placeSavedConnectorMark({ store, session, isCurrentSession, action, highlight: savedHighlight as PageAction, tab });
+			}
 			let changed = false;
 			const targetAnnotationId =
 				action.type === "note" && pairedHighlight?.annotationId ? compactActionText(pairedHighlight.annotationId) : compactActionText(action.annotationId);
@@ -20644,6 +21561,8 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 					};
 					if (actionBelongsToSession) {
 						changed = updateSessionReplayActionTargets(session, replayTarget, tab, highlighted?.annotation) || changed;
+						// The page may have been opened for this and still be drawing itself.
+						keepMarksOnTab(session.id, tab, [annotationId]);
 					}
 					rebindPageActionAnnotation(action, annotationId);
 					action.tabId = tabId;
@@ -20659,6 +21578,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 								note: noteText,
 								label: storedOnPageNoteTitle(action.noteLabel) || ON_PAGE_NOTE_DEFAULT_LABEL,
 								scrollIntoView: true,
+								...(action.framed ? { framed: true } : {}),
 							});
 							noteShown = true;
 						}
@@ -20675,6 +21595,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 							note: noteText,
 							label: storedOnPageNoteTitle(action.noteLabel) || ON_PAGE_NOTE_DEFAULT_LABEL,
 							scrollIntoView: true,
+							...(action.framed ? { framed: true } : {}),
 						});
 					}
 				}

@@ -157,6 +157,7 @@
 	let currentWindowId = null;
 	let sessionOverview = null;
 	let sessionLoading = false;
+	let lastSessionListRevision = null;
 	let sessionSwitching = false;
 	let pendingSessionPath = "";
 	let creatingSession = false;
@@ -851,10 +852,24 @@
 		return extractCitationMarkers(text).text;
 	}
 
+	// A turn of marks a chat app made names each mark with a marker of its own.
+	// Its headings ("Claude marked 2 passages on …") carry the page's title,
+	// which shares words with the page's passages, and must not be given a
+	// mark's chip for that.
+	let explicitCitationsOnly = false;
+	function renderChatAppReplyMarkdown(text, citationGroups, citationNumbering) {
+		explicitCitationsOnly = true;
+		try {
+			return renderReplyMarkdown(text, citationGroups, citationNumbering);
+		} finally {
+			explicitCitationsOnly = false;
+		}
+	}
+
 	function citationsForRenderedText(text, citationGroups) {
 		const { text: cleanedText, ids } = extractCitationMarkers(text);
 		const explicit = resolveExplicitCitations(ids, citationGroups);
-		const citations = explicit.length ? explicit : findCitationsForBlock(cleanedText, citationGroups);
+		const citations = explicit.length || explicitCitationsOnly ? explicit : findCitationsForBlock(cleanedText, citationGroups);
 		return { cleanedText, citations };
 	}
 
@@ -4433,7 +4448,7 @@
 		}
 	}
 
-	async function createNewSession() {
+	async function createNewSession({ keepPageMarks = false } = {}) {
 		assertSidebarConnected();
 		if (isFreshCurrentSession(currentState)) return;
 		invalidateSidebarSessionSnapshot();
@@ -4446,6 +4461,7 @@
 			const response = await chrome.runtime.sendMessage({
 				type: "sidebar:new-session",
 				windowId: await ensureCurrentWindowId(),
+				...(keepPageMarks ? { keepPageMarks: true } : {}),
 			});
 			if (!response?.ok) {
 				throw new Error(response?.error || "Could not create a new session.");
@@ -4512,6 +4528,9 @@
 				restoredPages: Array.isArray(response.restoredPages) ? response.restoredPages : [],
 				restoredCount: Number(response.restoredCount || 0),
 			};
+			// A restore can change what a turn says (a chat app's saved passages
+			// become highlights): show that now, not at the next poll.
+			await requestState().catch(() => {});
 			renderState({
 				...(currentState || {}),
 				status:
@@ -6086,19 +6105,27 @@
 		if (tools.length) parts.push(pluralize(tools.length, "step"));
 		// A retry that recovered is internal; the expanded log still marks the
 		// step "Recovered", but the one-line summary reports only outcomes.
-		const annotations = actions.filter((action) => action?.type === "annotation");
+		// A passage a chat app saved for a page that is not open is on no page
+		// yet, and one the page turned out not to have never will be: neither
+		// is counted as highlighted, and its note is not counted as added.
+		const waiting = (action) => action?.unopened === true || action?.missed === true;
+		const savedCount = actions.filter((action) => action?.type === "annotation" && action.unopened === true).length;
+		const missedCount = actions.filter((action) => action?.type === "annotation" && action.missed === true).length;
+		const annotations = actions.filter((action) => action?.type === "annotation" && !waiting(action));
 		const sourceKey = (action) => action.annotationId || action.key;
 		const isReused = (action) => action.reusedExisting || String(action.key || "").startsWith("scroll:");
 		const newHighlights = new Set(annotations.filter((action) => !isReused(action)).map(sourceKey));
 		const reusedHighlights = new Set(annotations.filter((action) => isReused(action) && !newHighlights.has(sourceKey(action))).map(sourceKey));
 		const highlightCount = newHighlights.size;
-		const noteCount = actions.filter((action) => action?.type === "note").length;
+		const noteCount = actions.filter((action) => action?.type === "note" && !waiting(action)).length;
 		const artifactCount = actions.filter((action) => action?.type === "artifact").length;
 		if (highlightCount) parts.push(`highlighted ${pluralize(highlightCount, "passage")}`);
 		if (reusedHighlights.size) parts.push(`reused ${pluralize(reusedHighlights.size, "source")}`);
 		if (noteCount) parts.push(`added ${pluralize(noteCount, "note")}`);
+		if (savedCount) parts.push(`saved ${pluralize(savedCount, "passage")}`);
+		if (missedCount) parts.push(`${pluralize(missedCount, "passage")} not found`);
 		if (artifactCount) parts.push(`saved ${pluralize(artifactCount, "page snapshot")}`);
-		if (!tools.length && actions.length && !highlightCount && !reusedHighlights.size && !noteCount && !artifactCount) {
+		if (!tools.length && actions.length && !highlightCount && !reusedHighlights.size && !noteCount && !artifactCount && !savedCount && !missedCount) {
 			parts.push(pluralize(actions.length, "page action"));
 		}
 		return parts.join(" · ");
@@ -6141,20 +6168,23 @@
 		const sourceActions = getTurnSourceActions(turn);
 		const supportMarkup = renderProgressDetails(turn);
 		const isVoiceTurn = /^\[Voice\]/i.test(String(turn?.userPrompt || "")) || /^realtime_|^socratic_/i.test(String(turn?.kind || ""));
+		// Marks another app (Claude, ChatGPT) made through the connector: the
+		// turn lists them, and that app wrote the notes.
+		const fromChatApp = typeof turn?.connectorOrigin === "string";
 		return `
 			<article class="onhand-entry ${turn?.error ? "error" : ""}" data-onhand-turn-id="${escapeAttribute(String(turn?.id || ""))}">
 				<div class="onhand-eyebrow">
 					<time>${escapeHtml(formatEntryTime(turn?.createdAt))}</time>
 					<span class="dot"></span>
-					<span>Onhand</span>
+					<span>${fromChatApp ? escapeHtml(turn.connectorOrigin || "A chat app") : "Onhand"}</span>
 					${turn?.voiceOrigin === "live" ? '<span class="dot"></span><span>Voice answer</span>' : ""}
-					${Array.isArray(turn?.pageActions) && turn.pageActions.length ? '<span class="dot"></span><span>Page-grounded</span>' : ""}
+					${fromChatApp ? `<span class="dot"></span><span>${Array.isArray(turn.connectorReads) ? "Pages it read" : "Marked from a chat"}</span>` : Array.isArray(turn?.pageActions) && turn.pageActions.length ? '<span class="dot"></span><span>Page-grounded</span>' : ""}
 				</div>
 				${turn?.userPrompt ? `<p class="onhand-q">${escapeHtml(turn.userPrompt)}</p>` : ""}
 				<div class="onhand-a ${turn?.pending ? "pending" : ""}">
 					${supportMarkup ? `<div class="onhand-support">${supportMarkup}</div>` : ""}
 						<div class="onhand-response">
-							${reply ? (isVoiceTurn && !turn?.error ? renderReplyMarkdownWithCitationFallback(reply, citationGroups, citationNumbering) : renderReplyMarkdown(reply, citationGroups, citationNumbering)) : '<p class="reply-placeholder">Thinking…</p>'}
+							${reply ? (fromChatApp ? renderChatAppReplyMarkdown(reply, citationGroups, citationNumbering) : isVoiceTurn && !turn?.error ? renderReplyMarkdownWithCitationFallback(reply, citationGroups, citationNumbering) : renderReplyMarkdown(reply, citationGroups, citationNumbering)) : '<p class="reply-placeholder">Thinking…</p>'}
 							${turn?.pending ? '<span class="onhand-cursor"></span>' : ""}
 							${renderRealtimeSourceButtons(sourceActions, `turn:${getStateSessionPath(currentState)}:${turn?.id || ""}`)}
 						</div>
@@ -6441,9 +6471,11 @@
 
 		// "Not helpful" opens a card (openAnswerFeedbackCard) where the reader says
 		// what went wrong and sees what would be sent before sending it. Failed
-		// turns have the error report instead.
+		// turns have the error report instead. Marks a chat app made through the
+		// connector are not Onhand's answer: the answer is in that app, and a
+		// report here would describe a turn no Onhand model took part in.
 		function renderAnswerFeedbackControl(turn, turnId) {
-			if (turn?.error || turn?.interrupted) return "";
+			if (turn?.error || turn?.interrupted || typeof turn?.connectorOrigin === "string") return "";
 			if (turn?.answerFeedback?.sentAt) return '<span class="onhand-feedback-note">Feedback sent. Thank you.</span>';
 			return `<button class="onhand-feedback-button" data-feedback-turn-id="${escapeAttribute(turnId)}" type="button" aria-expanded="false" aria-label="Report that this answer was not helpful">Not helpful</button>`;
 		}
@@ -7354,6 +7386,14 @@
 		}
 		sidebarConnectionError = "";
 		lastAcceptedSidebarState = response.state;
+		// A session can appear without this panel asking for one (a chat app's
+		// marks are kept as one): list sessions again when the runtime says so.
+		const listRevision = response.state?.sessionListRevision;
+		if (typeof listRevision === "number" && listRevision !== lastSessionListRevision) {
+			const firstLook = lastSessionListRevision === null;
+			lastSessionListRevision = listRevision;
+			if (!firstLook) void requestSessions().catch(() => {});
+		}
 		sidebarHistory = typeof response.historyRevision === "string" && response.historyRevision
 			? {
 				revision: response.historyRevision,
@@ -8193,6 +8233,16 @@
 		realtimeConnecting = true; realtimeError = "";
 		trackFeature("voice_started");
 		setRealtimeStatus("Connecting GPT-Live...");
+		// A session that records another app's highlights stays a record: a
+		// call started while one is open gets a session of its own.
+		if (currentState?.currentSession?.connectorClient) {
+			try {
+				await createNewSession({ keepPageMarks: true });
+			} catch (error) {
+				realtimeConnecting = false;
+				throw error;
+			}
+		}
 		const sessionPath = getStateSessionPath(currentState);
 		await loadLiveTranscript(sessionPath);
 		liveTranscriptStorageKey = `onhandLiveTranscript:${sessionPath}`;
