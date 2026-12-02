@@ -46,7 +46,7 @@ The privacy page's "Other AI apps" section says the same in the reader's terms. 
 ## What the reader sees
 
 - **Marks:** each conversation in a chat app is a session in Onhand's history, named "<App>: <question>". A tab shows one conversation's marks at a time.
-- **Reads:** every page an app reads, and every look at the list of open pages, is added to a session named "<App>: pages it read": the page's title and its site and path, never its text, and no title or address for a page in a private window. Before this, an app could read any open page without leaving a trace.
+- **Reads:** every page an app reads, and every look at the list of open pages, is added to a list in the options page under **Other AI apps** ("Pages these apps have read"): the app, the time, the page's title and its site and path, never its text, and no title or address for a page in a private window. The list is kept on the device (`onhandConnectorReads`, the most recent 100) and can be cleared there. It was a session in history for a day; the owner found it in the way of the conversations. Before this, an app could read any open page without leaving a trace.
 - **Nothing an app wrote reaches Onhand's own model.** These sessions are records; a question typed while one is open starts a new session.
 - **Usage counts:** where the reader shares diagnostics, each tool call is counted as a `feature_used` event named `connector_<read|highlight|tabs>_<claude|chatgpt|claude_code|codex|other>`.
 
@@ -80,7 +80,7 @@ Before a release that carries the connector, the stores' data-use forms need to 
 ## Tests
 
 ```sh
-node scripts/run-connector-regressions.mjs         # MCP logic, tab choice, tools, pairing, switches
+node scripts/run-connector-regressions.mjs         # MCP logic, tab choice, tools, pairing, switches, links, the list of reads
 node scripts/run-connector-relay-regressions.mjs   # the relay: limits, connections, counters
-node scripts/run-browser-runtime-regressions.mjs   # history sessions for marks and reads
+node scripts/run-browser-runtime-regressions.mjs   # history sessions for marks
 ```

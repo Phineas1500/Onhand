@@ -14,6 +14,7 @@ const REQUIRED_FILES = [
 	"packages/browser-extension/live-responses.js",
 	"packages/browser-extension/live-interruptions.js",
 	"packages/browser-extension/live-responses-files.js",
+	"packages/browser-extension/panel-page-capture.js",
 	"packages/browser-extension/options.html",
 	"packages/browser-extension/options.js",
 	"packages/browser-extension/onhand-runtime.bundle.js",

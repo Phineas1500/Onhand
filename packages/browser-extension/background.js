@@ -2,6 +2,7 @@ import "./live-voice.js";
 import "./live-interruptions.js";
 import "./connector.js";
 import { uploadLiveImage, uploadLiveText } from "./live-responses-files.js";
+import { createPanelPageCapture } from "./panel-page-capture.js";
 import { ONHAND_EXTENSION_RUNTIME_REVISION } from "./runtime-revision.js";
 import { createOnhandBrowserRuntime } from "./onhand-runtime.bundle.js";
 import { searchPdfCorpus } from "./pdf-corpus-search.bundle.js";
@@ -66,11 +67,19 @@ const FONT_ASSET_PATHS = Object.freeze({
 
 let creatingOffscreenDocument = null;
 let onhandBrowserRuntime = null;
-let lastFetchStatePageCapture = null;
 // The sidebar polls fetch-state every 900ms while the panel is open; a fresh
 // full-page capture per poll costs 50-700ms of renderer work on the active
 // tab. Idle polls reuse a short-lived capture instead.
 const FETCH_STATE_PAGE_CAPTURE_TTL_MS = 2500;
+// How long an answer to the panel waits for a new capture. Most pages answer
+// well inside this; one that does not must not hold the conversation back
+// (panel-page-capture.js).
+const FETCH_STATE_PAGE_CAPTURE_WAIT_MS = 250;
+const panelPageCapture = createPanelPageCapture({
+	capture: ({ windowId }) => handleCommand("capture_state", { windowId }),
+	ttlMs: FETCH_STATE_PAGE_CAPTURE_TTL_MS,
+	waitMs: FETCH_STATE_PAGE_CAPTURE_WAIT_MS,
+});
 const debuggerTaskChains = new Map();
 const tabCommandTaskChains = new Map();
 let operaToolbarHintTimer = null;
@@ -17402,6 +17411,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
 		if (message?.type === "sidebar:fetch-state") {
 			const runtime = getOnhandBrowserRuntime();
+			// A panel's first request after opening: after a while away it
+			// starts on an empty session, settled before any state is read.
+			if (message.panelOpening === true) await runtime.panelOpened();
 			let resolvedTab = null;
 			let tabCaptureError = "";
 			try {
@@ -17431,24 +17443,23 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 					// instead of queueing a new one; idle polls reuse a capture
 					// younger than the TTL. A cached capture is only served for the
 					// tab it was taken on.
+					//
+					// A new capture is waited for only briefly: the page answers
+					// when it can, and the conversation is not held back for it.
+					// One that is still being taken is marked pending here and
+					// arrives with a later poll.
 					const resolvedTabId = typeof state.tab?.id === "number" ? state.tab.id : null;
-					const cachedTabId = typeof lastFetchStatePageCapture?.tab?.id === "number" ? lastFetchStatePageCapture.tab.id : null;
-					const cacheMatchesTab =
-						Boolean(lastFetchStatePageCapture) && (cachedTabId == null || resolvedTabId == null || cachedTabId === resolvedTabId);
-					const cacheFresh = cacheMatchesTab && Date.now() - (lastFetchStatePageCapture.capturedAt || 0) < FETCH_STATE_PAGE_CAPTURE_TTL_MS;
+					let seen = null;
 					if (state.activeRequestId) {
-						if (cacheMatchesTab) {
-							state.tab = lastFetchStatePageCapture.tab || state.tab || null;
-							state.page = lastFetchStatePageCapture.page || null;
-						}
-					} else if (cacheFresh) {
-						state.tab = lastFetchStatePageCapture.tab || state.tab || null;
-						state.page = lastFetchStatePageCapture.page || null;
+						seen = panelPageCapture.cached(resolvedTabId);
 					} else {
-						const captured = await handleCommand("capture_state", { windowId: message.windowId });
-						lastFetchStatePageCapture = { tab: captured?.tab || null, page: captured?.page || null, capturedAt: Date.now() };
-						state.tab = captured?.tab || state.tab || null;
-						state.page = captured?.page || null;
+						seen = await panelPageCapture.look({ windowId: message.windowId, tabId: resolvedTabId });
+					}
+					if (seen?.error) throw seen.error;
+					if (seen?.pending) state.pageCapturePending = true;
+					if (seen && "page" in seen) {
+						state.tab = seen.tab || state.tab || null;
+						state.page = seen.page || null;
 					}
 				} catch (error) {
 					state.pageCaptureError = error?.message || String(error);
@@ -17633,6 +17644,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
 		if (message?.type === "sidebar:list-sessions") {
 			const runtime = getOnhandBrowserRuntime();
+			if (message.panelOpening === true) await runtime.panelOpened();
 			const response = await runtime.listSessions(typeof message.limit === "number" && Number.isFinite(message.limit) ? message.limit : undefined);
 			sendResponse({
 				ok: true,
@@ -18100,6 +18112,7 @@ chrome.windows.onRemoved.addListener(async (windowId) => {
 });
 
 // --- Connector (connector.js) ------------------------------------------------
+let connectorReadsQueue = Promise.resolve();
 //
 // Lets a chat app or agent the reader already uses read the pages they have
 // open and highlight passages on them: chat websites through Onhand's relay,
@@ -18165,10 +18178,18 @@ const connectorToolDeps = {
 	async allowLocalPages() {
 		return globalThis.OnhandConnector.isLocalRelayUrl(await connectorRelayUrl());
 	},
-	// A page an app read, or a look at the list of open pages, noted in
-	// history so the reader can see it: which page, never what it says.
+	// A page an app read, or a look at the list of open pages, added to the
+	// list in Onhand's settings so the reader can see it: which page, never
+	// what it says. One at a time, so two reads close together are both kept.
 	async recordRead(read) {
-		await getOnhandBrowserRuntime().recordConnectorRead(read);
+		const save = async () => {
+			const key = globalThis.OnhandConnector.READS_STORAGE_KEY;
+			const stored = await chrome.storage.local.get({ [key]: [] });
+			await chrome.storage.local.set({ [key]: globalThis.OnhandConnector.addRead(stored[key], read) });
+		};
+		const saved = connectorReadsQueue.then(save);
+		connectorReadsQueue = saved.catch(() => {});
+		await saved;
 	},
 	// One use of a connector tool, by its fixed name. Sent only where the
 	// reader shares usage data, like every other feature count.
@@ -18298,7 +18319,7 @@ async function openConnectorMarkLink(linkTabId, address) {
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 	const address = String(changeInfo?.url || "");
-	if (!address.includes("/go#")) return;
+	if (!globalThis.OnhandConnector.couldBeMarkLink(address)) return;
 	openConnectorMarkLink(tabId, address).catch((error) => log("Could not open a highlight link", error?.message || String(error)));
 });
 

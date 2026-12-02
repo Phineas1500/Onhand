@@ -422,6 +422,39 @@
         letter-spacing: 0.04em;
       }
 
+      .read-list {
+        list-style: none;
+        margin: 10px 0 8px;
+        padding: 0;
+        max-height: 280px;
+        overflow-y: auto;
+        font-size: 12.5px;
+        line-height: 1.45;
+      }
+
+      .read-list li {
+        display: flex;
+        gap: 10px;
+        padding: 4px 0;
+        border-top: 1px solid var(--rm-surface-2);
+        overflow-wrap: anywhere;
+      }
+
+      .read-list li:first-child {
+        border-top: 0;
+      }
+
+      .read-list time {
+        flex: 0 0 auto;
+        min-width: 9.5em;
+        color: var(--rm-subtext);
+        font: 11px/1.6 var(--rm-font-mono);
+      }
+
+      #connectorReads[open] > summary {
+        margin-bottom: 8px;
+      }
+
       .toast {
         position: fixed;
         left: 50%;
@@ -600,7 +633,7 @@
             <input id="connectorEnabled" type="checkbox" />
             <span>Let chat websites I connect (ChatGPT, Claude) read and highlight my open pages (experimental)</span>
           </label>
-          <p class="help">A chat website you give the link below can see which pages you have open, read them and highlight passages on them, so its answers can point at the page. It can also save highlights for pages it found by searching the web: Onhand opens such a page only when you follow a highlight's link, or choose Restore pages for that conversation. The model is the chat app's, not Onhand's. Page text reaches the chat app through Onhand's relay (connect.useonhand.com), which passes it on and does not store it. Every page an app reads is listed in Onhand's history, under that app's name.</p>
+          <p class="help">A chat website you give the link below can see which pages you have open, read them and highlight passages on them, so its answers can point at the page. It can also save highlights for pages it found by searching the web: Onhand opens such a page only when you follow a highlight's link, or choose Restore pages for that conversation. The model is the chat app's, not Onhand's. Page text reaches the chat app through Onhand's relay (connect.useonhand.com), which passes it on and does not store it. Every page an app reads is listed below, under “Pages these apps have read”.</p>
         </div>
         <div id="connectorDetails" hidden>
           <p id="connectorStatus" class="help" role="status"></p>
@@ -619,6 +652,15 @@
             <p id="newConnectorLinkHelp" class="help">Use this if the link may have reached someone else. The old link stops working at once, so each app you connected needs the new one.</p>
           </div>
         </div>
+        <details id="connectorReads">
+          <summary>Pages these apps have read</summary>
+          <p id="connectorReadsEmpty" class="help">Nothing yet. Every page an app reads through Onhand is listed here with its title and address, never its text.</p>
+          <ul id="connectorReadsList" class="read-list" hidden></ul>
+          <div id="connectorReadsFooter" hidden>
+            <p class="help">Kept on this device only: the most recent 100, with each page's title and address, never its text.</p>
+            <button id="clearConnectorReads" type="button">Clear this list</button>
+          </div>
+        </details>
         <details id="connectorLocalOptions">
           <summary>For developers: a program on this computer</summary>
           <div class="toggle-field">

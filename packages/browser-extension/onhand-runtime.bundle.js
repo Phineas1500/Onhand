@@ -91302,21 +91302,6 @@ function createEmptyState(session, settings2) {
   };
 }
 var CONNECTOR_GENERIC_CLIENT = "A chat app";
-function buildConnectorReadsReply(client, reads) {
-  const plain = (value, max) => truncate2(compactActionText(value).replace(/[*_`[\]<>()|\\]/g, " ").replace(/\s+/g, " ").trim(), max);
-  const clock = (iso) => {
-    const time = new Date(iso);
-    return Number.isNaN(time.getTime()) ? "" : time.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-  };
-  const lines = reads.map((read) => {
-    const when = clock(read.at);
-    const what = read.kind === "tabs" ? `the list of your open pages (${read.count === 1 ? "1 page" : `${Number(read.count) || 0} pages`}: titles and sites, not what the pages say)` : read.private ? `a ${read.kind === "pdf" ? "PDF" : "page"} in a private window` : `${read.kind === "pdf" ? "the PDF " : ""}\u201C${plain(read.title, 90) || "untitled"}\u201D${plain(read.address, 80) ? ` \xB7 ${plain(read.address, 80)}` : ""}`;
-    return `- ${when ? `${when}: ` : ""}${what}`;
-  });
-  return `${client} read through Onhand:
-
-${lines.join("\n")}`;
-}
 function buildConnectorTurnReply(client, actions) {
   const pages = /* @__PURE__ */ new Map();
   for (const highlight of actions.filter((action) => action?.type === "annotation" && String(action.key || "").startsWith("highlight:"))) {
@@ -98730,6 +98715,58 @@ function createOnhandBrowserRuntime(host) {
       sessionTransitionInProgress = false;
     }
   }
+  const PANEL_FRESH_SESSION_AFTER_MS = 60 * 60 * 1e3;
+  const PANEL_SEEN_STORAGE_KEY = "onhandPanelSeenAt";
+  const PANEL_SEEN_SAVE_EVERY_MS = 60 * 1e3;
+  let panelSeenAt = null;
+  let panelSeenSavedAt = 0;
+  let panelOpening = null;
+  async function readPanelSeenAt() {
+    if (panelSeenAt === null) {
+      const stored = await chrome.storage.local.get({ [PANEL_SEEN_STORAGE_KEY]: 0 }).catch(() => ({}));
+      if (panelSeenAt === null) panelSeenAt = Math.max(0, Number(stored?.[PANEL_SEEN_STORAGE_KEY]) || 0);
+    }
+    return panelSeenAt;
+  }
+  async function notePanelSeen(now = Date.now()) {
+    await readPanelSeenAt();
+    panelSeenAt = now;
+    if (now - panelSeenSavedAt < PANEL_SEEN_SAVE_EVERY_MS) return;
+    panelSeenSavedAt = now;
+    await chrome.storage.local.set({ [PANEL_SEEN_STORAGE_KEY]: now }).catch(() => {
+    });
+  }
+  function panelOpened(now = Date.now()) {
+    if (panelOpening) return panelOpening;
+    const opening = (async () => {
+      const lastSeen = await readPanelSeenAt();
+      if (now - lastSeen < PANEL_FRESH_SESSION_AFTER_MS) return { fresh: false };
+      if (activeRequest || activeAgent || submissionInProgress || sessionTransitionInProgress) return { fresh: false };
+      const store2 = await loadStore();
+      const current = store2.sessions[store2.currentSessionId];
+      if (!current || !current.turns.length && !current.messages.length) return { fresh: false };
+      if (now - (Date.parse(current.updatedAt) || 0) < PANEL_FRESH_SESSION_AFTER_MS) return { fresh: false };
+      if (activeRequest || activeAgent || submissionInProgress || sessionTransitionInProgress) return { fresh: false };
+      await runSessionTransition(async () => {
+        const session = createSession();
+        session.learnerState = setLearnerStateMode(session.learnerState, store2.settings.learningMode ? "learning" : "answer");
+        store2.sessions[session.id] = session;
+        store2.currentSessionId = session.id;
+        await saveStore(store2, { sessions: [session] });
+        uiState = createEmptyState(session, store2.settings);
+        sessionListRevision += 1;
+      });
+      return { fresh: true };
+    })().catch((error2) => {
+      host.log?.("onhand could not start a fresh session for a reopened panel", error2);
+      return { fresh: false };
+    });
+    panelOpening = opening;
+    void opening.finally(() => {
+      if (panelOpening === opening) panelOpening = null;
+    });
+    return opening;
+  }
   function requestHostFor(request2) {
     const run = (operation) => {
       if (activeRequest !== request2) return Promise.reject(new Error("Onhand request is no longer active."));
@@ -98874,9 +98911,17 @@ function createOnhandBrowserRuntime(host) {
       };
       delete settings2.voiceEngine;
       const sessions = {};
+      const retiredReadSessionIds = [];
       for (const record of await getAllSessionRecords()) {
+        if (record?.connector?.reads === true) {
+          retiredReadSessionIds.push(String(record.id || ""));
+          continue;
+        }
         const session = normalizeSession(record);
         sessions[session.id] = session;
+      }
+      if (retiredReadSessionIds.length) {
+        await deleteSessionRecords(retiredReadSessionIds).catch((error2) => host.log?.("onhand could not remove a retired read list", error2));
       }
       const legacySessions = raw.sessions && typeof raw.sessions === "object" ? raw.sessions : null;
       const migratedSessions = [];
@@ -99462,6 +99507,7 @@ function createOnhandBrowserRuntime(host) {
     if (!sessionId || store2.sessions[sessionId]) return;
     try {
       for (const record of await getAllSessionRecords()) {
+        if (record?.connector?.reads === true) continue;
         const session = normalizeSession(record);
         if (!store2.sessions[session.id]) store2.sessions[session.id] = session;
       }
@@ -99796,7 +99842,7 @@ function createOnhandBrowserRuntime(host) {
   };
   const newConnectorChatCode = () => Array.from(crypto.getRandomValues(new Uint8Array(8)), (value) => CONNECTOR_CHAT_CODE_ALPHABET[value % CONNECTOR_CHAT_CODE_ALPHABET.length]).join("");
   function findConnectorSession(store2, call) {
-    const sessions = Object.values(store2.sessions).filter((candidate) => candidate?.connector && !candidate.connector.reads);
+    const sessions = Object.values(store2.sessions).filter((candidate) => candidate?.connector);
     if (call.chat) return sessions.find((candidate) => candidate.connector.chat === call.chat) || null;
     const latest = sessions.filter((candidate) => candidate.connector.client === call.client).sort((left, right) => String(right.updatedAt || "").localeCompare(String(left.updatedAt || "")))[0];
     const last = latest?.turns[latest.turns.length - 1];
@@ -99932,7 +99978,7 @@ function createOnhandBrowserRuntime(host) {
   }
   const refreshConnectorTurnReplies = (session) => {
     for (const turn of session.turns || []) {
-      if (typeof turn.connectorOrigin === "string" && !turn.connectorReads) turn.reply = buildConnectorTurnReply(turn.connectorOrigin, turn.pageActions || []);
+      if (typeof turn.connectorOrigin === "string") turn.reply = buildConnectorTurnReply(turn.connectorOrigin, turn.pageActions || []);
     }
     session.messages = createStoredConversationMessages(session.turns);
   };
@@ -100295,50 +100341,6 @@ function createOnhandBrowserRuntime(host) {
         sites: marks.map((mark) => mark?.highlight.savedUrl ? savedPageSite(mark.highlight.savedUrl) : ""),
         chat
       };
-    };
-    const result = connectorRecordQueue.then(save);
-    connectorRecordQueue = result.catch(() => {
-    });
-    return await result;
-  }
-  const CONNECTOR_READ_STRETCH_MS = 30 * 60 * 1e3;
-  const CONNECTOR_READS_PER_TURN = 60;
-  const CONNECTOR_READ_TURNS_KEPT = 30;
-  async function recordConnectorRead(input = {}) {
-    const save = async () => {
-      const client = compactActionText(input.client).slice(0, 40) || CONNECTOR_GENERIC_CLIENT;
-      const kind = input.kind === "pdf" || input.kind === "tabs" ? input.kind : "page";
-      const hidden = input.private === true;
-      const read = {
-        at: nowIso(),
-        kind,
-        ...kind === "tabs" ? { count: Math.max(0, Math.floor(Number(input.count) || 0)) } : {},
-        ...kind !== "tabs" && hidden ? { private: true } : {},
-        ...kind !== "tabs" && !hidden ? { title: truncate2(compactActionText(input.title), 120), address: truncate2(compactActionText(input.address), 120) } : {}
-      };
-      const store2 = await loadStore();
-      let session = Object.values(store2.sessions).find((candidate) => candidate?.connector?.reads && candidate.connector.client === client) || null;
-      if (!session) {
-        session = createSession(`${client}: pages it read`);
-        session.connector = { client, titled: true, reads: true };
-        store2.sessions[session.id] = session;
-      }
-      const last = session.turns[session.turns.length - 1];
-      const lastRead = last?.connectorReads?.[last.connectorReads.length - 1];
-      const continues = Boolean(lastRead && Date.now() - (Date.parse(lastRead.at) || 0) < CONNECTOR_READ_STRETCH_MS);
-      const turn = continues ? last : { id: `connector-reads:${crypto.randomUUID()}`, connectorOrigin: client, connectorReads: [], userPrompt: "", reply: "", createdAt: nowIso(), activities: [], pageActions: [], pending: false, error: false };
-      const same = (other) => other.kind === read.kind && Boolean(other.private) === Boolean(read.private) && (other.title || "") === (read.title || "") && (other.address || "") === (read.address || "") && (kind !== "tabs" || other.count === read.count);
-      turn.connectorReads = [...(turn.connectorReads || []).filter((other) => hidden || !same(other)), read].slice(-CONNECTOR_READS_PER_TURN);
-      turn.reply = buildConnectorReadsReply(client, turn.connectorReads);
-      if (!continues) session.turns = [...session.turns, turn].slice(-CONNECTOR_READ_TURNS_KEPT);
-      session.messages = createStoredConversationMessages(session.turns);
-      session.updatedAt = nowIso();
-      await saveStore(store2, { sessions: [session] });
-      sessionListRevision += 1;
-      if (store2.currentSessionId === session.id && !activeRequest) {
-        await publishState({ currentSession: buildSessionState(session), turns: session.turns, messages: buildConversationMessages(session.messages), pageActions: session.pageActions });
-      }
-      return { sessionId: session.id };
     };
     const result = connectorRecordQueue.then(save);
     connectorRecordQueue = result.catch(() => {
@@ -103233,7 +103235,13 @@ ${notice}` : text;
     async getState() {
       return await getPublicState();
     },
+    // A side panel has just opened: after a while away it starts on an
+    // empty session. Resolves with { fresh } once that is settled.
+    async panelOpened(params = {}) {
+      return await panelOpened(typeof params.now === "number" ? params.now : Date.now());
+    },
     async getSidebarState(params = {}) {
+      await notePanelSeen(typeof params.now === "number" ? params.now : Date.now());
       const state2 = await getPublicState(params);
       const inputs = [state2.currentSession?.sessionId, state2.turns, state2.messages, persistedStateRevision, assistantDraftRevision];
       if (!sidebarHistoryInputs || inputs.some((value, index) => value !== sidebarHistoryInputs[index])) {
@@ -103319,9 +103327,6 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
     },
     async recordConnectorMarks(request2) {
       return await recordConnectorMarks(request2);
-    },
-    async recordConnectorRead(request2) {
-      return await recordConnectorRead(request2);
     },
     async getSettings() {
       return await getPublicSettings();

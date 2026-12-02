@@ -96,22 +96,7 @@ interface RuntimeSession {
 	// context, and a question asked while it is open starts a new session.
 	// chat: the code that names the conversation in the chat app (see
 	// recordConnectorMarks).
-	// reads: the session lists the pages that app read (recordConnectorRead)
-	// and holds no marks; there is one per app.
-	connector?: { client: string; titled?: boolean; chat?: string; reads?: boolean };
-}
-
-// One page a chat app read through the connector, or one look at the list of
-// open pages: which page and when, never what the page says.
-interface ConnectorRead {
-	at: string;
-	kind: "page" | "pdf" | "tabs";
-	title?: string;
-	address?: string;
-	// Read in a private window: kept without its title or address.
-	private?: boolean;
-	// For "tabs": how many pages the list showed.
-	count?: number;
+	connector?: { client: string; titled?: boolean; chat?: string };
 }
 
 interface RuntimeSettings {
@@ -193,8 +178,6 @@ interface UiTurn {
 	// The chat app that made this turn's marks through the connector ("Claude").
 	// Present (possibly as the generic "A chat app") only on such turns.
 	connectorOrigin?: string;
-	// Set on a turn that lists pages a chat app read, not marks it made.
-	connectorReads?: ConnectorRead[];
 	userPrompt: string;
 	reply: string;
 	activities: UiActivity[];
@@ -4615,28 +4598,6 @@ function createEmptyState(session: RuntimeSession | null, settings: RuntimeSetti
 }
 
 const CONNECTOR_GENERIC_CLIENT = "A chat app";
-
-// What the side panel shows for a turn that lists the pages a chat app read.
-// Titles and addresses come from the pages: markup characters are taken out,
-// so a title cannot draw a link, a chip or formatting in the panel.
-function buildConnectorReadsReply(client: string, reads: ConnectorRead[]) {
-	const plain = (value: unknown, max: number) => truncate(compactActionText(value).replace(/[*_`[\]<>()|\\]/g, " ").replace(/\s+/g, " ").trim(), max);
-	const clock = (iso: string) => {
-		const time = new Date(iso);
-		return Number.isNaN(time.getTime()) ? "" : time.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-	};
-	const lines = reads.map((read) => {
-		const when = clock(read.at);
-		const what =
-			read.kind === "tabs"
-				? `the list of your open pages (${read.count === 1 ? "1 page" : `${Number(read.count) || 0} pages`}: titles and sites, not what the pages say)`
-				: read.private
-					? `a ${read.kind === "pdf" ? "PDF" : "page"} in a private window`
-					: `${read.kind === "pdf" ? "the PDF " : ""}“${plain(read.title, 90) || "untitled"}”${plain(read.address, 80) ? ` · ${plain(read.address, 80)}` : ""}`;
-		return `- ${when ? `${when}: ` : ""}${what}`;
-	});
-	return `${client} read through Onhand:\n\n${lines.join("\n")}`;
-}
 
 // What the side panel shows for a turn of marks a chat app made: one line per
 // mark, each ending in the marker the panel turns into a chip that jumps to
@@ -14985,6 +14946,77 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		try { return await run(); } finally { sessionTransitionInProgress = false; }
 	}
 
+	// Opening the side panel after a while starts on an empty session. The
+	// conversation left behind is about whatever was being read then; shown
+	// again hours later beside another page, it is in the way, and a question
+	// typed under it would carry it along. It stays in history, one click
+	// away. A panel that is open is asked for its state about once a second,
+	// so "a while" is measured from the last time any panel asked, or from
+	// the last change to the conversation if that is later (an answer that
+	// finished after the panel was shut).
+	const PANEL_FRESH_SESSION_AFTER_MS = 60 * 60 * 1000;
+	const PANEL_SEEN_STORAGE_KEY = "onhandPanelSeenAt";
+	const PANEL_SEEN_SAVE_EVERY_MS = 60 * 1000;
+	let panelSeenAt: number | null = null;
+	let panelSeenSavedAt = 0;
+	let panelOpening: Promise<{ fresh: boolean }> | null = null;
+
+	async function readPanelSeenAt() {
+		if (panelSeenAt === null) {
+			const stored = await chrome.storage.local.get({ [PANEL_SEEN_STORAGE_KEY]: 0 }).catch(() => ({}) as any);
+			// Something may have noted a newer time while this was being read.
+			if (panelSeenAt === null) panelSeenAt = Math.max(0, Number(stored?.[PANEL_SEEN_STORAGE_KEY]) || 0);
+		}
+		return panelSeenAt;
+	}
+
+	// A panel asked for its state. Kept in memory, and written at most once a
+	// minute so the time outlives the background being put to sleep.
+	async function notePanelSeen(now = Date.now()) {
+		await readPanelSeenAt();
+		panelSeenAt = now;
+		if (now - panelSeenSavedAt < PANEL_SEEN_SAVE_EVERY_MS) return;
+		panelSeenSavedAt = now;
+		await chrome.storage.local.set({ [PANEL_SEEN_STORAGE_KEY]: now }).catch(() => {});
+	}
+
+	// A panel has just opened. Both of its first requests (its state and the
+	// list of sessions) wait for this, so neither shows the old conversation
+	// for a moment first.
+	function panelOpened(now = Date.now()): Promise<{ fresh: boolean }> {
+		if (panelOpening) return panelOpening;
+		const opening = (async () => {
+			const lastSeen = await readPanelSeenAt();
+			if (now - lastSeen < PANEL_FRESH_SESSION_AFTER_MS) return { fresh: false };
+			if (activeRequest || activeAgent || submissionInProgress || sessionTransitionInProgress) return { fresh: false };
+			const store = await loadStore();
+			const current = store.sessions[store.currentSessionId] as RuntimeSession | undefined;
+			if (!current || (!current.turns.length && !current.messages.length)) return { fresh: false };
+			if (now - (Date.parse(current.updatedAt) || 0) < PANEL_FRESH_SESSION_AFTER_MS) return { fresh: false };
+			if (activeRequest || activeAgent || submissionInProgress || sessionTransitionInProgress) return { fresh: false };
+			// The page is left as it is: the marks on it are the reader's to
+			// keep looking at, and they are still in the session left behind.
+			await runSessionTransition(async () => {
+				const session = createSession();
+				session.learnerState = setLearnerStateMode(session.learnerState, store.settings.learningMode ? "learning" : "answer");
+				store.sessions[session.id] = session;
+				store.currentSessionId = session.id;
+				await saveStore(store, { sessions: [session] });
+				uiState = createEmptyState(session, store.settings);
+				sessionListRevision += 1;
+			});
+			return { fresh: true };
+		})().catch((error) => {
+			host.log?.("onhand could not start a fresh session for a reopened panel", error);
+			return { fresh: false };
+		});
+		panelOpening = opening;
+		void opening.finally(() => {
+			if (panelOpening === opening) panelOpening = null;
+		});
+		return opening;
+	}
+
 	function requestHostFor(request: any): RuntimeHost {
 		const run = <T>(operation: () => Promise<T>) => {
 			if (activeRequest !== request) return Promise.reject(new Error("Onhand request is no longer active."));
@@ -15152,9 +15184,20 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			// Retired with the Realtime engine (October 2026); Live is the only engine.
 			delete (settings as any).voiceEngine;
 			const sessions: Record<string, RuntimeSession> = {};
+			// For one day in December 2026, development builds kept the pages a
+			// chat app read as a session of its own ("<App>: pages it read").
+			// That list is in Onhand's settings now, and those sessions go.
+			const retiredReadSessionIds: string[] = [];
 			for (const record of await getAllSessionRecords()) {
+				if ((record as any)?.connector?.reads === true) {
+					retiredReadSessionIds.push(String((record as any).id || ""));
+					continue;
+				}
 				const session = normalizeSession(record);
 				sessions[session.id] = session;
+			}
+			if (retiredReadSessionIds.length) {
+				await deleteSessionRecords(retiredReadSessionIds).catch((error) => host.log?.("onhand could not remove a retired read list", error));
 			}
 			// Migrate sessions out of the legacy single-blob layout. Existing
 			// per-session records win so a stale legacy blob cannot clobber
@@ -15897,6 +15940,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		// context without clobbering live in-memory state.
 		try {
 			for (const record of await getAllSessionRecords()) {
+				if ((record as any)?.connector?.reads === true) continue;
 				const session = normalizeSession(record);
 				if (!store.sessions[session.id]) store.sessions[session.id] = session;
 			}
@@ -16219,7 +16263,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 
 	function findConnectorSession(store: any, call: { client: string; chat: string; question: string }) {
 		// The list of pages an app read is a session of its own and takes no marks.
-		const sessions = (Object.values(store.sessions) as RuntimeSession[]).filter((candidate) => candidate?.connector && !candidate.connector.reads);
+		const sessions = (Object.values(store.sessions) as RuntimeSession[]).filter((candidate) => candidate?.connector);
 		if (call.chat) return sessions.find((candidate) => candidate.connector!.chat === call.chat) || null;
 		const latest = sessions
 			.filter((candidate) => candidate.connector!.client === call.client)
@@ -16413,7 +16457,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 
 	const refreshConnectorTurnReplies = (session: RuntimeSession) => {
 		for (const turn of session.turns || []) {
-			if (typeof turn.connectorOrigin === "string" && !turn.connectorReads) turn.reply = buildConnectorTurnReply(turn.connectorOrigin, turn.pageActions || []);
+			if (typeof turn.connectorOrigin === "string") turn.reply = buildConnectorTurnReply(turn.connectorOrigin, turn.pageActions || []);
 		}
 		session.messages = createStoredConversationMessages(session.turns);
 	};
@@ -16835,63 +16879,6 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				sites: marks.map((mark) => (mark?.highlight.savedUrl ? savedPageSite(mark.highlight.savedUrl) : "")),
 				chat,
 			};
-		};
-		const result = connectorRecordQueue.then(save);
-		connectorRecordQueue = result.catch(() => {});
-		return await result;
-	}
-
-	// A chat app read a page through the connector, or looked at the list of
-	// open pages. Until this was kept, only the highlights an app made left a
-	// trace, and an app could read any open page unseen. Each app has one
-	// session, "<App>: pages it read", that lists them: reads close together
-	// share a turn, and the oldest are dropped. It is a record like a session
-	// of marks: nothing in it reaches Onhand's own model, and deleting the
-	// session clears the list.
-	const CONNECTOR_READ_STRETCH_MS = 30 * 60 * 1000;
-	const CONNECTOR_READS_PER_TURN = 60;
-	const CONNECTOR_READ_TURNS_KEPT = 30;
-
-	async function recordConnectorRead(input: any = {}) {
-		const save = async () => {
-			const client = compactActionText(input.client).slice(0, 40) || CONNECTOR_GENERIC_CLIENT;
-			const kind: ConnectorRead["kind"] = input.kind === "pdf" || input.kind === "tabs" ? input.kind : "page";
-			const hidden = input.private === true;
-			const read: ConnectorRead = {
-				at: nowIso(),
-				kind,
-				...(kind === "tabs" ? { count: Math.max(0, Math.floor(Number(input.count) || 0)) } : {}),
-				...(kind !== "tabs" && hidden ? { private: true } : {}),
-				...(kind !== "tabs" && !hidden ? { title: truncate(compactActionText(input.title), 120), address: truncate(compactActionText(input.address), 120) } : {}),
-			};
-			const store = await loadStore();
-			let session = (Object.values(store.sessions) as RuntimeSession[]).find((candidate) => candidate?.connector?.reads && candidate.connector.client === client) || null;
-			if (!session) {
-				session = createSession(`${client}: pages it read`);
-				session.connector = { client, titled: true, reads: true };
-				store.sessions[session.id] = session;
-			}
-			const last = session.turns[session.turns.length - 1];
-			const lastRead = last?.connectorReads?.[last.connectorReads.length - 1];
-			const continues = Boolean(lastRead && Date.now() - (Date.parse(lastRead.at) || 0) < CONNECTOR_READ_STRETCH_MS);
-			const turn: UiTurn = continues
-				? last
-				: { id: `connector-reads:${crypto.randomUUID()}`, connectorOrigin: client, connectorReads: [], userPrompt: "", reply: "", createdAt: nowIso(), activities: [], pageActions: [], pending: false, error: false };
-			// The same page read again within the stretch (a retry, a second
-			// question) is one line, moved to the end with its new time.
-			const same = (other: ConnectorRead) =>
-				other.kind === read.kind && Boolean(other.private) === Boolean(read.private) && (other.title || "") === (read.title || "") && (other.address || "") === (read.address || "") && (kind !== "tabs" || other.count === read.count);
-			turn.connectorReads = [...(turn.connectorReads || []).filter((other) => hidden || !same(other)), read].slice(-CONNECTOR_READS_PER_TURN);
-			turn.reply = buildConnectorReadsReply(client, turn.connectorReads);
-			if (!continues) session.turns = [...session.turns, turn].slice(-CONNECTOR_READ_TURNS_KEPT);
-			session.messages = createStoredConversationMessages(session.turns);
-			session.updatedAt = nowIso();
-			await saveStore(store, { sessions: [session] });
-			sessionListRevision += 1;
-			if (store.currentSessionId === session.id && !activeRequest) {
-				await publishState({ currentSession: buildSessionState(session), turns: session.turns, messages: buildConversationMessages(session.messages), pageActions: session.pageActions });
-			}
-			return { sessionId: session.id };
 		};
 		const result = connectorRecordQueue.then(save);
 		connectorRecordQueue = result.catch(() => {});
@@ -20225,7 +20212,14 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			return await getPublicState();
 		},
 
-		async getSidebarState(params: { knownHistoryRevision?: string; activeUrl?: string } = {}) {
+		// A side panel has just opened: after a while away it starts on an
+		// empty session. Resolves with { fresh } once that is settled.
+		async panelOpened(params: { now?: number } = {}) {
+			return await panelOpened(typeof params.now === "number" ? params.now : Date.now());
+		},
+
+		async getSidebarState(params: { knownHistoryRevision?: string; activeUrl?: string; now?: number } = {}) {
+			await notePanelSeen(typeof params.now === "number" ? params.now : Date.now());
 			const state = await getPublicState(params);
 			const inputs = [state.currentSession?.sessionId, state.turns, state.messages, persistedStateRevision, assistantDraftRevision];
 			if (!sidebarHistoryInputs || inputs.some((value, index) => value !== sidebarHistoryInputs![index])) {
@@ -20325,9 +20319,6 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		},
 		async recordConnectorMarks(request: any) {
 			return await recordConnectorMarks(request);
-		},
-		async recordConnectorRead(request: any) {
-			return await recordConnectorRead(request);
 		},
 
 		async getSettings() {

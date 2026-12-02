@@ -81,7 +81,7 @@ For reliability and to prevent abuse, the relay counts each request from a chat 
 
 Your connector link contains a pairing code that tells the relay which browser is yours. Anyone who has the link can read the pages open in your browser while the connector is on, so treat it like a password. You can replace it at any time in the options page; the old link stops working at once.
 
-On your device, Onhand's history keeps a record of each page a connected app reads (the page's title and site, not its text) and of the highlights and notes the app makes. If you share diagnostics, each use of the connector is also counted by tool and by app (Claude, ChatGPT, Claude Code, Codex or other); the count carries nothing about the page or the request.
+On your device, Onhand's options page lists the pages a connected app has read (each page's title and site, not its text), and Onhand's history keeps the highlights and notes the app makes. If you share diagnostics, each use of the connector is also counted by tool and by app (Claude, ChatGPT, Claude Code, Codex or other); the count carries nothing about the page or the request.
 
 Developers can connect a program on their own computer instead. Onhand then talks to that program on the computer only, and the relay is not used.
 

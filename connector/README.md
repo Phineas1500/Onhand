@@ -33,7 +33,7 @@ The first call after the program starts can wait up to about half a minute while
 - `read_open_page`: the text of one page or PDF, in parts for a long one.
 - `highlight_on_page`: highlights passages, with optional notes, on an open page, or saves them for a page the app found by searching (that page opens only when the reader follows a highlight's link).
 
-Every page an app reads is listed for the reader in Onhand's history, in a session named after the app.
+Every page an app reads is listed for the reader in Onhand's options, under Other AI apps.
 
 ## Tests
 

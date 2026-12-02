@@ -808,9 +808,57 @@ document.getElementById("confirmNewConnectorLink").addEventListener("click", asy
 		reportError(error);
 	}
 });
+// The pages apps have read (connector.js: addRead), newest first. Titles and
+// addresses come from the pages, so they are set as text, never as markup.
+const connectorReadsListEl = document.getElementById("connectorReadsList");
+const connectorReadsEmptyEl = document.getElementById("connectorReadsEmpty");
+const connectorReadsFooterEl = document.getElementById("connectorReadsFooter");
+function connectorReadTime(at) {
+	const time = new Date(Number(at) || 0);
+	if (!Number(at) || Number.isNaN(time.getTime())) return "";
+	const clock = time.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+	return time.toDateString() === new Date().toDateString() ? `Today, ${clock}` : `${time.toLocaleDateString([], { month: "short", day: "numeric" })}, ${clock}`;
+}
+async function renderConnectorReads() {
+	const stored = await chrome.storage.local.get({ [connector.READS_STORAGE_KEY]: [] });
+	const reads = (Array.isArray(stored[connector.READS_STORAGE_KEY]) ? stored[connector.READS_STORAGE_KEY] : []).filter((read) => read && typeof read === "object");
+	connectorReadsListEl.replaceChildren(
+		...reads
+			.slice()
+			.reverse()
+			.map((read) => {
+				const item = document.createElement("li");
+				const when = document.createElement("time");
+				when.textContent = connectorReadTime(read.at);
+				const what = document.createElement("span");
+				what.textContent = connector.readInWords(read);
+				item.append(when, what);
+				return item;
+			}),
+	);
+	connectorReadsListEl.hidden = reads.length === 0;
+	connectorReadsFooterEl.hidden = reads.length === 0;
+	connectorReadsEmptyEl.hidden = reads.length > 0;
+}
+document.getElementById("clearConnectorReads").addEventListener("click", async () => {
+	try {
+		await chrome.storage.local.set({ [connector.READS_STORAGE_KEY]: [] });
+		await renderConnectorReads();
+		showToast("List cleared");
+	} catch (error) {
+		reportError(error);
+	}
+});
+chrome.storage.onChanged.addListener((changes, area) => {
+	if (area === "local" && changes[connector.READS_STORAGE_KEY] && !IS_FIREFOX) renderConnectorReads().catch(() => {});
+});
+
 // Firefox builds leave the connector out for now: it has not been run there.
 if (IS_FIREFOX) connectorSectionEl.hidden = true;
-else renderConnector().catch(reportError);
+else {
+	renderConnector().catch(reportError);
+	renderConnectorReads().catch(reportError);
+}
 // Chrome lets Onhand read file:// pages only after the reader turns on file
 // access for it. Changing that restarts Onhand, which closes this page, so the
 // state is read once. Firefox can't grant it; its viewer asks for a local PDF.
