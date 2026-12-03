@@ -27369,8 +27369,113 @@ async function pdfSearchOne(options = {}) {
     ...textLayer ? { textLayer } : {}
   };
 }
+var PDF_SECTION_LIST_MAX = 60;
+var PDF_SECTION_TITLE_MAX_CHARS = 80;
+var PDF_SECTION_HEADING_SCAN_MAX_PAGES = 120;
+var PDF_SECTION_MIN_NUMBERED_HEADINGS = 3;
+var PDF_SECTION_WAIT_MS = 600;
+var pdfSections = [];
+var pdfSectionsLoad = null;
+async function outlineEntryPageNumber(pdf, dest) {
+  const explicit = typeof dest === "string" ? await pdf.getDestination(dest) : dest;
+  const target = Array.isArray(explicit) ? explicit[0] : null;
+  if (Number.isInteger(target)) return Number(target) + 1;
+  if (target && typeof target === "object") return Number(await pdf.getPageIndex(target)) + 1;
+  return 0;
+}
+async function readOutlineSections(pdf) {
+  const sections = [];
+  const walk = async (items, level) => {
+    for (const item of Array.isArray(items) ? items : []) {
+      if (sections.length >= PDF_SECTION_LIST_MAX * 8) return;
+      const title = normalizeText(item?.title).slice(0, PDF_SECTION_TITLE_MAX_CHARS);
+      let pageNumber = 0;
+      try {
+        pageNumber = await outlineEntryPageNumber(pdf, item?.dest);
+      } catch {
+      }
+      if (title && pageNumber > 0) sections.push({ title, pageNumber, level });
+      if (level < 2) await walk(item?.items, level + 1);
+    }
+  };
+  let top = await pdf.getOutline();
+  while (Array.isArray(top) && top.length === 1 && Array.isArray(top[0]?.items) && top[0].items.length > 1) top = top[0].items;
+  await walk(top, 1);
+  const kept = sections.length > PDF_SECTION_LIST_MAX ? sections.filter((section) => section.level === 1) : sections;
+  return kept.slice(0, PDF_SECTION_LIST_MAX);
+}
+var NUMBERED_HEADING_LINE = new RegExp("^(\\d{1,2})\\.?\\s+(\\p{Lu}[\\p{L}\\p{N} ,:&'\u2019()\\/\u2013-]{2,70})$", "u");
+function numberedHeadingOnLine(line) {
+  const text = normalizeText(line);
+  const match = NUMBERED_HEADING_LINE.exec(text);
+  if (!match || /[.,:–-]$/.test(match[2]) || match[2].split(" ").length > 9) return null;
+  return { number: Number(match[1]), title: text.slice(0, PDF_SECTION_TITLE_MAX_CHARS) };
+}
+function numberedHeadingRun(lines) {
+  const sections = [];
+  let index = 0;
+  for (let wanted = 1; index < lines.length; wanted += 1) {
+    const nextAt = lines.findIndex((line, at) => at >= index && line.number === wanted + 1);
+    const span = lines.slice(index, nextAt < 0 ? lines.length : nextAt);
+    const own = span.filter((line) => line.number === wanted);
+    if (!own.length) break;
+    const heading = nextAt < 0 ? own[0] : own[own.length - 1];
+    sections.push({ title: heading.title, pageNumber: heading.pageNumber, level: 1 });
+    if (nextAt < 0) break;
+    index = nextAt;
+  }
+  return sections.length >= PDF_SECTION_MIN_NUMBERED_HEADINGS ? sections.slice(0, PDF_SECTION_LIST_MAX) : [];
+}
+async function readNumberedHeadingSections(pdf) {
+  const lines = [];
+  const pageCount = Math.min(Number(pdf?.numPages || 0), PDF_SECTION_HEADING_SCAN_MAX_PAGES);
+  for (let pageNumber = 1; pageNumber <= pageCount; pageNumber += 1) {
+    let items = [];
+    try {
+      items = (await (await pdf.getPage(pageNumber)).getTextContent()).items || [];
+    } catch {
+      continue;
+    }
+    let line = "";
+    const endLine = () => {
+      const heading = numberedHeadingOnLine(line);
+      if (heading) lines.push({ ...heading, pageNumber });
+      line = "";
+    };
+    for (const item of items) {
+      line += typeof item?.str === "string" ? item.str : "";
+      if (item?.hasEOL) endLine();
+    }
+    endLine();
+  }
+  return numberedHeadingRun(lines);
+}
+function loadPdfSections(pdf) {
+  pdfSections = [];
+  const load = (async () => {
+    let sections = [];
+    try {
+      sections = await readOutlineSections(pdf);
+    } catch {
+    }
+    if (sections.length < PDF_SECTION_MIN_NUMBERED_HEADINGS) {
+      try {
+        const headings = await readNumberedHeadingSections(pdf);
+        if (headings.length) sections = headings;
+      } catch {
+      }
+    }
+    if (pdfDocument === pdf) pdfSections = sections;
+  })();
+  pdfSectionsLoad = load;
+  return load;
+}
+async function pdfSectionList() {
+  if (pdfSectionsLoad) await Promise.race([pdfSectionsLoad, new Promise((resolve) => setTimeout(resolve, PDF_SECTION_WAIT_MS))]);
+  return pdfSections;
+}
 async function pdfReadPages(options = {}) {
-  const maxChars = Math.max(500, Math.min(5e4, Number(options.maxChars || 12e3) || 12e3));
+  const maxChars = Math.max(500, Math.min(5e4, Number(options.maxChars || 2e4) || 2e4));
   const pageNumbers = parsePdfPageNumbers(options).slice(0, Math.max(1, Math.min(30, Number(options.maxPages || 12) || 12)));
   const blocks = [];
   const readPageNumbers = [];
@@ -27414,6 +27519,7 @@ async function pdfReadPages(options = {}) {
     blockCount: blocks.length,
     charCount: blocks.reduce((total, block) => total + String(block.text || "").length, 0),
     truncated: usedChars >= maxChars,
+    sections: await pdfSectionList(),
     blocks,
     text: blocks.map((block) => `[p. ${block.pageNumber}] ${block.text}`).join("\n\n").slice(0, maxChars)
   };
@@ -27705,6 +27811,8 @@ async function runViewerCommand(data) {
       error: document.querySelector(".onhand-pdf-error")?.textContent || "",
       statusText: document.querySelector("#onhand-pdf-status")?.textContent || "",
       pageCountText: document.querySelector("#onhand-pdf-page-count")?.textContent || "",
+      pageCount: Number(pdfDocument?.numPages || 0),
+      sections: pdfSections,
       fetchingFromSite: document.body?.getAttribute(PDF_FETCHING_FROM_SITE_ATTRIBUTE) === "true",
       pageNumber: Number.parseInt(pageInput?.value || "1", 10) || 1,
       sourceUrl
@@ -28570,6 +28678,7 @@ async function loadPdf() {
   setStatus("Loading PDF...");
   pdfDocument = await loadPdfDocumentFromUrl(sourceUrl);
   cachedPdfTextLayerInfo = null;
+  void loadPdfSections(pdfDocument);
   if (!/\.pdf$/i.test(title)) {
     const loaded = pdfDocument;
     void Promise.resolve().then(() => loaded.getMetadata()).then((metadata) => {

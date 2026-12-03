@@ -2810,8 +2810,141 @@ async function pdfSearchOne(options: Record<string, any> = {}) {
 	};
 }
 
+// --- Section list ---
+//
+// Where the document's parts start, so a reader can go to the method or the
+// results instead of reading on from page 1: the PDF's own bookmarks when it
+// has them, otherwise its numbered headings ("3 Method") read from the pages.
+type PdfSection = { title: string; pageNumber: number; level: number };
+const PDF_SECTION_LIST_MAX = 60;
+const PDF_SECTION_TITLE_MAX_CHARS = 80;
+const PDF_SECTION_HEADING_SCAN_MAX_PAGES = 120;
+const PDF_SECTION_MIN_NUMBERED_HEADINGS = 3;
+const PDF_SECTION_WAIT_MS = 600;
+let pdfSections: PdfSection[] = [];
+let pdfSectionsLoad: Promise<void> | null = null;
+
+async function outlineEntryPageNumber(pdf: any, dest: any) {
+	const explicit = typeof dest === "string" ? await pdf.getDestination(dest) : dest;
+	const target = Array.isArray(explicit) ? explicit[0] : null;
+	if (Number.isInteger(target)) return Number(target) + 1;
+	if (target && typeof target === "object") return Number(await pdf.getPageIndex(target)) + 1;
+	return 0;
+}
+
+async function readOutlineSections(pdf: any) {
+	const sections: PdfSection[] = [];
+	const walk = async (items: any, level: number) => {
+		for (const item of Array.isArray(items) ? items : []) {
+			if (sections.length >= PDF_SECTION_LIST_MAX * 8) return;
+			const title = normalizeText(item?.title).slice(0, PDF_SECTION_TITLE_MAX_CHARS);
+			let pageNumber = 0;
+			try {
+				pageNumber = await outlineEntryPageNumber(pdf, item?.dest);
+			} catch {
+				// A bookmark that leads nowhere is left out.
+			}
+			if (title && pageNumber > 0) sections.push({ title, pageNumber, level });
+			if (level < 2) await walk(item?.items, level + 1);
+		}
+	};
+	// A lone top entry is the document's title: the sections are its children.
+	let top = await pdf.getOutline();
+	while (Array.isArray(top) && top.length === 1 && Array.isArray(top[0]?.items) && top[0].items.length > 1) top = top[0].items;
+	await walk(top, 1);
+	// A book's bookmarks run to hundreds: its chapters alone are the map then.
+	const kept = sections.length > PDF_SECTION_LIST_MAX ? sections.filter((section) => section.level === 1) : sections;
+	return kept.slice(0, PDF_SECTION_LIST_MAX);
+}
+
+// A heading on a line of its own: a number, then a short title that starts
+// with a capital and does not end a sentence.
+const NUMBERED_HEADING_LINE = /^(\d{1,2})\.?\s+(\p{Lu}[\p{L}\p{N} ,:&'’()\/–-]{2,70})$/u;
+
+function numberedHeadingOnLine(line: string) {
+	const text = normalizeText(line);
+	const match = NUMBERED_HEADING_LINE.exec(text);
+	if (!match || /[.,:–-]$/.test(match[2]) || match[2].split(" ").length > 9) return null;
+	return { number: Number(match[1]), title: text.slice(0, PDF_SECTION_TITLE_MAX_CHARS) };
+}
+
+// The headings are the lines numbered 1, 2, 3, … in page order. A numbered
+// list, a table row or a footnote does not continue that run, and where two
+// lines carry the same number before the next one appears (a footnote "1 …"
+// above "1 Introduction"), the later one is the heading.
+function numberedHeadingRun(lines: Array<{ number: number; title: string; pageNumber: number }>) {
+	const sections: PdfSection[] = [];
+	let index = 0;
+	for (let wanted = 1; index < lines.length; wanted += 1) {
+		const nextAt = lines.findIndex((line, at) => at >= index && line.number === wanted + 1);
+		const span = lines.slice(index, nextAt < 0 ? lines.length : nextAt);
+		const own = span.filter((line) => line.number === wanted);
+		if (!own.length) break;
+		const heading = nextAt < 0 ? own[0] : own[own.length - 1];
+		sections.push({ title: heading.title, pageNumber: heading.pageNumber, level: 1 });
+		if (nextAt < 0) break;
+		index = nextAt;
+	}
+	return sections.length >= PDF_SECTION_MIN_NUMBERED_HEADINGS ? sections.slice(0, PDF_SECTION_LIST_MAX) : [];
+}
+
+async function readNumberedHeadingSections(pdf: any) {
+	const lines: Array<{ number: number; title: string; pageNumber: number }> = [];
+	const pageCount = Math.min(Number(pdf?.numPages || 0), PDF_SECTION_HEADING_SCAN_MAX_PAGES);
+	for (let pageNumber = 1; pageNumber <= pageCount; pageNumber += 1) {
+		let items: any[] = [];
+		try {
+			items = (await (await pdf.getPage(pageNumber)).getTextContent()).items || [];
+		} catch {
+			continue;
+		}
+		let line = "";
+		const endLine = () => {
+			const heading = numberedHeadingOnLine(line);
+			if (heading) lines.push({ ...heading, pageNumber });
+			line = "";
+		};
+		for (const item of items) {
+			line += typeof item?.str === "string" ? item.str : "";
+			if (item?.hasEOL) endLine();
+		}
+		endLine();
+	}
+	return numberedHeadingRun(lines);
+}
+
+function loadPdfSections(pdf: any) {
+	pdfSections = [];
+	const load = (async () => {
+		let sections: PdfSection[] = [];
+		try {
+			sections = await readOutlineSections(pdf);
+		} catch {
+			// No readable bookmarks: the headings are tried next.
+		}
+		if (sections.length < PDF_SECTION_MIN_NUMBERED_HEADINGS) {
+			try {
+				const headings = await readNumberedHeadingSections(pdf);
+				if (headings.length) sections = headings;
+			} catch {
+				// A document with no section list is still readable page by page.
+			}
+		}
+		if (pdfDocument === pdf) pdfSections = sections;
+	})();
+	pdfSectionsLoad = load;
+	return load;
+}
+
+// The section list, waiting a moment for it when the document has just loaded.
+async function pdfSectionList() {
+	if (pdfSectionsLoad) await Promise.race([pdfSectionsLoad, new Promise((resolve) => setTimeout(resolve, PDF_SECTION_WAIT_MS))]);
+	return pdfSections;
+}
+
 async function pdfReadPages(options: Record<string, any> = {}) {
-	const maxChars = Math.max(500, Math.min(50000, Number(options.maxChars || 12000) || 12000));
+	// The default is what one read result may carry to the model (about five dense pages).
+	const maxChars = Math.max(500, Math.min(50000, Number(options.maxChars || 20000) || 20000));
 	const pageNumbers = parsePdfPageNumbers(options).slice(0, Math.max(1, Math.min(30, Number(options.maxPages || 12) || 12)));
 	const blocks: any[] = [];
 	const readPageNumbers: number[] = [];
@@ -2855,6 +2988,7 @@ async function pdfReadPages(options: Record<string, any> = {}) {
 		blockCount: blocks.length,
 		charCount: blocks.reduce((total, block) => total + String(block.text || "").length, 0),
 		truncated: usedChars >= maxChars,
+		sections: await pdfSectionList(),
 		blocks,
 		text: blocks.map((block) => `[p. ${block.pageNumber}] ${block.text}`).join("\n\n").slice(0, maxChars),
 	};
@@ -3199,6 +3333,8 @@ async function runViewerCommand(data: any) {
 			error: document.querySelector(".onhand-pdf-error")?.textContent || "",
 			statusText: document.querySelector("#onhand-pdf-status")?.textContent || "",
 			pageCountText: document.querySelector("#onhand-pdf-page-count")?.textContent || "",
+			pageCount: Number(pdfDocument?.numPages || 0),
+			sections: pdfSections,
 			fetchingFromSite: document.body?.getAttribute(PDF_FETCHING_FROM_SITE_ATTRIBUTE) === "true",
 			pageNumber: Number.parseInt(pageInput?.value || "1", 10) || 1,
 			sourceUrl,
@@ -4233,6 +4369,8 @@ async function loadPdf() {
 	setStatus("Loading PDF...");
 	pdfDocument = await loadPdfDocumentFromUrl(sourceUrl);
 	cachedPdfTextLayerInfo = null;
+	// Not awaited: the section list must not hold up the first page.
+	void loadPdfSections(pdfDocument);
 	if (!/\.pdf$/i.test(title)) {
 		// Not awaited: a better name must not hold up the first page.
 		const loaded = pdfDocument;

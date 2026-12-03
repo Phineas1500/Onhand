@@ -1,0 +1,70 @@
+{
+	"description": "Questions about a document as a whole, where an answer from the opening pages is a shallow one. The paper (evals/fixtures/long-paper.pdf, built by scripts/build-long-paper-fixture.mjs) and the project page are invented; what a careful comparison needs is in the paper's sections 3, 5 and 6 (pages 4 to 9 of 18), not in its abstract or introduction (pages 1 and 2). Needs the fixture server (`npm run serve:fixture`). Run with `npm run eval:depth -- --model <id>`. The checks are a floor: read the saved replies, and look at which pages the turn read and where its highlights landed.",
+	"cases": [
+		{
+			"id": "paper-vs-project-by-link",
+			"url": "http://127.0.0.1:8765/eval-fixtures/long-paper.pdf",
+			"setupUrls": [
+				"http://127.0.0.1:8765/eval-fixtures/long-paper-project.html"
+			],
+			"prompt": "Explain the similarities and differences between this paper and my project: http://127.0.0.1:8765/eval-fixtures/long-paper-project.html",
+			"timeout": "300s",
+			"expect": {
+				"minHighlights": 3,
+				"minSourceTabs": 2,
+				"minAnnotatedTabs": 2,
+				"maxWords": 520,
+				"requiredToolPatterns": [
+					"browser_pdf_read_pages|browser_pdf_search"
+				],
+				"requiredReplyPatterns": [
+					"200[ -]?(?:bytes|B\\b)|KV-1|small(?:er)?[ -](?:objects?|values?)",
+					"retrain|(?:6|six)[ -]hours?|workload (?:shift|change)s?|stale",
+					"gradient[- ]boosted|boosted (?:decision )?trees?|decision trees?|tree (?:ensemble|model)"
+				]
+			}
+		},
+		{
+			"id": "paper-vs-own-work-open-tab",
+			"url": "http://127.0.0.1:8765/eval-fixtures/long-paper.pdf",
+			"setupUrls": [
+				"http://127.0.0.1:8765/eval-fixtures/long-paper-project.html"
+			],
+			"prompt": "Compare the paper I'm reading with my own work, EmberKV.",
+			"timeout": "300s",
+			"expect": {
+				"minHighlights": 3,
+				"minSourceTabs": 2,
+				"maxWords": 520,
+				"requiredToolPatterns": [
+					"browser_pdf_read_pages|browser_pdf_search"
+				],
+				"requiredReplyPatterns": [
+					"200[ -]?(?:bytes|B\\b)|KV-1|small(?:er)?[ -](?:objects?|values?)",
+					"retrain|(?:6|six)[ -]hours?|workload (?:shift|change)s?|stale"
+				]
+			}
+		},
+		{
+			"id": "own-work-vs-paper-other-tab",
+			"url": "http://127.0.0.1:8765/eval-fixtures/long-paper-project.html",
+			"setupUrls": [
+				"http://127.0.0.1:8765/eval-fixtures/long-paper.pdf"
+			],
+			"prompt": "Compare the paper I'm reading with my own work.",
+			"timeout": "300s",
+			"expect": {
+				"minHighlights": 3,
+				"minSourceTabs": 2,
+				"maxWords": 520,
+				"requiredToolPatterns": [
+					"browser_pdf_read_pages|browser_pdf_search"
+				],
+				"requiredReplyPatterns": [
+					"200[ -]?(?:bytes|B\\b)|KV-1|small(?:er)?[ -](?:objects?|values?)",
+					"retrain|(?:6|six)[ -]hours?|workload (?:shift|change)s?|stale"
+				]
+			}
+		}
+	]
+}

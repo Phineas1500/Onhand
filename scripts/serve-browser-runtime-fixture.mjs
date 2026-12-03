@@ -467,14 +467,17 @@ export function createFixtureServer({ host = "127.0.0.1", port = DEFAULT_PORT } 
 				);
 				return;
 			}
-			// Static pages for live eval suites (evals/fixtures/*.html), e.g. the
-			// prompt-injection page in evals/creative. Names are restricted so
-			// the route can never read outside that folder.
-			const evalFixture = url.pathname.match(/^\/eval-fixtures\/([a-z0-9][a-z0-9-]*\.html)$/);
+			// Static pages and PDFs for live eval suites (evals/fixtures/*.html
+			// and *.pdf), e.g. the prompt-injection page in evals/creative and
+			// the long paper in evals/depth. Names are restricted so the route
+			// can never read outside that folder.
+			const evalFixture = url.pathname.match(/^\/eval-fixtures\/([a-z0-9][a-z0-9-]*\.(html|pdf))$/);
 			if (evalFixture) {
 				const body = await readFile(new URL(`../evals/fixtures/${evalFixture[1]}`, import.meta.url)).catch(() => null);
 				if (body) {
-					send(req, res, 200, { "Content-Type": "text/html; charset=utf-8" }, body);
+					send(req, res, 200, evalFixture[2] === "pdf"
+						? { "Content-Type": "application/pdf", "Content-Length": String(body.length) }
+						: { "Content-Type": "text/html; charset=utf-8" }, body);
 					return;
 				}
 			}
