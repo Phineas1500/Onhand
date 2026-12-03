@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EmberKV: a small-object cache on flash</title>
+<style>
+	body { font: 16px/1.6 system-ui, sans-serif; max-width: 760px; margin: 40px auto; padding: 0 20px; color: #1b1b1b; }
+	h1 { font-size: 28px; margin-bottom: 4px; }
+	h2 { font-size: 20px; margin-top: 32px; border-bottom: 1px solid #ddd; padding-bottom: 4px; }
+	code { background: #f2f2f2; padding: 1px 4px; border-radius: 3px; }
+	table { border-collapse: collapse; margin: 12px 0; }
+	th, td { border: 1px solid #ccc; padding: 4px 10px; text-align: left; }
+	.note { color: #666; font-size: 13px; margin-top: 40px; }
+</style>
+</head>
+<body>
+<h1>EmberKV</h1>
+<p>A flash-backed key-value cache for small values, written in Go. EmberKV sits behind an in-memory tier and keeps session records and feature-flag payloads on flash, so that a restart or a traffic spike does not empty the cache.</p>
+
+<h2>Why it exists</h2>
+<p>The values we cache are tiny: the median is about 120 bytes and 95% are under 600 bytes. General-purpose flash caches spend more DRAM on their index than these values are worth, and they write far more to the device than the data justifies. EmberKV is built around two constraints: almost no DRAM per object, and as few flash writes as possible.</p>
+
+<h2>How admission works</h2>
+<p>EmberKV decides whether to write a value to flash with a coin flip. On a miss, the fetched value is admitted with a fixed probability of 0.25 (<code>admit_probability</code> in the config). A key that is requested often gets many chances and ends up on flash; a key requested once is usually never written.</p>
+<p>There is no model and no training, and nothing is remembered about a value that was turned away: no ghost entries, no frequency counters. The decision costs one random draw, about 20 nanoseconds, and it behaves the same on the first request after start-up as it does a week later. When the workload changes, the policy has nothing to relearn.</p>
+<p>On eviction, a value that was read since it was written is reinserted once. This uses one bit per slot.</p>
+
+<h2>Layout</h2>
+<p>Values are grouped into 4 KB sets chosen by key hash, and a set is rewritten as a whole. Each set has a small Bloom filter in DRAM so that most misses never touch the device. Total DRAM overhead is about 0.4 bytes per object: the Bloom filter bits plus the reinsertion bit. There is no per-object index.</p>
+
+<h2>Benchmarks</h2>
+<p>All numbers so far come from synthetic workloads: Zipf-distributed keys with exponents 0.9 and 1.1, values drawn from our production size histogram. We have not replayed production traces yet.</p>
+<table>
+<thead><tr><th>Workload</th><th>Bytes written vs. admitting everything</th><th>Hit ratio vs. admitting everything</th></tr></thead>
+<tbody>
+<tr><td>Zipf 0.9</td><td>30%</td><td>5.2 points lower</td></tr>
+<tr><td>Zipf 1.1</td><td>28%</td><td>3.4 points lower</td></tr>
+</tbody>
+</table>
+<p>So the coin flip removes about 70% of the writes and costs three to five points of hit ratio on these workloads.</p>
+
+<h2>Known gaps</h2>
+<ul>
+<li>The hit ratio lost to the coin flip is the main cost. Popular keys are delayed by a few misses before they are admitted.</li>
+<li>No results on real traces, and none for values larger than a few kilobytes: a value bigger than a set is not cached at all.</li>
+<li>The admission probability is fixed in the config. Nothing adjusts it to a write budget.</li>
+</ul>
+
+<h2>Roadmap</h2>
+<ul>
+<li>Try a small frequency sketch in place of the coin flip and measure what it costs in DRAM.</li>
+<li>Replay production traces.</li>
+<li>Decide whether smarter admission is worth it at all for values this small.</li>
+</ul>
+
+<p class="note">Test page for Onhand's evals. The project and its numbers are invented.</p>
+</body>
+</html>

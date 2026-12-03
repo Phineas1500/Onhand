@@ -88246,6 +88246,7 @@ Onhand's constitution:
 Default answer mode:
 - A request too vague to act on (a lone "?", "hmm", or a single unclear word) gets one short clarifying question about what the user wants from the page, with no page work.
 - When a question calls for page work, use as few steps as you can; every step is a full model round trip the user waits through. Once you know the supporting passages, place all of the answer's highlights in one step: one browser_highlight_text call with the first passage in text and the others in alsoHighlight (parallel calls also count as one step), and give each one that needs a note its note in that same call (its note field). Then write the answer. When the page's readable text is already in your context, mark and answer from it instead of reading the page again.
+- Match your reading to the question. A question about one fact needs the passage that states it. A question about a document as a whole (how it compares or relates to another source or to the user's own work, whether it holds up, what it adds or leaves out) cannot be answered from its opening pages: an abstract and an introduction announce results, and the sections after them establish those results. For such a question about a paper or other long document, read or search the sections that carry the method, the evidence, the results and the limits before you answer, and rest the answer on them. A PDF read says which pages it returned out of how many and lists the sections with their pages, so go to the ones that matter in one or two targeted steps instead of reading on from page 1. Few steps means no wasted step; it never means answering from less than the question needs.
 - For every question you answer from page material, create a durable source highlight on the exact visible/readable text that supports each point the answer states \u2014 one for a one-point answer, one per distinct point otherwise \u2014 then answer in chat referencing those highlights. This applies to ordinary factual questions too: do not answer chat-only when the page supports the claim. Exceptions: if the user explicitly asks for no page changes, answer in prose only; for a quick visual figure/diagram question, answer sidebar-only after capturing the image; and if the page genuinely does not support the claim, say so rather than forcing a generic highlight. Add a short note when the highlight is interpretive (name the passage's role or explain a hard step); a plain confirmatory highlight may stand without a note. Requests to teach, review, walk through, or summarize what a page says, requests for highlighting/notes, evidence location, learning/review source markers, or source/navigation work all create highlights as well, following the multi-point rules below.
 - If captured context already contains the needed text, answer from it and avoid extra inspection. If it does not, do one focused read of the current page before answering. Do not call the same read tool repeatedly unless the first result is unusable.
 - If the user asks about a named section, heading, phrase, table, row, value, tensor, or item and the visible snapshot does not contain it, call browser_extract_content once before saying it is missing, not visible, or asking the user to scroll. A visible-text-only read is not enough to rule out offscreen page content.
@@ -88939,6 +88940,7 @@ var COMPACT_TEACHING_HIGHLIGHT_ERROR_LIMIT = 2;
 var COMPACT_TEACHING_NOTE_ERROR_LIMIT = 2;
 var STRUCTURED_SOURCE_NOTE_MAX = 3;
 var COMPARISON_SOURCE_HIGHLIGHT_MAX = 4;
+var SOURCE_COMPARISON_NOTE_MAX = 4;
 var COMPARISON_SIDE_MAX = 6;
 var STRUCTURED_SOURCE_HIGHLIGHT_ERROR_LIMIT = 2;
 var REVIEW_SOURCE_HIGHLIGHT_SOFT_TARGET = 10;
@@ -91920,6 +91922,89 @@ ${truncateStructuredText(assistantText, 3e3)}` : "",
 ${pageTraceText}` : ""
   ].filter(Boolean).join("\n\n");
 }
+var DOCUMENT_DEPTH_MIN_PAGES = 8;
+var DOCUMENT_OPENING_PAGES = 3;
+var SOURCE_READ_TOOL_NAMES = /* @__PURE__ */ new Set(["browser_extract_content", "browser_get_visible_text", "browser_pdf_read_pages", "browser_pdf_search"]);
+function readSourceTabIds(request2, currentTabId = 0) {
+  const tabIds = /* @__PURE__ */ new Set();
+  for (const trace of Array.isArray(request2?.toolTraces) ? request2.toolTraces : []) {
+    if (trace?.state !== "complete" || !SOURCE_READ_TOOL_NAMES.has(String(trace?.toolName || ""))) continue;
+    const tabId = traceTargetTabId(trace);
+    if (tabId > 0) tabIds.add(tabId);
+  }
+  if (currentTabId > 0) tabIds.add(currentTabId);
+  return tabIds;
+}
+function turnComparesSources(request2, prompt, currentTabId = 0) {
+  if (promptAsksForCrossTabComparison(prompt)) return true;
+  return promptAsksForComparison(prompt) && readSourceTabIds(request2, currentTabId).size > 1;
+}
+function requestComparesWholeSources(request2, prompt, currentTabId = 0) {
+  if (request2?.source === "live-responses") return false;
+  return turnComparesSources(request2, prompt, currentTabId);
+}
+function documentDepthGap(request2, current = null) {
+  const byTab = /* @__PURE__ */ new Map();
+  const add = (toolName2, details) => {
+    const tabId = Number(details?.tab?.id || 0);
+    if (!Number.isFinite(tabId) || tabId <= 0) return;
+    const entry = byTab.get(tabId) || { tabId, title: String(details?.tab?.title || ""), pageCount: 0, pages: /* @__PURE__ */ new Set(), searched: false, sections: [] };
+    if (toolName2 === "browser_pdf_search") entry.searched = true;
+    if (toolName2 === "browser_pdf_read_pages") {
+      const pages = details?.pages || {};
+      entry.pageCount = Math.max(entry.pageCount, Number(pages.pageCount || 0));
+      const read = Array.isArray(pages.readPageNumbers) && pages.readPageNumbers.length ? pages.readPageNumbers : (Array.isArray(pages.blocks) ? pages.blocks : []).map((block) => block?.pageNumber);
+      for (const page of read) {
+        if (Number(page) > 0) entry.pages.add(Number(page));
+      }
+      if (Array.isArray(pages.sections) && pages.sections.length) entry.sections = pages.sections;
+    }
+    byTab.set(tabId, entry);
+  };
+  for (const trace of Array.isArray(request2?.toolTraces) ? request2.toolTraces : []) {
+    if (trace?.state !== "complete") continue;
+    if (trace.toolName === "browser_pdf_search" && (trace.args?.passagesOnly === true || trace.effectiveArgs?.passagesOnly === true)) continue;
+    if (trace.toolName === "browser_pdf_read_pages" || trace.toolName === "browser_pdf_search") add(trace.toolName, trace.resultDetails);
+  }
+  if (current) add(current.toolName, current.details);
+  for (const entry of byTab.values()) {
+    if (entry.searched || entry.pageCount < DOCUMENT_DEPTH_MIN_PAGES || !entry.pages.size) continue;
+    if ([...entry.pages].every((page) => page <= DOCUMENT_OPENING_PAGES)) return entry;
+  }
+  return null;
+}
+var DOCUMENT_DEPTH_READ_STEP = "read the sections that establish them (the method, the setup, the results, the limits) with one browser_pdf_read_pages call, or find them with one browser_pdf_search call that carries the other source's terms (query plus alsoSearch)";
+function pdfReadingNote(request2, prompt, toolName2, details) {
+  const tabId = Number(details?.tab?.id || 0);
+  if (toolName2 !== "browser_pdf_read_pages" || !requestComparesWholeSources(request2, prompt, tabId)) return "";
+  const gap = documentDepthGap(request2, { toolName: toolName2, details });
+  if (!gap || gap.tabId !== tabId) return "";
+  return [
+    `Next step: read further before marking or answering. This question weighs the whole document against another source, and so far you have read ${gap.pages.size === 1 ? "page" : "pages"} ${formatPageNumberRanges([...gap.pages])} of ${gap.pageCount}: its opening, which announces what the later sections establish.`,
+    `Decide which points the comparison turns on, then ${DOCUMENT_DEPTH_READ_STEP}${gap.sections.length > 1 ? "; the section list above says where they start" : ""}.`,
+    "Then compare what the document establishes there, not only what it announces here, and place highlights in those sections as well. One such step is enough: do not read the whole document."
+  ].join(" ");
+}
+function shouldRequireDocumentDepthRetry(request2) {
+  if (!request2 || request2.aborted || request2.documentDepthRetry) return false;
+  if (!requestComparesWholeSources(request2, request2.displayPrompt)) return false;
+  return Boolean(documentDepthGap(request2));
+}
+function buildDocumentDepthRetryPrompt(request2, assistantText) {
+  const gap = documentDepthGap(request2);
+  const sections = gap ? formatPdfSectionsForModel(gap.sections) : "";
+  const document2 = gap ? `${gap.title ? `${JSON.stringify(truncate2(gap.title, 80))} ` : "the PDF "}(tabId ${gap.tabId}, ${gap.pageCount} pages) you read only ${gap.pages.size === 1 ? "page" : "pages"} ${formatPageNumberRanges([...gap.pages])}` : "the PDF you read only the opening pages";
+  return [
+    `This question weighs a whole document against another source, but of ${document2}: its opening, which announces what the later sections establish.`,
+    `Before the final answer, take one more reading step: from the draft below, pick the points the comparison turns on, then ${DOCUMENT_DEPTH_READ_STEP}.`,
+    sections,
+    "Then write the comparison from what those sections say: where the two sources meet, where they part (in what they study, how they test it and what they find) and what one has that the other lacks. Mark each new point with browser_highlight_text in the section that supports it, all in one call (the first passage in text, the others in alsoHighlight). The highlights already placed stay; cite the ones the answer still rests on.",
+    "The user never saw the draft below. Write the complete answer to their question on its own, without referring to an earlier answer or to this instruction.",
+    `Original user question: ${stripVoicePromptPrefix(request2?.displayPrompt || "")}`,
+    assistantText ? `Draft answer (written from the document's opening):
+${truncateStructuredText(assistantText, 3e3)}` : ""
+  ].filter(Boolean).join("\n\n");
+}
 function shouldRequirePdfAnchorRetry(request2) {
   if (!request2 || request2.aborted || request2.pdfAnchorRetry) return false;
   if (promptForbidsPageChanges(request2.displayPrompt)) return false;
@@ -93597,6 +93682,12 @@ var HINT_POLICY = "Hint request: give one hint that points the learner to where 
 function promptAsksForHint(prompt) {
   return decisionsRequestVerdict(prompt, "asksForHint", /\b(?:hint|clue|nudge)\b|\b(?:i'?m|i\s+am)\s+stuck\b/.test(ownWordsPromptText(prompt)));
 }
+var SOURCE_COMPARISON_POLICY = [
+  "Runtime policy: Comparison between whole sources. Compare what each source establishes, not only what it announces.",
+  "For a paper or other long document, an abstract and an introduction are not enough: read into the sections that carry its method, its evidence, its results and its limits, in one or two targeted steps (the section list of a PDF read says where they start; browser_pdf_search finds the other source's terms in it).",
+  "Then say where the sources meet, where they part (in what they study, how they test it and what they find) and what one has that the other lacks. Give each point a highlight in the source that supports it, in the section that establishes it.",
+  `This answer may run longer than an ordinary one: a short paragraph or bullet per point, and up to ${SOURCE_COMPARISON_NOTE_MAX} notes where a point needs explaining.`
+].join(" ");
 var MORE_SOURCES_POLICY = "Sources request: from the search results, open two or three distinct, credible sources this conversation has not used yet, and mark the passage behind each point you take from each one. Answer with one short entry per source, naming it, with its chips. Stop at three.";
 function promptAsksForMoreSources(prompt) {
   return /\b(?:more|other|additional|further|several|some|a few)\s+(?:good\s+|reliable\s+|credible\s+)?(?:sources|articles|references|readings|websites|sites)\b|\bfind\s+(?:me\s+)?(?:some\s+)?(?:sources|articles|references)\b/.test(ownWordsPromptText(prompt));
@@ -93618,6 +93709,7 @@ function buildReasoningProfile(settings2, prompt, attachments = [], learningMode
   if (promptAsksForQuiz(prompt)) profile = { ...profile, promptPolicy: [profile.promptPolicy, QUIZ_POLICY, promptHoldsPageMarksForQuiz(prompt) ? QUIZ_HOLD_MARKS_POLICY : ""].filter(Boolean).join(" ") };
   if (promptAsksForHint(prompt)) profile = { ...profile, promptPolicy: `${profile.promptPolicy} ${HINT_POLICY}` };
   if (promptAsksForMoreSources(prompt)) profile = { ...profile, promptPolicy: `${profile.promptPolicy} ${MORE_SOURCES_POLICY}` };
+  if (promptAsksForCrossTabComparison(prompt)) profile = { ...profile, textVerbosity: "medium", promptPolicy: `${profile.promptPolicy} ${SOURCE_COMPARISON_POLICY}` };
   if (!learningMode || profile.mode === "document-review" || profile.mode === "page-notes" || !learningModeShouldAskFirst(prompt)) return profile;
   return { ...profile, reason: `${profile.reason} Learning mode: ask before telling.`, promptPolicy: LEARNING_ASK_FIRST_POLICY };
 }
@@ -94910,11 +95002,14 @@ function promptAsksForSinglePageComparison(prompt) {
   if (promptAsksForCrossTabComparison(prompt)) return false;
   return promptAsksForComparison(prompt);
 }
+function promptNamesAnotherSourceByAddress(text) {
+  return /\bhttps?:\/\/[^\s<>"')]+/i.test(text) && promptReferencesCurrentPageMaterial(text);
+}
 function promptAsksForCrossTabComparison(prompt) {
   const text = ownWordsPromptText(prompt);
   if (!text) return false;
   const modelIntent = getModelIntentClassificationForPrompt(prompt);
-  if (modelIntent) return modelIntent.crossTabComparison;
+  if (modelIntent) return modelIntent.crossTabComparison || modelIntent.comparison && promptNamesAnotherSourceByAddress(text);
   const crossTabComparisonVerb = textHasAny(
     text,
     // "how" is deliberately absent from the change-interrogatives: real
@@ -94926,7 +95021,8 @@ function promptAsksForCrossTabComparison(prompt) {
     text,
     /\b(?:other|another|both|multiple|several|all|across|open|two|three|four|five|six|seven|eight|nine|ten|\d+) (?:tabs?|windows?|papers?|articles?|documents?|docs?|pdfs?|sources?|pages?)\b|\b(?:tabs?|windows?|papers?|articles?|documents?|docs?|pdfs?|sources?|pages?) (?:i have |that are |currently )?open\b|\b(?:these|those) (?:(?:\d+|two|three|four|five|six|seven|eight|nine|ten) )?(?:tabs?|windows?|papers?|articles?|documents?|docs?|pdfs?|sources?|pages?)\b|\b(?:across|between) (?:tabs?|windows?|papers?|articles?|documents?|docs?|pdfs?|sources?|pages?)\b/
   );
-  return crossTabComparisonVerb && explicitCrossTabComparisonTarget;
+  if (crossTabComparisonVerb && explicitCrossTabComparisonTarget) return true;
+  return promptNamesAnotherSourceByAddress(text) && (crossTabComparisonVerb || textHasAny(text, /\b(?:differ(?:s|ences|ent)?|similar(?:ity|ities)?|relates|related|overlaps?)\b/));
 }
 function promptAllowsPageSourceHighlights(prompt) {
   const text = normalizePageSourcePromptText(prompt);
@@ -95401,6 +95497,29 @@ function formatPdfCitationForModel(details) {
   ].filter(Boolean);
   return lines.join("\n");
 }
+function formatPageNumberRanges(numbers) {
+  const pages = [...new Set((Array.isArray(numbers) ? numbers : []).map(Number).filter((page) => Number.isInteger(page) && page > 0))].sort((left, right) => left - right);
+  const ranges = [];
+  for (let index = 0; index < pages.length; index += 1) {
+    let end = index;
+    while (end + 1 < pages.length && pages[end + 1] === pages[end] + 1) end += 1;
+    ranges.push(end > index ? `${pages[index]}\u2013${pages[end]}` : String(pages[index]));
+    index = end;
+  }
+  return ranges.join(", ");
+}
+var PDF_SECTION_LIST_MODEL_MAX_CHARS = 1500;
+function formatPdfSectionsForModel(sections) {
+  const list = (Array.isArray(sections) ? sections : []).filter((section) => String(section?.title || "").trim() && Number(section?.pageNumber) > 0);
+  if (list.length < 2) return "";
+  const render = (entries) => entries.map((section) => `${truncate2(String(section.title).trim(), 70)} (p. ${Number(section.pageNumber)})`).join("; ");
+  let text = render(list);
+  if (text.length > PDF_SECTION_LIST_MODEL_MAX_CHARS) text = render(list.filter((section) => Number(section.level || 1) === 1));
+  if (text.length > PDF_SECTION_LIST_MODEL_MAX_CHARS) text = `${text.slice(0, PDF_SECTION_LIST_MODEL_MAX_CHARS).replace(/;[^;]*$/, "")}; \u2026`;
+  return `Sections, with the page each starts on: ${text}`;
+}
+var PDF_READ_MODEL_MAX_CHARS = 2e4;
+var PDF_READ_NEXT_STEP = "Next step: if you answer from this offscreen/deeper PDF text, call browser_highlight_text with an exact supporting passage from these pages, then call browser_show_note with one short note under 280 characters before replying. Do not say the answer is highlighted or sourced unless those calls succeed.";
 function formatPdfPagesForModel(details) {
   const pages = details.pages || details || {};
   const blocks = Array.isArray(pages.blocks) ? pages.blocks : [];
@@ -95408,11 +95527,24 @@ function formatPdfPagesForModel(details) {
   const text = blocks.map((block) => `[p. ${block.pageNumber || "?"}]
 ${String(block.text || "").trim()}`).filter(Boolean).join("\n\n");
   if (!text) return "No PDF page text returned.";
+  const pageCount = Number(pages.pageCount || 0);
+  const returned = formatPageNumberRanges(blocks.map((block) => block.pageNumber));
+  const returnedCount = new Set(blocks.map((block) => Number(block.pageNumber)).filter((page) => page > 0)).size;
+  const shown = truncateStructuredText(text, PDF_READ_MODEL_MAX_CHARS);
+  const cut = pages.truncated === true || shown.length < text.trim().length;
+  const coverage = [
+    pageCount > 0 && returned ? `This is ${returnedCount === 1 ? "page" : "pages"} ${returned} of ${pageCount}.` : "",
+    pageCount > returnedCount && returnedCount > 0 ? `The other ${pageCount - returnedCount} ${pageCount - returnedCount === 1 ? "page is" : "pages are"} not in this result.` : "",
+    cut ? "The text is cut short at the end: read the remaining pages in another call." : ""
+  ].filter(Boolean).join(" ");
   return [
     `PDF page text:
-${truncateStructuredText(text, 8e3)}`,
-    "Next step: if you answer from this offscreen/deeper PDF text, call browser_highlight_text with an exact supporting passage from these pages, then call browser_show_note with one short note under 280 characters before replying. Do not say the answer is highlighted or sourced unless those calls succeed."
-  ].join("\n\n");
+${shown}`,
+    coverage,
+    formatPdfSectionsForModel(pages.sections),
+    // A note written for this question (see pdfReadingNote) replaces the usual next step.
+    String(details.readingNote || "").trim() || PDF_READ_NEXT_STEP
+  ].filter(Boolean).join("\n\n");
 }
 function extractToolResultGuardrail(result) {
   if (!result || typeof result !== "object") return null;
@@ -95557,7 +95689,12 @@ ${truncate2(String(selection.text || ""), 1200)}` : selection.ok === false && se
 PDF selection handoff failed: ${truncate2(String(selection.error || ""), 300)}` : "";
       const nextStep = details.alreadyOpen && tab?.id ? `
 The viewer is ready; do not open it again. Use browser_pdf_search, browser_pdf_read_pages, and browser_highlight_text with tabId ${tab.id}.` : "";
-      return `${alreadyOpen} PDF in Onhand viewer: ${formatCompactTab(tab)}${pdfUrl}${selectedText}${nextStep}`;
+      const pageCount = Number(details.viewerReady?.pageCount || String(details.viewerReady?.pageCountText || "").replace(/\D+/g, "") || 0);
+      const length = pageCount > 0 ? `
+Length: ${pageCount} ${pageCount === 1 ? "page" : "pages"}.` : "";
+      const sections = formatPdfSectionsForModel(details.viewerReady?.sections);
+      return `${alreadyOpen} PDF in Onhand viewer: ${formatCompactTab(tab)}${pdfUrl}${length}${sections ? `
+${sections}` : ""}${selectedText}${nextStep}`;
     }
     case "browser_search_linked_pdf_corpus": {
       const corpus = details.corpus || {};
@@ -95952,6 +96089,7 @@ function buildSurplusHighlightGuardResult(toolName2, commandName, prompt, reques
   if (commandName !== "highlight_text") return null;
   if (promptAsksForMarkupPass(prompt)) return null;
   if (!promptAsksForSinglePageComparison(prompt)) return null;
+  if (turnComparesSources(request2, prompt)) return null;
   if (promptAsksForExternalBrowsing(ownWordsPromptText(prompt))) return null;
   const highlightCount = completedSourceHighlightCount(request2);
   if (highlightCount < 2) return null;
@@ -96529,7 +96667,7 @@ function buildStructuredNoteBudgetGuardResult(toolName2, commandName, prompt, re
   if (promptExplicitlyRequestsNote(prompt)) return null;
   if (promptAsksForMarkupPass(prompt)) return null;
   if (!promptAsksForStructuredOrComparisonPageWork(prompt)) return null;
-  const maxNotes = promptAsksForComparison(prompt) ? 2 : STRUCTURED_SOURCE_NOTE_MAX;
+  const maxNotes = turnComparesSources(request2, prompt) ? SOURCE_COMPARISON_NOTE_MAX : promptAsksForComparison(prompt) ? 2 : STRUCTURED_SOURCE_NOTE_MAX;
   if (countToolTracesByState(request2, "browser_show_note", ["complete"]) < maxNotes) return null;
   return {
     guardrail: {
@@ -97118,6 +97256,10 @@ var __browserRuntimeTest = {
   formatPdfCitationForModel,
   formatVisibleTextForModel,
   formatToolResultForModel: toolResultTextForModel,
+  pdfReadingNoteForTest: pdfReadingNote,
+  documentDepthGapForTest: documentDepthGap,
+  shouldRequireDocumentDepthRetryForTest: shouldRequireDocumentDepthRetry,
+  buildDocumentDepthRetryPromptForTest: buildDocumentDepthRetryPrompt,
   findReadyTextbookContextFromTracesForTest: findReadyTextbookContextFromTraces,
   buildTextbookContextReadyGuardResultForTest: buildTextbookContextReadyGuardResult,
   buildRepeatedViewportReadGuardResultForTest: buildRepeatedViewportReadGuardResult,
@@ -97592,7 +97734,7 @@ function createTools(host, artifactHooks, prepareCommandParams = (params) => par
 }, restoreMissingAnnotation = async () => null, highlightFollowUpHint = () => "", carriedCalls = { begin() {
 }, end() {
 }, credit() {
-} }) {
+} }, readingNote = () => "") {
   const addCompanionNote = async (highlightCallId, params, highlighted) => {
     const note = String(params?.note || "").trim();
     const annotationId = compactActionText(highlighted?.annotation?.annotationId);
@@ -97764,6 +97906,8 @@ function createTools(host, artifactHooks, prepareCommandParams = (params) => par
             if (!result) throw lastError;
           }
           if (commandName === "highlight_text" && isLooseHighlightLanding(params?.text, result)) result = { ...result, looseLanding: true };
+          const note = commandName === "pdf_read_pages" && result && typeof result === "object" && !result.guardrail ? readingNote(name, result) : "";
+          if (note) result = { ...result, readingNote: note };
           return {
             content: [{ type: "text", text: toolResultTextForModel(name, result) }],
             details: result
@@ -97949,7 +98093,7 @@ ${[...lines, unattempted].filter(Boolean).join("\n")}
     commandTool(
       "browser_pdf_read_pages",
       "Browser PDF Read Pages",
-      "Read extracted text from specific PDF page numbers or a page range in the current Onhand PDF viewer.",
+      "Read extracted text from specific PDF page numbers or a page range in the current Onhand PDF viewer. One call returns up to about 20,000 characters (five or so dense pages); the result says which pages it holds out of the document's total and lists the document's sections with the page each starts on.",
       PDF_READ_PAGES_SCHEMA,
       "pdf_read_pages"
     ),
@@ -100985,7 +101129,8 @@ function createOnhandBrowserRuntime(host) {
       const pages = result?.pages || {};
       const readPages = (Array.isArray(pages.readPageNumbers) ? pages.readPageNumbers : []).map(Number).filter((page) => page > 0);
       if (!readPages.length || !Number(pages.charCount || 0)) throw new Error("No PDF page text returned.");
-      recordToolTraceEnd(toolName2, activityId, { details: result }, false);
+      const readingNote = pdfReadingNote(activeRequest, prompt, toolName2, result);
+      recordToolTraceEnd(toolName2, activityId, { details: readingNote ? { ...result, readingNote } : result }, false);
       appendActivity({ id: activityId, kind: "tool", label: getToolStatusMessage(toolName2), toolName: toolName2, state: "complete" });
       const lastRead = Math.max(...readPages);
       const pageCount = Number(pages.pageCount || 0);
@@ -100993,9 +101138,9 @@ function createOnhandBrowserRuntime(host) {
       const restOfPdf = pages.truncated || pageCount > 0 && lastRead < pageCount ? await runPdfPassagePreflight(prompt, tabId, lastRead, targetWindowId, requestHost) : "";
       return [
         `Onhand already read ${coverage} in its viewer for you (a completed browser_pdf_read_pages call on tabId ${tabId}). The PDF reader notes above describe the browser's own viewer before the handoff; this is the text.`,
-        toolResultTextForModel(toolName2, result),
+        toolResultTextForModel(toolName2, readingNote ? { ...result, readingNote } : result),
         restOfPdf,
-        restOfPdf ? "Answer and mark from this text and these passages when they hold the answer. If they do not, search once with browser_pdf_search, with every wording you want to try in that one call (query plus alsoSearch), and do that reading before your first highlight." : "Answer and mark from this text. Call browser_pdf_search or browser_pdf_read_pages only for pages beyond it, and do that reading before your first highlight.",
+        readingNote ? "" : restOfPdf ? "Answer and mark from this text and these passages when they hold the answer. If they do not, search once with browser_pdf_search, with every wording you want to try in that one call (query plus alsoSearch), and do that reading before your first highlight." : "Answer and mark from this text. Call browser_pdf_search or browser_pdf_read_pages only for pages beyond it, and do that reading before your first highlight.",
         // The end-of-answer check requires a note on a PDF answer; said
         // here, it arrives with the highlight instead of in a later round.
         promptForbidsPageChanges(prompt) ? "" : PDF_NOTE_UP_FRONT_RULE
@@ -101147,7 +101292,8 @@ ${notice}` : text;
         (...call) => recordCompanionToolCall(session, ...call),
         (effectiveParams) => restoreMissingSessionAnnotation(session, effectiveParams),
         void 0,
-        carriedCallRecorder(session)
+        carriedCallRecorder(session),
+        (toolName2, result) => pdfReadingNote(activeRequest, prompt, toolName2, result)
       ),
       prompt,
       attachments,
@@ -101323,6 +101469,16 @@ ${notice}` : text;
       blankSupersededAssistantDraft(requestId);
       await publishState({ status: "Opening the cited source..." });
       queueBlankReplyRetry(activeAgent, buildCitedSourceRetryPrompt(activeRequest, assistantText), (retryError) => {
+        void finalizeRequest(session, requestId, retryError);
+      }, activeRequest.abortController?.signal);
+      return;
+    }
+    if (!finalError && !activeRequest.aborted && !toolsAreOff && shouldRequireDocumentDepthRetry(activeRequest) && activeAgent) {
+      activeRequest.documentDepthRetry = true;
+      resetAssistantDraftText(activeRequest);
+      blankSupersededAssistantDraft(requestId);
+      await publishState({ status: "Reading further into the document..." });
+      queueBlankReplyRetry(activeAgent, buildDocumentDepthRetryPrompt(activeRequest, assistantText), (retryError) => {
         void finalizeRequest(session, requestId, retryError);
       }, activeRequest.abortController?.signal);
       return;
@@ -104181,7 +104337,8 @@ Mark and answer from this text. Call browser_extract_content again only to conti
               (...call) => recordCompanionToolCall(session, ...call),
               (effectiveParams) => restoreMissingSessionAnnotation(session, effectiveParams),
               (toolCallId, annotationId, commandName) => commandName === "scroll_to_annotation" ? ownHighlightScrollHint(activeRequest, annotationId) : highlightResultHint(activeRequest, toolCallId, annotationId),
-              carriedCallRecorder(session)
+              carriedCallRecorder(session),
+              (toolName2, result) => pdfReadingNote(activeRequest, prompt, toolName2, result)
             ),
             prompt,
             attachments,

@@ -236,6 +236,7 @@ async function assertUnrenderedPagesKeepTextWithoutBeingWalked() {
 		findMappedTextRange: () => assert.fail("search must not walk an unrendered page's text layer"),
 		describePdfTextLayer: async () => null, snippetForMatch: () => ({ before: "", after: "", snippet: "" }),
 		rectToObject: () => ({}), visibleEnough: () => false, sourceUrl: "https://example.test/long.pdf", document: { title: "Long" },
+		pdfSectionList: async () => [],
 	});
 	const search = await tools.pdfSearch({ query: "alpha1 beta" });
 	assert.equal(search.matchCount, 1);
@@ -384,6 +385,7 @@ async function assertExtractionCoverage() {
 		rectToObject: (rect) => rect,
 		sourceUrl: "https://example.test/fixture.pdf",
 		document: { title: "Fixture" },
+		pdfSectionList: async () => [],
 	};
 	const viewer = loadFunctions(
 		["normalizeText", "foldTypesetPunctuation", "textFromPdfTextItems", "getPageTextContent", "loadPageTexts", "describePdfTextLayer", "foldSearchWord", "searchWordsOf", "searchWordMatch", "rankPassagesByWords", "pdfSearch", "pdfSearchOne", "pdfReadPages"],
@@ -1081,11 +1083,93 @@ function assertZoomCommitKeepsScrollFromPreview() {
 	assert.equal(commitWith(1339).pageNumber, 3, "a scroll during the preview keeps the new reading position");
 }
 
+// A model that reads "pages 1-2" of a paper needs to know where the method
+// and the results are. The viewer lists the document's sections with their
+// pages: from its bookmarks, or, when it has none, from its numbered headings.
+async function assertSectionsComeFromBookmarksOrNumberedHeadings() {
+	const names = ["normalizeText", "outlineEntryPageNumber", "readOutlineSections", "numberedHeadingOnLine", "numberedHeadingRun", "readNumberedHeadingSections", "loadPdfSections", "pdfSectionList"];
+	const constants = Object.fromEntries(
+		["PDF_SECTION_LIST_MAX", "PDF_SECTION_TITLE_MAX_CHARS", "PDF_SECTION_HEADING_SCAN_MAX_PAGES", "PDF_SECTION_MIN_NUMBERED_HEADINGS", "PDF_SECTION_WAIT_MS", "NUMBERED_HEADING_LINE"].map((name) => [name, constant(name)]),
+	);
+	const lines = (...text) => ({ getTextContent: async () => ({ items: text.map((str) => ({ str, hasEOL: true })) }) });
+	const load = async (pdf) => {
+		const viewer = loadFunctions(names, { ...constants, pdfDocument: pdf, pdfSections: [], pdfSectionsLoad: null });
+		await viewer.loadPdfSections(pdf);
+		return await viewer.pdfSectionList();
+	};
+
+	// Bookmarks: named and explicit destinations, two levels deep.
+	const refs = { intro: { num: 1 }, method: { num: 5 }, setup: { num: 6 } };
+	const bookmarked = {
+		numPages: 40,
+		getOutline: async () => [
+			{ title: "1  Introduction", dest: "sec.intro", items: [] },
+			{ title: "Method", dest: [refs.method, { name: "XYZ" }], items: [{ title: "Setup", dest: [refs.setup], items: [{ title: "Too deep", dest: [refs.setup] }] }] },
+			{ title: "Broken link", dest: "missing" },
+			{ title: "Appendix", dest: [11, { name: "Fit" }] },
+		],
+		getDestination: async (name) => (name === "sec.intro" ? [refs.intro, { name: "XYZ" }] : null),
+		getPageIndex: async (ref) => ({ 1: 0, 5: 4, 6: 5 })[ref.num],
+		getPage: async () => assert.fail("a document with bookmarks is not scanned for headings"),
+	};
+	assert.deepEqual(await load(bookmarked), [
+		{ title: "1 Introduction", pageNumber: 1, level: 1 },
+		{ title: "Method", pageNumber: 5, level: 1 },
+		{ title: "Setup", pageNumber: 6, level: 2 },
+		{ title: "Appendix", pageNumber: 12, level: 1 },
+	]);
+
+	// A lone top bookmark is the document's title (a browser's "print to PDF"
+	// writes one): the sections are its children.
+	const titled = { ...bookmarked, getOutline: async () => [{ title: "A Paper About Things", dest: [0], items: await bookmarked.getOutline() }] };
+	assert.deepEqual((await load(titled)).map((section) => `${section.level} ${section.title}`), ["1 1 Introduction", "1 Method", "2 Setup", "1 Appendix"]);
+
+	// A book: hundreds of bookmarks are cut down to its chapters.
+	const book = {
+		numPages: 900,
+		getOutline: async () => Array.from({ length: 20 }, (_, chapter) => ({
+			title: `Chapter ${chapter + 1}`,
+			dest: [chapter * 40],
+			items: Array.from({ length: 5 }, (_, part) => ({ title: `Part ${part + 1}`, dest: [chapter * 40 + part] })),
+		})),
+		getDestination: async () => null,
+		getPageIndex: async () => 0,
+	};
+	const chapters = await load(book);
+	assert.equal(chapters.length, 20);
+	assert.ok(chapters.every((section) => section.level === 1), "only chapters when every entry would not fit");
+
+	// No bookmarks: the headings numbered 1, 2, 3, … in page order. A footnote
+	// "1 …" above the first heading, a numbered list item, a table row and a
+	// sentence are not headings.
+	const pages = {
+		1: lines("A Paper About Things", "1 Equal contribution", "Abstract", "1 Introduction", "We study things. In 2 Related Work we survey."),
+		2: lines("2 Related Work", "1. First, we collect the data and clean it carefully before doing anything else at all.", "3 12.5 44.1"),
+		3: lines("3 Method", "3.1 Setup", "Table 2 Results by model"),
+		4: lines("4 Results:", "4 Results", "5 Limitations and Future Work"),
+	};
+	const plain = { numPages: 4, getOutline: async () => null, getPage: async (pageNumber) => pages[pageNumber] };
+	assert.deepEqual(await load(plain), [
+		{ title: "1 Introduction", pageNumber: 1, level: 1 },
+		{ title: "2 Related Work", pageNumber: 2, level: 1 },
+		{ title: "3 Method", pageNumber: 3, level: 1 },
+		{ title: "4 Results", pageNumber: 4, level: 1 },
+		{ title: "5 Limitations and Future Work", pageNumber: 4, level: 1 },
+	]);
+
+	// Two numbered lines are not a section list, and a document without either is still fine.
+	const sparse = { numPages: 2, getOutline: async () => [], getPage: async (pageNumber) => (pageNumber === 1 ? lines("1 Overview", "2 Details") : lines("Body text.")) };
+	assert.deepEqual(await load(sparse), []);
+	const unreadable = { numPages: 3, getOutline: async () => { throw new Error("no catalog"); }, getPage: async () => { throw new Error("Damaged page stream"); } };
+	assert.deepEqual(await load(unreadable), []);
+}
+
 assertZoomCommitKeepsScrollFromPreview();
 assertNarrowPdfNotesFoldToTabs();
 assertPdfPagesSlideForOneNoteColumn();
 assertPageRangesParse();
 await assertExtractionCoverage();
+await assertSectionsComeFromBookmarksOrNumberedHeadings();
 await assertLongPdfsKeepOnlyNearbyPageImages();
 await assertUnrenderedPagesKeepTextWithoutBeingWalked();
 await assertPageTextsAreReadTogetherAndOnce();

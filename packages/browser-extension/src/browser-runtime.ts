@@ -921,6 +921,7 @@ Onhand's constitution:
 Default answer mode:
 - A request too vague to act on (a lone "?", "hmm", or a single unclear word) gets one short clarifying question about what the user wants from the page, with no page work.
 - When a question calls for page work, use as few steps as you can; every step is a full model round trip the user waits through. Once you know the supporting passages, place all of the answer's highlights in one step: one browser_highlight_text call with the first passage in text and the others in alsoHighlight (parallel calls also count as one step), and give each one that needs a note its note in that same call (its note field). Then write the answer. When the page's readable text is already in your context, mark and answer from it instead of reading the page again.
+- Match your reading to the question. A question about one fact needs the passage that states it. A question about a document as a whole (how it compares or relates to another source or to the user's own work, whether it holds up, what it adds or leaves out) cannot be answered from its opening pages: an abstract and an introduction announce results, and the sections after them establish those results. For such a question about a paper or other long document, read or search the sections that carry the method, the evidence, the results and the limits before you answer, and rest the answer on them. A PDF read says which pages it returned out of how many and lists the sections with their pages, so go to the ones that matter in one or two targeted steps instead of reading on from page 1. Few steps means no wasted step; it never means answering from less than the question needs.
 - For every question you answer from page material, create a durable source highlight on the exact visible/readable text that supports each point the answer states — one for a one-point answer, one per distinct point otherwise — then answer in chat referencing those highlights. This applies to ordinary factual questions too: do not answer chat-only when the page supports the claim. Exceptions: if the user explicitly asks for no page changes, answer in prose only; for a quick visual figure/diagram question, answer sidebar-only after capturing the image; and if the page genuinely does not support the claim, say so rather than forcing a generic highlight. Add a short note when the highlight is interpretive (name the passage's role or explain a hard step); a plain confirmatory highlight may stand without a note. Requests to teach, review, walk through, or summarize what a page says, requests for highlighting/notes, evidence location, learning/review source markers, or source/navigation work all create highlights as well, following the multi-point rules below.
 - If captured context already contains the needed text, answer from it and avoid extra inspection. If it does not, do one focused read of the current page before answering. Do not call the same read tool repeatedly unless the first result is unusable.
 - If the user asks about a named section, heading, phrase, table, row, value, tensor, or item and the visible snapshot does not contain it, call browser_extract_content once before saying it is missing, not visible, or asking the user to scroll. A visible-text-only read is not enough to rule out offscreen page content.
@@ -1791,6 +1792,10 @@ const COMPACT_TEACHING_HIGHLIGHT_ERROR_LIMIT = 2;
 const COMPACT_TEACHING_NOTE_ERROR_LIMIT = 2;
 const STRUCTURED_SOURCE_NOTE_MAX = 3;
 const COMPARISON_SOURCE_HIGHLIGHT_MAX = 4;
+// A comparison between whole sources has several points of contact, and a
+// note where each one needs explaining: more than the one per side that a
+// comparison inside a page carries.
+const SOURCE_COMPARISON_NOTE_MAX = 4;
 // The most sides a comparison is given a highlight each for.
 const COMPARISON_SIDE_MAX = 6;
 const STRUCTURED_SOURCE_HIGHLIGHT_ERROR_LIMIT = 2;
@@ -5376,6 +5381,127 @@ function buildPageSourceMarkerRetryPrompt(request: any, assistantText: string) {
 	].filter(Boolean).join("\n\n");
 }
 
+// --- Reading past a document's opening ---
+//
+// "Explain the similarities and differences between this paper and my work"
+// was answered from pages 1–2 of a 62-page paper: the abstract and the
+// introduction, which announce what the later sections establish. A question
+// that weighs whole sources against each other needs those sections. The
+// PDF read result says so while the model is still reading (pdfReadingNote),
+// and one check before the final answer catches a turn that stopped anyway.
+const DOCUMENT_DEPTH_MIN_PAGES = 8;
+const DOCUMENT_OPENING_PAGES = 3;
+
+const SOURCE_READ_TOOL_NAMES = new Set(["browser_extract_content", "browser_get_visible_text", "browser_pdf_read_pages", "browser_pdf_search"]);
+
+// The tabs this turn has read, the read in progress included.
+function readSourceTabIds(request: any, currentTabId = 0) {
+	const tabIds = new Set<number>();
+	for (const trace of Array.isArray(request?.toolTraces) ? request.toolTraces : []) {
+		if (trace?.state !== "complete" || !SOURCE_READ_TOOL_NAMES.has(String(trace?.toolName || ""))) continue;
+		const tabId = traceTargetTabId(trace);
+		if (tabId > 0) tabIds.add(tabId);
+	}
+	if (currentTabId > 0) tabIds.add(currentTabId);
+	return tabIds;
+}
+
+// A comparison between sources: the question says so, or it asks for a
+// comparison and the turn has read more than one tab for it ("compare this
+// paper with my work", with the work open in the next tab).
+function turnComparesSources(request: any, prompt: unknown, currentTabId = 0) {
+	if (promptAsksForCrossTabComparison(prompt)) return true;
+	return promptAsksForComparison(prompt) && readSourceTabIds(request, currentTabId).size > 1;
+}
+
+function requestComparesWholeSources(request: any, prompt: unknown, currentTabId = 0) {
+	// A spoken turn is answered while the user waits on the line.
+	if (request?.source === "live-responses") return false;
+	return turnComparesSources(request, prompt, currentTabId);
+}
+
+// The first PDF of this turn that is long, was read only in its opening
+// pages and was not searched. current is a read that has not been recorded
+// as a trace yet (its result is being written).
+function documentDepthGap(request: any, current: { toolName: string; details: any } | null = null) {
+	type Coverage = { tabId: number; title: string; pageCount: number; pages: Set<number>; searched: boolean; sections: any[] };
+	const byTab = new Map<number, Coverage>();
+	const add = (toolName: string, details: any) => {
+		const tabId = Number(details?.tab?.id || 0);
+		if (!Number.isFinite(tabId) || tabId <= 0) return;
+		const entry: Coverage = byTab.get(tabId) || { tabId, title: String(details?.tab?.title || ""), pageCount: 0, pages: new Set<number>(), searched: false, sections: [] };
+		if (toolName === "browser_pdf_search") entry.searched = true;
+		if (toolName === "browser_pdf_read_pages") {
+			const pages = details?.pages || {};
+			entry.pageCount = Math.max(entry.pageCount, Number(pages.pageCount || 0));
+			// A recorded read keeps the first 18 entries of each list: enough
+			// to tell an opening from a longer read.
+			const read = Array.isArray(pages.readPageNumbers) && pages.readPageNumbers.length
+				? pages.readPageNumbers
+				: (Array.isArray(pages.blocks) ? pages.blocks : []).map((block: any) => block?.pageNumber);
+			for (const page of read) {
+				if (Number(page) > 0) entry.pages.add(Number(page));
+			}
+			if (Array.isArray(pages.sections) && pages.sections.length) entry.sections = pages.sections;
+		}
+		byTab.set(tabId, entry);
+	};
+	for (const trace of Array.isArray(request?.toolTraces) ? request.toolTraces : []) {
+		if (trace?.state !== "complete") continue;
+		// The search Onhand runs during preparation looks for the question's
+		// own words ("similarities", "differences", "paper"): it is not the
+		// model going to the method or the results.
+		if (trace.toolName === "browser_pdf_search" && (trace.args?.passagesOnly === true || trace.effectiveArgs?.passagesOnly === true)) continue;
+		if (trace.toolName === "browser_pdf_read_pages" || trace.toolName === "browser_pdf_search") add(trace.toolName, trace.resultDetails);
+	}
+	if (current) add(current.toolName, current.details);
+	for (const entry of byTab.values()) {
+		if (entry.searched || entry.pageCount < DOCUMENT_DEPTH_MIN_PAGES || !entry.pages.size) continue;
+		if ([...entry.pages].every((page) => page <= DOCUMENT_OPENING_PAGES)) return entry;
+	}
+	return null;
+}
+
+const DOCUMENT_DEPTH_READ_STEP =
+	"read the sections that establish them (the method, the setup, the results, the limits) with one browser_pdf_read_pages call, or find them with one browser_pdf_search call that carries the other source's terms (query plus alsoSearch)";
+
+// What a PDF read result ends with when the question weighs whole sources and
+// this document has been read only in its opening. Empty otherwise.
+function pdfReadingNote(request: any, prompt: unknown, toolName: string, details: any) {
+	const tabId = Number(details?.tab?.id || 0);
+	if (toolName !== "browser_pdf_read_pages" || !requestComparesWholeSources(request, prompt, tabId)) return "";
+	const gap = documentDepthGap(request, { toolName, details });
+	if (!gap || gap.tabId !== tabId) return "";
+	return [
+		`Next step: read further before marking or answering. This question weighs the whole document against another source, and so far you have read ${gap.pages.size === 1 ? "page" : "pages"} ${formatPageNumberRanges([...gap.pages])} of ${gap.pageCount}: its opening, which announces what the later sections establish.`,
+		`Decide which points the comparison turns on, then ${DOCUMENT_DEPTH_READ_STEP}${gap.sections.length > 1 ? "; the section list above says where they start" : ""}.`,
+		"Then compare what the document establishes there, not only what it announces here, and place highlights in those sections as well. One such step is enough: do not read the whole document.",
+	].join(" ");
+}
+
+function shouldRequireDocumentDepthRetry(request: any) {
+	if (!request || request.aborted || request.documentDepthRetry) return false;
+	if (!requestComparesWholeSources(request, request.displayPrompt)) return false;
+	return Boolean(documentDepthGap(request));
+}
+
+function buildDocumentDepthRetryPrompt(request: any, assistantText: string) {
+	const gap = documentDepthGap(request);
+	const sections = gap ? formatPdfSectionsForModel(gap.sections) : "";
+	const document = gap
+		? `${gap.title ? `${JSON.stringify(truncate(gap.title, 80))} ` : "the PDF "}(tabId ${gap.tabId}, ${gap.pageCount} pages) you read only ${gap.pages.size === 1 ? "page" : "pages"} ${formatPageNumberRanges([...gap.pages])}`
+		: "the PDF you read only the opening pages";
+	return [
+		`This question weighs a whole document against another source, but of ${document}: its opening, which announces what the later sections establish.`,
+		`Before the final answer, take one more reading step: from the draft below, pick the points the comparison turns on, then ${DOCUMENT_DEPTH_READ_STEP}.`,
+		sections,
+		"Then write the comparison from what those sections say: where the two sources meet, where they part (in what they study, how they test it and what they find) and what one has that the other lacks. Mark each new point with browser_highlight_text in the section that supports it, all in one call (the first passage in text, the others in alsoHighlight). The highlights already placed stay; cite the ones the answer still rests on.",
+		"The user never saw the draft below. Write the complete answer to their question on its own, without referring to an earlier answer or to this instruction.",
+		`Original user question: ${stripVoicePromptPrefix(request?.displayPrompt || "")}`,
+		assistantText ? `Draft answer (written from the document's opening):\n${truncateStructuredText(assistantText, 3000)}` : "",
+	].filter(Boolean).join("\n\n");
+}
+
 function shouldRequirePdfAnchorRetry(request: any) {
 	if (!request || request.aborted || request.pdfAnchorRetry) return false;
 	if (promptForbidsPageChanges(request.displayPrompt)) return false;
@@ -8604,6 +8730,16 @@ function promptAsksForHint(prompt: unknown) {
 // "Any more sources?" got exactly one new source in every test run: the
 // grounded-answer policy's brevity and per-side marks read as "done" once one
 // article was marked. A plural ask for sources wants a few.
+// Appended for a comparison between whole sources (another tab, another
+// document, a source named by its address). The figures are the ones the
+// note guard enforces.
+const SOURCE_COMPARISON_POLICY = [
+	"Runtime policy: Comparison between whole sources. Compare what each source establishes, not only what it announces.",
+	"For a paper or other long document, an abstract and an introduction are not enough: read into the sections that carry its method, its evidence, its results and its limits, in one or two targeted steps (the section list of a PDF read says where they start; browser_pdf_search finds the other source's terms in it).",
+	"Then say where the sources meet, where they part (in what they study, how they test it and what they find) and what one has that the other lacks. Give each point a highlight in the source that supports it, in the section that establishes it.",
+	`This answer may run longer than an ordinary one: a short paragraph or bullet per point, and up to ${SOURCE_COMPARISON_NOTE_MAX} notes where a point needs explaining.`,
+].join(" ");
+
 const MORE_SOURCES_POLICY =
 	"Sources request: from the search results, open two or three distinct, credible sources this conversation has not used yet, and mark the passage behind each point you take from each one. Answer with one short entry per source, naming it, with its chips. Stop at three.";
 
@@ -8634,6 +8770,8 @@ function buildReasoningProfile(settings: RuntimeSettings, prompt: string, attach
 	if (promptAsksForQuiz(prompt)) profile = { ...profile, promptPolicy: [profile.promptPolicy, QUIZ_POLICY, promptHoldsPageMarksForQuiz(prompt) ? QUIZ_HOLD_MARKS_POLICY : ""].filter(Boolean).join(" ") };
 	if (promptAsksForHint(prompt)) profile = { ...profile, promptPolicy: `${profile.promptPolicy} ${HINT_POLICY}` };
 	if (promptAsksForMoreSources(prompt)) profile = { ...profile, promptPolicy: `${profile.promptPolicy} ${MORE_SOURCES_POLICY}` };
+	// Room to state several points: at "low" the answer was three short paragraphs.
+	if (promptAsksForCrossTabComparison(prompt)) profile = { ...profile, textVerbosity: "medium", promptPolicy: `${profile.promptPolicy} ${SOURCE_COMPARISON_POLICY}` };
 	if (!learningMode || profile.mode === "document-review" || profile.mode === "page-notes" || !learningModeShouldAskFirst(prompt)) return profile;
 	return { ...profile, reason: `${profile.reason} Learning mode: ask before telling.`, promptPolicy: LEARNING_ASK_FIRST_POLICY };
 }
@@ -10230,6 +10368,14 @@ function promptAsksForSinglePageComparison(prompt: unknown) {
 	return promptAsksForComparison(prompt);
 }
 
+// A link beside a reference to the page in front names a second source:
+// "compare this paper with my work here: https://…" spans the paper and that
+// address. A link on its own does not ("compare the two plans described at
+// https://…" has one source).
+function promptNamesAnotherSourceByAddress(text: string) {
+	return /\bhttps?:\/\/[^\s<>"')]+/i.test(text) && promptReferencesCurrentPageMaterial(text);
+}
+
 // Cross-tab comparison: a comparison-style verb plus an explicit multi-tab/
 // multi-source target ("the HTTP/2 page I have open in another tab"). The
 // verb list includes "change/changed" only because the explicit target keeps
@@ -10238,7 +10384,11 @@ function promptAsksForCrossTabComparison(prompt: unknown) {
 	const text = ownWordsPromptText(prompt);
 	if (!text) return false;
 	const modelIntent = getModelIntentClassificationForPrompt(prompt);
-	if (modelIntent) return modelIntent.crossTabComparison;
+	// The classifier reads "tabs", "both papers", "the other document". A
+	// source given by its address says none of that, and the question was
+	// then treated as a comparison inside one page: capped at four highlights
+	// and two notes, and told to keep it concise.
+	if (modelIntent) return modelIntent.crossTabComparison || (modelIntent.comparison && promptNamesAnotherSourceByAddress(text));
 	const crossTabComparisonVerb = textHasAny(
 		text,
 		// "how" is deliberately absent from the change-interrogatives: real
@@ -10250,7 +10400,12 @@ function promptAsksForCrossTabComparison(prompt: unknown) {
 		text,
 		/\b(?:other|another|both|multiple|several|all|across|open|two|three|four|five|six|seven|eight|nine|ten|\d+) (?:tabs?|windows?|papers?|articles?|documents?|docs?|pdfs?|sources?|pages?)\b|\b(?:tabs?|windows?|papers?|articles?|documents?|docs?|pdfs?|sources?|pages?) (?:i have |that are |currently )?open\b|\b(?:these|those) (?:(?:\d+|two|three|four|five|six|seven|eight|nine|ten) )?(?:tabs?|windows?|papers?|articles?|documents?|docs?|pdfs?|sources?|pages?)\b|\b(?:across|between) (?:tabs?|windows?|papers?|articles?|documents?|docs?|pdfs?|sources?|pages?)\b/,
 	);
-	return crossTabComparisonVerb && explicitCrossTabComparisonTarget;
+	if (crossTabComparisonVerb && explicitCrossTabComparisonTarget) return true;
+	// "Similarities and differences between this paper and <address>": the
+	// plural and "similar" are not in the verb list above, which is kept
+	// narrow for questions that only mention several tabs.
+	return promptNamesAnotherSourceByAddress(text)
+		&& (crossTabComparisonVerb || textHasAny(text, /\b(?:differ(?:s|ences|ent)?|similar(?:ity|ities)?|relates|related|overlaps?)\b/));
 }
 
 function promptAllowsPageSourceHighlights(prompt: unknown) {
@@ -11037,6 +11192,41 @@ function formatPdfCitationForModel(details: any) {
 	return lines.join("\n");
 }
 
+// "1–2, 5, 7–9" for page numbers in any order.
+function formatPageNumberRanges(numbers: unknown) {
+	const pages = [...new Set((Array.isArray(numbers) ? numbers : []).map(Number).filter((page) => Number.isInteger(page) && page > 0))].sort((left, right) => left - right);
+	const ranges: string[] = [];
+	for (let index = 0; index < pages.length; index += 1) {
+		let end = index;
+		while (end + 1 < pages.length && pages[end + 1] === pages[end] + 1) end += 1;
+		ranges.push(end > index ? `${pages[index]}–${pages[end]}` : String(pages[index]));
+		index = end;
+	}
+	return ranges.join(", ");
+}
+
+// The document's sections with the page each starts on, from the viewer (the
+// PDF's bookmarks or its numbered headings). With it the model can go to the
+// method or the results instead of reading on from page 1.
+const PDF_SECTION_LIST_MODEL_MAX_CHARS = 1500;
+
+function formatPdfSectionsForModel(sections: unknown) {
+	const list = (Array.isArray(sections) ? sections : []).filter((section: any) => String(section?.title || "").trim() && Number(section?.pageNumber) > 0);
+	if (list.length < 2) return "";
+	const render = (entries: any[]) => entries.map((section: any) => `${truncate(String(section.title).trim(), 70)} (p. ${Number(section.pageNumber)})`).join("; ");
+	let text = render(list);
+	if (text.length > PDF_SECTION_LIST_MODEL_MAX_CHARS) text = render(list.filter((section: any) => Number(section.level || 1) === 1));
+	if (text.length > PDF_SECTION_LIST_MODEL_MAX_CHARS) text = `${text.slice(0, PDF_SECTION_LIST_MODEL_MAX_CHARS).replace(/;[^;]*$/, "")}; …`;
+	return `Sections, with the page each starts on: ${text}`;
+}
+
+// One read can carry about five dense pages. At 8,000 characters it carried
+// two, so reading a paper's method and results took a model round trip per
+// pair of pages.
+const PDF_READ_MODEL_MAX_CHARS = 20000;
+const PDF_READ_NEXT_STEP =
+	"Next step: if you answer from this offscreen/deeper PDF text, call browser_highlight_text with an exact supporting passage from these pages, then call browser_show_note with one short note under 280 characters before replying. Do not say the answer is highlighted or sourced unless those calls succeed.";
+
 function formatPdfPagesForModel(details: any) {
 	const pages = details.pages || details || {};
 	const blocks = Array.isArray(pages.blocks) ? pages.blocks : [];
@@ -11046,10 +11236,25 @@ function formatPdfPagesForModel(details: any) {
 		.filter(Boolean)
 		.join("\n\n");
 	if (!text) return "No PDF page text returned.";
+	// Which pages this is, out of how many: a model that is not told the
+	// document's length takes its first two pages for the document.
+	const pageCount = Number(pages.pageCount || 0);
+	const returned = formatPageNumberRanges(blocks.map((block: any) => block.pageNumber));
+	const returnedCount = new Set(blocks.map((block: any) => Number(block.pageNumber)).filter((page: number) => page > 0)).size;
+	const shown = truncateStructuredText(text, PDF_READ_MODEL_MAX_CHARS);
+	const cut = pages.truncated === true || shown.length < text.trim().length;
+	const coverage = [
+		pageCount > 0 && returned ? `This is ${returnedCount === 1 ? "page" : "pages"} ${returned} of ${pageCount}.` : "",
+		pageCount > returnedCount && returnedCount > 0 ? `The other ${pageCount - returnedCount} ${pageCount - returnedCount === 1 ? "page is" : "pages are"} not in this result.` : "",
+		cut ? "The text is cut short at the end: read the remaining pages in another call." : "",
+	].filter(Boolean).join(" ");
 	return [
-		`PDF page text:\n${truncateStructuredText(text, 8000)}`,
-		"Next step: if you answer from this offscreen/deeper PDF text, call browser_highlight_text with an exact supporting passage from these pages, then call browser_show_note with one short note under 280 characters before replying. Do not say the answer is highlighted or sourced unless those calls succeed.",
-	].join("\n\n");
+		`PDF page text:\n${shown}`,
+		coverage,
+		formatPdfSectionsForModel(pages.sections),
+		// A note written for this question (see pdfReadingNote) replaces the usual next step.
+		String(details.readingNote || "").trim() || PDF_READ_NEXT_STEP,
+	].filter(Boolean).join("\n\n");
 }
 
 function extractToolResultGuardrail(result: any) {
@@ -11208,7 +11413,10 @@ function toolResultTextForModelRaw(toolName: string, result: any) {
 				const nextStep = details.alreadyOpen && tab?.id
 					? `\nThe viewer is ready; do not open it again. Use browser_pdf_search, browser_pdf_read_pages, and browser_highlight_text with tabId ${tab.id}.`
 					: "";
-				return `${alreadyOpen} PDF in Onhand viewer: ${formatCompactTab(tab)}${pdfUrl}${selectedText}${nextStep}`;
+				const pageCount = Number(details.viewerReady?.pageCount || String(details.viewerReady?.pageCountText || "").replace(/\D+/g, "") || 0);
+				const length = pageCount > 0 ? `\nLength: ${pageCount} ${pageCount === 1 ? "page" : "pages"}.` : "";
+				const sections = formatPdfSectionsForModel(details.viewerReady?.sections);
+				return `${alreadyOpen} PDF in Onhand viewer: ${formatCompactTab(tab)}${pdfUrl}${length}${sections ? `\n${sections}` : ""}${selectedText}${nextStep}`;
 			}
 		case "browser_search_linked_pdf_corpus": {
 			const corpus = details.corpus || {};
@@ -11650,6 +11858,9 @@ function buildSurplusHighlightGuardResult(toolName: string, commandName: string,
 	// comparison against..."); the review lane has its own budget.
 	if (promptAsksForMarkupPass(prompt)) return null;
 	if (!promptAsksForSinglePageComparison(prompt)) return null;
+	// Two sources were read for it: the marks belong on both, and four on
+	// the first one left the other without any.
+	if (turnComparesSources(request, prompt)) return null;
 	// "Any more sources about the pros and cons?" reads as a comparison, but
 	// its marks belong on each new source: capping them at two blocked the
 	// second side, and the model cited an earlier page's mark for it instead.
@@ -12429,8 +12640,9 @@ function buildStructuredNoteBudgetGuardResult(toolName: string, commandName: str
 	if (promptAsksForMarkupPass(prompt)) return null;
 	if (!promptAsksForStructuredOrComparisonPageWork(prompt)) return null;
 	// Comparisons carry one note per side: each side's highlight gets a short
-	// note on its side of the difference.
-	const maxNotes = promptAsksForComparison(prompt) ? 2 : STRUCTURED_SOURCE_NOTE_MAX;
+	// note on its side of the difference. A comparison between sources has
+	// several points of contact and may explain each.
+	const maxNotes = turnComparesSources(request, prompt) ? SOURCE_COMPARISON_NOTE_MAX : promptAsksForComparison(prompt) ? 2 : STRUCTURED_SOURCE_NOTE_MAX;
 	if (countToolTracesByState(request, "browser_show_note", ["complete"]) < maxNotes) return null;
 	return {
 		guardrail: {
@@ -13119,6 +13331,10 @@ export const __browserRuntimeTest = {
 	formatPdfCitationForModel,
 	formatVisibleTextForModel,
 	formatToolResultForModel: toolResultTextForModel,
+	pdfReadingNoteForTest: pdfReadingNote,
+	documentDepthGapForTest: documentDepthGap,
+	shouldRequireDocumentDepthRetryForTest: shouldRequireDocumentDepthRetry,
+	buildDocumentDepthRetryPromptForTest: buildDocumentDepthRetryPrompt,
 	findReadyTextbookContextFromTracesForTest: findReadyTextbookContextFromTraces,
 	buildTextbookContextReadyGuardResultForTest: buildTextbookContextReadyGuardResult,
 	buildRepeatedViewportReadGuardResultForTest: buildRepeatedViewportReadGuardResult,
@@ -13728,6 +13944,8 @@ function createTools(
 		end: (toolName: string, toolCallId: string, result: unknown, isError: boolean) => void;
 		credit: (toolName: string, count: number) => void;
 	} = { begin() {}, end() {}, credit() {} },
+	// What a read's result should end with for this question (pdfReadingNote).
+	readingNote: (toolName: string, result: any) => string = () => "",
 ): AgentTool[] {
 	// A note passed with a highlight is added as soon as the highlight lands, in
 	// the same tool call: no extra model round trip for the annotationId, and no
@@ -13931,6 +14149,9 @@ function createTools(
 					if (!result) throw lastError;
 				}
 				if (commandName === "highlight_text" && isLooseHighlightLanding((params as any)?.text, result)) result = { ...result, looseLanding: true };
+				// Kept on the result, so the recorded summary shows it too.
+				const note = commandName === "pdf_read_pages" && result && typeof result === "object" && !result.guardrail ? readingNote(name, result) : "";
+				if (note) result = { ...result, readingNote: note };
 				return {
 					content: [{ type: "text", text: toolResultTextForModel(name, result) }],
 					details: result,
@@ -14138,7 +14359,7 @@ function createTools(
 		commandTool(
 			"browser_pdf_read_pages",
 			"Browser PDF Read Pages",
-			"Read extracted text from specific PDF page numbers or a page range in the current Onhand PDF viewer.",
+			"Read extracted text from specific PDF page numbers or a page range in the current Onhand PDF viewer. One call returns up to about 20,000 characters (five or so dense pages); the result says which pages it holds out of the document's total and lists the document's sections with the page each starts on.",
 			PDF_READ_PAGES_SCHEMA,
 			"pdf_read_pages",
 		),
@@ -17609,7 +17830,11 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			const pages = result?.pages || {};
 			const readPages = (Array.isArray(pages.readPageNumbers) ? pages.readPageNumbers : []).map(Number).filter((page: number) => page > 0);
 			if (!readPages.length || !Number(pages.charCount || 0)) throw new Error("No PDF page text returned.");
-			recordToolTraceEnd(toolName, activityId, { details: result }, false);
+			// A comparison between whole sources: this excerpt is the document's
+			// opening, and the note says to read on before answering. Recorded
+			// with the read, as for a read the model asks for.
+			const readingNote = pdfReadingNote(activeRequest, prompt, toolName, result);
+			recordToolTraceEnd(toolName, activityId, { details: readingNote ? { ...result, readingNote } : result }, false);
 			appendActivity({ id: activityId, kind: "tool", label: getToolStatusMessage(toolName), toolName, state: "complete" });
 			const lastRead = Math.max(...readPages);
 			const pageCount = Number(pages.pageCount || 0);
@@ -17626,9 +17851,11 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				: "";
 			return [
 				`Onhand already read ${coverage} in its viewer for you (a completed browser_pdf_read_pages call on tabId ${tabId}). The PDF reader notes above describe the browser's own viewer before the handoff; this is the text.`,
-				toolResultTextForModel(toolName, result),
+				toolResultTextForModel(toolName, readingNote ? { ...result, readingNote } : result),
 				restOfPdf,
-				restOfPdf
+				readingNote
+					? ""
+					: restOfPdf
 					? "Answer and mark from this text and these passages when they hold the answer. If they do not, search once with browser_pdf_search, with every wording you want to try in that one call (query plus alsoSearch), and do that reading before your first highlight."
 					: "Answer and mark from this text. Call browser_pdf_search or browser_pdf_read_pages only for pages beyond it, and do that reading before your first highlight.",
 				// The end-of-answer check requires a note on a PDF answer; said
@@ -17836,6 +18063,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				(effectiveParams) => restoreMissingSessionAnnotation(session, effectiveParams),
 				undefined,
 				carriedCallRecorder(session),
+				(toolName, result) => pdfReadingNote(activeRequest, prompt, toolName, result),
 			),
 			prompt,
 			attachments,
@@ -18045,6 +18273,16 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					blankSupersededAssistantDraft(requestId);
 					await publishState({ status: "Opening the cited source..." });
 					queueBlankReplyRetry(activeAgent, buildCitedSourceRetryPrompt(activeRequest, assistantText), (retryError) => {
+						void finalizeRequest(session, requestId, retryError);
+					}, activeRequest.abortController?.signal);
+					return;
+				}
+				if (!finalError && !activeRequest.aborted && !toolsAreOff && shouldRequireDocumentDepthRetry(activeRequest) && activeAgent) {
+					activeRequest.documentDepthRetry = true;
+					resetAssistantDraftText(activeRequest);
+					blankSupersededAssistantDraft(requestId);
+					await publishState({ status: "Reading further into the document..." });
+					queueBlankReplyRetry(activeAgent, buildDocumentDepthRetryPrompt(activeRequest, assistantText), (retryError) => {
 						void finalizeRequest(session, requestId, retryError);
 					}, activeRequest.abortController?.signal);
 					return;
@@ -21291,6 +21529,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 								? ownHighlightScrollHint(activeRequest, annotationId)
 								: highlightResultHint(activeRequest, toolCallId, annotationId),
 							carriedCallRecorder(session),
+							(toolName, result) => pdfReadingNote(activeRequest, prompt, toolName, result),
 						),
 						prompt,
 						attachments,

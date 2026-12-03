@@ -13295,6 +13295,157 @@ async function assertPageInjectionNoticeAndClassifierPageContext() {
 	console.log("Page-injection notice and classifier page context passed");
 }
 
+// "Explain the similarities and differences between this paper and my work"
+// was answered from pages 1-2 of a 62-page paper, with every citation in its
+// abstract (owner report, 2026-12-02). Nothing told the model how long the
+// paper was or where its sections were, the question counted as a comparison
+// inside one page (four highlights, two notes, "keep it concise"), and no
+// rule asked for more than the opening.
+async function assertWholeSourceComparisonsReadPastTheOpening() {
+	const { __browserRuntimeTest: test } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+	const intent = (fields) => ({ pageScoped: true, teaching: false, enumerableCoverage: false, comparison: false, crossTabComparison: false, documentReviewMarkup: false, problemSolvingHelp: false, ...fields });
+	const sections = [
+		{ title: "1 Introduction", pageNumber: 1, level: 1 },
+		{ title: "2 Related Work", pageNumber: 3, level: 1 },
+		{ title: "3 Method", pageNumber: 6, level: 1 },
+		{ title: "3.1 Setup", pageNumber: 7, level: 2 },
+		{ title: "4 Results", pageNumber: 14, level: 1 },
+		{ title: "5 Limitations", pageNumber: 27, level: 1 },
+	];
+	const paperTab = { id: 7, title: "A Long Paper", url: "https://example.test/paper.pdf" };
+	const opening = { tab: paperTab, pages: { pageCount: 62, readPageNumbers: [1, 2], sections, blocks: [{ pageNumber: 1, text: "Abstract. We study things." }, { pageNumber: 2, text: "1 Introduction. Things matter." }] } };
+
+	// 1. A read says which pages it holds, out of how many, and where the sections start.
+	const readText = test.formatToolResultForModel("browser_pdf_read_pages", opening);
+	assert.match(readText, /This is pages 1–2 of 62\. The other 60 pages are not in this result\./);
+	assert.match(readText, /Sections, with the page each starts on: 1 Introduction \(p\. 1\); 2 Related Work \(p\. 3\); 3 Method \(p\. 6\); 3\.1 Setup \(p\. 7\); 4 Results \(p\. 14\); 5 Limitations \(p\. 27\)/);
+	assert.match(readText, /Next step: if you answer from this offscreen\/deeper PDF text/, "an ordinary read keeps its usual next step");
+	const onePage = test.formatToolResultForModel("browser_pdf_read_pages", { pages: { pageCount: 1, readPageNumbers: [1], blocks: [{ pageNumber: 1, text: "Only page." }] } });
+	assert.match(onePage, /This is page 1 of 1\./);
+	assert.doesNotMatch(onePage, /not in this result|Sections,/);
+	assert.doesNotMatch(test.formatToolResultForModel("browser_pdf_read_pages", { pages: { blocks: [{ pageNumber: 8, text: "No count known." }] } }), /This is page/, "nothing is claimed when the page count is unknown");
+	// A book's section list is cut to its chapters, then to a length the model can use.
+	const book = Array.from({ length: 60 }, (_, index) => ({ title: `${index % 6 ? "Part" : "Chapter"} ${index + 1} of a Very Long Book With a Long Title`, pageNumber: index * 9 + 1, level: index % 6 ? 2 : 1 }));
+	const bookText = test.formatToolResultForModel("browser_pdf_read_pages", { pages: { pageCount: 600, blocks: [{ pageNumber: 1, text: "Preface." }], sections: book } });
+	assert.match(bookText, /Chapter 1 of a Very Long Book/);
+	assert.doesNotMatch(bookText, /Part 2 of/, "sub-sections give way to chapters when the list is long");
+	// One read carries about five dense pages; it carried two.
+	const dense = Array.from({ length: 5 }, (_, index) => ({ pageNumber: index + 6, text: `Page ${index + 6} body. ${"method detail ".repeat(260)}` }));
+	const denseText = test.formatToolResultForModel("browser_pdf_read_pages", { pages: { pageCount: 62, blocks: dense } });
+	assert.match(denseText, /\[p\. 10\]\nPage 10 body\./, "the fifth page of a five-page read reaches the model");
+	assert.match(denseText, /This is pages 6–10 of 62\./);
+	assert.doesNotMatch(denseText, /cut short/);
+	const tooLong = test.formatToolResultForModel("browser_pdf_read_pages", { pages: { pageCount: 62, blocks: [...dense, { pageNumber: 11, text: "tail ".repeat(3000) }] } });
+	assert.match(tooLong, /The text is cut short at the end: read the remaining pages in another call\./);
+	assert.match(test.formatToolResultForModel("browser_pdf_read_pages", { pages: { ...opening.pages, truncated: true } }), /cut short at the end/, "the viewer's own cut is reported too");
+
+	// Opening the viewer says how long the document is.
+	const opened = test.formatToolResultForModel("browser_open_pdf_in_onhand_viewer", { opened: true, tab: paperTab, pdfUrl: paperTab.url, viewerReady: { ready: true, pageCountText: "/ 62", pageCount: 62, sections } });
+	assert.match(opened, /Length: 62 pages\./);
+	assert.match(opened, /Sections, with the page each starts on: 1 Introduction \(p\. 1\)/);
+	assert.match(test.formatToolResultForModel("browser_open_pdf_in_onhand_viewer", { opened: true, tab: paperTab, pdfUrl: paperTab.url, viewerReady: { ready: true, pageCountText: "/ 62" } }), /Length: 62 pages\./, "an older viewer's page count text is read too");
+	assert.doesNotMatch(test.formatToolResultForModel("browser_open_pdf_in_onhand_viewer", { opened: true, tab: paperTab, pdfUrl: paperTab.url }), /Length:/);
+
+	// 2. A comparison that names a second source by its address is between sources.
+	const linked = "Explain the similarities and differences between this paper and my project: https://example.test/my-project";
+	assert.equal(test.promptAsksForCrossTabComparisonForTest(linked), true, "worded rules: this paper + a link");
+	assert.equal(test.promptAsksForCrossTabComparisonForTest("Compare the two plans described at https://example.test/plans"), false, "a link alone is one source");
+	assert.equal(test.promptAsksForCrossTabComparisonForTest("What does this paper say about https://example.test/tool?"), false, "not a comparison");
+	assert.equal(test.promptAsksForCrossTabComparisonForTest("Compare arrays and linked lists on this page."), false);
+	const classified = "How does this paper relate to what I built? https://example.test/my-project";
+	test.setModelIntentClassificationForPromptForTest(classified, intent({ comparison: true }));
+	assert.equal(test.promptAsksForCrossTabComparisonForTest(classified), true, "classifier: a comparison about the page, plus a link");
+	const classifiedElsewhere = "Compare the pricing tiers at https://example.test/pricing";
+	test.setModelIntentClassificationForPromptForTest(classifiedElsewhere, intent({ comparison: true, pageScoped: false }));
+	assert.equal(test.promptAsksForCrossTabComparisonForTest(classifiedElsewhere), false, "classifier: the link is the only source");
+	const classifiedPlain = "How do the two methods in this paper compare?";
+	test.setModelIntentClassificationForPromptForTest(classifiedPlain, intent({ comparison: true }));
+	assert.equal(test.promptAsksForCrossTabComparisonForTest(classifiedPlain), false, "classifier: no second source named");
+
+	// The turn's policy: room for several points, and what a comparison between sources owes.
+	const profile = test.buildReasoningProfileForTest({}, linked, [], false);
+	assert.equal(profile.textVerbosity, "medium");
+	assert.match(profile.promptPolicy, /Comparison between whole sources/);
+	assert.match(profile.promptPolicy, /an abstract and an introduction are not enough/);
+	assert.match(profile.promptPolicy, /up to 4 notes/);
+	const ordinary = test.buildReasoningProfileForTest({}, "What does this paper say about dropout?", [], false);
+	assert.equal(ordinary.textVerbosity, "low");
+	assert.doesNotMatch(ordinary.promptPolicy, /Comparison between whole sources/);
+
+	// 3. Limits. Two notes and four highlights are for a comparison inside one page.
+	const note = { toolName: "browser_show_note", state: "complete", resultSummary: "Added note." };
+	const noteGuard = (prompt, toolTraces) => test.buildStructuredNoteBudgetGuardResultForTest("browser_show_note", "show_note", prompt, { displayPrompt: prompt, toolTraces });
+	assert.equal(noteGuard(linked, [note, note, note]), null, "a comparison between sources may carry four notes");
+	assert.match(noteGuard(linked, [note, note, note, note])?.guardrail?.message || "", /^4 notes already succeeded/);
+	const withinPage = "Compare arrays and linked lists on this page.";
+	assert.match(noteGuard(withinPage, [note, note])?.guardrail?.message || "", /^2 notes already succeeded/, "a comparison inside one page is unchanged");
+	// The question names no second source, but the turn read one: the page in the next tab.
+	const unnamed = "Explain the similarities and differences between this paper and my work.";
+	test.setModelIntentClassificationForPromptForTest(unnamed, intent({ comparison: true }));
+	const otherTabRead = { toolName: "browser_extract_content", state: "complete", args: { tabId: 3 }, resultDetails: { tab: { id: 3, title: "My project" } } };
+	const openingRead = { toolName: "browser_pdf_read_pages", state: "complete", args: { tabId: 7, pages: "1-2" }, resultDetails: opening };
+	assert.match(noteGuard(unnamed, [openingRead, note, note])?.guardrail?.message || "", /^2 notes already succeeded/, "one source read: still a comparison inside the page");
+	assert.equal(noteGuard(unnamed, [otherTabRead, openingRead, note, note]), null, "two sources read: a third note is allowed");
+	const mark = (id) => ({ type: "annotation", annotationId: id, label: "Highlighted text", citationText: `Passage ${id} from the paper's opening pages, long enough to count as support.` });
+	const fourMarks = [mark("a"), mark("b"), mark("c"), mark("d")];
+	const highlightGuard = (toolTraces) => test.buildSurplusHighlightGuardResultForTest("browser_highlight_text", "highlight_text", unnamed, { displayPrompt: unnamed, pageActions: fourMarks, toolTraces });
+	assert.equal(highlightGuard([openingRead])?.guardrail?.kind, "surplus_comparison_highlight", "one source read: four highlights are enough");
+	assert.equal(highlightGuard([otherTabRead, openingRead]), null, "two sources read: the fifth highlight is not blocked");
+
+	// 4. The read result itself sends the model on, while it is still reading.
+	const request = (toolTraces = [], fields = {}) => ({ displayPrompt: unnamed, toolTraces, ...fields });
+	const readingNote = test.pdfReadingNoteForTest(request([otherTabRead]), unnamed, "browser_pdf_read_pages", opening);
+	assert.match(readingNote, /^Next step: read further before marking or answering\./);
+	assert.match(readingNote, /you have read pages 1–2 of 62/);
+	assert.match(readingNote, /browser_pdf_read_pages/);
+	assert.match(readingNote, /browser_pdf_search/);
+	assert.match(readingNote, /the section list above says where they start/);
+	assert.match(readingNote, /do not read the whole document/);
+	const noted = test.formatToolResultForModel("browser_pdf_read_pages", { ...opening, readingNote });
+	assert.match(noted, /Next step: read further before marking or answering\./);
+	assert.doesNotMatch(noted, /offscreen\/deeper PDF text/, "the note replaces the usual next step");
+	assert.equal(test.pdfReadingNoteForTest(request([otherTabRead]), linked, "browser_pdf_read_pages", opening).length > 0, true, "a second source named by its address");
+	assert.equal(test.pdfReadingNoteForTest(request([]), unnamed, "browser_pdf_read_pages", opening), "", "one source: an ordinary read");
+	assert.equal(test.pdfReadingNoteForTest(request([otherTabRead]), "What does this paper say about dropout?", "browser_pdf_read_pages", opening), "", "not a comparison");
+	assert.equal(test.pdfReadingNoteForTest(request([otherTabRead], { source: "live-responses" }), unnamed, "browser_pdf_read_pages", opening), "", "a spoken turn is not sent on");
+	const short = { tab: paperTab, pages: { pageCount: 6, readPageNumbers: [1, 2], blocks: [{ pageNumber: 1, text: "A." }, { pageNumber: 2, text: "B." }] } };
+	assert.equal(test.pdfReadingNoteForTest(request([otherTabRead]), unnamed, "browser_pdf_read_pages", short), "", "a short document");
+	const deeper = { tab: paperTab, pages: { pageCount: 62, readPageNumbers: [6, 7, 8], sections, blocks: [{ pageNumber: 6, text: "3 Method." }] } };
+	assert.equal(test.pdfReadingNoteForTest(request([otherTabRead]), unnamed, "browser_pdf_read_pages", deeper), "", "a read past the opening");
+	assert.equal(test.pdfReadingNoteForTest(request([otherTabRead, openingRead]), unnamed, "browser_pdf_read_pages", deeper), "", "the opening, then a deeper read");
+	const searched = { toolName: "browser_pdf_search", state: "complete", args: { tabId: 7, query: "ablation" }, resultDetails: { tab: paperTab, matchCount: 3 } };
+	assert.equal(test.pdfReadingNoteForTest(request([otherTabRead, searched]), unnamed, "browser_pdf_read_pages", opening), "", "a searched document");
+	assert.equal(test.pdfReadingNoteForTest(request([otherTabRead]), unnamed, "browser_pdf_search", opening), "", "only a page read carries the note");
+
+	// 5. One check before the final answer catches a turn that stopped at the opening anyway.
+	const stopped = request([otherTabRead, openingRead]);
+	assert.equal(test.shouldRequireDocumentDepthRetryForTest(stopped), true);
+	assert.deepEqual([...test.documentDepthGapForTest(stopped).pages], [1, 2]);
+	assert.equal(test.shouldRequireDocumentDepthRetryForTest({ ...stopped, documentDepthRetry: true }), false, "once");
+	assert.equal(test.shouldRequireDocumentDepthRetryForTest({ ...stopped, aborted: true }), false);
+	assert.equal(test.shouldRequireDocumentDepthRetryForTest({ ...stopped, source: "live-responses" }), false, "not on a spoken turn");
+	assert.equal(test.shouldRequireDocumentDepthRetryForTest(request([openingRead])), false, "one source");
+	assert.equal(test.shouldRequireDocumentDepthRetryForTest(request([otherTabRead, openingRead, searched])), false, "searched");
+	// The search Onhand runs during preparation looks for the question's own
+	// words; it is not the model going to the method.
+	const preparationSearch = { ...searched, args: { tabId: 7, query: "similarities differences paper work", passagesOnly: true, minPageNumber: 2 } };
+	assert.equal(test.shouldRequireDocumentDepthRetryForTest(request([otherTabRead, openingRead, preparationSearch])), true, "the preparation's word search does not count");
+	assert.match(test.pdfReadingNoteForTest(request([otherTabRead, preparationSearch]), unnamed, "browser_pdf_read_pages", opening), /read further before marking or answering/);
+	assert.equal(test.shouldRequireDocumentDepthRetryForTest(request([otherTabRead, openingRead, { ...openingRead, resultDetails: deeper }])), false, "read further");
+	assert.equal(test.shouldRequireDocumentDepthRetryForTest(request([otherTabRead, { ...openingRead, state: "error" }])), false, "a failed read is not a read");
+	assert.equal(test.shouldRequireDocumentDepthRetryForTest({ ...stopped, displayPrompt: "What does this paper say about dropout?" }), false, "an ordinary question");
+	// A recorded read keeps its blocks when the page list is missing.
+	const blocksOnly = { ...openingRead, resultDetails: { tab: paperTab, pages: { pageCount: 62, blocks: opening.pages.blocks } } };
+	assert.equal(test.shouldRequireDocumentDepthRetryForTest(request([otherTabRead, blocksOnly])), true);
+	const retry = test.buildDocumentDepthRetryPromptForTest(stopped, "The paper and your project both study things.");
+	assert.match(retry, /"A Long Paper" \(tabId 7, 62 pages\) you read only pages 1–2/);
+	assert.match(retry, /Sections, with the page each starts on: 1 Introduction \(p\. 1\)/);
+	assert.match(retry, /take one more reading step/);
+	assert.match(retry, /The user never saw the draft below\./);
+	assert.match(retry, /Original user question: Explain the similarities and differences between this paper and my work\./);
+	assert.match(retry, /Draft answer \(written from the document's opening\):\nThe paper and your project both study things\./);	console.log("Whole-source comparisons: page coverage and sections in PDF reads, a source named by its address, limits, the read-further note and one check before the final answer passed");
+}
+
 async function assertCitedSourceQuestionsOpenTheSource() {
 	const { __browserRuntimeTest: test } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
 	for (const ask of [
@@ -15049,6 +15200,7 @@ async function main() {
 	await assertVoiceDefaultsToLiveWithTheOnhandAgent();
 	await assertPageInjectionNoticeAndClassifierPageContext();
 	await assertCitedSourceQuestionsOpenTheSource();
+	await assertWholeSourceComparisonsReadPastTheOpening();
 	await assertHighlightsCanCarryTheirNote();
 	await assertOneHighlightCallCanCarrySeveralPassages();
 	await assertSlowHighlightMissesReportTheMiss();
