@@ -1360,6 +1360,13 @@ await test("account sign-in from the menu or from settings: the page is told Onh
 	// The side panel's menu has the row, asks the service worker, and stays out of Firefox builds.
 	const sidebar = readFileSync(new URL("../packages/browser-extension/sidebar.js", import.meta.url), "utf8");
 	for (const part of ['id="accountField" class="onhand-menu-field onhand-menu-account" hidden', 'id="accountButton"', '{ type: "connector:account:signin" }', '{ type: "connector:account:signout" }']) assert.ok(sidebar.includes(part), part);
+	// Signed in, the row also opens the account's page: hidden until then, and
+	// opened by the service worker, which knows the relay and Onhand's theme.
+	for (const part of ['id="accountManageButton" class="session-button" type="button" hidden', "accountManageButton.hidden = !signedIn;", '{ type: "connector:account:manage" }']) assert.ok(sidebar.includes(part), part);
+	const worker = readFileSync(new URL("../packages/browser-extension/background.js", import.meta.url), "utf8");
+	assert.match(worker, /async function openConnectorAccountPage\(openerTab\) \{[\s\S]{0,300}?accountPageAddress\(await connectorRelayUrl\(\), theme\)/);
+	// Asked for by an Onhand page only, like signing in and out.
+	assert.match(worker, /message\?\.type === "connector:account:manage"\) \{\n\t\t\tif \(!String\(_sender\?\.url \|\| ""\)\.startsWith\(chrome\.runtime\.getURL\(""\)\)\)/);
 	assert.match(sidebar, /async function refreshAccountMenu\(\) \{\n\t\tif \(IS_FIREFOX\) return;/);
 	// The email is set as text, never as markup.
 	assert.doesNotMatch(sidebar, /accountStatusEl\.innerHTML/);

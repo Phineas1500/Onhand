@@ -17195,9 +17195,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
 		// Options page and the side panel's menu: sign this browser in to an
 		// Onhand account, or out of it.
-		if (message?.type === "connector:account:signin" || message?.type === "connector:account:signout") {
+		if (message?.type === "connector:account:signin" || message?.type === "connector:account:signout" || message?.type === "connector:account:manage") {
 			if (!String(_sender?.url || "").startsWith(chrome.runtime.getURL(""))) {
 				sendResponse({ ok: false, error: "Only Onhand pages can change the connector's account." });
+				return;
+			}
+			if (message.type === "connector:account:manage") {
+				sendResponse(await openConnectorAccountPage(_sender?.tab));
 				return;
 			}
 			sendResponse(message.type === "connector:account:signin" ? await startConnectorAccountSignIn(_sender?.tab) : await signOutConnectorAccount());
@@ -18391,6 +18395,20 @@ async function startConnectorAccountSignIn(openerTab) {
 	const beside = typeof openerTab?.id === "number" ? { openerTabId: openerTab.id, index: openerTab.index + 1, windowId: openerTab.windowId } : {};
 	await chrome.tabs.create({ url, ...beside });
 	return { ok: true };
+}
+
+// The account's page on the relay, in a new tab and in Onhand's theme. The
+// page asks for a sign-in of its own when this browser has none there.
+async function openConnectorAccountPage(openerTab) {
+	const theme = (await chrome.storage.local.get({ [ONHAND_THEME_STORAGE_KEY]: "light" }))[ONHAND_THEME_STORAGE_KEY];
+	const url = globalThis.OnhandConnector.accountPageAddress(await connectorRelayUrl(), theme);
+	const beside = typeof openerTab?.id === "number" ? { openerTabId: openerTab.id, index: openerTab.index + 1, windowId: openerTab.windowId } : {};
+	try {
+		await chrome.tabs.create({ url, ...beside });
+		return { ok: true };
+	} catch (error) {
+		return { ok: false, error: error?.message || "Could not open your account page." };
+	}
 }
 
 // A tab reached the address the connect page ends at.

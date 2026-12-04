@@ -38,13 +38,14 @@ Both apps call this a custom connector. Their menus change from time to time; ea
 
 ### Claude
 
-1.  In Claude, open **Customize**, then **Connectors**.
+1.  In Claude, open **Plugins** and choose **Add**.
 2.  Choose **Add custom connector**.
-3.  Name it Onhand and give it the address `https://connect.useonhand.com/mcp`. Leave the other fields empty.
+3.  Give it the address `https://connect.useonhand.com/mcp`. Claude fills in a name from the address ("Useonhand MCP"): change it to Onhand. Leave the sign-in fields as Claude sets them.
 4.  Choose **Add**, then **Connect**.
 5.  Claude sends you to Onhand. Sign in to the same account and choose **Allow**.
+6.  Claude asks before each use of a tool at first. To change that, open Onhand's **Permissions** in Claude and choose **Always allow** for the tools you are happy for it to use without asking: reading the open page, listing your open tabs, and highlighting.
 
-Available on Claude's free and paid plans; the free plan allows one custom connector. On a Team or Enterprise plan an owner adds it for the organization. [Claude's instructions](https://claude.com/docs/connectors/custom/add-unlisted)
+Steps checked in Claude on December 4, 2026. Available on Claude's free and paid plans; the free plan allows one custom connector. On a Team or Enterprise plan an owner adds it for the organization. [Claude's instructions](https://claude.com/docs/connectors/custom/add-unlisted)
 
 ### ChatGPT
 
@@ -57,7 +58,7 @@ Available on Claude's free and paid plans; the free plan allows one custom conne
 
 Developer mode is offered on ChatGPT's paid plans on the web. [OpenAI's instructions](https://developers.openai.com/api/docs/guides/custom-mcp-server)
 
-The page where you choose Allow names the app and lets you leave highlighting out, so the app can read your pages but not mark them. You can change that later for each app on your [account page](https://connect.useonhand.com/account).
+The page where you choose Allow names the app and lets you leave highlighting out, so the app can read your pages but not mark them. You can change that later for each app on your [account page](https://connect.useonhand.com/account), which **Manage account** on Onhand's menu opens.
 
 ## 3\. Ask about a page
 

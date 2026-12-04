@@ -2060,16 +2060,24 @@
 				display: none;
 			}
 			.onhand-menu-account-row {
-				flex-wrap: nowrap;
+				flex-wrap: wrap;
 				align-items: center;
 				justify-content: space-between;
-				gap: 10px;
+				gap: 7px 10px;
+			}
+			.onhand-menu-account-buttons {
+				display: flex;
+				flex: 0 0 auto;
+				gap: 7px;
 			}
 			.onhand-menu-account-row .session-button {
 				flex: 0 0 auto;
 			}
+			.onhand-menu-account-row .session-button[hidden] {
+				display: none;
+			}
 			.onhand-menu-account-status {
-				flex: 1 1 auto;
+				flex: 1 1 9rem;
 				min-width: 0;
 				overflow-wrap: anywhere;
 				color: var(--rm-text);
@@ -3954,7 +3962,10 @@
 							<span>Account</span>
 							<div class="onhand-menu-actions onhand-menu-account-row">
 								<span id="accountStatus" class="onhand-menu-account-status" role="status"></span>
-								<button id="accountButton" class="session-button" type="button">Sign in</button>
+								<span class="onhand-menu-account-buttons">
+									<button id="accountManageButton" class="session-button" type="button" hidden>Manage account ↗</button>
+									<button id="accountButton" class="session-button" type="button">Sign in</button>
+								</span>
 							</div>
 							<button id="accountGuideButton" class="onhand-menu-account-guide" type="button" hidden>How to add Onhand to ChatGPT or Claude ↗</button>
 						</div>
@@ -4085,6 +4096,7 @@
 	const accountStatusEl = shadow.getElementById("accountStatus");
 	const accountButton = shadow.getElementById("accountButton");
 	const accountGuideButton = shadow.getElementById("accountGuideButton");
+	const accountManageButton = shadow.getElementById("accountManageButton");
 	const deleteSessionButton = shadow.getElementById("deleteSessionButton");
 	const messagesEl = shadow.getElementById("messages");
 	const activityEl = shadow.getElementById("activity");
@@ -8587,6 +8599,7 @@
 		accountFieldEl.hidden = false;
 		accountButton.textContent = signedIn ? "Sign out" : "Sign in";
 		accountGuideButton.hidden = !signedIn;
+		accountManageButton.hidden = !signedIn;
 		const usual = !signedIn ? ACCOUNT_SIGNED_OUT_TEXT : `${email || "Signed in"}${web ? "" : " · chat apps are turned off in Options"}`;
 		accountStatusEl.textContent = Date.now() < accountNoteUntil ? accountNote : usual;
 	}
@@ -8642,6 +8655,18 @@
 	});
 	accountGuideButton.addEventListener("click", () => {
 		void chrome.tabs.create({ url: ACCOUNT_GUIDE_URL, active: true }).catch(() => {});
+	});
+	// The account's own page on the relay: the browsers and chat apps on the
+	// account, what each app may do, and deleting the account. The service
+	// worker opens it, since it knows the relay and Onhand's theme.
+	accountManageButton.addEventListener("click", async () => {
+		const response = await chrome.runtime.sendMessage({ type: "connector:account:manage" }).catch((error) => ({ ok: false, error: error?.message || String(error) }));
+		if (response?.ok) {
+			setMenuOpen(false);
+			return;
+		}
+		setAccountNote(response?.error || "Could not open your account page.");
+		await refreshAccountMenu();
 	});
 	void refreshAccountMenu();
 
