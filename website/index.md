@@ -161,6 +161,6 @@ Compare: [AI PDF extensions](https://useonhand.com/best-ai-pdf-chrome-extensions
 
 Onhand
 
-[GitHub](https://github.com/Phineas1500/Onhand) · [Docs](https://github.com/Phineas1500/Onhand/tree/main/docs) · [Sponsor](https://github.com/sponsors/Phineas1500) · [Apache 2.0](https://github.com/Phineas1500/Onhand/blob/main/LICENSE) · [Privacy](https://useonhand.com/privacy.html) · [Support](https://useonhand.com/support.html) · themed on *Rosé Pine Dawn* · © 2026
+[GitHub](https://github.com/Phineas1500/Onhand) · [Docs](https://github.com/Phineas1500/Onhand/tree/main/docs) · [Sponsor](https://github.com/sponsors/Phineas1500) · [Apache 2.0](https://github.com/Phineas1500/Onhand/blob/main/LICENSE) · [Privacy](https://useonhand.com/privacy.html) · [Terms](https://useonhand.com/terms.html) · [Support](https://useonhand.com/support.html) · themed on *Rosé Pine Dawn* · © 2026
 
 Also on [Firefox Add-ons](https://addons.mozilla.org/firefox/addon/onhand-ai/) · [Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/icbhigkjjhkcheejmdfkfhiljnkommoj) · [AlternativeTo](https://alternativeto.net/software/onhand/) · [PeerPush](https://peerpush.com/p/onhand) · [Product Hunt](https://www.producthunt.com/products/onhand-2) · [EasyWithAI](https://easywithai.com/ai-research-tools/onhand/) · [SaaSHub](https://www.saashub.com/useonhand)

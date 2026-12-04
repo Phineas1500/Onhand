@@ -53,6 +53,7 @@ Built for students, researchers and anyone reading something hard: journal artic
 - Demo video: https://www.youtube.com/watch?v=bdaY4gJIGsY
 - Product Hunt: https://www.producthunt.com/products/onhand-2
 - Privacy policy: https://useonhand.com/privacy.html
+- Terms of use: https://useonhand.com/terms.html
 - Support: https://useonhand.com/support.html
 
 **Images:**
