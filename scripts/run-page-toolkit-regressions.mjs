@@ -3580,6 +3580,46 @@ async function assertFramedNoteWordsWaitInTheExtension() {
 	// The connector asks for framed notes.
 	assert.match(await readSourceFile("packages/browser-extension/connector.js"), /runCommand\("show_note", \{[^}]*framed: true \}\)/);
 
+	// The frame measures its note only once its own window has a size. On a
+	// tab in the background that size can come after the note is drawn, with
+	// no event to say so; a note measured before it is nothing wide, and one
+	// measured halfway is a letter wide and very tall. Run here with the
+	// frame's real script and a window that is sized late.
+	{
+		const name = "cd".repeat(32);
+		const posted = [];
+		const frameWindow = { innerWidth: 0, parent: { postMessage: (message) => posted.push(message) }, addEventListener() {} };
+		let widest = false;
+		const content = {
+			style: { setProperty: (property) => { if (property === "width") widest = true; }, removeProperty: (property) => { if (property === "width") widest = false; } },
+			// Not laid out at all, then (the window still unsized) wrapped one letter to a line.
+			getBoundingClientRect: () => (frameWindow.innerWidth > 0 ? { width: widest ? 660 : 480, height: 70 } : { width: 0, height: frameWindow.halfway ? 1899 : 0 }),
+		};
+		const context = vm.createContext({
+			window: frameWindow,
+			location: { hash: `#${name}`, search: "?theme=light&layout=fit" },
+			chrome: { storage: { session: { get: async (key) => ({ [key]: { text: "A note.", label: "", fontUrls: {}, katexUrl: "" } }) } } },
+			__onhandPageToolkitFactory: () => ({ drawNoteInFrame: async () => content }),
+			document: { documentElement: { style: {} }, fonts: Object.assign([], { addEventListener() {} }), addEventListener() {} },
+			getComputedStyle: () => ({ backgroundColor: "rgb(1, 2, 3)" }),
+			ResizeObserver: class { observe() {} },
+			MessageChannel,
+			URLSearchParams,
+			performance,
+			setTimeout,
+		});
+		await vm.runInContext(await readSourceFile("packages/browser-extension/note-frame.js"), context);
+		const soon = () => new Promise((resolve) => setTimeout(resolve, 25));
+		await soon();
+		assert.deepEqual(posted, [], "nothing is reported while the frame's window has no size");
+		frameWindow.halfway = true;
+		await soon();
+		assert.deepEqual(posted, [], "nor while it is still unsized and the note is wrapped to one letter a line");
+		frameWindow.innerWidth = 480;
+		await soon();
+		assert.deepEqual(JSON.parse(JSON.stringify(posted)), [{ type: "onhand-note-frame-size", token: name, width: 661, height: 70 }], "the size is reported once, as soon as there is one");
+	}
+
 	console.log("A framed note's words wait in the extension, under a name only it can redeem passed");
 }
 
