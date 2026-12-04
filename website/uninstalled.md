@@ -18,4 +18,4 @@ Changed your mind? [Reinstall Onhand](https://chromewebstore.google.com/detail/o
 
 Onhand
 
-[Home](https://useonhand.com/) · [Support](https://useonhand.com/support.html) · [Privacy](https://useonhand.com/privacy.html) · © 2026
+[Home](https://useonhand.com/) · [Support](https://useonhand.com/support.html) · [Privacy](https://useonhand.com/privacy.html) · [Terms](https://useonhand.com/terms.html) · © 2026

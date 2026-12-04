@@ -47,4 +47,4 @@ Stuck? [Support](https://useonhand.com/support.html) covers setup, voice and PDF
 
 Onhand
 
-[Home](https://useonhand.com/) · [Support](https://useonhand.com/support.html) · [Privacy](https://useonhand.com/privacy.html) · © 2026
+[Home](https://useonhand.com/) · [Support](https://useonhand.com/support.html) · [Privacy](https://useonhand.com/privacy.html) · [Terms](https://useonhand.com/terms.html) · © 2026

@@ -4,6 +4,7 @@ Static landing page. No build step. This directory is self-contained:
 
 - `index.html` — the landing page
 - `privacy.html` — privacy policy URL for Chrome Web Store submission
+- `terms.html` — terms of use for the extension and its hosted services
 - `support.html` — support and troubleshooting page
 - `404.html` — fallback page
 - `style.css` — Ramaway Dawn (light by default; dark or auto via the `data-theme` attribute + theme toggle in nav, where auto follows `prefers-color-scheme`)

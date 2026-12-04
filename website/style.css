@@ -356,7 +356,8 @@ footer{border-top:1px solid var(--border-subtle);padding:48px 0 56px;background:
 .legal-toc a{display:block;padding:7px 9px;border-radius:3px;font-family:var(--font-mono);font-size:11px;color:var(--fg-muted);text-transform:uppercase;letter-spacing:0.06em;font-weight:700;text-decoration:none}
 .legal-toc a:hover{background:var(--bg-deep);color:var(--rp-pine);text-decoration:none}
 .legal-card{background:var(--bg-elev);border:1px solid var(--border-subtle);border-radius:5px;padding:clamp(24px,4vw,44px)}
-.legal-section{padding:0 0 34px;border-top:0}
+/* A link in the contents list lands its section below the sticky header, level with the list. */
+.legal-section{padding:0 0 34px;border-top:0;scroll-margin-top:84px}
 .legal-section + .legal-section{padding-top:34px;border-top:1px solid var(--border-subtle)}
 .legal-section:last-child{padding-bottom:0}
 .legal-section h2{font-family:var(--font-serif);font-size:clamp(24px,3vw,34px);font-weight:600;letter-spacing:-0.015em;line-height:1.16;color:var(--fg);margin:0 0 12px}
