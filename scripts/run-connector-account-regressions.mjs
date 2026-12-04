@@ -325,6 +325,8 @@ try {
 		const html = await page.text();
 		assert.match(html, /Sign in to Onhand/);
 		assert.match(html, /Continue with Google/);
+		// The first sign-in makes the account, so this is where the terms are said.
+		assert.match(html, /By signing in you agree to Onhand's <a href="https:\/\/useonhand\.com\/terms\.html">Terms of Use<\/a> and <a href="https:\/\/useonhand\.com\/privacy\.html">Privacy Policy<\/a>\./);
 		assert.match(page.headers.get("content-security-policy"), /default-src 'none'/);
 		assert.match(page.headers.get("content-security-policy"), /frame-ancestors 'none'/);
 		// Under "no-referrer" a browser's own form post says "Origin: null",
@@ -839,6 +841,7 @@ try {
 		const html = await page.text();
 		assert.match(html, /Review sign-in/);
 		assert.match(html, /type="password"/);
+		assert.match(html, /By signing in you agree to Onhand's <a href="https:\/\/useonhand\.com\/terms\.html">Terms of Use<\/a>/);
 		assert.equal(field(html, "next"), path);
 
 		const attempt = (jar, email, word, origin = ORIGIN) => call("/signin/review", { jar, form: { email, password: word, next: path }, origin });

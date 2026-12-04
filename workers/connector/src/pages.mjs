@@ -79,7 +79,7 @@ export function htmlPage({ title, body, status = 200, headers }) {
 <main>
 <p class="brand">Onhand</p>
 ${body}
-<footer><a href="https://useonhand.com/privacy.html#connector">Privacy</a> · <a href="https://useonhand.com/use-onhand-with-chatgpt-and-claude.html">How this works</a></footer>
+<footer><a href="https://useonhand.com/terms.html">Terms</a> · <a href="https://useonhand.com/privacy.html#connector">Privacy</a> · <a href="https://useonhand.com/use-onhand-with-chatgpt-and-claude.html">How this works</a></footer>
 </main>
 </body>
 </html>
@@ -89,6 +89,8 @@ ${body}
 
 const hidden = (name, value) => `<input type="hidden" name="${escapeHtml(name)}" value="${escapeHtml(value)}">`;
 const notice = (text) => (text ? `<p class="notice" role="alert">${escapeHtml(text)}</p>` : "");
+// Said wherever someone signs in, since the first sign-in makes the account.
+const AGREEMENT = `<p class="muted" style="margin-top:1.5rem">By signing in you agree to Onhand's <a href="https://useonhand.com/terms.html">Terms of Use</a> and <a href="https://useonhand.com/privacy.html">Privacy Policy</a>.</p>`;
 
 export function messagePage({ title, text, status = 200, link }) {
 	return htmlPage({
@@ -126,7 +128,8 @@ ${notice(error)}
 ${google}
 ${google && emailForm ? `<p class="or">or</p>` : ""}
 ${emailForm}
-<p class="muted" style="margin-top:1.5rem">An account is optional. Onhand works without one; it is for connecting chat apps such as ChatGPT and Claude to your browser.</p>
+${AGREEMENT}
+<p class="muted">An account is optional. Onhand works without one; it is for connecting chat apps such as ChatGPT and Claude to your browser.</p>
 ${reviewOn ? `<p class="muted">Reviewing Onhand for a store or directory? <a href="/signin/review${next ? `?next=${encodeURIComponent(next)}` : ""}">Use the review sign-in</a>.</p>` : ""}`,
 	});
 }
@@ -147,7 +150,8 @@ ${hidden("next", next)}
 <input id="password" name="password" type="password" autocomplete="current-password" required>
 <div class="actions"><button class="primary" type="submit">Sign in</button></div>
 </form>
-<p class="muted" style="margin-top:1.5rem">Not a reviewer? <a href="/signin${next ? `?next=${encodeURIComponent(next)}` : ""}">Sign in with your own email</a>.</p>`,
+${AGREEMENT}
+<p class="muted">Not a reviewer? <a href="/signin${next ? `?next=${encodeURIComponent(next)}` : ""}">Sign in with your own email</a>.</p>`,
 	});
 }
 

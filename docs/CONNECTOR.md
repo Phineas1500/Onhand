@@ -67,7 +67,9 @@ Still to do (each step is the owner's to approve):
 
 1. **Continue with Google** shows once the two Google secrets are set (an OAuth client whose redirect address is `https://connect.useonhand.com/signin/google/callback`).
 2. Release the extension with the **Sign in** control.
-3. With it: the setup guide's account steps, the stores' data-use forms (an email address is now collected for those who sign in), and, before any directory listing, the review account's secrets and a terms page.
+3. With it: the setup guide's account steps, the stores' data-use forms (an email address is now collected for those who sign in), and, before any directory listing, the review account's secrets.
+
+The sign-in pages say that signing in agrees to the [terms of use](https://useonhand.com/terms.html) and the privacy policy, since the first sign-in makes the account.
 
 A new file in `workers/connector/migrations/` has to be applied (`npx wrangler d1 migrations apply onhand-accounts --remote`) before the relay that needs it is deployed.
 
