@@ -1,11 +1,19 @@
-# Relay for the Onhand connector (prototype). It runs no model and holds no
-# key: a chat site's servers call /mcp/<pairing code>, and the relay passes
-# each tool call to that person's Onhand extension over the WebSocket the
-# extension opened at /socket/<pairing code>. Page text passes through in
-# memory and is never stored or logged.
+# Relay for the Onhand connector. It runs no model and holds no model key. A
+# chat site's servers call it, and it passes each tool call to that person's
+# Onhand extension over a WebSocket the extension opened. Page text passes
+# through in memory and is never stored or logged.
+#
+# Two ways in (src/index.mjs):
+# - a pasted link: /mcp/<pairing code>, with the extension at /socket/<pairing code>;
+# - an Onhand account: /mcp with an OAuth token, with each signed-in browser at
+#   /socket/a/<browser id>. This way needs the two stores under "Accounts"
+#   below and is not served until they are bound.
 name = "onhand-connector"
 main = "src/index.mjs"
 compatibility_date = "2026-05-01"
+# Keeps the relay's own fetches to public addresses. The OAuth library needs
+# it before it will read an app's description of itself from the app's site.
+compatibility_flags = ["global_fetch_strictly_public"]
 # Answers only on Onhand's own domain. The account's workers.dev address and
 # the per-version preview addresses are off, so the link a person pastes into
 # a chat site names Onhand and nothing else.
@@ -38,19 +46,83 @@ name = "SOCKET_CALLER_LIMIT"
 namespace_id = "8102"
 simple = { limit = 30, period = 60 }
 
-# Tool calls for one pairing code, whoever sends them.
+# Tool calls for one pairing code or one account, whoever sends them.
 [[ratelimits]]
 name = "CODE_LIMIT"
 namespace_id = "8103"
 simple = { limit = 120, period = 60 }
 
-# Counters: one data point per /mcp request and per connection outcome, made
-# of fixed words, the caller's country and a duration. No pairing code, caller
-# address, page text or page address (the list is in src/index.mjs).
+# Sign-in forms, and the extension's own account calls, from one address.
+[[ratelimits]]
+name = "SIGNIN_CALLER_LIMIT"
+namespace_id = "8104"
+simple = { limit = 20, period = 60 }
+
+# Apps registering themselves (/oauth/register) from one address. An app's
+# servers register once for each person who connects it.
+[[ratelimits]]
+name = "REGISTER_CALLER_LIMIT"
+namespace_id = "8105"
+simple = { limit = 60, period = 60 }
+
+# Token requests (/oauth/token) from one address: one when an app is
+# connected, then about one an hour for each person using it.
+[[ratelimits]]
+name = "TOKEN_CALLER_LIMIT"
+namespace_id = "8106"
+simple = { limit = 300, period = 60 }
+
+# --- Accounts -----------------------------------------------------------------
+# The account way in is served only while both stores below are bound;
+# without either it answers 404.
+#
+# OAuth clients, grants and tokens (hashes only), kept by the OAuth library.
+[[kv_namespaces]]
+binding = "OAUTH_KV"
+id = "01fc07fb9c2a45c4a3d7a523a33ffb66"
+
+# Accounts, their sessions and their browsers (src/accounts.mjs). After adding
+# a file to migrations/, apply it before deploying:
+#   npx wrangler d1 migrations apply onhand-accounts --remote
+[[d1_databases]]
+binding = "ACCOUNTS_DB"
+database_name = "onhand-accounts"
+database_id = "82f40688-5ea1-4330-948f-c5e20ae202d7"
+migrations_dir = "migrations"
+
+# Sign-in codes by email, through Email Sending on useonhand.com (reaching
+# addresses that are not ours needs the Workers Paid plan). Without this
+# binding the sign-in page offers Google alone.
+[[send_email]]
+name = "SIGNIN_EMAIL"
+allowed_sender_addresses = ["signin@useonhand.com"]
+
+[vars]
+SIGNIN_FROM = "signin@useonhand.com"
+# A ceiling on sign-in emails in a day, whoever asks for them.
+EMAIL_CODES_PER_DAY = "500"
+
+# Secrets (npx wrangler secret put <NAME>), both needed for "Continue with
+# Google"; without them the sign-in page offers the email code alone:
+#   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET (a Google Cloud OAuth client of type
+#   "Web application" whose redirect URI is
+#   https://connect.useonhand.com/signin/google/callback)
+#
+# Secrets for the review account (src/review-account.mjs), which store and
+# directory reviewers sign in to at /signin/review and which answers from
+# sample pages. Off unless both are set; the password must be 16 characters
+# or more:
+#   REVIEW_EMAIL, REVIEW_PASSWORD
+
+# Counters: one data point per MCP request and per connection outcome, made
+# of fixed words, the caller's country and a duration. No pairing code,
+# account, caller address, page text or page address (the list is in
+# src/common.mjs).
 [[analytics_engine_datasets]]
 binding = "EVENTS"
 dataset = "onhand_connector_events"
 
-# Request logs stay off: a request's address contains the pairing code.
+# Request logs stay off: a pasted link's address contains the pairing code,
+# and a sign-in's address can carry one-time values.
 [observability]
 enabled = false

@@ -38,7 +38,7 @@ jobs:
         run: npm run test:pdf-viewer-review
 
       - name: Run connector and connector relay regressions
-        run: npm run test:connector && npm run test:connector-relay
+        run: npm run test:connector && npm run test:connector-relay && npm run test:connector-accounts
 
       - name: Run free-tier worker regressions
         run: npm run test:free-tier-worker-regressions

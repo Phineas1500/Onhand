@@ -9,11 +9,17 @@ import { EXTENSION_PROOF_PREFIX, HOST_PROOF_PREFIX, TOOLS, hmacHex } from "../co
 
 // --- Stand-ins for the runtime -----------------------------------------------
 
-// The Worker imports its Durable Object base class from the runtime.
+// The Worker imports its Durable Object base class from the runtime, and the
+// OAuth library it loads for accounts imports the runtime's entrypoint class.
+// (Accounts themselves are tested in the real runtime:
+// scripts/run-connector-account-regressions.mjs.)
 registerHooks({
 	resolve(specifier, context, nextResolve) {
 		if (specifier === "cloudflare:workers") {
-			return { url: "data:text/javascript,export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }", shortCircuit: true };
+			return {
+				url: "data:text/javascript,export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } } export class WorkerEntrypoint { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }",
+				shortCircuit: true,
+			};
 		}
 		return nextResolve(specifier, context);
 	},
@@ -295,7 +301,7 @@ await test("a call for a pairing code no browser has used is answered at once as
 	assert.match(toolText(body), /extension is not connected/);
 	assert.ok(realNow() - started < 1000, "no waiting for a browser that was never there");
 	assert.equal("outcome" in body.result, false, "the relay's own word for what happened is not sent to the app");
-	assert.deepEqual(world.points.map((point) => point.blobs), [["mcp", "tools/call", "read_open_page", "not_connected", "other", "US"]]);
+	assert.deepEqual(world.points.map((point) => point.blobs), [["mcp", "tools/call", "read_open_page", "not_connected", "other", "US", "link"]]);
 	assert.deepEqual(world.points[0].indexes, ["mcp"]);
 });
 
@@ -328,10 +334,10 @@ await test("a browser that has proved the pairing code answers calls, and each i
 	assert.deepEqual(
 		world.points.map((point) => point.blobs),
 		[
-			["socket", "", "", "connected", "", "US"],
-			["mcp", "tools/call", "read_open_page", "ok", "claude", "US"],
-			["mcp", "tools/call", "highlight_on_page", "tool_error", "chatgpt", "US"],
-			["mcp", "tools/call", "list_open_tabs", "ok", "other", "US"],
+			["socket", "", "", "connected", "", "US", "link"],
+			["mcp", "tools/call", "read_open_page", "ok", "claude", "US", "link"],
+			["mcp", "tools/call", "highlight_on_page", "tool_error", "chatgpt", "US", "link"],
+			["mcp", "tools/call", "list_open_tabs", "ok", "other", "US", "link"],
 		],
 	);
 });
@@ -356,11 +362,11 @@ await test("a tool call the relay answers itself (an unknown tool, bad arguments
 	assert.deepEqual(await send(null, { method: "GET" }), [405, ["", "", "bad_request"]]);
 	const malformed = await relay.fetch(mcpRequest("not-a-pairing-code", legacyCall("read_open_page")), world.env);
 	assert.equal(malformed.status, 404);
-	assert.deepEqual(world.points.at(-1).blobs, ["mcp", "", "", "bad_request", "", "US"]);
+	assert.deepEqual(world.points.at(-1).blobs, ["mcp", "", "", "bad_request", "", "US", "link"]);
 	assert.equal(world.objects.size, 0, "none of these reached an object");
 	// A country that is not two capital letters or digits is left out.
 	await relay.fetch(mcpRequest(code, { jsonrpc: "2.0", id: 1, method: "ping" }, { country: "<script>" }), world.env);
-	assert.deepEqual(world.points.at(-1).blobs, ["mcp", "ping", "", "ok", "other", ""]);
+	assert.deepEqual(world.points.at(-1).blobs, ["mcp", "ping", "", "ok", "other", "", "link"]);
 });
 
 await test("a call the browser never answers times out, and one cut off by the browser leaving says so", async () => {
@@ -396,7 +402,7 @@ await test("too many requests to /mcp from one address get 429 with retry-after,
 	assert.equal(refused.headers.get("retry-after"), "60");
 	assert.equal(request.bodyUsed, false, "the body was not read");
 	assert.equal(world.objects.size, 0, "no object was reached");
-	assert.deepEqual(world.points.at(-1).blobs, ["mcp", "", "", "rate_limited_caller", "", "US"]);
+	assert.deepEqual(world.points.at(-1).blobs, ["mcp", "", "", "rate_limited_caller", "", "US", "link"]);
 	// Any method counts toward it, and the limit is one address's alone.
 	assert.equal((await relay.fetch(mcpRequest(code, null, { method: "GET" }), world.env)).status, 429);
 	assert.equal((await relay.fetch(mcpRequest(code, { jsonrpc: "2.0", id: 1, method: "tools/list" }, { address: "203.0.113.99" }), world.env)).status, 200);
@@ -419,7 +425,7 @@ await test("too many connections to /socket from one address get 429 before any 
 	assert.equal(refused.response.headers.get("retry-after"), "60");
 	assert.equal(world.objects.size, objectsBefore, "no object was made for the refused connection");
 	assert.equal(first.ctx.sockets.length, sockets);
-	assert.deepEqual(world.points.at(-1).blobs, ["socket", "", "", "rate_limited_caller", "", "US"]);
+	assert.deepEqual(world.points.at(-1).blobs, ["socket", "", "", "rate_limited_caller", "", "US", "link"]);
 	// Requests that are not connections count toward it too, so they cannot be used to probe for free.
 	assert.equal((await connectBrowser(world, code, { upgrade: "" })).response.status, 429);
 	assert.equal((await connectBrowser(world, code, { prove: false, address: "198.51.100.77" })).response.status, 101);
@@ -440,7 +446,7 @@ await test("too many tool calls for one pairing code come back as a tool error t
 	assert.match(toolText(body), /too many calls.*in a minute/i);
 	assert.match(toolText(body), /try again/i);
 	assert.equal(browser.calls.length, 2, "the browser was not asked a third time");
-	assert.deepEqual(world.points.at(-1).blobs, ["mcp", "tools/call", "read_open_page", "rate_limited_code", "other", "US"]);
+	assert.deepEqual(world.points.at(-1).blobs, ["mcp", "tools/call", "read_open_page", "rate_limited_code", "other", "US", "link"]);
 	// The limiter is keyed by the name the object goes by, never the code.
 	assert.deepEqual([...new Set(world.env.CODE_LIMIT.keys)], [await sha256Hex(code)]);
 	// Only tool calls that would reach the browser count toward it.
@@ -554,7 +560,7 @@ await test("a fifth connection for one pairing code is refused until the others 
 	assert.equal(refused.response.status, 429);
 	assert.equal(refused.response.headers.get("retry-after"), "10");
 	assert.equal(held[0].ctx.sockets.length, 4, "the refused connection was not accepted");
-	assert.deepEqual(world.points.at(-1).blobs, ["socket", "", "", "too_many_sockets", "", "US"]);
+	assert.deepEqual(world.points.at(-1).blobs, ["socket", "", "", "too_many_sockets", "", "US", "link"]);
 	// The alarm closes the four (it comes back for any opened a moment after
 	// the first). They are still in the runtime's list (the other side has
 	// not answered the close), and no longer count.
@@ -594,7 +600,7 @@ await test("a request that is not a connection, or does not come from an extensi
 	assert.equal((await connectBrowser(world, code, { origin: "https://evil.example" })).response.status, 403);
 	assert.equal(world.points.at(-1).blobs[3], "forbidden_origin");
 	assert.equal((await connectBrowser(world, "short", {})).response.status, 404);
-	assert.deepEqual(world.points.at(-1).blobs, ["socket", "", "", "bad_request", "", "US"]);
+	assert.deepEqual(world.points.at(-1).blobs, ["socket", "", "", "bad_request", "", "US", "link"]);
 	assert.equal(world.objects.size, 0);
 	// A caller cannot name its own country to the object.
 	const spoofed = withCountry(new Request(`https://relay.test/socket/${code}`, { headers: { upgrade: "websocket", origin: EXTENSION_ORIGIN, "x-onhand-country": "ZZ" } }), "FR");
@@ -644,8 +650,10 @@ await test("no data point in this whole run holds a pairing code or its hash, a 
 	const seen = new Set();
 	for (const point of everyPoint) {
 		assert.deepEqual(Object.keys(point).sort(), ["blobs", "doubles", "indexes"]);
-		assert.equal(point.blobs.length, 6);
-		const [kind, method, tool, outcome, app, country] = point.blobs;
+		assert.equal(point.blobs.length, 7);
+		const [kind, method, tool, outcome, app, country, via] = point.blobs;
+		// Every request in this file comes in by a pasted link.
+		assert.equal(via, "link");
 		assert.ok(kinds.has(kind), `kind ${kind}`);
 		assert.ok(methods.has(method), `method ${method}`);
 		assert.ok(tools.has(tool), `tool ${tool}`);
@@ -660,7 +668,8 @@ await test("no data point in this whole run holds a pairing code or its hash, a 
 		const written = JSON.stringify(point);
 		for (const secret of neverCounted) assert.equal(written.includes(secret), false, "a data point holds something it must not");
 	}
-	// Every outcome the relay can count was produced somewhere above.
+	// Every outcome the relay can count for a pasted link was produced
+	// somewhere above. (The account way in has three more of its own.)
 	assert.deepEqual([...known].filter((outcome) => !seen.has(outcome)), []);
 	assert.ok(neverCounted.length > 30);
 });
