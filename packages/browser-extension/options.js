@@ -710,6 +710,7 @@ const connectorAccountSignedOutEl = document.getElementById("connectorAccountSig
 const connectorAccountSignedInEl = document.getElementById("connectorAccountSignedIn");
 const connectorAccountStatusEl = document.getElementById("connectorAccountStatus");
 const connectorAccountManageEl = document.getElementById("connectorAccountManage");
+const connectorAccountAddressEl = document.getElementById("connectorAccountAddress");
 let connectorStatusTimer = null;
 let connectorRenderedOnce = false;
 async function readConnectorSettings() {
@@ -756,6 +757,9 @@ async function renderConnector() {
 	connectorLocalDetailsEl.hidden = !settings.local;
 	connectorAccountSignedOutEl.hidden = Boolean(settings.account);
 	connectorAccountSignedInEl.hidden = !settings.account;
+	// The one address every reader gives a chat app, shown as text: it is no
+	// private link, and a button that copied something unseen read like one.
+	connectorAccountAddressEl.textContent = connector.accountEndpoint(settings.relayUrl);
 	connectorAccountManageEl.href = connector.accountPageAddress(settings.relayUrl, (await chrome.storage.local.get({ [THEME_STORAGE_KEY]: "light" }))[THEME_STORAGE_KEY]);
 	// Before accounts, turning this switch on made a pairing code and a link
 	// that carried it. A browser that still holds a code and has not signed

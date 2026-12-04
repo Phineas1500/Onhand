@@ -595,6 +595,11 @@ await test("no private link: the extension builds no address that carries the pa
 	}
 	for (const kept of ['id="connectorAccountSignIn"', 'id="copyConnectorAccountAddress"', 'id="connectorLinkRetiredNote"', 'id="copyConnectorToken"', 'id="newConnectorCode"']) assert.ok(page.includes(kept), kept);
 	const script = source("options.js");
+	// The shared address is shown as text with a small Copy beside it. A button that copied
+	// something unseen read like the private link it replaced.
+	assert.match(page, /<code id="connectorAccountAddress">https:\/\/connect\.useonhand\.com\/mcp<\/code>\s*<button id="copyConnectorAccountAddress" type="button" class="small" aria-label="Copy the address">Copy<\/button>/);
+	assert.equal(page.includes("Copy connector address"), false);
+	assert.match(script, /connectorAccountAddressEl\.textContent = connector\.accountEndpoint\(settings\.relayUrl\);/);
 	assert.doesNotMatch(script, /connectorLink\(/);
 	// The pairing code is made for the local program's switch alone.
 	assert.match(script, /if \(connectorLocalEnabledInput\.checked && !connector\.PAIRING_CODE_PATTERN\.test\(settings\.token\)\)/);

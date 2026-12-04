@@ -255,6 +255,31 @@
         cursor: not-allowed;
       }
 
+      button.small {
+        padding: 4px 8px;
+        font-size: 10.5px;
+      }
+
+      /* The address a chat app is given: shown as text, since it is the same
+         for everyone, with a small Copy beside it. */
+      .connector-address {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px 8px;
+        margin: 8px 0 6px;
+        color: var(--rm-subtext);
+        font-size: 12.5px;
+        line-height: 1.45;
+      }
+
+      .connector-address code {
+        color: var(--rm-text);
+        font-size: 12px;
+        overflow-wrap: anywhere;
+        user-select: all;
+      }
+
       button.primary {
         border: 0;
         border-radius: 3px;
@@ -646,9 +671,13 @@
             </div>
             <div id="connectorAccountSignedIn" hidden>
               <p id="connectorAccountStatus" class="help" role="status"></p>
-              <button id="copyConnectorAccountAddress" type="button">Copy connector address</button>
+              <p class="connector-address">
+                <span>Address for ChatGPT or Claude:</span>
+                <code id="connectorAccountAddress">https://connect.useonhand.com/mcp</code>
+                <button id="copyConnectorAccountAddress" type="button" class="small" aria-label="Copy the address">Copy</button>
+              </p>
+              <p class="help">Paste it where ChatGPT or Claude asks for a custom connector's address, then sign in to Onhand when the app asks. <a href="https://useonhand.com/use-onhand-with-chatgpt-and-claude.html" target="_blank" rel="noopener">Setup steps</a>. The address is the same for everyone and is no secret: signing in is what makes it yours. <a id="connectorAccountManage" href="https://connect.useonhand.com/account" target="_blank" rel="noopener">See the browsers and apps on your account</a>.</p>
               <button id="connectorAccountSignOut" type="button">Sign out</button>
-              <p class="help">Give this address to ChatGPT or Claude where it asks for a custom connector's address, then sign in to Onhand when the app asks. <a href="https://useonhand.com/use-onhand-with-chatgpt-and-claude.html" target="_blank" rel="noopener">Setup steps</a>. The address is the same for everyone and is no secret: signing in is what makes it yours. <a id="connectorAccountManage" href="https://connect.useonhand.com/account" target="_blank" rel="noopener">See the browsers and apps on your account</a>.</p>
             </div>
           </div>
         </div>
