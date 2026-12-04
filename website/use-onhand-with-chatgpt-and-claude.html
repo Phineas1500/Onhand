@@ -43,7 +43,7 @@
       "name": "Can ChatGPT or Claude read the page I have open?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "Yes, with Onhand connected. In Onhand's options, turn on Other AI apps, copy the connector link, and add it to ChatGPT or Claude as a custom connector. The chat can then read the page or PDF open in your browser and highlight the passages its answer relies on."
+        "text": "Yes, with Onhand connected. In Onhand's options, turn on Other AI apps and sign in to an Onhand account, then add Onhand to ChatGPT or Claude as a custom connector and sign in to the same account there. The chat can then read the page or PDF open in your browser and highlight the passages its answer relies on."
       }
     },
     {
@@ -52,6 +52,14 @@
       "acceptedAnswer": {
         "@type": "Answer",
         "text": "No. Onhand runs no AI model for this: the model is the one in your chat app, on your plan there. Onhand only reads the page and draws the highlights, and Onhand Free's daily limit is not used."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Do I need an Onhand account for this?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Yes. A chat app's servers find your browser through an Onhand account, so connecting ChatGPT or Claude needs one. It is free, you sign in with Google or a code sent to your email address, and it holds your email address and which browsers and apps you connected, never your pages. The rest of Onhand works without an account."
       }
     },
     {
@@ -123,7 +131,7 @@
           <span>Add to Chrome</span>
         </a>
       </div>
-      <p class="hero-note">Needs Onhand 0.5.0 or later, in Chrome or <a href="https://microsoftedge.microsoft.com/addons/detail/icbhigkjjhkcheejmdfkfhiljnkommoj" target="_blank" rel="noopener">Edge</a>. Experimental, and off until you turn it on.</p>
+      <p class="hero-note">Needs a version of Onhand newer than 0.5.0 and a free Onhand account, in Chrome or <a href="https://microsoftedge.microsoft.com/addons/detail/icbhigkjjhkcheejmdfkfhiljnkommoj" target="_blank" rel="noopener">Edge</a>. Experimental, and off until you turn it on.</p>
     </div>
   </section>
 
@@ -142,32 +150,41 @@
         </section>
 
         <section class="legal-section">
-          <h2>1. Turn it on in Onhand</h2>
+          <h2>1. Turn it on and sign in, in Onhand</h2>
           <ol>
             <li>Open Onhand's options page: right-click the Onhand icon in your browser's toolbar and choose <strong>Options</strong>.</li>
             <li>Under <strong>Other AI apps</strong>, turn on <strong>Let chat websites I connect (ChatGPT, Claude) read and highlight my open pages</strong>.</li>
-            <li>Choose <strong>Copy connector link</strong>.</li>
+            <li>Choose <strong>Sign in</strong>. A tab opens on connect.useonhand.com: sign in with Google, or with a code sent to your email address, then choose <strong>Connect this browser</strong>.</li>
+            <li>Back in the options page, choose <strong>Copy connector address</strong>.</li>
           </ol>
           <p>
-            The link is yours alone and works like a password: anyone who has
-            it can read the pages open in your browser. Give it only to the
-            chat apps you use.
+            The first sign-in makes your Onhand account. It is free, has no
+            password, and holds your email address and which browsers and
+            apps you connected, never your pages. A chat app finds your
+            browser through it, which is why the connector needs one. The
+            rest of Onhand works without an account.
+          </p>
+          <p>
+            The address is the same for everyone
+            (<code>https://connect.useonhand.com/mcp</code>) and is no
+            secret: signing in is what makes it reach your browser and no
+            one else's.
           </p>
         </section>
 
         <section class="legal-section">
-          <h2>2. Add the link to your chat app</h2>
+          <h2>2. Add Onhand to your chat app</h2>
           <p>
             Both apps call this a custom connector. Their menus change from
-            time to time; these steps were checked on December 2, 2026, and
-            each app's own instructions are linked.
+            time to time; each app's own instructions are linked.
           </p>
           <h3>Claude</h3>
           <ol>
             <li>In Claude, open <strong>Customize</strong>, then <strong>Connectors</strong>.</li>
             <li>Choose <strong>Add custom connector</strong>.</li>
-            <li>Name it Onhand and paste your connector link as the address. Leave the sign-in fields empty.</li>
-            <li>Choose <strong>Add</strong>.</li>
+            <li>Name it Onhand and paste the connector address. Leave the other fields empty.</li>
+            <li>Choose <strong>Add</strong>, then <strong>Connect</strong>.</li>
+            <li>Claude sends you to Onhand. Sign in to the same account and choose <strong>Allow</strong>.</li>
           </ol>
           <p class="compare-note">
             Available on Claude's free and paid plans; the free plan allows
@@ -179,13 +196,19 @@
           <ol>
             <li>In ChatGPT's settings, turn on <strong>Developer mode</strong>.</li>
             <li>Open <strong>Plugins</strong>, choose the plus button, then <strong>Add custom MCP server</strong>.</li>
-            <li>Name it Onhand and paste your connector link as the server address.</li>
-            <li>For authentication choose <strong>No authentication</strong>: the link itself is what identifies your browser.</li>
+            <li>Name it Onhand and paste the connector address as the server address.</li>
+            <li>For authentication choose <strong>OAuth</strong>.</li>
             <li>Confirm ChatGPT's notice about custom servers and save.</li>
+            <li>ChatGPT sends you to Onhand. Sign in to the same account and choose <strong>Allow</strong>.</li>
           </ol>
           <p class="compare-note">
             Developer mode is offered on ChatGPT's paid plans on the web.
             <a href="https://developers.openai.com/api/docs/guides/custom-mcp-server" target="_blank" rel="nofollow noopener">OpenAI's instructions</a>
+          </p>
+          <p>
+            The page where you choose Allow names the app and lets you leave
+            highlighting out, so the app can read your pages but not mark
+            them.
           </p>
         </section>
 
@@ -221,12 +244,25 @@
         </section>
 
         <section class="legal-section">
-          <h2>Turn it off, or replace the link</h2>
+          <h2>Turn it off, or remove an app</h2>
           <ul>
-            <li><strong>Turn it off:</strong> switch it off under Other AI apps. Nothing can reach your browser while it is off, and you can remove the connector in your chat app as well.</li>
-            <li><strong>Replace the link:</strong> if the link may have reached someone else, choose <strong>Make a new link</strong>. The old one stops working at once; paste the new one into each app you connected.</li>
+            <li><strong>Turn it off:</strong> switch it off under Other AI apps. Nothing can reach your browser while it is off, and you stay signed in for when you turn it back on.</li>
+            <li><strong>Remove one app:</strong> your <a href="https://connect.useonhand.com/account">account page</a> lists the apps and browsers on your account. Removing an app there ends its access at once, and you can remove the connector in the chat app as well.</li>
+            <li><strong>Sign this browser out:</strong> choose <strong>Sign out</strong> under Other AI apps, or remove the browser on your account page.</li>
+            <li><strong>Delete the account:</strong> on your account page. Your email address and the lists of browsers and apps are deleted with it.</li>
             <li><strong>Clear the record:</strong> choose <strong>Clear this list</strong> under the list of pages read, and delete the app's sessions in Onhand's history to remove its highlights.</li>
           </ul>
+        </section>
+
+        <section class="legal-section">
+          <h2>If you connected with a private link</h2>
+          <p>
+            Onhand 0.5.0 connected a chat app with a private link you pasted
+            into it. Newer versions use an account instead, and a private
+            link stops reaching your browser once Onhand updates. Remove the
+            old Onhand connector in your chat app, then follow the two steps
+            above.
+          </p>
         </section>
 
         <section class="legal-section">
@@ -234,11 +270,15 @@
           <div class="guide-faq">
             <div class="faq-item">
               <h3>Can ChatGPT or Claude read the page I have open?</h3>
-              <p>Yes, with Onhand connected. In Onhand's options, turn on Other AI apps, copy the connector link, and add it to ChatGPT or Claude as a custom connector. The chat can then read the page or PDF open in your browser and highlight the passages its answer relies on.</p>
+              <p>Yes, with Onhand connected. In Onhand's options, turn on Other AI apps and sign in to an Onhand account, then add Onhand to ChatGPT or Claude as a custom connector and sign in to the same account there. The chat can then read the page or PDF open in your browser and highlight the passages its answer relies on.</p>
             </div>
             <div class="faq-item">
               <h3>Does this cost anything or use Onhand Free's daily limit?</h3>
               <p>No. Onhand runs no AI model for this: the model is the one in your chat app, on your plan there. Onhand only reads the page and draws the highlights, and Onhand Free's daily limit is not used.</p>
+            </div>
+            <div class="faq-item">
+              <h3>Do I need an Onhand account for this?</h3>
+              <p>Yes. A chat app's servers find your browser through an Onhand account, so connecting ChatGPT or Claude needs one. It is free, you sign in with Google or a code sent to your email address, and it holds your email address and which browsers and apps you connected, never your pages. The rest of Onhand works without an account.</p>
             </div>
             <div class="faq-item">
               <h3>What can a connected chat app see?</h3>

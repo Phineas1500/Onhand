@@ -49,6 +49,8 @@ export const COUNTED_OUTCOMES = new Set([
 	// both
 	"rate_limited_caller",
 	"bad_request",
+	// a pasted link after pasted links were switched off
+	"retired",
 	// connections
 	"forbidden_origin",
 	"too_many_sockets",

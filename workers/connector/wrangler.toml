@@ -3,11 +3,12 @@
 # Onhand extension over a WebSocket the extension opened. Page text passes
 # through in memory and is never stored or logged.
 #
-# Two ways in (src/index.mjs):
-# - a pasted link: /mcp/<pairing code>, with the extension at /socket/<pairing code>;
-# - an Onhand account: /mcp with an OAuth token, with each signed-in browser at
-#   /socket/a/<browser id>. This way needs the two stores under "Accounts"
-#   below and is not served until they are bound.
+# The way in (src/index.mjs) is an Onhand account: /mcp with an OAuth token,
+# with each signed-in browser at /socket/a/<browser id>. It needs the two
+# stores under "Accounts" below and is not served until they are bound.
+#
+# Being phased out: a pasted link, /mcp/<pairing code>, with the extension at
+# /socket/<pairing code>. Only Onhand 0.5.0 makes one. See PASTED_LINKS below.
 name = "onhand-connector"
 main = "src/index.mjs"
 compatibility_date = "2026-05-01"
@@ -98,6 +99,11 @@ name = "SIGNIN_EMAIL"
 allowed_sender_addresses = ["signin@useonhand.com"]
 
 [vars]
+# Pasted links from Onhand 0.5.0: "on" serves them, "retired" answers every
+# tool call on one with how to sign in instead and refuses its browser's
+# connection. Set to "retired" once the release that has Sign in has been in
+# the stores long enough for 0.5.0 to have updated (docs/CONNECTOR.md).
+PASTED_LINKS = "on"
 SIGNIN_FROM = "signin@useonhand.com"
 # A ceiling on sign-in emails in a day, whoever asks for them.
 EMAIL_CODES_PER_DAY = "500"

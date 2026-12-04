@@ -7,10 +7,11 @@
 // on this computer; either way it runs no model. Each has its own switch. This file picks the tab, runs Onhand's ordinary page
 // commands, and keeps the connection to the program.
 //
-// The relay is reached in one of two ways, and a browser can use both: a link
-// the reader pastes into the chat app, which carries this browser's pairing
-// code; or an Onhand account the reader signs this browser in to, after
-// which a chat app is connected by signing in to the same account.
+// A chat website finds this browser through an Onhand account: the reader
+// signs this browser in, and connects a chat app by signing in to the same
+// account there. A program on this computer is paired with a code instead.
+// (Until accounts, the relay was reached with a link that carried the
+// pairing code. This extension no longer makes or answers one.)
 //
 // Loaded by the service worker and by the options page. Nothing connects on
 // import.
@@ -23,6 +24,7 @@
 	// LOCAL_ENABLED is the one for a program on this computer.
 	const ENABLED_STORAGE_KEY = "onhandConnectorEnabled";
 	const LOCAL_ENABLED_STORAGE_KEY = "onhandConnectorLocalEnabled";
+	// The pairing code a program on this computer is given.
 	const TOKEN_STORAGE_KEY = "onhandConnectorToken";
 	const RELAY_URL_STORAGE_KEY = "onhandConnectorRelayUrl";
 	const STATUS_STORAGE_KEY = "onhandConnectorStatus";
@@ -146,10 +148,6 @@
 		const local = stored?.[LOCAL_ENABLED_STORAGE_KEY];
 		return { web, local: local === true || (web && typeof local !== "boolean") };
 	}
-
-	// The address a chat website is given: the relay's, ending in the pairing
-	// code, which is what makes it this browser's.
-	const connectorLink = (relayUrl, token) => `${String(relayUrl || "").replace(/^ws/i, "http").replace(/\/+$/, "")}/mcp/${token}`;
 
 	// --- Account ---------------------------------------------------------------
 
@@ -345,7 +343,7 @@
 	// so there the family name is shown.
 	const clientNameToShow = (value, via) => {
 		const name = cleanClientName(value);
-		return (via === "relay" || via === "account") && name === "Claude Code" ? "Claude" : name;
+		return via === "account" && name === "Claude Code" ? "Claude" : name;
 	};
 
 	// The name a call is counted under (ONHAND_FEATURE_NAMES in
@@ -751,8 +749,8 @@
 	}
 
 	// meta.client: the calling app's name for itself, when the program gave
-	// one. meta.via: the link the call came over: "local", "relay" (a pasted
-	// link) or "account".
+	// one. meta.via: the link the call came over: "local", or "account" (a
+	// chat website, through the relay).
 	async function runTool(tool, args, deps, meta = {}) {
 		// Counted for Onhand's usage numbers, where the reader shares them: which
 		// tool and which app, nothing about the page or the call.
@@ -799,14 +797,12 @@
 		return difference === 0;
 	}
 
-	// The relay routes by the pairing code, so it goes in the path there (over
-	// TLS). The local program is one per computer and needs no routing. A
-	// signed-in browser is routed by its id, which is no secret: its key goes
-	// inside the connection, never in an address.
-	function socketUrl(baseUrl, token, kind = "local", id = "") {
+	// The local program is one per computer and needs no routing. At the
+	// relay a signed-in browser is routed by its id, which is no secret: its
+	// key goes inside the connection, never in an address.
+	function socketUrl(baseUrl, kind = "local", id = "") {
 		const base = String(baseUrl || "").replace(/\/+$/, "");
-		if (kind === "account") return `${base}/socket/a/${id}`;
-		return kind === "relay" ? `${base}/socket/${token}` : `${base}/socket`;
+		return kind === "account" ? `${base}/socket/a/${id}` : `${base}/socket`;
 	}
 
 	// One connection to one connector program. The program must prove it holds
@@ -815,8 +811,8 @@
 	//
 	// kind "account": a signed-in browser's link to the relay. `token` is the
 	// browser's key and `id` its id. The relay keeps only the key's hash, so
-	// the key itself is sent (inside the connection, over TLS) where the other
-	// kinds send a proof; the relay still proves it holds the key back.
+	// the key itself is sent (inside the connection, over TLS) where the local
+	// link sends a proof; the relay still proves it holds the key back.
 	// onClosed(code): told each time a connection ends, with the close code.
 	function createLink({ kind = "local", baseUrl, token, id = "", version = "", onCall, onState = () => {}, onClosed = () => {}, WebSocketImpl = globalThis.WebSocket, timers = globalThis, log = () => {} }) {
 		let socket = null;
@@ -854,7 +850,7 @@
 			if (stopped || socket) return;
 			let current;
 			try {
-				current = new WebSocketImpl(socketUrl(baseUrl, token, kind, id));
+				current = new WebSocketImpl(socketUrl(baseUrl, kind, id));
 			} catch (error) {
 				log("connector socket could not be created", error?.message || String(error));
 				scheduleReconnect();
@@ -990,7 +986,6 @@
 		couldBeAccountLanding,
 		accountLanding,
 		pendingAccountSignIn,
-		connectorLink,
 		isLocalRelayUrl,
 		switchesFromStored,
 		usageFeatureName,

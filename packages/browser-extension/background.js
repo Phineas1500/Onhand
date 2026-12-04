@@ -18375,7 +18375,7 @@ async function startConnectorAccountSignIn(openerTab) {
 		(response) => response.ok,
 		() => false,
 	);
-	if (!offered) return { ok: false, error: "Onhand accounts cannot be reached right now. The private link below works without one." };
+	if (!offered) return { ok: false, error: "Onhand's sign-in cannot be reached right now. Check your connection and try again." };
 	const verifier = connector.generatePairingCode();
 	const state = Array.from(crypto.getRandomValues(new Uint8Array(16)), (value) => value.toString(16).padStart(2, "0")).join("");
 	await connectorSessionStorage().set({ [connector.ACCOUNT_PENDING_STORAGE_KEY]: { state, verifier, at: Date.now() } });
@@ -18464,13 +18464,12 @@ async function syncConnectorNow() {
 	const account = connector.accountFromStored(stored[connector.ACCOUNT_STORAGE_KEY]);
 	const relayUrl = connector.relayUrlInUse(stored[connector.RELAY_URL_STORAGE_KEY]);
 	// Each switch opens its own link: a program on this computer is dialed
-	// only when its switch is on, and the relay only when chat websites are.
-	// With that switch on, a signed-in browser has a second link to the
-	// relay, proved with the browser's key and not the pairing code: the
-	// one an app that signed in to the same account is sent down.
+	// only when its switch is on, with the pairing code. The relay is dialed
+	// only when chat websites are on and this browser is signed in to an
+	// Onhand account, and that link is proved with the browser's key: it is
+	// the one an app that signed in to the same account is sent down.
 	const targets = [
 		...(paired && switches.local ? [{ kind: "local", baseUrl: connector.DEFAULT_LOCAL_URL, token }] : []),
-		...(paired && switches.web ? [{ kind: "relay", baseUrl: relayUrl, token }] : []),
 		...(account && switches.web ? [{ kind: "account", baseUrl: relayUrl, token: account.browserKey, id: account.browserId }] : []),
 	];
 	const enabled = targets.length > 0;

@@ -30,7 +30,7 @@ Onhand's hosted services are not offered in every country or region. You may not
 
 ## Accounts
 
-Onhand works without an account. An account has one purpose: connecting other AI apps to your browser.
+Onhand works without an account, with one exception: connecting another AI app, such as ChatGPT or Claude, to your browser needs one. That is an account's only purpose.
 
 If you make an account:
 
@@ -55,7 +55,8 @@ If you use Onhand for coursework, following your school's and your instructor's 
 The connector is off until you turn it on. While it is on, the AI apps you connect, such as ChatGPT or Claude, can read the pages open in your browser and highlight them.
 
 -   Those apps are run by other companies under their own terms and privacy policies. Onhand does not control what they do with what they read, so connect only apps you trust.
--   A private connector link works like a password. Anyone who has it can read the pages open in that browser while the connector is on. Keep it to yourself, and make a new link if it may have been shared.
+-   Apps reach your browser through your Onhand account. An app you allow keeps that access until you remove it on the account page, sign that browser out or turn the connector off.
+-   Onhand 0.5.0 used a private connector link in place of an account. If you still have one, it works like a password: anyone who has it can read the pages open in that browser while the connector is on. Updating Onhand ends it.
 
 ## Acceptable use
 

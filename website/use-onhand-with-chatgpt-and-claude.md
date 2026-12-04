@@ -10,7 +10,7 @@ If you already do your thinking in ChatGPT or Claude, you can connect it to Onha
 
 [Add to Chrome](https://chromewebstore.google.com/detail/ogjmncmkpgdkkcibdiacmagaehjohljb)
 
-Needs Onhand 0.5.0 or later, in Chrome or [Edge](https://microsoftedge.microsoft.com/addons/detail/icbhigkjjhkcheejmdfkfhiljnkommoj). Experimental, and off until you turn it on.
+Needs a version of Onhand newer than 0.5.0 and a free Onhand account, in Chrome or [Edge](https://microsoftedge.microsoft.com/addons/detail/icbhigkjjhkcheejmdfkfhiljnkommoj). Experimental, and off until you turn it on.
 
 ## What you get
 
@@ -20,24 +20,28 @@ Needs Onhand 0.5.0 or later, in Chrome or [Edge](https://microsoftedge.microsoft
 -   **Several tabs in one question:** ask the chat to compare two open pages and it reads and marks each.
 -   **Pages the chat found by searching:** it can save highlights for them. Such a page opens only when you follow one of those links, or choose Restore pages for that conversation in Onhand.
 
-## 1\. Turn it on in Onhand
+## 1\. Turn it on and sign in, in Onhand
 
 1.  Open Onhand's options page: right-click the Onhand icon in your browser's toolbar and choose **Options**.
 2.  Under **Other AI apps**, turn on **Let chat websites I connect (ChatGPT, Claude) read and highlight my open pages**.
-3.  Choose **Copy connector link**.
+3.  Choose **Sign in**. A tab opens on connect.useonhand.com: sign in with Google, or with a code sent to your email address, then choose **Connect this browser**.
+4.  Back in the options page, choose **Copy connector address**.
 
-The link is yours alone and works like a password: anyone who has it can read the pages open in your browser. Give it only to the chat apps you use.
+The first sign-in makes your Onhand account. It is free, has no password, and holds your email address and which browsers and apps you connected, never your pages. A chat app finds your browser through it, which is why the connector needs one. The rest of Onhand works without an account.
 
-## 2\. Add the link to your chat app
+The address is the same for everyone (`https://connect.useonhand.com/mcp`) and is no secret: signing in is what makes it reach your browser and no one else's.
 
-Both apps call this a custom connector. Their menus change from time to time; these steps were checked on December 2, 2026, and each app's own instructions are linked.
+## 2\. Add Onhand to your chat app
+
+Both apps call this a custom connector. Their menus change from time to time; each app's own instructions are linked.
 
 ### Claude
 
 1.  In Claude, open **Customize**, then **Connectors**.
 2.  Choose **Add custom connector**.
-3.  Name it Onhand and paste your connector link as the address. Leave the sign-in fields empty.
-4.  Choose **Add**.
+3.  Name it Onhand and paste the connector address. Leave the other fields empty.
+4.  Choose **Add**, then **Connect**.
+5.  Claude sends you to Onhand. Sign in to the same account and choose **Allow**.
 
 Available on Claude's free and paid plans; the free plan allows one custom connector. On a Team or Enterprise plan an owner adds it for the organization. [Claude's instructions](https://claude.com/docs/connectors/custom/add-unlisted)
 
@@ -45,11 +49,14 @@ Available on Claude's free and paid plans; the free plan allows one custom conne
 
 1.  In ChatGPT's settings, turn on **Developer mode**.
 2.  Open **Plugins**, choose the plus button, then **Add custom MCP server**.
-3.  Name it Onhand and paste your connector link as the server address.
-4.  For authentication choose **No authentication**: the link itself is what identifies your browser.
+3.  Name it Onhand and paste the connector address as the server address.
+4.  For authentication choose **OAuth**.
 5.  Confirm ChatGPT's notice about custom servers and save.
+6.  ChatGPT sends you to Onhand. Sign in to the same account and choose **Allow**.
 
 Developer mode is offered on ChatGPT's paid plans on the web. [OpenAI's instructions](https://developers.openai.com/api/docs/guides/custom-mcp-server)
+
+The page where you choose Allow names the app and lets you leave highlighting out, so the app can read your pages but not mark them.
 
 ## 3\. Ask about a page
 
@@ -70,21 +77,31 @@ The chat app asks before it uses Onhand the first time. The highlights appear on
 
 [Privacy details](https://useonhand.com/privacy.html#connector)
 
-## Turn it off, or replace the link
+## Turn it off, or remove an app
 
--   **Turn it off:** switch it off under Other AI apps. Nothing can reach your browser while it is off, and you can remove the connector in your chat app as well.
--   **Replace the link:** if the link may have reached someone else, choose **Make a new link**. The old one stops working at once; paste the new one into each app you connected.
+-   **Turn it off:** switch it off under Other AI apps. Nothing can reach your browser while it is off, and you stay signed in for when you turn it back on.
+-   **Remove one app:** your [account page](https://connect.useonhand.com/account) lists the apps and browsers on your account. Removing an app there ends its access at once, and you can remove the connector in the chat app as well.
+-   **Sign this browser out:** choose **Sign out** under Other AI apps, or remove the browser on your account page.
+-   **Delete the account:** on your account page. Your email address and the lists of browsers and apps are deleted with it.
 -   **Clear the record:** choose **Clear this list** under the list of pages read, and delete the app's sessions in Onhand's history to remove its highlights.
+
+## If you connected with a private link
+
+Onhand 0.5.0 connected a chat app with a private link you pasted into it. Newer versions use an account instead, and a private link stops reaching your browser once Onhand updates. Remove the old Onhand connector in your chat app, then follow the two steps above.
 
 ## Common questions
 
 ### Can ChatGPT or Claude read the page I have open?
 
-Yes, with Onhand connected. In Onhand's options, turn on Other AI apps, copy the connector link, and add it to ChatGPT or Claude as a custom connector. The chat can then read the page or PDF open in your browser and highlight the passages its answer relies on.
+Yes, with Onhand connected. In Onhand's options, turn on Other AI apps and sign in to an Onhand account, then add Onhand to ChatGPT or Claude as a custom connector and sign in to the same account there. The chat can then read the page or PDF open in your browser and highlight the passages its answer relies on.
 
 ### Does this cost anything or use Onhand Free's daily limit?
 
 No. Onhand runs no AI model for this: the model is the one in your chat app, on your plan there. Onhand only reads the page and draws the highlights, and Onhand Free's daily limit is not used.
+
+### Do I need an Onhand account for this?
+
+Yes. A chat app's servers find your browser through an Onhand account, so connecting ChatGPT or Claude needs one. It is free, you sign in with Google or a code sent to your email address, and it holds your email address and which browsers and apps you connected, never your pages. The rest of Onhand works without an account.
 
 ### What can a connected chat app see?
 

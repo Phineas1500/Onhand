@@ -3,6 +3,7 @@
 // the local program and the extension's connection code. No browser needed.
 import assert from "node:assert/strict";
 import net from "node:net";
+import { readFileSync } from "node:fs";
 import { PassThrough } from "node:stream";
 import WebSocket from "ws";
 import "../packages/browser-extension/connector.js";
@@ -493,11 +494,11 @@ await test("reads are noted for the reader: which page and which app, once per p
 	});
 	const reads = [];
 	const deps = { ...browser.deps, recordRead: async (read) => void reads.push(read) };
-	await connector.runTool("read_open_page", {}, deps, { client: "Claude Code", via: "relay" });
+	await connector.runTool("read_open_page", {}, deps, { client: "Claude Code", via: "account" });
 	// A later part of the same page is not a second page.
-	await connector.runTool("read_open_page", { tab: 1, start: 12 }, deps, { client: "Claude Code", via: "relay" });
-	await connector.runTool("read_open_page", { tab: 2 }, deps, { client: "ChatGPT", via: "relay" });
-	await connector.runTool("read_open_page", { tab: 3 }, deps, { client: "ChatGPT", via: "relay" });
+	await connector.runTool("read_open_page", { tab: 1, start: 12 }, deps, { client: "Claude Code", via: "account" });
+	await connector.runTool("read_open_page", { tab: 2 }, deps, { client: "ChatGPT", via: "account" });
+	await connector.runTool("read_open_page", { tab: 3 }, deps, { client: "ChatGPT", via: "account" });
 	await connector.runTool("list_open_tabs", {}, deps, { client: "Codex", via: "local" });
 	assert.deepEqual(reads, [
 		// What follows "?" and "#" in an address can carry sign-in details: left out.
@@ -523,13 +524,13 @@ await test("reads are noted for the reader: which page and which app, once per p
 });
 
 await test("use is counted by tool and app from fixed names only, whatever an app calls itself", async () => {
-	assert.equal(connector.usageFeatureName("read_open_page", { client: "Claude Code", via: "relay" }), "connector_read_claude");
+	assert.equal(connector.usageFeatureName("read_open_page", { client: "Claude Code", via: "account" }), "connector_read_claude");
 	assert.equal(connector.usageFeatureName("read_open_page", { client: "Claude Code", via: "local" }), "connector_read_claude_code");
-	assert.equal(connector.usageFeatureName("highlight_on_page", { client: "ChatGPT", via: "relay" }), "connector_highlight_chatgpt");
+	assert.equal(connector.usageFeatureName("highlight_on_page", { client: "ChatGPT", via: "account" }), "connector_highlight_chatgpt");
 	assert.equal(connector.usageFeatureName("list_open_tabs", { client: "Codex", via: "local" }), "connector_tabs_codex");
 	// A name Onhand does not know, including one made to look like a field, is "other".
 	for (const client of ["Some Agent 9000", "constructor", "claude_code; DROP", "", undefined]) {
-		assert.equal(connector.usageFeatureName("read_open_page", { client, via: "relay" }), "connector_read_other");
+		assert.equal(connector.usageFeatureName("read_open_page", { client, via: "account" }), "connector_read_other");
 	}
 	assert.equal(connector.usageFeatureName("delete_everything", { client: "Claude" }), "");
 	assert.equal(connector.usageFeatureName("constructor", { client: "Claude" }), "");
@@ -538,9 +539,9 @@ await test("use is counted by tool and app from fixed names only, whatever an ap
 	const browser = fakeBrowser({ tabs, commands: { extract_content: async () => ({ tab: tabs[0], content: { url: tabs[0].url, title: "Bees", markdown: "Bees are insects." } }) } });
 	const counted = [];
 	const deps = { ...browser.deps, countUse: (feature) => counted.push(feature) };
-	await connector.runTool("read_open_page", {}, deps, { client: "Claude", via: "relay" });
-	await connector.runTool("list_open_tabs", {}, deps, { client: "My Private Agent Name", via: "relay" });
-	await connector.runTool("no_such_tool", {}, deps, { client: "Claude", via: "relay" });
+	await connector.runTool("read_open_page", {}, deps, { client: "Claude", via: "account" });
+	await connector.runTool("list_open_tabs", {}, deps, { client: "My Private Agent Name", via: "account" });
+	await connector.runTool("no_such_tool", {}, deps, { client: "Claude", via: "account" });
 	assert.deepEqual(counted, ["connector_read_claude", "connector_tabs_other"]);
 	for (const feature of counted) assert.match(feature, /^[a-z][a-z0-9_]{1,39}$/, "the Worker accepts only an identifier");
 	// Counting must never break a call.
@@ -561,7 +562,7 @@ await test("switches: chat websites and a program on this computer are turned on
 	assert.deepEqual(connector.switchesFromStored({ [WEB]: "yes", [LOCAL]: "yes" }), { web: false, local: false });
 });
 
-await test("relay: Onhand's own unless a development address is stored, and the link a chat website is given ends in the pairing code", () => {
+await test("relay: Onhand's own unless a development address is stored", () => {
 	assert.equal(connector.DEFAULT_RELAY_URL, "wss://connect.useonhand.com");
 	for (const stored of ["", undefined, null, "   ", "https://example.org", "ws://example.org", "javascript:alert(1)", "ws://127.0.0.1.evil.example:8787"]) {
 		assert.equal(connector.relayUrlInUse(stored), "wss://connect.useonhand.com", String(stored));
@@ -570,10 +571,33 @@ await test("relay: Onhand's own unless a development address is stored, and the 
 	assert.equal(connector.relayUrlInUse(" ws://127.0.0.1:8898 "), "ws://127.0.0.1:8898");
 	assert.equal(connector.isLocalRelayUrl("ws://localhost:8898"), true);
 	assert.equal(connector.isLocalRelayUrl("wss://connect.useonhand.com"), false);
-	const code = connector.generatePairingCode();
-	assert.equal(connector.connectorLink(connector.relayUrlInUse(""), code), `https://connect.useonhand.com/mcp/${code}`);
-	assert.equal(connector.connectorLink("ws://127.0.0.1:8898/", code), `http://127.0.0.1:8898/mcp/${code}`);
 	assert.equal(connector.markLinkBase(connector.relayUrlInUse("")), connector.MARK_LINK_DEFAULT_BASE);
+});
+
+await test("no private link: the extension builds no address that carries the pairing code, opens no connection for one, and the settings page offers sign-in alone for chat websites", () => {
+	const source = (name) => readFileSync(new URL(`../packages/browser-extension/${name}`, import.meta.url), "utf8");
+	// No helper makes a link, and no address the extension dials holds a secret.
+	assert.equal(connector.connectorLink, undefined);
+	const browserId = "ab".repeat(16);
+	for (const address of [connector.socketUrl("wss://connect.useonhand.com", "local"), connector.socketUrl("wss://connect.useonhand.com", "account", browserId), connector.accountEndpoint("")]) {
+		assert.doesNotMatch(address, /[A-Za-z0-9_-]{43}/, address);
+	}
+	assert.equal(connector.accountEndpoint(""), "https://connect.useonhand.com/mcp");
+	// The service worker dials the relay only as a signed-in browser.
+	const background = source("background.js");
+	assert.doesNotMatch(background, /kind: "relay"/);
+	assert.match(background, /account && switches\.web \? \[\{ kind: "account"/);
+	// The settings page: Sign in, and nothing to copy or replace but the
+	// developers' pairing code.
+	const page = source("options.html");
+	for (const gone of ["copyConnectorLink", "newConnectorLink", "connectorLinkField", "private link, with no account", "optional"]) {
+		assert.equal(page.slice(page.indexOf('id="connectorSection"'), page.indexOf('id="connectorLocalOptions"')).includes(gone), false, gone);
+	}
+	for (const kept of ['id="connectorAccountSignIn"', 'id="copyConnectorAccountAddress"', 'id="connectorLinkRetiredNote"', 'id="copyConnectorToken"', 'id="newConnectorCode"']) assert.ok(page.includes(kept), kept);
+	const script = source("options.js");
+	assert.doesNotMatch(script, /connectorLink\(/);
+	// The pairing code is made for the local program's switch alone.
+	assert.match(script, /if \(connectorLocalEnabledInput\.checked && !connector\.PAIRING_CODE_PATTERN\.test\(settings\.token\)\)/);
 });
 
 // --- Pairing and the round trip --------------------------------------------------
@@ -618,11 +642,11 @@ await test("highlight: the marks are handed over to be kept, each placed one com
 
 	// Over the relay the caller is a chat site's servers, and Claude's website reports itself as "claude-code":
 	// only a program on this computer is shown as Claude Code.
-	for (const [via, shown] of [["relay", "Claude"], ["local", "Claude Code"], [undefined, "Claude Code"]]) {
+	for (const [via, shown] of [["account", "Claude"], ["local", "Claude Code"], [undefined, "Claude Code"]]) {
 		await connector.runTool("highlight_on_page", { highlights: [{ quote: "another passage" }] }, browser.deps, { client: "Claude Code", via });
 		assert.equal(recorded.at(-1).client, shown, `via ${via}`);
 	}
-	await connector.runTool("highlight_on_page", { highlights: [{ quote: "another passage" }] }, browser.deps, { client: "Codex", via: "relay" });
+	await connector.runTool("highlight_on_page", { highlights: [{ quote: "another passage" }] }, browser.deps, { client: "Codex", via: "account" });
 	assert.equal(recorded.at(-1).client, "Codex");
 	recorded.length = 1;
 
@@ -671,7 +695,7 @@ await test("conversations: the first highlights come back with a code, later cal
 		return input.marks.map(() => "");
 	};
 	await connector.runTool("read_open_page", {}, browser.deps);
-	const first = await connector.runTool("highlight_on_page", { question: "Why?", replace_existing: true, highlights: [{ quote: "first passage" }] }, browser.deps, { client: "Claude Code", via: "relay" });
+	const first = await connector.runTool("highlight_on_page", { question: "Why?", replace_existing: true, highlights: [{ quote: "first passage" }] }, browser.deps, { client: "Claude Code", via: "account" });
 	assert.deepEqual(order, ["begin", "clear", "highlight"], "the conversation is settled before the page is touched");
 	assert.deepEqual([begun[0].client, begun[0].chat, begun[0].question, begun[0].tab.id], ["Claude", "", "Why?", 1]);
 	assert.equal(recorded[0].chat, "k7q2mx4h");
@@ -680,7 +704,7 @@ await test("conversations: the first highlights come back with a code, later cal
 		`Onhand's code for this conversation is k7q2mx4h. Pass chat="k7q2mx4h" on every later highlight_on_page call in this conversation, so its highlights stay together and apart from other conversations'.`,
 	]);
 	// A later call carries the code, and it reaches both steps.
-	await connector.runTool("highlight_on_page", { chat: "k7q2mx4h", question: "And then?", highlights: [{ quote: "second passage" }] }, browser.deps, { client: "Claude", via: "relay" });
+	await connector.runTool("highlight_on_page", { chat: "k7q2mx4h", question: "And then?", highlights: [{ quote: "second passage" }] }, browser.deps, { client: "Claude", via: "account" });
 	assert.equal(begun[1].chat, "k7q2mx4h");
 	assert.equal(recorded[1].chat, "k7q2mx4h");
 	// Nothing placed: nothing is kept, and no code is announced.
@@ -890,7 +914,7 @@ await test("saved pages: highlights for a page that is not open are saved with n
 			highlights: [{ quote: "  Baking powder releases carbon dioxide.  ", note: "The gas lifts the batter.", title: "The lift" }, { quote: "" }, { quote: "It was invented in 1843." }],
 		},
 		browser.deps,
-		{ client: "Claude", via: "relay" },
+		{ client: "Claude", via: "account" },
 	);
 	assert.equal(result.isError, false, result.text);
 	assert.deepEqual(browser.calls, [], "no page command runs: nothing is opened, read or drawn");
@@ -912,21 +936,21 @@ await test("saved pages: highlights for a page that is not open are saved with n
 
 	// An address that is not an ordinary public page is refused before anything is kept.
 	for (const address of ["http://192.168.1.1/admin", "http://localhost:8080/", "file:///etc/hosts", "https://user:pw@example.org/"]) {
-		const refused = await connector.runTool("highlight_on_page", { url: address, highlights: [{ quote: "anything" }] }, browser.deps, { client: "Claude", via: "relay" });
+		const refused = await connector.runTool("highlight_on_page", { url: address, highlights: [{ quote: "anything" }] }, browser.deps, { client: "Claude", via: "account" });
 		assert.equal(refused.isError, true, address);
 	}
 	assert.equal(recorded.length, 1);
 	assert.deepEqual(browser.calls, []);
 	// Unless the relay in use is on this computer (a development setup).
 	browser.deps.allowLocalPages = async () => true;
-	const local = await connector.runTool("highlight_on_page", { url: "http://127.0.0.1:8899/article.html", highlights: [{ quote: "a local passage" }] }, browser.deps, { client: "Claude", via: "relay" });
+	const local = await connector.runTool("highlight_on_page", { url: "http://127.0.0.1:8899/article.html", highlights: [{ quote: "a local passage" }] }, browser.deps, { client: "Claude", via: "account" });
 	assert.equal(local.isError, false, local.text);
 	assert.match(local.text, /^1 highlight is saved for 127\.0\.0\.1:8899\./);
 	// Nothing kept: the model is told, and told how to go on.
 	browser.deps.recordMarks = async () => {
 		throw new Error("storage is full");
 	};
-	const lost = await connector.runTool("highlight_on_page", { url: "https://example.org/a", highlights: [{ quote: "a passage" }] }, browser.deps, { client: "Claude", via: "relay" });
+	const lost = await connector.runTool("highlight_on_page", { url: "https://example.org/a", highlights: [{ quote: "a passage" }] }, browser.deps, { client: "Claude", via: "account" });
 	assert.equal(lost.isError, true);
 	assert.match(lost.text, /could not save highlights for example\.org\. Ask the person to open the page/);
 });
@@ -942,7 +966,7 @@ await test("saved pages: when a tab already shows the address, it is marked now 
 		recorded.push(input);
 		return input.marks.map(() => `https://connect.useonhand.com/go#${"a".repeat(32)}`);
 	};
-	const result = await connector.runTool("highlight_on_page", { url: "http://example.org/article", highlights: [{ quote: "a passage on the open page" }] }, browser.deps, { client: "Claude", via: "relay" });
+	const result = await connector.runTool("highlight_on_page", { url: "http://example.org/article", highlights: [{ quote: "a passage on the open page" }] }, browser.deps, { client: "Claude", via: "account" });
 	assert.equal(result.isError, false, result.text);
 	assert.deepEqual(browser.calls.map((call) => [call.name, call.args.tabId]), [["highlight_text", 5]]);
 	assert.ok(recorded[0].marks[0].highlight && !recorded[0].marks[0].saved, "an open page's highlight is a real one");
@@ -991,8 +1015,8 @@ await test("pairing codes are 43 URL-safe characters and both sides sign the sam
 	assert.match(TOKEN, connector.PAIRING_CODE_PATTERN);
 	assert.notEqual(TOKEN, OTHER_TOKEN);
 	assert.equal(await connector.hmacHex(TOKEN, "onhand-extension:abc"), await hmacHex(TOKEN, "onhand-extension:abc"));
-	assert.equal(connector.socketUrl("ws://127.0.0.1:8793", TOKEN, "local"), "ws://127.0.0.1:8793/socket");
-	assert.equal(connector.socketUrl("wss://relay.example/", TOKEN, "relay"), `wss://relay.example/socket/${TOKEN}`);
+	assert.equal(connector.socketUrl("ws://127.0.0.1:8793", "local"), "ws://127.0.0.1:8793/socket");
+	assert.equal(connector.socketUrl("ws://127.0.0.1:8793/"), "ws://127.0.0.1:8793/socket");
 });
 
 await test("round trip: a paired extension answers the local program's calls, and a second agent shares the connection", async () => {
@@ -1236,7 +1260,7 @@ await test("account link: a signed-in browser is routed by its id, sends its key
 	const { WebSocketServer } = await import("ws");
 	const browserId = "c4".repeat(16);
 	const browserKey = connector.generatePairingCode();
-	assert.equal(connector.socketUrl("wss://relay.example/", browserKey, "account", browserId), `wss://relay.example/socket/a/${browserId}`);
+	assert.equal(connector.socketUrl("wss://relay.example/", "account", browserId), `wss://relay.example/socket/a/${browserId}`);
 
 	const port = await freePort();
 	const server = new WebSocketServer({ port, host: "127.0.0.1" });

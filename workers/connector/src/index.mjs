@@ -1,13 +1,18 @@
 // Relay Worker for the Onhand connector. See wrangler.toml and
 // connector/mcp-core.mjs.
 //
-// There are two ways in, and a browser can use either or both:
-// - A pasted link, /mcp/<pairing code>. One Durable Object per pairing code
-//   holds that browser's connection and forwards tool calls to it.
-// - An Onhand account, /mcp with an OAuth token (src/account-routes.mjs). One
-//   Durable Object per account holds the connections of the browsers signed
-//   in to it. This way is served only when its storage is bound
-//   (wrangler.toml); without it the relay answers as it did before accounts.
+// The way in is an Onhand account: /mcp with an OAuth token
+// (src/account-routes.mjs). One Durable Object per account holds the
+// connections of the browsers signed in to it. It is served only when its
+// storage is bound (wrangler.toml).
+//
+// Being phased out: a pasted link, /mcp/<pairing code>, which Onhand 0.5.0
+// gave its readers before there were accounts. One Durable Object per
+// pairing code holds that browser's connection and forwards tool calls to
+// it. Later extensions neither make nor answer such a link. While
+// PASTED_LINKS is "on" (wrangler.toml) the relay still serves the ones in
+// use; once it is "retired" a link answers every tool call with what to do
+// instead, and no browser can connect for one.
 import { DurableObject } from "cloudflare:workers";
 import { EXTENSION_PROOF_PREFIX, HOST_PROOF_PREFIX, PAIRING_CODE_PATTERN, hmacHex, randomHex, sameText } from "../../../connector/mcp-core.mjs";
 import { accountsFetch, accountsReady } from "./account-routes.mjs";
@@ -33,8 +38,15 @@ const EXTENSION_WAIT_MS = 5000;
 // extension has used gets its answer at once, so a caller making codes up
 // cannot keep objects running.
 const EXTENSION_RECENT_MS = 60000;
-const NOT_CONNECTED_TEXT =
-	"Onhand's browser extension is not connected. Ask the person to open the browser where Onhand is installed and check that the connector is turned on in Onhand's settings, then try again.";
+// What takes a pasted link's place, for the model to pass on.
+const SIGN_IN_STEPS =
+	"open Onhand's settings and, under “Other AI apps”, choose Sign in; then remove this connector from this app and add Onhand again with the address https://connect.useonhand.com/mcp, signing in to the same Onhand account when asked. Steps: https://useonhand.com/use-onhand-with-chatgpt-and-claude.html";
+// A link whose browser is not connected. An extension newer than 0.5.0
+// never connects for a link, so that reason comes first.
+const NOT_CONNECTED_TEXT = `Onhand's browser extension is not connected through this connector's private link. The likely reason: Onhand has updated, and it now connects chat apps through an Onhand account, not a private link. Ask the person to ${SIGN_IN_STEPS} If they still have Onhand 0.5.0, ask them instead to open the browser where Onhand is installed and check that the connector is turned on in Onhand's settings, then try again.`;
+const LINK_RETIRED_TEXT = `This Onhand connector uses a private link, and private links no longer work: Onhand now connects chat apps through an Onhand account. Ask the person to update the Onhand extension, then ${SIGN_IN_STEPS}`;
+// True once pasted links are switched off (PASTED_LINKS in wrangler.toml).
+const pastedLinksRetired = (env) => String(env?.PASTED_LINKS || "on").toLowerCase() === "retired";
 const ACCOUNT_NOT_CONNECTED_TEXT =
 	"No browser is connected to this Onhand account right now. Ask the person to open the browser where Onhand is installed and check that they are signed in under “Other AI apps” in Onhand's settings, then try again.";
 
@@ -119,9 +131,13 @@ export default {
 			return response;
 		};
 		if (!PAIRING_CODE_PATTERN.test(token)) return done(json({ error: "Not found" }, 404), "bad_request");
+		const retired = pastedLinksRetired(env);
 
 		if (kind === "socket") {
 			if (!(await withinLimit(env.SOCKET_CALLER_LIMIT, caller))) return done(tooManyRequests(), "rate_limited_caller");
+			// Refused here, before any object is reached. An extension from
+			// before accounts keeps asking, a few times a minute at most.
+			if (retired) return done(json({ error: "Private connector links have been retired. Update Onhand and sign in under Other AI apps." }, 410), "retired");
 			if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return done(json({ error: "Expected a WebSocket" }, 426), "bad_request");
 			if (!EXTENSION_ORIGIN_PATTERN.test(request.headers.get("origin") || "")) return done(json({ error: "Forbidden" }, 403), "forbidden_origin");
 			// The object's name is a hash, so the pairing code is not an object id.
@@ -138,6 +154,10 @@ export default {
 
 		if (!(await withinLimit(env.MCP_CALLER_LIMIT, caller))) return done(tooManyRequests(), "rate_limited_caller");
 		const name = await sha256Hex(token);
+		// A retired link still speaks the protocol, so the app stays connected
+		// and its model can read, on the first tool call, what to do instead.
+		// Nothing is passed to any browser.
+		if (retired) return answerMcp(request, env, { objectName: name, limitKey: name, done, answerCall: async () => ({ text: LINK_RETIRED_TEXT, isError: true, outcome: "retired" }) });
 		return answerMcp(request, env, { objectName: name, limitKey: name, done });
 	},
 };
