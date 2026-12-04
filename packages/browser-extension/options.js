@@ -756,7 +756,7 @@ async function renderConnector() {
 	connectorLocalDetailsEl.hidden = !settings.local;
 	connectorAccountSignedOutEl.hidden = Boolean(settings.account);
 	connectorAccountSignedInEl.hidden = !settings.account;
-	connectorAccountManageEl.href = `${connector.relayWebBase(settings.relayUrl)}/account`;
+	connectorAccountManageEl.href = connector.accountPageAddress(settings.relayUrl, (await chrome.storage.local.get({ [THEME_STORAGE_KEY]: "light" }))[THEME_STORAGE_KEY]);
 	// Before accounts, turning this switch on made a pairing code and a link
 	// that carried it. A browser that still holds a code and has not signed
 	// in may have such a link pasted into a chat app, where it no longer works.
@@ -890,7 +890,8 @@ chrome.storage.onChanged.addListener((changes, area) => {
 	if (area === "local" && changes[connector.READS_STORAGE_KEY] && !IS_FIREFOX) renderConnectorReads().catch(() => {});
 	// Signed in (in the tab the sign-in opened) or signed out (here, or by
 	// the relay after this browser was removed on the account page).
-	if (area === "local" && changes[connector.ACCOUNT_STORAGE_KEY] && !IS_FIREFOX) renderConnector().catch(() => {});
+	// The account link carries Onhand's theme, so a new theme redraws it too.
+	if (area === "local" && (changes[connector.ACCOUNT_STORAGE_KEY] || changes[THEME_STORAGE_KEY]) && !IS_FIREFOX) renderConnector().catch(() => {});
 });
 
 // Firefox builds leave the connector out for now: it has not been run there.

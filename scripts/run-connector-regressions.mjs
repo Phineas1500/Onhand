@@ -1219,7 +1219,8 @@ await test("account sign-in: the page is given only a hash of the browser's secr
 	const state = "0f".repeat(16);
 	const address = new URL(connector.accountConnectAddress(connector.relayUrlInUse(""), { challenge, state, name: "Chrome on macOS" }));
 	assert.equal(`${address.origin}${address.pathname}`, "https://connect.useonhand.com/account/connect-browser");
-	assert.deepEqual(Object.fromEntries(address.searchParams), { challenge, state, name: "Chrome on macOS" });
+	// Nothing secret: the hash, the sign-in's name, the browser's label and Onhand's theme.
+	assert.deepEqual(Object.fromEntries(address.searchParams), { challenge, state, name: "Chrome on macOS", theme: "light" });
 	assert.ok(!address.href.includes(verifier), "the secret is not in the address");
 
 	const grant = connector.generatePairingCode();
@@ -1254,6 +1255,40 @@ await test("account sign-in: the page is given only a hash of the browser's secr
 	assert.equal(connector.pendingAccountSignIn({ state, verifier }, now), null);
 	assert.equal(connector.pendingAccountSignIn({ state: "x", verifier, at: now }, now), null);
 	assert.equal(connector.pendingAccountSignIn(null, now), null);
+});
+
+await test("account sign-in from the menu or from settings: the page is told Onhand's theme, and a finished sign-in turns chat websites on and leaves the other switch as it was", () => {
+	const base = { challenge: "c".repeat(43), state: "ab".repeat(16), name: "Chrome on macOS" };
+	// Light unless the reader picked Dark or System; nothing else is ever sent.
+	for (const [stored, sent] of [[undefined, "light"], ["", "light"], ["light", "light"], ["dark", "dark"], ["system", "system"], ["Dark", "dark"], ["purple", "light"], ['dark"><script>', "light"]]) {
+		const address = new URL(connector.accountConnectAddress("", { ...base, theme: stored }));
+		assert.equal(address.searchParams.get("theme"), sent, String(stored));
+		assert.equal(address.searchParams.get("challenge"), base.challenge);
+	}
+	assert.equal(connector.accountPageAddress("", "dark"), "https://connect.useonhand.com/account?theme=dark");
+	assert.equal(connector.accountPageAddress("ws://127.0.0.1:8898", undefined), "http://127.0.0.1:8898/account?theme=light");
+
+	const WEB = connector.ENABLED_STORAGE_KEY;
+	const LOCAL = connector.LOCAL_ENABLED_STORAGE_KEY;
+	const account = { browserId: "ab".repeat(16), browserKey: connector.generatePairingCode(), email: "reader@example.com" };
+	const after = (stored) => connector.signedInUpdate(stored, account);
+	// From the side panel's menu on a new install: nothing was on.
+	assert.deepEqual(after({ [WEB]: false, [LOCAL]: null }), { [connector.ACCOUNT_STORAGE_KEY]: account, [WEB]: true, [LOCAL]: false });
+	assert.deepEqual(after({}), { [connector.ACCOUNT_STORAGE_KEY]: account, [WEB]: true, [LOCAL]: false });
+	// A program on this computer stays as the reader left it.
+	assert.equal(after({ [WEB]: false, [LOCAL]: true })[LOCAL], true);
+	assert.equal(after({ [WEB]: true, [LOCAL]: false })[LOCAL], false);
+	// An install from before there were two switches keeps what its one switch meant.
+	assert.equal(after({ [WEB]: true })[LOCAL], true);
+	// Writing the other switch is what keeps it off: unset, it would follow the first.
+	assert.deepEqual(connector.switchesFromStored(after({})), { web: true, local: false });
+
+	// The side panel's menu has the row, asks the service worker, and stays out of Firefox builds.
+	const sidebar = readFileSync(new URL("../packages/browser-extension/sidebar.js", import.meta.url), "utf8");
+	for (const part of ['id="accountField" class="onhand-menu-field onhand-menu-account" hidden', 'id="accountButton"', '{ type: "connector:account:signin" }', '{ type: "connector:account:signout" }']) assert.ok(sidebar.includes(part), part);
+	assert.match(sidebar, /async function refreshAccountMenu\(\) \{\n\t\tif \(IS_FIREFOX\) return;/);
+	// The email is set as text, never as markup.
+	assert.doesNotMatch(sidebar, /accountStatusEl\.innerHTML/);
 });
 
 await test("account link: a signed-in browser is routed by its id, sends its key only inside the connection, runs calls only for a relay that proves it holds the key, and says why a connection ended", async () => {

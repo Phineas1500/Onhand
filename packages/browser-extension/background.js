@@ -17177,7 +17177,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 			return;
 		}
 
-		// Options page: is the connector on, and has a program connected to it?
+		// Options page and the side panel's menu: is the connector on, and has a
+		// program connected to it?
 		if (message?.type === "connector:status") {
 			if (!String(_sender?.url || "").startsWith(chrome.runtime.getURL(""))) {
 				sendResponse({ ok: false, error: "Only Onhand pages can read the connector's status." });
@@ -17185,11 +17186,15 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 			}
 			await syncConnector();
 			const account = await connectorAccount();
-			sendResponse({ ok: true, links: connectorLinks.map((entry) => ({ kind: entry.kind, state: entry.link.state() })), account: account ? { email: account.email } : null });
+			const switches = globalThis.OnhandConnector.switchesFromStored(
+				await chrome.storage.local.get({ [globalThis.OnhandConnector.ENABLED_STORAGE_KEY]: false, [globalThis.OnhandConnector.LOCAL_ENABLED_STORAGE_KEY]: null }),
+			);
+			sendResponse({ ok: true, web: switches.web, links: connectorLinks.map((entry) => ({ kind: entry.kind, state: entry.link.state() })), account: account ? { email: account.email } : null });
 			return;
 		}
 
-		// Options page: sign this browser in to an Onhand account, or out of it.
+		// Options page and the side panel's menu: sign this browser in to an
+		// Onhand account, or out of it.
 		if (message?.type === "connector:account:signin" || message?.type === "connector:account:signout") {
 			if (!String(_sender?.url || "").startsWith(chrome.runtime.getURL(""))) {
 				sendResponse({ ok: false, error: "Only Onhand pages can change the connector's account." });
@@ -18371,7 +18376,9 @@ async function startConnectorAccountSignIn(openerTab) {
 	// Asked only now that the reader has chosen to sign in: does this relay
 	// have accounts at all?
 	const base = connector.relayWebBase(await connectorRelayUrl());
-	const offered = await fetch(`${base}/.well-known/oauth-protected-resource/mcp`, { credentials: "omit" }).then(
+	// With a time limit: the reader is waiting on a button, and a relay that
+	// never answers should end in the message below, not in nothing.
+	const offered = await fetch(`${base}/.well-known/oauth-protected-resource/mcp`, { credentials: "omit", signal: AbortSignal.timeout(8000) }).then(
 		(response) => response.ok,
 		() => false,
 	);
@@ -18379,7 +18386,8 @@ async function startConnectorAccountSignIn(openerTab) {
 	const verifier = connector.generatePairingCode();
 	const state = Array.from(crypto.getRandomValues(new Uint8Array(16)), (value) => value.toString(16).padStart(2, "0")).join("");
 	await connectorSessionStorage().set({ [connector.ACCOUNT_PENDING_STORAGE_KEY]: { state, verifier, at: Date.now() } });
-	const url = connector.accountConnectAddress(await connectorRelayUrl(), { challenge: await connector.s256(verifier), state, name: connectorBrowserName() });
+	const theme = (await chrome.storage.local.get({ [ONHAND_THEME_STORAGE_KEY]: "light" }))[ONHAND_THEME_STORAGE_KEY];
+	const url = connector.accountConnectAddress(await connectorRelayUrl(), { challenge: await connector.s256(verifier), state, name: connectorBrowserName(), theme });
 	const beside = typeof openerTab?.id === "number" ? { openerTabId: openerTab.id, index: openerTab.index + 1, windowId: openerTab.windowId } : {};
 	await chrome.tabs.create({ url, ...beside });
 	return { ok: true };
@@ -18403,7 +18411,11 @@ async function finishConnectorAccountSignIn(tabId, address) {
 	const account = response.ok ? connector.accountFromStored(await response.json().catch(() => null)) : null;
 	// The page says what to do when its tab stays open.
 	if (!account) return { finished: false, reason: "refused" };
-	await chrome.storage.local.set({ [connector.ACCOUNT_STORAGE_KEY]: account });
+	// Signed in, and chat websites on: the reader said yes to both on the
+	// relay's page, wherever they started from (the side panel's menu has no
+	// switch to turn on first).
+	const switches = await chrome.storage.local.get({ [connector.ENABLED_STORAGE_KEY]: false, [connector.LOCAL_ENABLED_STORAGE_KEY]: null });
+	await chrome.storage.local.set(connector.signedInUpdate(switches, account));
 	await chrome.tabs.remove(tabId).catch(() => {});
 	return { finished: true };
 }

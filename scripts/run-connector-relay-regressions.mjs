@@ -303,6 +303,12 @@ await test("a call for a pairing code no browser has used is answered at once as
 	assert.match(toolText(body), /extension is not connected/);
 	// An extension newer than 0.5.0 never connects for a link, so the model is told what replaced it.
 	assert.match(toolText(body), /choose Sign in/);
+	assert.match(toolText(body), /add Onhand again with the address https:\/\/connect\.useonhand\.com\/mcp/);
+	// The relay cannot tell that from a 0.5.0 browser that is closed or switched off, which has
+	// no Sign in: the message says how to tell, and does not guess that Onhand has updated.
+	assert.match(toolText(body), /If that menu has an Account row/);
+	assert.match(toolText(body), /If the menu has no Account row, ask them to check that the connector is turned on/);
+	assert.doesNotMatch(toolText(body), /has updated|likely/);
 	assert.match(toolText(body), /https:\/\/connect\.useonhand\.com\/mcp,/);
 	assert.equal(toolText(body).includes(code), false);
 	assert.ok(realNow() - started < 1000, "no waiting for a browser that was never there");

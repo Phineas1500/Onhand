@@ -418,6 +418,69 @@ try {
 		assert.equal(location, "/account/delete");
 	});
 
+	await test("pages take Onhand's own theme when the extension names it: kept in a cookie that holds only that word, through the sign-in and after, and forgotten on “system”", async () => {
+		const themed = (html) => /<html lang="en" data-theme="(light|dark)">/.exec(html)?.[1] || "";
+		const themeCookies = (jar) => (jar.lines || []).filter((line) => line.startsWith("__Host-onhand-theme="));
+		const jar = new Jar();
+		// Nothing said: the page follows the system, and no cookie is set.
+		const plain = await (await call("/signin", { jar })).text();
+		assert.match(plain, /<html lang="en">/);
+		assert.match(plain, /@media \(prefers-color-scheme:dark\)\{:root:not\(\[data-theme=light\]\)\{--bg:#191724/);
+		assert.match(plain, /:root\[data-theme=dark\]\{color-scheme:dark;--bg:#191724/);
+		assert.deepEqual(themeCookies(jar), []);
+
+		// The extension opens the connect page with Onhand's theme. Signed out,
+		// that is a redirect to the sign-in, which keeps the theme on the way.
+		const query = new URLSearchParams({ challenge: await s256(randomToken()), state: randomHex(), name: "Chrome on macOS", theme: "light" });
+		const opened = await call(`/account/connect-browser?${query}`, { jar });
+		assert.match(opened.headers.get("location"), /^\/signin\?next=/);
+		assert.deepEqual(themeCookies(jar), ["__Host-onhand-theme=light; Path=/; Max-Age=31536000; HttpOnly; Secure; SameSite=Lax"]);
+		const signInHtml = await (await call(opened.headers.get("location"), { jar })).text();
+		assert.equal(themed(signInHtml), "light");
+		assert.match(signInHtml, /Sign in to Onhand/);
+		// A page a form answers with, where the address says nothing.
+		const email = "themed@example.com";
+		neverCounted.push(email);
+		const codeHtml = await (await call("/signin", { jar, form: { email, next: field(signInHtml, "next") } })).text();
+		assert.match(codeHtml, /Enter your code/);
+		assert.equal(themed(codeHtml), "light");
+		const [message] = await takeEmails();
+		const done = await call("/signin/code", { jar, form: { email, code: /\b(\d{6})\b/.exec(message.text)[1], next: field(signInHtml, "next") } });
+		assert.equal(done.headers.get("location"), `/account/connect-browser?${query}`);
+		const connectHtml = await (await call(done.headers.get("location"), { jar })).text();
+		assert.match(connectHtml, /Connect this browser to your Onhand account\?/);
+		assert.equal(themed(connectHtml), "light");
+		// Later pages in the same browser, such as the one a chat app sends the person to.
+		assert.equal(themed(await (await call("/account", { jar })).text()), "light");
+
+		// Onhand switched to dark, then to following the system.
+		assert.equal(themed(await (await call("/account?theme=dark", { jar })).text()), "dark");
+		assert.equal(jar.cookies.get("__Host-onhand-theme"), "dark");
+		const system = await call("/account?theme=system", { jar });
+		assert.equal(themed(await system.text()), "");
+		assert.equal(jar.cookies.has("__Host-onhand-theme"), false);
+		assert.match(themeCookies(jar).at(-1), /^__Host-onhand-theme=; Path=\/; Max-Age=0;/);
+
+		// Only the three words mean anything, from the address or from a cookie.
+		for (const value of ["purple", "Light", 'dark"><script>', "light dark", ""]) {
+			const other = new Jar();
+			const html = await (await call(`/signin?theme=${encodeURIComponent(value)}`, { jar: other })).text();
+			assert.equal(themed(html), "", value);
+			assert.match(html, /<html lang="en">/, value);
+			assert.deepEqual(themeCookies(other), [], value);
+			const forged = await (await call("/signin", { headers: { cookie: `__Host-onhand-theme=${encodeURIComponent(value)}` } })).text();
+			assert.match(forged, /<html lang="en">/, value);
+		}
+		// What is not a page is left alone: the endpoint, a discovery document, the extension's own calls.
+		for (const [path, init] of [["/mcp?theme=dark", { body: { jsonrpc: "2.0", id: 1, method: "tools/list" } }], ["/.well-known/oauth-protected-resource/mcp?theme=dark", {}], ["/account/browser/status?theme=dark", { body: { browserId: randomHex(), browserKey: randomToken() }, headers: { origin: EXTENSION_ORIGIN } }]]) {
+			const response = await call(path, init);
+			assert.deepEqual(response.headers.getSetCookie().filter((line) => line.startsWith("__Host-onhand-theme")), [], path);
+		}
+		// A form's own cookies still arrive with a themed page.
+		const signedOut = await call("/signout", { jar, form: { form: field(connectHtml, "form"), next: "" } });
+		assert.ok(signedOut.headers.getSetCookie().some((line) => line.startsWith("__Host-onhand-session=;")));
+	});
+
 	// --- Allowing a chat app ---------------------------------------------------------
 
 	let reader;

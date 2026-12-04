@@ -6,7 +6,7 @@ It is experimental and off until the reader turns it on. Reader-facing setup ste
 
 ## Two paths, two switches
 
-Both switches are in the options page under **Other AI apps**.
+Both switches are in the options page under **Other AI apps**. Signing in, which a chat website needs, is also on the side panel's menu (its **Account** row), so a reader never has to open the options page to connect a chat app.
 
 | | Chat websites | A program on this computer |
 |---|---|---|
@@ -15,7 +15,7 @@ Both switches are in the options page under **Other AI apps**.
 | What the extension connects to | The relay, `wss://connect.useonhand.com` | `ws://127.0.0.1:8793` |
 | Code | `workers/connector/` | `connector/local-server.mjs` ([readme](../connector/README.md)) |
 | What the app is given | One address for everyone, `https://connect.useonhand.com/mcp`, and a sign-in to the reader's Onhand account | The pairing code, as `ONHAND_CONNECTOR_TOKEN` |
-| What else it needs | This browser signed in to that account (**Sign in**, under the switch) | Nothing |
+| What else it needs | This browser signed in to that account (**Sign in**, on the side panel's menu or under the switch) | Nothing |
 
 Each switch opens only its own connection. The chat-websites switch opens one only once the browser is signed in: an account is the only way a chat website reaches a browser (see "Accounts", and "Pasted links, being phased out"). An install from before there were two switches (the one old switch turned both on) keeps both until the reader changes either.
 
@@ -39,7 +39,7 @@ A chat website finds a reader's browser through an Onhand account, and no other 
 | What tells the relay whose browser | A token the app got when the reader signed in and allowed it |
 | The extension's connection | `/socket/a/<browser id>`, proved with that browser's key |
 | Relay object (`ConnectorRelay`) | Named `account:<user id>`, one connection per signed-in browser |
-| Ended by | **Sign out** in settings, or removing the browser or the app on the account page |
+| Ended by | **Sign out** on the menu or in settings, or removing the browser or the app on the account page |
 
 The connection needs the chat-websites switch on. Turning it off closes the connection and keeps the sign-in.
 
@@ -52,7 +52,11 @@ The connection needs the chat-websites switch on. Turning it off closes the conn
 
 The sign-in page shows whichever is configured. The first sign-in makes the account.
 
-**Signing a browser in.** The reader chooses **Sign in** under Other AI apps. The extension keeps a secret and opens the relay's page with a hash of it; the reader signs in and confirms; the page ends at an address with a one-time grant after its `#`, which the extension reads from the tab and trades, with the secret, for that browser's key. A page cannot finish a sign-in the extension did not start, and the key is stored at the relay only as a hash.
+**Signing a browser in.** The reader chooses **Sign in** on the side panel's menu, or under Other AI apps in the options page. Both send the service worker the same message (`connector:account:signin`). The extension keeps a secret and opens the relay's page with a hash of it; the reader signs in and confirms; the page ends at an address with a one-time grant after its `#`, which the extension reads from the tab and trades, with the secret, for that browser's key. A page cannot finish a sign-in the extension did not start, and the key is stored at the relay only as a hash.
+
+A finished sign-in also turns the chat-websites switch on (`signedInUpdate` in `connector.js`). The relay's page has just asked the reader whether apps on the account may read this browser's pages, and the menu has no switch to turn on first. It writes the developers' switch as it stands, so an install from before there were two switches does not have it turned on by this. Signing out leaves the switch alone.
+
+**The pages' theme.** The relay's pages are light or dark as Onhand is, not as the system is: Onhand is light unless the reader picks otherwise, and a light side panel that opens a dark sign-in page looks like a different product. The extension names its theme when it opens a page (`?theme=light`, `dark` or `system`). The relay keeps `light` or `dark` in a cookie, `__Host-onhand-theme`, that holds only that word, for a year, and writes it on `<html>` as `data-theme` for every page it serves (`withTheme` in `pages.mjs`), so the pages a chat app later sends the reader to in the same browser match too. `system` clears the cookie, and with no cookie the pages follow the system. Nothing under `/mcp` is touched. A relay from before this ignores the word, and an extension from before this sends none, so the two can ship in either order.
 
 **Allowing an app.** The consent page names the app, says whether Onhand could check that name (an app that publishes its own description is named with its domain; one that registered itself is not), shows where access goes, and lets the reader leave highlighting out. Two permissions: `pages:read` and `pages:highlight`. Access tokens last an hour; an app unused for 90 days has to be allowed again.
 
@@ -80,13 +84,13 @@ What the relay does is set by `PASTED_LINKS` in `wrangler.toml`:
 
 | `PASTED_LINKS` | A tool call on a link | A browser connecting for a link |
 |---|---|---|
-| `"on"` (now) | Passed to the browser if a 0.5.0 extension is connected. Otherwise a tool error that says the browser is not connected and, since an updated extension never connects, how to sign in and add the shared address. | Accepted |
+| `"on"` (now) | Passed to the browser if a 0.5.0 extension is connected. Otherwise a tool error that says the browser is not connected and what to do in either case, told apart by Onhand's menu: with an **Account** row (an extension after 0.5.0, which never connects for a link), sign in and add the shared address; without one (0.5.0), check the switch. | Accepted |
 | `"retired"` | A tool error that says private links no longer work and how to sign in. The link still answers `initialize` and `tools/list`, so the app stays connected and its model can pass that on. Nothing reaches a browser or a relay object. | Refused with 410 before any object is reached |
 
 The order (each step is the owner's to approve):
 
 1. Release the extension that has **Sign in** and no link, with the setup guide, the privacy page and the terms that describe it. They are in the same change, because the site deploys from `main`: merge it when releasing, not before.
-2. Deploy the relay from the same change with `PASTED_LINKS = "on"`, so people still on 0.5.0 keep working and people who updated are told what to do.
+2. Deploy the relay from the same change with `PASTED_LINKS = "on"`, so people still on 0.5.0 keep working and people who updated are told what to do. This step can come before step 1: nothing the relay says in this mode assumes the release has happened.
 3. Once the stores have served the release long enough for 0.5.0 installs to have updated, set `PASTED_LINKS = "retired"` and deploy. The counters say when: calls that came by `link` with outcome `ok` are 0.5.0 browsers still in use.
 4. Later, delete the pasted-link code: the route and `mode: "link"` in `src/index.mjs`, its limits and tests, and the legacy paragraph on the privacy page.
 

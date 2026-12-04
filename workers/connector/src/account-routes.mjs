@@ -51,7 +51,7 @@ import {
 	tooManyRequests,
 	withinLimit,
 } from "./common.mjs";
-import { SCOPE_TEXT, accountPage, browserConnectedPage, codePage, connectBrowserPage, consentPage, deleteAccountPage, messagePage, reviewSignInPage, signInPage } from "./pages.mjs";
+import { SCOPE_TEXT, accountPage, browserConnectedPage, codePage, connectBrowserPage, consentPage, deleteAccountPage, messagePage, reviewSignInPage, signInPage, withTheme } from "./pages.mjs";
 import { answerReviewCall, reviewEmail, reviewSignInMatches, reviewSignInOn } from "./review-account.mjs";
 
 const DEFAULT_ORIGIN = "https://connect.useonhand.com";
@@ -512,7 +512,7 @@ async function accountRoutes(request, env, url) {
 		if (request.method === "GET") {
 			const challenge = String(url.searchParams.get("challenge") || "");
 			const state = String(url.searchParams.get("state") || "");
-			if (!CHALLENGE_PATTERN.test(challenge) || !BROWSER_ID_PATTERN.test(state)) return messagePage({ title: "That link is not complete", text: "Go back to Onhand's settings and choose Sign in again.", status: 400 });
+			if (!CHALLENGE_PATTERN.test(challenge) || !BROWSER_ID_PATTERN.test(state)) return messagePage({ title: "That link is not complete", text: "Go back to Onhand and choose Sign in again.", status: 400 });
 			const session = await sessionFor(db, request);
 			if (!session) return redirect(signInAddress(`${url.pathname}${url.search}`));
 			if (session.user.demo) return reviewAccountOnly(REVIEW_NO_BROWSER_TEXT);
@@ -545,7 +545,7 @@ async function accountRoutes(request, env, url) {
 
 		if (url.pathname === "/account/browsers") {
 			const userId = await redeemLinkGrant(db, body.grant, body.verifier);
-			if (!userId) return json({ error: "That sign-in ran out. Start again from Onhand's settings." }, 400);
+			if (!userId) return json({ error: "That sign-in ran out. Start again from Onhand." }, 400);
 			const browser = await createBrowser(db, userId, body.name);
 			for (const old of browser.removed) await accountObject(env, userId).dropBrowsers(old);
 			const user = await db.prepare("SELECT email FROM users WHERE id = ?").bind(userId).first();
@@ -648,5 +648,6 @@ export async function accountsFetch(request, env, ctx) {
 	// A call without a token, or with one that is not good: answered by the
 	// library, counted here.
 	if (underMcp && response.status === 401) count(env, { kind: "mcp", outcome: "unauthorized", country: request.cf?.country, ms: Date.now() - started, via: "account" });
-	return response;
+	// The relay's own pages take Onhand's light or dark theme when it is known.
+	return underMcp ? response : withTheme(request, response);
 }

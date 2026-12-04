@@ -39,16 +39,21 @@ const EXTENSION_WAIT_MS = 5000;
 // cannot keep objects running.
 const EXTENSION_RECENT_MS = 60000;
 // What takes a pasted link's place, for the model to pass on.
-const SIGN_IN_STEPS =
-	"open Onhand's settings and, under “Other AI apps”, choose Sign in; then remove this connector from this app and add Onhand again with the address https://connect.useonhand.com/mcp, signing in to the same Onhand account when asked. Steps: https://useonhand.com/use-onhand-with-chatgpt-and-claude.html";
-// A link whose browser is not connected. An extension newer than 0.5.0
-// never connects for a link, so that reason comes first.
-const NOT_CONNECTED_TEXT = `Onhand's browser extension is not connected through this connector's private link. The likely reason: Onhand has updated, and it now connects chat apps through an Onhand account, not a private link. Ask the person to ${SIGN_IN_STEPS} If they still have Onhand 0.5.0, ask them instead to open the browser where Onhand is installed and check that the connector is turned on in Onhand's settings, then try again.`;
+const ADD_AGAIN_STEPS =
+	"remove this connector from this app and add Onhand again with the address https://connect.useonhand.com/mcp, signing in to the same Onhand account when asked. Steps: https://useonhand.com/use-onhand-with-chatgpt-and-claude.html";
+const SIGN_IN_STEPS = `open Onhand's side panel, open its menu and choose Sign in; then ${ADD_AGAIN_STEPS}`;
+// A link whose browser is not connected. It is either Onhand 0.5.0 with its
+// browser closed or its switch off, or a newer Onhand, which never connects
+// for a link. The relay cannot tell which, and guessing would send people on
+// 0.5.0 looking for a Sign in they do not have, so what the person sees in
+// Onhand's menu decides: only the newer one has an Account row. That keeps
+// this true before the release that has Sign in as well as after it.
+const NOT_CONNECTED_TEXT = `Onhand's browser extension is not connected through this connector's private link. Ask the person to open the browser where Onhand is installed and look at the menu at the top of Onhand's side panel. If that menu has an Account row, their Onhand connects chat apps through an Onhand account and no longer through a private link: ask them to choose Sign in there, then ${ADD_AGAIN_STEPS} If the menu has no Account row, ask them to check that the connector is turned on in Onhand's settings, under “Other AI apps”, then try again.`;
 const LINK_RETIRED_TEXT = `This Onhand connector uses a private link, and private links no longer work: Onhand now connects chat apps through an Onhand account. Ask the person to update the Onhand extension, then ${SIGN_IN_STEPS}`;
 // True once pasted links are switched off (PASTED_LINKS in wrangler.toml).
 const pastedLinksRetired = (env) => String(env?.PASTED_LINKS || "on").toLowerCase() === "retired";
 const ACCOUNT_NOT_CONNECTED_TEXT =
-	"No browser is connected to this Onhand account right now. Ask the person to open the browser where Onhand is installed and check that they are signed in under “Other AI apps” in Onhand's settings, then try again.";
+	"No browser is connected to this Onhand account right now. Ask the person to open the browser where Onhand is installed, open Onhand's menu and check that its Account row shows them signed in, then try again.";
 
 // Limits (the numbers themselves are in wrangler.toml, one binding each):
 // - MCP_CALLER_LIMIT: requests to an MCP endpoint from one address. Generous,

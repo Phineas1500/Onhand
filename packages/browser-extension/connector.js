@@ -190,14 +190,36 @@
 		return btoa(String.fromCharCode(...digest)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 	}
 
+	// Onhand's own theme, in the three words the relay's pages take: light
+	// unless the reader picked Dark or System in the side panel's menu.
+	function pageTheme(value) {
+		const theme = String(value || "light").toLowerCase();
+		return theme === "dark" || theme === "system" ? theme : "light";
+	}
+
 	// The page that signs the reader in and asks whether to connect this
-	// browser to their account.
-	function accountConnectAddress(relayUrl, { challenge, state, name }) {
+	// browser to their account. It is told Onhand's theme, so the page is
+	// light or dark as Onhand is and not as the system is.
+	function accountConnectAddress(relayUrl, { challenge, state, name, theme }) {
 		const url = new URL(`${relayWebBase(relayUrl)}/account/connect-browser`);
 		url.searchParams.set("challenge", challenge);
 		url.searchParams.set("state", state);
 		url.searchParams.set("name", name);
+		url.searchParams.set("theme", pageTheme(theme));
 		return url.href;
+	}
+
+	// The reader's account page, in Onhand's theme.
+	const accountPageAddress = (relayUrl, theme) => `${relayWebBase(relayUrl)}/account?theme=${pageTheme(theme)}`;
+
+	// What a finished sign-in stores: the account, and the chat-websites
+	// switch on. The reader has just confirmed, on the relay's page, that
+	// apps on this account may read this browser's pages, so no second step
+	// in settings is asked of them. The other switch is written as it
+	// stands: an install from before there were two switches would otherwise
+	// have it turned on by this (switchesFromStored).
+	function signedInUpdate(stored, account) {
+		return { [ACCOUNT_STORAGE_KEY]: account, [ENABLED_STORAGE_KEY]: true, [LOCAL_ENABLED_STORAGE_KEY]: switchesFromStored(stored).local };
 	}
 
 	// A quick look at an address a tab moved to: could it be where the connect
@@ -983,6 +1005,8 @@
 		browserName,
 		s256,
 		accountConnectAddress,
+		accountPageAddress,
+		signedInUpdate,
 		couldBeAccountLanding,
 		accountLanding,
 		pendingAccountSignIn,
