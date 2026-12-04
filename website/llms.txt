@@ -36,6 +36,7 @@
 
 - [Support](https://useonhand.com/support.html): setup, troubleshooting and contact.
 - [Privacy policy](https://useonhand.com/privacy.html): what Onhand handles and where it goes.
+- [Terms of use](https://useonhand.com/terms.html): the terms for the extension and the services it runs.
 - [Firefox Add-ons](https://addons.mozilla.org/firefox/addon/onhand-ai/)
 - [Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/icbhigkjjhkcheejmdfkfhiljnkommoj)
 - [Product Hunt](https://www.producthunt.com/products/onhand-2)
