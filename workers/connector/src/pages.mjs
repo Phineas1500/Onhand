@@ -43,8 +43,10 @@ button.link{border:0;padding:0;font:inherit;color:var(--pine);text-decoration:un
 .card{border:1px solid var(--line);border-radius:4px;padding:1rem 1.1rem;margin:1.25rem 0;background:var(--elev)}
 .card p:last-child{margin-bottom:0}
 ul.plain{list-style:none;margin:0;padding:0}
-ul.plain li{display:flex;align-items:center;justify-content:space-between;gap:1rem;padding:.6rem 0;border-top:1px solid var(--line)}
+ul.plain li{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.6rem 1rem;padding:.6rem 0;border-top:1px solid var(--line)}
+ul.plain li>span:first-child{flex:1 1 16rem;min-width:0}
 ul.plain li:first-child{border-top:0}
+.row-actions{display:flex;flex:0 0 auto;gap:.5rem}
 .check{display:flex;gap:.6rem;align-items:flex-start;margin:.6rem 0;font-size:1rem;color:var(--fg)}
 .check input{margin-top:.4rem}
 .or{display:flex;align-items:center;gap:.8rem;color:var(--muted);font-size:.85rem;margin:1.5rem 0 0}
@@ -245,7 +247,7 @@ ${user.demo ? `<p class="notice">This is the review account. It has no browser: 
 <button name="decision" value="deny" type="submit">Cancel</button>
 </div>
 </form>
-<p class="muted" style="margin-top:1.5rem">Signed in as ${escapeHtml(user.email)}. You can disconnect ${name} at any time on your <a href="/account">account page</a>.</p>`,
+<p class="muted" style="margin-top:1.5rem">Signed in as ${escapeHtml(user.email)}. You can change this or disconnect ${name} at any time on your <a href="/account">account page</a>.</p>`,
 	});
 }
 
@@ -301,7 +303,7 @@ export function accountPage({ user, browsers, apps, formToken, notice: note = ""
 		? `<ul class="plain">${apps
 				.map(
 					(app) =>
-						`<li><span>${escapeHtml(app.name)}<br><span class="muted">${escapeHtml(app.host)} · connected ${dateText(app.createdAt)}</span></span><form method="post" action="/account/apps/remove">${hidden("form", formToken)}${hidden("id", app.id)}<button class="quiet" type="submit">Disconnect</button></form></li>`,
+						`<li><span>${escapeHtml(app.name)}<br><span class="muted">${escapeHtml(app.host)} · connected ${dateText(app.createdAt)}<br>${app.highlight ? "Reads your open pages, highlights and adds notes on them" : "Reads your open pages. Highlights and notes are off"}</span></span><span class="row-actions"><form method="post" action="/account/apps/highlight">${hidden("form", formToken)}${hidden("id", app.id)}${hidden("allow", app.highlight ? "0" : "1")}<button class="quiet" type="submit">${app.highlight ? "Stop highlights" : "Allow highlights"}</button></form><form method="post" action="/account/apps/remove">${hidden("form", formToken)}${hidden("id", app.id)}<button class="quiet" type="submit">Disconnect</button></form></span></li>`,
 				)
 				.join("")}</ul>`
 		: `<p class="muted">None yet. Add Onhand in a chat app and sign in from there.</p>`;
@@ -314,7 +316,7 @@ ${notice(note)}
 <p class="muted">The browsers chat apps can reach through this account.</p>
 ${browserRows}
 <h2>Connected apps</h2>
-<p class="muted">The chat apps you have allowed to read and highlight pages in those browsers.</p>
+<p class="muted">The chat apps you have allowed to read pages in those browsers, and whether each may highlight and add notes on them. If an app does not notice a change, start a new chat in it.</p>
 ${appRows}
 <h2>Account</h2>
 <div class="actions">

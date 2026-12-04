@@ -285,6 +285,40 @@ export async function deleteBrowser(db, userId, id) {
 
 // Everything the database holds for a person. Their OAuth grants are in the
 // OAuth store and are revoked by the caller.
+// --- What an app may do ---------------------------------------------------------
+//
+// Reading is what allowing an app means. Whether it may also highlight and
+// add notes is the person's choice: made when they allow the app, and theirs
+// to change on the account page. The latest choice is kept here by app
+// (migrations/0002_app_permissions.sql) and comes before the scope of the
+// app's tokens, which records only the first one.
+
+// true or false as the person last chose, or null when nothing is recorded.
+export async function appHighlightChoice(db, userId, clientId) {
+	if (!userId || !clientId) return null;
+	const row = await db.prepare("SELECT highlight FROM app_permissions WHERE user_id = ? AND client_id = ?").bind(userId, clientId).first();
+	return row ? Number(row.highlight) === 1 : null;
+}
+
+// Every recorded choice of one person: Map of client id to true or false.
+export async function appHighlightChoices(db, userId) {
+	const { results } = await db.prepare("SELECT client_id, highlight FROM app_permissions WHERE user_id = ?").bind(userId).all();
+	return new Map((results || []).map((row) => [String(row.client_id), Number(row.highlight) === 1]));
+}
+
+export async function setAppHighlightChoice(db, userId, clientId, allowed, now = Date.now()) {
+	if (!userId || !clientId) return;
+	await db
+		.prepare("INSERT INTO app_permissions (user_id, client_id, highlight, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (user_id, client_id) DO UPDATE SET highlight = excluded.highlight, updated_at = excluded.updated_at")
+		.bind(userId, clientId, allowed ? 1 : 0, now)
+		.run();
+}
+
+export async function clearAppHighlightChoice(db, userId, clientId) {
+	if (!userId || !clientId) return;
+	await db.prepare("DELETE FROM app_permissions WHERE user_id = ? AND client_id = ?").bind(userId, clientId).run();
+}
+
 export async function deleteUser(db, userId) {
 	const user = await userById(db, userId);
 	if (!user) return false;
@@ -292,6 +326,7 @@ export async function deleteUser(db, userId) {
 		db.prepare("DELETE FROM sessions WHERE user_id = ?").bind(userId),
 		db.prepare("DELETE FROM browsers WHERE user_id = ?").bind(userId),
 		db.prepare("DELETE FROM link_grants WHERE user_id = ?").bind(userId),
+		db.prepare("DELETE FROM app_permissions WHERE user_id = ?").bind(userId),
 		db.prepare("DELETE FROM email_codes WHERE email = ?").bind(user.email),
 		db.prepare("DELETE FROM users WHERE id = ?").bind(userId),
 	]);

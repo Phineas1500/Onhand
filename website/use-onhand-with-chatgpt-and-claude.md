@@ -57,7 +57,7 @@ Available on Claude's free and paid plans; the free plan allows one custom conne
 
 Developer mode is offered on ChatGPT's paid plans on the web. [OpenAI's instructions](https://developers.openai.com/api/docs/guides/custom-mcp-server)
 
-The page where you choose Allow names the app and lets you leave highlighting out, so the app can read your pages but not mark them.
+The page where you choose Allow names the app and lets you leave highlighting out, so the app can read your pages but not mark them. You can change that later for each app on your [account page](https://connect.useonhand.com/account).
 
 ## 3\. Ask about a page
 
@@ -81,6 +81,7 @@ The chat app asks before it uses Onhand the first time. The highlights appear on
 ## Turn it off, or remove an app
 
 -   **Turn it off:** switch it off in Onhand's options page, under Other AI apps. Nothing can reach your browser while it is off, and you stay signed in for when you turn it back on.
+-   **Let an app read but not highlight, or allow it later:** on your [account page](https://connect.useonhand.com/account), choose **Stop highlights** or **Allow highlights** beside the app. If the app does not notice the change, start a new chat in it.
 -   **Remove one app:** your [account page](https://connect.useonhand.com/account) lists the apps and browsers on your account. Removing an app there ends its access at once, and you can remove the connector in the chat app as well.
 -   **Sign this browser out:** choose **Sign out** on Onhand's menu, or remove the browser on your account page.
 -   **Delete the account:** on your account page. Your email address and the lists of browsers and apps are deleted with it.
