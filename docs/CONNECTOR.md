@@ -28,7 +28,7 @@ The pairing code is 43 random characters, made in the options page the first tim
 
 Anyone who has the code, or the link that carries it, can read the pages open in that browser while a switch is on. **Make a new link** in the options page replaces the code: the extension closes its connections and opens them with the new one, so the old link and code stop working at once.
 
-## Accounts (built, not turned on)
+## Accounts (on at the relay, not yet in a release)
 
 An optional Onhand account is a second way for a chat website to find a reader's browser. The pasted link stays, and Onhand itself needs no account. With an account, every reader gives a chat app the same address, `https://connect.useonhand.com/mcp`, and the app sends them to Onhand to sign in (OAuth 2.1 with PKCE). That is what the Claude, ChatGPT and Gemini directories ask for: one address for a listing, and a sign-in.
 
@@ -61,13 +61,15 @@ The sign-in page shows whichever is configured. The first sign-in makes the acco
 
 **What the relay keeps for an account.** The email address; Google's id for the person if they signed in with Google; for each browser a label such as "Chrome on macOS", a hash of its key and when it was last seen; for each app the name it gave and the site access goes to; hashes of sessions and tokens. Never page text, titles or addresses. A code asked for and never used is forgotten a day later.
 
-**Turning it on** (each step is the owner's to approve):
+**Where it stands.** The relay has served accounts since 2026-12-04: both stores are bound in `wrangler.toml`, the tables are applied, and the sign-in is the emailed code. Pasted links were checked on the real relay before and after. No released extension has the **Sign in** control yet, so nothing links to the account pages.
 
-1. Create the accounts database and put its id in `wrangler.toml` (the commands are in its "Accounts" block), then apply the tables. The key-value store is made and bound; accounts stay off until the database is too.
-2. The sign-in is both: the email binding is in `wrangler.toml`, and **Continue with Google** shows once the two Google secrets are set (an OAuth client whose redirect address is `https://connect.useonhand.com/signin/google/callback`).
-3. Deploy the relay, then check that pasted links already in ChatGPT and Claude still work. A pasted link's own discovery address answers 404, so an app has no reason to ask for a sign-in there.
-4. Release the extension with the **Sign in** control. Until then nothing links to the account pages.
-5. With it: the setup guide's account steps, the stores' data-use forms (an email address is now collected for those who sign in), and, before any directory listing, the review account's secrets and a terms page.
+Still to do (each step is the owner's to approve):
+
+1. **Continue with Google** shows once the two Google secrets are set (an OAuth client whose redirect address is `https://connect.useonhand.com/signin/google/callback`).
+2. Release the extension with the **Sign in** control.
+3. With it: the setup guide's account steps, the stores' data-use forms (an email address is now collected for those who sign in), and, before any directory listing, the review account's secrets and a terms page.
+
+A new file in `workers/connector/migrations/` has to be applied (`npx wrangler d1 migrations apply onhand-accounts --remote`) before the relay that needs it is deployed.
 
 To run it on this computer, see `workers/connector/wrangler.dev.toml`.
 

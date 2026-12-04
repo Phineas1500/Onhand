@@ -73,22 +73,22 @@ namespace_id = "8106"
 simple = { limit = 300, period = 60 }
 
 # --- Accounts -----------------------------------------------------------------
-# The account way in answers 404 until both stores below are bound.
+# The account way in is served only while both stores below are bound;
+# without either it answers 404.
 #
 # OAuth clients, grants and tokens (hashes only), kept by the OAuth library.
 [[kv_namespaces]]
 binding = "OAUTH_KV"
 id = "01fc07fb9c2a45c4a3d7a523a33ffb66"
 
-# Accounts, their sessions and their browsers (src/accounts.mjs). Not bound
-# yet. To turn accounts on, create it, put its id here and apply the tables:
-#   npx wrangler d1 create onhand-accounts
+# Accounts, their sessions and their browsers (src/accounts.mjs). After adding
+# a file to migrations/, apply it before deploying:
 #   npx wrangler d1 migrations apply onhand-accounts --remote
-# [[d1_databases]]
-# binding = "ACCOUNTS_DB"
-# database_name = "onhand-accounts"
-# database_id = "<id>"
-# migrations_dir = "migrations"
+[[d1_databases]]
+binding = "ACCOUNTS_DB"
+database_name = "onhand-accounts"
+database_id = "82f40688-5ea1-4330-948f-c5e20ae202d7"
+migrations_dir = "migrations"
 
 # Sign-in codes by email, through Email Sending on useonhand.com (reaching
 # addresses that are not ours needs the Workers Paid plan). Without this
