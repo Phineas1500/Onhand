@@ -28,18 +28,62 @@ The pairing code is 43 random characters, made in the options page the first tim
 
 Anyone who has the code, or the link that carries it, can read the pages open in that browser while a switch is on. **Make a new link** in the options page replaces the code: the extension closes its connections and opens them with the new one, so the old link and code stop working at once.
 
+## Accounts (built, not turned on)
+
+An optional Onhand account is a second way for a chat website to find a reader's browser. The pasted link stays, and Onhand itself needs no account. With an account, every reader gives a chat app the same address, `https://connect.useonhand.com/mcp`, and the app sends them to Onhand to sign in (OAuth 2.1 with PKCE). That is what the Claude, ChatGPT and Gemini directories ask for: one address for a listing, and a sign-in.
+
+| | Pasted link | Account |
+|---|---|---|
+| Address the app is given | `https://connect.useonhand.com/mcp/<pairing code>` | `https://connect.useonhand.com/mcp` |
+| What tells the relay whose browser | The pairing code in the address | A token the app got when the reader signed in and allowed it |
+| The extension's connection | `/socket/<pairing code>` | `/socket/a/<browser id>`, proved with that browser's key |
+| Relay object (one class, `ConnectorRelay`) | Named by the SHA-256 of the pairing code | Named `account:<user id>`, one connection per signed-in browser |
+| Ended by | **Make a new link** | **Sign out** in settings, or removing the browser or the app on the account page |
+
+Both need the chat-websites switch on. Turning it off closes both connections and keeps the sign-in.
+
+**Where the code is.** `workers/connector/src/`: `account-routes.mjs` (sign-in, consent, the account page, the endpoint), `accounts.mjs` (the tables), `pages.mjs` (the HTML), `review-account.mjs`, `common.mjs` (what both ways in share), and `migrations/0001_accounts.sql`. The OAuth protocol itself (discovery documents, client registration, the token endpoint, token storage as hashes) is `@cloudflare/workers-oauth-provider`. The extension's half is in `connector.js` (the "Account" part) and at the end of `background.js`.
+
+**Signing in.** No passwords. Either or both of:
+
+- **A six-digit code by email** (`SIGNIN_EMAIL`, Cloudflare Email Sending). Good for ten minutes, five tries, five codes an hour for one address, and a ceiling for the day (`EMAIL_CODES_PER_DAY`). Reaching addresses that are not ours needs the Workers Paid plan.
+- **Google** (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`), asking for `openid email` only. An account is known by Google's own id for the person, as Google's documentation says to, and one address is one account whichever way it signs in.
+
+The sign-in page shows whichever is configured. The first sign-in makes the account.
+
+**Signing a browser in.** The reader chooses **Sign in** under Other AI apps. The extension keeps a secret and opens the relay's page with a hash of it; the reader signs in and confirms; the page ends at an address with a one-time grant after its `#`, which the extension reads from the tab and trades, with the secret, for that browser's key. A page cannot finish a sign-in the extension did not start, and the key is stored at the relay only as a hash.
+
+**Allowing an app.** The consent page names the app, says whether Onhand could check that name (an app that publishes its own description is named with its domain; one that registered itself is not), shows where access goes, and lets the reader leave highlighting out. Two permissions: `pages:read` and `pages:highlight`. Access tokens last an hour; an app unused for 90 days has to be allowed again.
+
+**The account page** (`/account`) lists the browsers and apps and removes either at once, and deletes the account.
+
+**The review account** (`REVIEW_EMAIL`, `REVIEW_PASSWORD`) is for store and directory reviewers, who cannot read an inbox for a code. It is the only account with a password, it is answered from two sample pages in `review-account.mjs`, and no browser can be connected to it, since every reviewer knows the password.
+
+**What the relay keeps for an account.** The email address; Google's id for the person if they signed in with Google; for each browser a label such as "Chrome on macOS", a hash of its key and when it was last seen; for each app the name it gave and the site access goes to; hashes of sessions and tokens. Never page text, titles or addresses. A code asked for and never used is forgotten a day later.
+
+**Turning it on** (each step is the owner's to approve):
+
+1. Create the accounts database and put its id in `wrangler.toml` (the commands are in its "Accounts" block), then apply the tables. The key-value store is made and bound; accounts stay off until the database is too.
+2. The sign-in is both: the email binding is in `wrangler.toml`, and **Continue with Google** shows once the two Google secrets are set (an OAuth client whose redirect address is `https://connect.useonhand.com/signin/google/callback`).
+3. Deploy the relay, then check that pasted links already in ChatGPT and Claude still work. A pasted link's own discovery address answers 404, so an app has no reason to ask for a sign-in there.
+4. Release the extension with the **Sign in** control. Until then nothing links to the account pages.
+5. With it: the setup guide's account steps, the stores' data-use forms (an email address is now collected for those who sign in), and, before any directory listing, the review account's secrets and a terms page.
+
+To run it on this computer, see `workers/connector/wrangler.dev.toml`.
+
 ## What the relay sees and keeps
 
 A chat website's servers cannot reach a browser, so their calls go to the relay, which passes each one to that reader's extension over a WebSocket the extension opened.
 
 - **Passes through, in memory:** tool calls, and the page text, titles and addresses sent back. None of it is stored or logged.
 - **Request logs are off** (`[observability]` in `wrangler.toml`), because a request's address contains the pairing code. Keep them off.
-- **Counters:** one Analytics Engine data point (`onhand_connector_events`) per `/mcp` request and per connection outcome, made only of fixed words: the kind (`mcp` or `socket`), the JSON-RPC method, the tool, the outcome, the app family (`claude`, `chatgpt` or `other`), the caller's country and a duration. Never the pairing code or a hash of it, the caller's address, page text, a page's title or address, a tool's arguments, or the name an app gives for itself. The lists are at the top of `workers/connector/src/index.mjs`, and a test asserts on every point written.
+- **Counters:** one Analytics Engine data point (`onhand_connector_events`) per `/mcp` request and per connection outcome, made only of fixed words: the kind (`mcp` or `socket`), the JSON-RPC method, the tool, the outcome, the app family (`claude`, `chatgpt`, `gemini` or `other`), the caller's country, a duration, and which way in it came by (`link` or `account`). Never the pairing code or a hash of it, an account, an email address, a browser's id, a token, the caller's address, page text, a page's title or address, a tool's arguments, or the name an app gives for itself. The lists are in `workers/connector/src/common.mjs`, and the tests assert on every point written.
 - **Limits** (Cloudflare rate-limit bindings, counted per location and approximately):
   - 600 requests a minute to `/mcp` from one address (generous, because a chat app's servers share addresses);
   - 30 connections a minute to `/socket` from one address;
-  - 120 tool calls a minute for one pairing code, answered as a tool error the model can read.
-- **Connections:** one that has not proved the pairing code within 10 seconds is closed, and a pairing code holds at most four at once.
+  - 120 tool calls a minute for one pairing code or one account, answered as a tool error the model can read;
+  - for accounts: 20 sign-in requests, 60 app registrations and 300 token requests a minute from one address.
+- **Connections:** one that has not proved the pairing code (or, for an account, the browser's key) within 10 seconds is closed. A pairing code holds at most four at once, an account sixteen.
 
 The privacy page's "Other AI apps" section says the same in the reader's terms. Change them together.
 
@@ -82,5 +126,6 @@ Before a release that carries the connector, the stores' data-use forms need to 
 ```sh
 node scripts/run-connector-regressions.mjs         # MCP logic, tab choice, tools, pairing, switches, links, the list of reads
 node scripts/run-connector-relay-regressions.mjs   # the relay: limits, connections, counters
+node scripts/run-connector-account-regressions.mjs # accounts, in Cloudflare's local runtime: sign-in, allowing an app, tokens, a signed-in browser, the review account
 node scripts/run-browser-runtime-regressions.mjs   # history sessions for marks
 ```

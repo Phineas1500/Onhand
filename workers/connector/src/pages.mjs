@@ -1,0 +1,301 @@
+// The relay's own pages: signing in, allowing a chat app, connecting a
+// browser, and the account page. Plain HTML with no script; every value that
+// came from a person or an app is escaped.
+
+export const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (character) => `&#${character.charCodeAt(0)};`);
+
+// What each permission lets an app do, in the reader's terms.
+export const SCOPE_TEXT = Object.freeze({
+	"pages:read": "See which pages are open in your browser and read the ones you ask about",
+	"pages:highlight": "Highlight passages and add notes on those pages",
+});
+
+const STYLE = `
+:root{color-scheme:light dark;--bg:#eee6dd;--elev:#e6dbd1;--fg:#575279;--muted:#797593;--line:#cac1b9;--pine:#286983;--foam:#56949f;--love:#b4637a;--on-pine:#eee6dd}
+@media (prefers-color-scheme:dark){:root{--bg:#191724;--elev:#1f1d2e;--fg:#e0def4;--muted:#908caa;--line:#44415a;--pine:#9ccfd8;--foam:#c4e3e8;--love:#eb6f92;--on-pine:#191724}}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--fg);font:18px/1.55 'New York','Charter','Iowan Old Style',Georgia,serif;-webkit-font-smoothing:antialiased}
+main{max-width:31rem;margin:0 auto;padding:clamp(2rem,9vh,5rem) 1.25rem 3rem}
+.brand{font:700 12px/1 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);margin:0 0 2rem}
+h1{font-size:1.75rem;line-height:1.15;letter-spacing:-.01em;margin:0 0 .75rem;text-wrap:balance}
+h2{font-size:1.05rem;margin:2rem 0 .5rem}
+p{margin:0 0 1rem}
+.muted{color:var(--muted);font-size:.9rem}
+a{color:var(--pine)}
+form{margin:0}
+label{display:block;font-size:.9rem;color:var(--muted);margin:1.25rem 0 .35rem}
+input[type=email],input[type=text],input[type=password]{width:100%;padding:.7rem .8rem;font:inherit;color:var(--fg);background:var(--elev);border:1px solid var(--line);border-radius:3px}
+input:focus-visible,button:focus-visible,a:focus-visible{outline:2px solid var(--pine);outline-offset:2px}
+input.code{font:600 1.5rem/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.3em;text-align:center}
+.actions{display:flex;flex-wrap:wrap;gap:.6rem;margin-top:1.5rem}
+button{font:600 1rem/1 inherit;font-family:inherit;padding:.8rem 1.2rem;border-radius:3px;border:1px solid var(--line);background:transparent;color:var(--fg);cursor:pointer}
+button.primary{background:var(--pine);border-color:var(--pine);color:var(--on-pine)}
+button.primary:hover{background:var(--foam);border-color:var(--foam)}
+button.quiet{padding:.35rem .7rem;font-size:.85rem;font-weight:500}
+button.link{border:0;padding:0;font:inherit;color:var(--pine);text-decoration:underline;background:none}
+.notice{border-left:3px solid var(--love);padding:.1rem 0 .1rem .9rem;margin:0 0 1.25rem}
+.card{border:1px solid var(--line);border-radius:4px;padding:1rem 1.1rem;margin:1.25rem 0;background:var(--elev)}
+.card p:last-child{margin-bottom:0}
+ul.plain{list-style:none;margin:0;padding:0}
+ul.plain li{display:flex;align-items:center;justify-content:space-between;gap:1rem;padding:.6rem 0;border-top:1px solid var(--line)}
+ul.plain li:first-child{border-top:0}
+.check{display:flex;gap:.6rem;align-items:flex-start;margin:.6rem 0;font-size:1rem;color:var(--fg)}
+.check input{margin-top:.4rem}
+.or{display:flex;align-items:center;gap:.8rem;color:var(--muted);font-size:.85rem;margin:1.5rem 0 0}
+.or::before,.or::after{content:"";flex:1;border-top:1px solid var(--line)}
+footer{margin-top:3rem;font-size:.8rem;color:var(--muted)}
+`;
+
+const PAGE_HEADERS = {
+	"content-type": "text/html; charset=utf-8",
+	"cache-control": "no-store",
+	// No script runs on these pages, and nothing may frame them. Forms are not
+	// limited to this site: allowing an app ends in a redirect to that app.
+	"content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
+	// These addresses go to no other site. Not "no-referrer": under it a
+	// browser sends "Origin: null" with a form, and every form here is
+	// accepted only when it names this site as where it came from.
+	"referrer-policy": "same-origin",
+	"x-content-type-options": "nosniff",
+	"x-frame-options": "DENY",
+	"x-robots-tag": "noindex",
+};
+
+// `headers` may bring cookies (and the consent helper's own headers) to send
+// with the page.
+export function htmlPage({ title, body, status = 200, headers }) {
+	const out = new Headers(headers || {});
+	for (const [name, value] of Object.entries(PAGE_HEADERS)) out.set(name, value);
+	const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>${escapeHtml(title)}</title>
+<style>${STYLE}</style>
+</head>
+<body>
+<main>
+<p class="brand">Onhand</p>
+${body}
+<footer><a href="https://useonhand.com/privacy.html#connector">Privacy</a> · <a href="https://useonhand.com/use-onhand-with-chatgpt-and-claude.html">How this works</a></footer>
+</main>
+</body>
+</html>
+`;
+	return new Response(html, { status, headers: out });
+}
+
+const hidden = (name, value) => `<input type="hidden" name="${escapeHtml(name)}" value="${escapeHtml(value)}">`;
+const notice = (text) => (text ? `<p class="notice" role="alert">${escapeHtml(text)}</p>` : "");
+
+export function messagePage({ title, text, status = 200, link }) {
+	return htmlPage({
+		title,
+		status,
+		body: `<h1>${escapeHtml(title)}</h1><p>${escapeHtml(text)}</p>${link ? `<p><a href="${escapeHtml(link.href)}">${escapeHtml(link.text)}</a></p>` : ""}`,
+	});
+}
+
+// Step one of signing in. `next` is where to go afterwards. Either way of
+// signing in may be off: `googleUrl` is empty without Google, `emailOn` false
+// without email.
+// `reviewOn`: the review account's own sign-in is offered in small print.
+export function signInPage({ next = "", email = "", error = "", googleUrl = "", emailOn = true, reviewOn = false, status = 200 }) {
+	const google = googleUrl
+		? `<form method="get" action="${escapeHtml(googleUrl)}">${hidden("next", next)}<div class="actions"><button class="${emailOn ? "" : "primary"}" type="submit">Continue with Google</button></div></form>`
+		: "";
+	const emailForm = emailOn
+		? `<form method="post" action="/signin">
+${hidden("next", next)}
+<label for="email">Email</label>
+<input id="email" name="email" type="email" autocomplete="email" inputmode="email" required autofocus value="${escapeHtml(email)}">
+<div class="actions"><button class="primary" type="submit">Send code</button></div>
+</form>`
+		: "";
+	const lede = emailOn
+		? "Enter your email and we will send you a six-digit code. There is no password, and the first sign-in makes your account."
+		: "There is no password, and the first sign-in makes your account.";
+	return htmlPage({
+		title: "Sign in to Onhand",
+		status,
+		body: `<h1>Sign in to Onhand</h1>
+<p>${lede}</p>
+${notice(error)}
+${google}
+${google && emailForm ? `<p class="or">or</p>` : ""}
+${emailForm}
+<p class="muted" style="margin-top:1.5rem">An account is optional. Onhand works without one; it is for connecting chat apps such as ChatGPT and Claude to your browser.</p>
+${reviewOn ? `<p class="muted">Reviewing Onhand for a store or directory? <a href="/signin/review${next ? `?next=${encodeURIComponent(next)}` : ""}">Use the review sign-in</a>.</p>` : ""}`,
+	});
+}
+
+// The review account's sign-in: the one place a password is asked for.
+export function reviewSignInPage({ next = "", error = "", status = 200 }) {
+	return htmlPage({
+		title: "Review sign-in",
+		status,
+		body: `<h1>Review sign-in</h1>
+<p>For the people who review Onhand for a store or an app directory, with the email and password from the review notes. This account has no browser: it answers from two sample pages.</p>
+${notice(error)}
+<form method="post" action="/signin/review">
+${hidden("next", next)}
+<label for="email">Email</label>
+<input id="email" name="email" type="email" autocomplete="username" required autofocus>
+<label for="password">Password</label>
+<input id="password" name="password" type="password" autocomplete="current-password" required>
+<div class="actions"><button class="primary" type="submit">Sign in</button></div>
+</form>
+<p class="muted" style="margin-top:1.5rem">Not a reviewer? <a href="/signin${next ? `?next=${encodeURIComponent(next)}` : ""}">Sign in with your own email</a>.</p>`,
+	});
+}
+
+// Step two: the code.
+export function codePage({ next = "", email, error = "", status = 200 }) {
+	return htmlPage({
+		title: "Enter your code",
+		status,
+		body: `<h1>Enter your code</h1>
+<p>We sent a six-digit code to <strong>${escapeHtml(email)}</strong>. It works for ten minutes.</p>
+${notice(error)}
+<form method="post" action="/signin/code">
+${hidden("next", next)}${hidden("email", email)}
+<label for="code">Code</label>
+<input class="code" id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]*" maxlength="7" required autofocus>
+<div class="actions"><button class="primary" type="submit">Sign in</button></div>
+</form>
+<form method="post" action="/signin" style="margin-top:1.5rem">
+${hidden("next", next)}${hidden("email", email)}
+<p class="muted">Nothing arrived? Check your spam folder, or <button class="link" type="submit">send a new code</button>. <a href="/signin?next=${encodeURIComponent(next)}">Use another email</a>.</p>
+</form>`,
+	});
+}
+
+// A chat app asking to be connected. `details` is the OAuth library's
+// description of the request; every string in it may come from the app.
+export function consentPage({ details, scopes, handle, user, formToken, hasBrowser, headers }) {
+	const name = escapeHtml(details.clientName);
+	const origin = details.clientDomain ? `Published by <strong>${escapeHtml(details.clientDomain)}</strong>.` : "This app gave its own name, which Onhand cannot check.";
+	// Reading is what connecting means, so it is stated; highlighting is a
+	// choice, and is left out when the app asked for reading alone.
+	const permissions = scopes
+		.filter((scope) => SCOPE_TEXT[scope])
+		.map((scope) =>
+			scope === "pages:read"
+				? `<p class="check"><span aria-hidden="true">✓</span> <span>${escapeHtml(SCOPE_TEXT[scope])}</span></p>`
+				: `<label class="check"><input type="checkbox" name="scope" value="${escapeHtml(scope)}" checked> <span>${escapeHtml(SCOPE_TEXT[scope])}</span></label>`,
+		)
+		.join("");
+	return htmlPage({
+		title: `Connect ${details.clientName} to Onhand`,
+		headers,
+		body: `<h1>Let ${name} use Onhand in your browser?</h1>
+<p>${origin} Access goes to <strong>${escapeHtml(details.redirectHost)}</strong>.</p>
+${details.redirectIsLoopback ? `<p class="notice"><strong>This gives access to an app on this computer.</strong> Continue only if you have just started connecting Onhand from that app.</p>` : ""}
+<form method="post" action="/authorize">
+${hidden("handle", handle)}${hidden("form", formToken)}
+<div class="card">
+<p><strong>${name} will be able to:</strong></p>
+${permissions}
+<p class="muted">It works while the browser with Onhand is open, and only on pages open there. Each page it reads is listed in Onhand's settings.</p>
+</div>
+${user.demo ? `<p class="notice">This is the review account. It has no browser: the app will be answered from two sample pages.</p>` : hasBrowser ? "" : `<p class="notice">No browser is connected to this account yet. After this, open Onhand's settings in your browser and sign in there with the same email.</p>`}
+<div class="actions">
+<button class="primary" name="decision" value="approve" type="submit">Allow</button>
+<button name="decision" value="deny" type="submit">Cancel</button>
+</div>
+</form>
+<p class="muted" style="margin-top:1.5rem">Signed in as ${escapeHtml(user.email)}. You can disconnect ${name} at any time on your <a href="/account">account page</a>.</p>`,
+	});
+}
+
+// Opened by the extension: connect the browser it runs in to this account.
+export function connectBrowserPage({ user, label, challenge, state, formToken, error = "" }) {
+	return htmlPage({
+		title: "Connect this browser",
+		body: `<h1>Connect this browser to your Onhand account?</h1>
+<p>Signed in as <strong>${escapeHtml(user.email)}</strong>.</p>
+${notice(error)}
+<div class="card">
+<p>Chat apps you connect to this account will be able to read the pages open in this browser (<strong>${escapeHtml(label)}</strong>) and highlight on them, through Onhand.</p>
+<p class="muted">Each page an app reads is listed in Onhand's settings, and you can sign this browser out there.</p>
+</div>
+<form method="post" action="/account/connect-browser">
+${hidden("form", formToken)}${hidden("challenge", challenge)}${hidden("state", state)}${hidden("name", label)}
+<div class="actions">
+<button class="primary" name="decision" value="connect" type="submit">Connect this browser</button>
+<button name="decision" value="cancel" type="submit">Cancel</button>
+</div>
+</form>
+<form method="post" action="/signout" style="margin-top:1.5rem">
+${hidden("form", formToken)}${hidden("next", "")}
+<p class="muted">Not you? <button class="link" type="submit">Sign out</button>.</p>
+</form>`,
+	});
+}
+
+// Where the connect page ends. The extension reads the grant from this page's
+// address and closes the tab; a person who sees it for long has no extension
+// listening.
+export function browserConnectedPage() {
+	return htmlPage({
+		title: "Browser connected",
+		body: `<h1>This browser is connected</h1>
+<p>Onhand is finishing up and will close this tab.</p>
+<p class="muted">If the tab stays open, go back to Onhand's settings and choose <strong>Sign in</strong> again.</p>`,
+	});
+}
+
+const dateText = (ms) => new Date(Number(ms)).toISOString().slice(0, 10);
+
+export function accountPage({ user, browsers, apps, formToken, notice: note = "" }) {
+	const browserRows = browsers.length
+		? `<ul class="plain">${browsers
+				.map(
+					(browser) =>
+						`<li><span>${escapeHtml(browser.label)}<br><span class="muted">Connected ${dateText(browser.createdAt)} · last seen ${dateText(browser.lastSeenAt)}</span></span><form method="post" action="/account/browsers/remove">${hidden("form", formToken)}${hidden("id", browser.id)}<button class="quiet" type="submit">Remove</button></form></li>`,
+				)
+				.join("")}</ul>`
+		: `<p class="muted">None yet. Open Onhand's settings in your browser and choose <strong>Sign in</strong>.</p>`;
+	const appRows = apps.length
+		? `<ul class="plain">${apps
+				.map(
+					(app) =>
+						`<li><span>${escapeHtml(app.name)}<br><span class="muted">${escapeHtml(app.host)} · connected ${dateText(app.createdAt)}</span></span><form method="post" action="/account/apps/remove">${hidden("form", formToken)}${hidden("id", app.id)}<button class="quiet" type="submit">Disconnect</button></form></li>`,
+				)
+				.join("")}</ul>`
+		: `<p class="muted">None yet. Add Onhand in a chat app and sign in from there.</p>`;
+	return htmlPage({
+		title: "Your Onhand account",
+		body: `<h1>Your Onhand account</h1>
+<p>Signed in as <strong>${escapeHtml(user.email)}</strong>.</p>
+${notice(note)}
+<h2>Browsers</h2>
+<p class="muted">The browsers chat apps can reach through this account.</p>
+${browserRows}
+<h2>Connected apps</h2>
+<p class="muted">The chat apps you have allowed to read and highlight pages in those browsers.</p>
+${appRows}
+<h2>Account</h2>
+<div class="actions">
+<form method="post" action="/signout">${hidden("form", formToken)}<button type="submit">Sign out</button></form>
+<form method="get" action="/account/delete"><button type="submit">Delete account…</button></form>
+</div>`,
+	});
+}
+
+export function deleteAccountPage({ user, formToken }) {
+	return htmlPage({
+		title: "Delete your Onhand account",
+		body: `<h1>Delete your Onhand account?</h1>
+<p>This removes <strong>${escapeHtml(user.email)}</strong>, disconnects every chat app and signs out every browser. It cannot be undone. Onhand itself keeps working in your browser without an account.</p>
+<form method="post" action="/account/delete">
+${hidden("form", formToken)}
+<div class="actions">
+<button class="primary" name="decision" value="delete" type="submit">Delete account</button>
+<button name="decision" value="cancel" type="submit">Cancel</button>
+</div>
+</form>`,
+	});
+}

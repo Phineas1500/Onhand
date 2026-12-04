@@ -1,0 +1,970 @@
+// Regressions for the relay's account way in (workers/connector/src/
+// account-routes.mjs): sign-in, allowing a chat app (OAuth), connecting a
+// browser, and a tool call reaching it. The Worker runs here in workerd
+// through Miniflare, with its real Durable Object, a local D1 database and a
+// local KV namespace. Nothing leaves this computer: Google and an app's own
+// site are answered by stand-ins below, and sign-in emails are caught.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { build } from "esbuild";
+import { HOST_PROOF_PREFIX, TOOLS, hmacHex } from "../connector/mcp-core.mjs";
+
+const require = createRequire(import.meta.url);
+const wranglerRequire = createRequire(require.resolve("wrangler/package.json"));
+const { Miniflare, convertV4MiniflareOptions } = await import(pathToFileURL(wranglerRequire.resolve("miniflare")).href);
+
+const ORIGIN = "https://connect.useonhand.com";
+const RESOURCE = `${ORIGIN}/mcp`;
+const EXTENSION_ORIGIN = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+const CLAUDE_CALLBACK = "https://claude.ai/api/mcp/auth_callback";
+const GOOGLE_CLIENT_ID = "test-client.apps.googleusercontent.com";
+const CIMD_CLIENT_ID = "https://chat.example/oauth/client.json";
+const CIMD_CALLBACK = "https://chat.example/connector/callback";
+
+// --- The Worker, wrapped so tests can read what it sent and counted ----------
+
+const entry = fileURLToPath(new URL("../workers/connector/src/index.mjs", import.meta.url));
+const { outputFiles } = await build({
+	stdin: {
+		contents: `import worker, { ConnectorRelay as Relay } from ${JSON.stringify(entry)};
+			const emails = [];
+			const points = [];
+			let overrides = {};
+			const EVENTS = { writeDataPoint(point) { points.push(point); } };
+			// The relay object counts what becomes of each connection itself.
+			export class ConnectorRelay extends Relay { constructor(ctx, env) { super(ctx, { ...env, EVENTS }); } }
+			export default { async fetch(request, env, ctx) {
+				const url = new URL(request.url);
+				if (url.pathname === "/fixture/emails") return Response.json(emails.splice(0));
+				if (url.pathname === "/fixture/points") return Response.json(points);
+				if (url.pathname === "/fixture/env") { overrides = await request.json(); return Response.json({}); }
+				return worker.fetch(request, {
+					...env,
+					SIGNIN_EMAIL: { async send(message) { if (overrides.EMAIL_FAILS) throw new Error("E_DELIVERY_FAILED"); emails.push(message); return { messageId: "fixture" }; } },
+					EVENTS,
+					...overrides,
+				}, ctx);
+			} };`,
+		resolveDir: process.cwd(),
+		sourcefile: "connector-account-fixture.mjs",
+	},
+	bundle: true,
+	format: "esm",
+	platform: "browser",
+	external: ["cloudflare:workers"],
+	write: false,
+});
+
+// What Google's token endpoint answers for each code, and what the app with a
+// published description of itself serves. Set by the tests.
+const googleCodes = new Map();
+let cimdDocument = null;
+const outsideRequests = [];
+const b64url = (text) => Buffer.from(text).toString("base64url");
+
+// Written in Miniflare's older option names, as the Free Worker's runtime
+// test is, and converted where the installed version wants the newer ones.
+const miniflareOptions = {
+	modules: true,
+	script: outputFiles[0].text,
+	compatibilityDate: "2026-05-01",
+	compatibilityFlags: ["global_fetch_strictly_public"],
+	cf: { country: "US" },
+	kvNamespaces: ["OAUTH_KV"],
+	d1Databases: ["ACCOUNTS_DB"],
+	durableObjects: { CONNECTOR_RELAY: { className: "ConnectorRelay", useSQLite: true } },
+	bindings: { CONNECTOR_ORIGIN: ORIGIN, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET: "test-google-secret", SIGNIN_FROM: "signin@useonhand.com", EMAIL_CODES_PER_DAY: "500" },
+	outboundService: async (request) => {
+		const url = new URL(request.url);
+		outsideRequests.push(`${request.method} ${url.origin}${url.pathname}`);
+		if (url.href === "https://oauth2.googleapis.com/token") {
+			const form = new URLSearchParams(await request.text());
+			assert.equal(form.get("client_id"), GOOGLE_CLIENT_ID);
+			assert.equal(form.get("client_secret"), "test-google-secret");
+			assert.equal(form.get("redirect_uri"), `${ORIGIN}/signin/google/callback`);
+			assert.equal(form.get("grant_type"), "authorization_code");
+			const payload = googleCodes.get(form.get("code"));
+			if (!payload) return Response.json({ error: "invalid_grant" }, { status: 400 });
+			return Response.json({ access_token: "unused", id_token: `${b64url('{"alg":"RS256"}')}.${b64url(JSON.stringify(payload))}.signature`, token_type: "Bearer", expires_in: 3600 });
+		}
+		if (url.href === CIMD_CLIENT_ID && cimdDocument) return new Response(JSON.stringify(cimdDocument), { headers: { "content-type": "application/json", "cache-control": "max-age=60" } });
+		return new Response("not found", { status: 404 });
+	},
+};
+const mf = new Miniflare(convertV4MiniflareOptions ? convertV4MiniflareOptions(miniflareOptions) : miniflareOptions);
+
+// The tables, one statement at a time.
+{
+	const db = await mf.getD1Database("ACCOUNTS_DB");
+	const sql = readFileSync(new URL("../workers/connector/migrations/0001_accounts.sql", import.meta.url), "utf8")
+		.split("\n")
+		.filter((line) => !line.trim().startsWith("--"))
+		.join("\n");
+	for (const statement of sql.split(";").map((part) => part.trim()).filter(Boolean)) await db.prepare(statement).run();
+}
+
+// --- A person's browser, as far as cookies go --------------------------------
+
+class Jar {
+	cookies = new Map();
+	take(response) {
+		for (const line of response.headers.getSetCookie()) {
+			const pair = line.split(";")[0];
+			const index = pair.indexOf("=");
+			const name = pair.slice(0, index).trim();
+			const value = pair.slice(index + 1).trim();
+			if (!value || /max-age=0\b/i.test(line)) this.cookies.delete(name);
+			else this.cookies.set(name, value);
+			this.lines = [...(this.lines || []), line];
+		}
+	}
+	header() {
+		return [...this.cookies].map(([name, value]) => `${name}=${value}`).join("; ");
+	}
+}
+
+async function call(path, { method = "GET", jar, headers = {}, form, body, origin = ORIGIN } = {}) {
+	const init = { method, redirect: "manual", headers: { ...headers } };
+	if (jar?.header()) init.headers.cookie = jar.header();
+	if (form) {
+		init.method = "POST";
+		init.body = new URLSearchParams(form).toString();
+		init.headers["content-type"] = "application/x-www-form-urlencoded";
+		if (origin) init.headers.origin = origin;
+	}
+	if (body !== undefined) {
+		init.method = "POST";
+		init.body = typeof body === "string" ? body : JSON.stringify(body);
+		init.headers["content-type"] ??= "application/json";
+	}
+	const response = await mf.dispatchFetch(`${ORIGIN}${path}`, init);
+	jar?.take(response);
+	return response;
+}
+
+const unescape = (text) => String(text).replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)));
+const field = (html, name) => unescape(new RegExp(`name="${name}" value="([^"]*)"`).exec(html)?.[1] ?? "");
+const takeEmails = async () => (await call("/fixture/emails")).json();
+const points = async () => (await call("/fixture/points")).json();
+const setEnv = (overrides) => call("/fixture/env", { body: overrides });
+const randomHex = (bytes = 16) => Buffer.from(crypto.getRandomValues(new Uint8Array(bytes))).toString("hex");
+const randomToken = () => Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
+const s256 = async (verifier) => Buffer.from(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))).toString("base64url");
+
+// Signs in by email code and returns that person's cookie jar.
+async function signIn(email, { next = "" } = {}) {
+	const jar = new Jar();
+	const sent = await call("/signin", { jar, form: { email, next } });
+	assert.equal(sent.status, 200, `a code was sent to ${email}`);
+	const [message] = await takeEmails();
+	assert.equal(message.to, email);
+	const code = /\b(\d{6})\b/.exec(message.text)[1];
+	const done = await call("/signin/code", { jar, form: { email, code, next } });
+	assert.equal(done.status, 303);
+	return { jar, location: done.headers.get("location"), code };
+}
+
+async function registerClient({ name = "Claude", redirectUri = CLAUDE_CALLBACK } = {}) {
+	const response = await call("/oauth/register", {
+		body: { client_name: name, redirect_uris: [redirectUri], token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"], response_types: ["code"] },
+	});
+	assert.equal(response.status, 201, "the app registered itself");
+	return { id: (await response.json()).client_id, redirectUri };
+}
+
+function authorizePath(client, { scope = "pages:read pages:highlight", state = "state-123", challenge, resource = RESOURCE } = {}) {
+	const query = new URLSearchParams({ response_type: "code", client_id: client.id, redirect_uri: client.redirectUri, state, code_challenge: challenge, code_challenge_method: "S256" });
+	if (scope) query.set("scope", scope);
+	if (resource) query.set("resource", resource);
+	return `/authorize?${query}`;
+}
+
+// Goes through the consent page as a signed-in person and returns the tokens
+// the app gets.
+async function connectApp(jar, client, { scope, highlight = true } = {}) {
+	const verifier = randomToken();
+	const page = await call(authorizePath(client, { scope, challenge: await s256(verifier) }), { jar });
+	assert.equal(page.status, 200, "the consent page is shown");
+	const html = await page.text();
+	const form = [["handle", field(html, "handle")], ["form", field(html, "form")], ["decision", "approve"]];
+	if (highlight && html.includes('value="pages:highlight"')) form.push(["scope", "pages:highlight"]);
+	const approved = await call("/authorize", { jar, form });
+	assert.equal(approved.status, 302, "allowing sends the person back to the app");
+	const back = new URL(approved.headers.get("location"));
+	assert.equal(`${back.origin}${back.pathname}`, client.redirectUri);
+	const tokens = await call("/oauth/token", {
+		form: { grant_type: "authorization_code", code: back.searchParams.get("code"), redirect_uri: client.redirectUri, client_id: client.id, code_verifier: verifier, resource: RESOURCE },
+		origin: "",
+	});
+	assert.equal(tokens.status, 200, "the app traded its code for tokens");
+	return { ...(await tokens.json()), html, back };
+}
+
+const rpc = (method, params = {}, id = 1) => ({ jsonrpc: "2.0", id, method, params });
+const toolCall = (name, args = {}) => rpc("tools/call", { name, arguments: args });
+const mcp = (token, message, headers = {}) => call("/mcp", { body: message, headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), "user-agent": "Claude-User", ...headers } });
+const toolText = (body) => String(body?.result?.content?.[0]?.text || "");
+
+// The extension's side of connecting a browser: returns its id and key.
+async function connectBrowser(jar, name = "Chrome on macOS") {
+	const verifier = randomToken();
+	const state = randomHex();
+	const query = new URLSearchParams({ challenge: await s256(verifier), state, name });
+	const page = await call(`/account/connect-browser?${query}`, { jar });
+	assert.equal(page.status, 200);
+	const html = await page.text();
+	const confirmed = await call("/account/connect-browser", { jar, form: { form: field(html, "form"), challenge: field(html, "challenge"), state: field(html, "state"), name: field(html, "name"), decision: "connect" } });
+	assert.equal(confirmed.status, 303);
+	const landing = new URL(confirmed.headers.get("location"), ORIGIN);
+	assert.equal(landing.pathname, "/account/browser-connected");
+	const fragment = new URLSearchParams(landing.hash.slice(1));
+	assert.equal(fragment.get("state"), state);
+	const redeemed = await call("/account/browsers", { body: { grant: fragment.get("grant"), verifier, name }, headers: { origin: EXTENSION_ORIGIN } });
+	assert.equal(redeemed.status, 200);
+	return { ...(await redeemed.json()), html, grant: fragment.get("grant"), verifier };
+}
+
+// The extension's connection. `answer(call)` decides what the browser says.
+async function openSocket(browserId, key, { origin = EXTENSION_ORIGIN } = {}) {
+	const response = await mf.dispatchFetch(`${ORIGIN}/socket/a/${browserId}`, { headers: { Upgrade: "websocket", Origin: origin } });
+	if (response.status !== 101) return { status: response.status };
+	const socket = response.webSocket;
+	const nonce = randomHex();
+	const browser = { status: 101, socket, calls: [], closed: null, proofOk: false, answer: (message) => ({ text: `page text for ${message.tool}` }) };
+	browser.closedSoon = new Promise((resolve) => {
+		socket.addEventListener("close", (event) => {
+			browser.closed = { code: event.code, reason: event.reason };
+			resolve(browser.closed);
+		});
+	});
+	browser.ready = new Promise((resolve) => {
+		browser.closedSoon.then(() => resolve(false));
+		socket.addEventListener("message", async (event) => {
+			const message = JSON.parse(event.data);
+			if (message.type === "challenge") socket.send(JSON.stringify({ type: "auth", key, nonce, version: "test" }));
+			else if (message.type === "ready") {
+				browser.proofOk = message.proof === (await hmacHex(key, `${HOST_PROOF_PREFIX}${nonce}`));
+				resolve(true);
+			} else if (message.type === "call") {
+				browser.calls.push(message);
+				const out = browser.answer(message);
+				socket.send(JSON.stringify({ type: "result", id: message.id, text: out.text, isError: Boolean(out.isError) }));
+			}
+		});
+	});
+	socket.accept();
+	return browser;
+}
+
+const results = [];
+async function test(name, run) {
+	try {
+		await run();
+		results.push({ name, ok: true });
+		console.log(`PASS  ${name}`);
+	} catch (error) {
+		results.push({ name, ok: false });
+		console.log(`FAIL  ${name}\n      ${String(error?.stack || error).split("\n").slice(0, 8).join("\n      ")}`);
+	}
+}
+
+// Values no counter may ever hold. Filled as the tests make them.
+const neverCounted = [];
+
+try {
+	// --- Discovery ---------------------------------------------------------------
+
+	await test("a call without a token is told where to sign in, and the two discovery documents describe one endpoint with sign-in by PKCE", async () => {
+		const bare = await mcp("", rpc("tools/list"));
+		assert.equal(bare.status, 401);
+		const challenge = bare.headers.get("www-authenticate");
+		assert.match(challenge, /^Bearer /);
+		assert.match(challenge, /resource_metadata="https:\/\/connect\.useonhand\.com\/\.well-known\/oauth-protected-resource\/mcp"/);
+		assert.match(challenge, /scope="pages:read pages:highlight"/);
+
+		const resource = await (await call("/.well-known/oauth-protected-resource/mcp")).json();
+		assert.equal(resource.resource, RESOURCE);
+		assert.deepEqual(resource.authorization_servers, [ORIGIN]);
+		assert.deepEqual(resource.scopes_supported, ["pages:read", "pages:highlight"]);
+
+		const server = await (await call("/.well-known/oauth-authorization-server")).json();
+		assert.equal(server.issuer, ORIGIN);
+		assert.equal(server.authorization_endpoint, `${ORIGIN}/authorize`);
+		assert.equal(server.token_endpoint, `${ORIGIN}/oauth/token`);
+		assert.equal(server.registration_endpoint, `${ORIGIN}/oauth/register`);
+		assert.deepEqual(server.code_challenge_methods_supported, ["S256"]);
+		assert.equal(server.client_id_metadata_document_supported, true);
+		assert.ok(server.token_endpoint_auth_methods_supported.includes("none"));
+		assert.equal(server.authorization_response_iss_parameter_supported, true);
+		assert.deepEqual(server.scopes_supported, ["pages:read", "pages:highlight"]);
+		assert.ok(!server.grant_types_supported.includes("implicit"));
+
+		// A token that was never issued is no better than none.
+		assert.equal((await mcp("made-up-token", rpc("tools/list"))).status, 401);
+	});
+
+	await test("a pasted link still works beside accounts: no sign-in, same tools", async () => {
+		const code = randomToken();
+		neverCounted.push(code);
+		const listed = await call(`/mcp/${code}`, { body: rpc("tools/list") });
+		assert.equal(listed.status, 200);
+		assert.deepEqual((await listed.json()).result.tools.map((tool) => tool.name), TOOLS.map((tool) => tool.name));
+		const read = await call(`/mcp/${code}`, { body: toolCall("read_open_page") });
+		assert.match(toolText(await read.json()), /extension is not connected/);
+		assert.equal((await call("/go")).status, 200);
+	});
+
+	// --- Signing in by email -------------------------------------------------------
+
+	await test("signing in by email: a six-digit code, good once, for ten minutes and five tries; the first sign-in makes the account", async () => {
+		const email = "reader@example.com";
+		neverCounted.push(email);
+		const page = await call("/signin");
+		const html = await page.text();
+		assert.match(html, /Sign in to Onhand/);
+		assert.match(html, /Continue with Google/);
+		assert.match(page.headers.get("content-security-policy"), /default-src 'none'/);
+		assert.match(page.headers.get("content-security-policy"), /frame-ancestors 'none'/);
+		// Under "no-referrer" a browser's own form post says "Origin: null",
+		// which the relay refuses: seen in a real browser, not here.
+		assert.equal(page.headers.get("referrer-policy"), "same-origin");
+
+		// A form from another site, or from nowhere, is refused.
+		assert.equal((await call("/signin", { form: { email }, origin: "https://evil.example" })).status, 400);
+		assert.equal((await call("/signin", { form: { email }, origin: "" })).status, 400);
+		assert.equal((await call("/signin", { form: { email }, origin: "null" })).status, 400);
+		assert.deepEqual(await takeEmails(), []);
+		// Not an address.
+		assert.equal((await call("/signin", { form: { email: "not an address" } })).status, 400);
+		assert.equal((await call("/signin", { form: { email: "a@b" } })).status, 400);
+		assert.deepEqual(await takeEmails(), []);
+
+		const jar = new Jar();
+		assert.equal((await call("/signin", { jar, form: { email: "  Reader@Example.com " } })).status, 200);
+		const [message] = await takeEmails();
+		assert.equal(message.to, email, "the address is trimmed and lower-cased");
+		assert.deepEqual(message.from, { email: "signin@useonhand.com", name: "Onhand" });
+		const code = /\b(\d{6})\b/.exec(message.text)[1];
+		assert.ok(message.subject.includes(code) && message.html.includes(code));
+
+		// Five wrong tries use the code up, even for the right one.
+		const wrong = code === "000000" ? "111111" : "000000";
+		for (let attempt = 0; attempt < 5; attempt += 1) assert.equal((await call("/signin/code", { jar, form: { email, code: wrong } })).status, 400);
+		assert.equal((await call("/signin/code", { jar, form: { email, code } })).status, 400);
+		assert.equal(jar.cookies.size, 0);
+
+		// A new code works once, and sets a cookie scripts cannot read.
+		assert.equal((await call("/signin", { jar, form: { email } })).status, 200);
+		const fresh = /\b(\d{6})\b/.exec((await takeEmails())[0].text)[1];
+		assert.equal((await call("/signin/code", { jar, form: { email, code: fresh }, origin: "https://evil.example" })).status, 400, "a code posted from another site is refused");
+		const done = await call("/signin/code", { jar, form: { email, code: ` ${fresh.slice(0, 3)} ${fresh.slice(3)} ` } });
+		assert.equal(done.status, 303);
+		assert.equal(done.headers.get("location"), "/account");
+		const cookie = jar.lines.at(-1);
+		assert.match(cookie, /^__Host-onhand-session=[A-Za-z0-9_-]{43}; Path=\/; Max-Age=2592000; HttpOnly; Secure; SameSite=Lax$/);
+		neverCounted.push(jar.cookies.get("__Host-onhand-session"));
+		assert.equal((await call("/signin/code", { form: { email, code: fresh } })).status, 400, "a used code is gone");
+
+		const account = await call("/account", { jar });
+		assert.equal(account.status, 200);
+		assert.match(await account.text(), /Signed in as <strong>reader@example\.com<\/strong>/);
+		// Someone already signed in is not asked again.
+		assert.equal((await call("/signin", { jar })).headers.get("location"), "/account");
+		// Without the cookie, the account page sends the person to sign in.
+		assert.equal((await call("/account")).headers.get("location"), "/signin?next=%2Faccount");
+	});
+
+	await test("sign-in limits: five codes an hour for one address, a ceiling for the day, and a failed send says so", async () => {
+		const email = "limits@example.com";
+		for (let sent = 0; sent < 5; sent += 1) assert.equal((await call("/signin", { form: { email } })).status, 200);
+		const sixth = await call("/signin", { form: { email } });
+		assert.equal(sixth.status, 429);
+		assert.match(await sixth.text(), /several codes in the last hour/);
+		assert.equal((await takeEmails()).length, 5);
+
+		await setEnv({ EMAIL_FAILS: true });
+		const failed = await call("/signin", { form: { email: "bounce@example.com" } });
+		assert.equal(failed.status, 502);
+		assert.match(await failed.text(), /could not send the email/);
+
+		// The day's count is already past a ceiling of three.
+		await setEnv({ EMAIL_CODES_PER_DAY: "3" });
+		const busy = await call("/signin", { form: { email: "late@example.com" } });
+		assert.equal(busy.status, 503);
+		assert.match(await busy.text(), /busy today/);
+		assert.deepEqual(await takeEmails(), []);
+		await setEnv({});
+
+		// An address that asked for a code and never signed in is forgotten a
+		// day later, the next time anyone asks for one.
+		const db = await mf.getD1Database("ACCOUNTS_DB");
+		await db.prepare("INSERT INTO email_codes (email, code_hash, expires_at, attempts, window_start, sent_count) VALUES (?, 'x', 0, 0, ?, 1)").bind("abandoned@example.com", Date.now() - 25 * 3_600_000).run();
+		assert.equal((await call("/signin", { form: { email: "fresh@example.com" } })).status, 200);
+		await takeEmails();
+		const left = (await db.prepare("SELECT email FROM email_codes").all()).results.map((row) => row.email);
+		assert.ok(!left.includes("abandoned@example.com") && left.includes("fresh@example.com") && left.includes(email), left.join());
+	});
+
+	await test("after signing in, a person is sent only to the relay's own pages", async () => {
+		for (const next of ["https://evil.example/", "//evil.example/", "/\\evil.example", "/oauth/token", "/account/../../x", "javascript:alert(1)"]) {
+			const { location } = await signIn(`next-${randomHex(4)}@example.com`, { next });
+			assert.equal(location, "/account", `next=${next}`);
+		}
+		const { location } = await signIn("next-ok@example.com", { next: "/account/delete" });
+		assert.equal(location, "/account/delete");
+	});
+
+	// --- Allowing a chat app ---------------------------------------------------------
+
+	let reader;
+	let claude;
+	let readerTokens;
+	await test("allowing an app: sign in first, see who is asking and where access goes, and the app gets tokens only with the PKCE secret", async () => {
+		claude = await registerClient({ name: "Claude" });
+		const verifier = randomToken();
+		const path = authorizePath(claude, { challenge: await s256(verifier) });
+
+		// Not signed in: off to sign in, and back to the same request afterwards.
+		const first = await call(path);
+		assert.equal(first.status, 303);
+		assert.equal(first.headers.get("location"), `/signin?next=${encodeURIComponent(path)}`);
+		reader = await signIn("reader@example.com", { next: path });
+		assert.equal(reader.location, path);
+
+		const page = await call(path, { jar: reader.jar });
+		assert.equal(page.status, 200);
+		assert.equal(page.headers.get("x-frame-options"), "DENY");
+		const html = await page.text();
+		assert.match(html, /Let Claude use Onhand in your browser\?/);
+		assert.match(html, /Access goes to <strong>claude\.ai<\/strong>/);
+		assert.match(html, /gave its own name, which Onhand cannot check/);
+		assert.match(html, /read the ones you ask about/);
+		assert.match(html, /name="scope" value="pages:highlight" checked/);
+		assert.match(html, /No browser is connected to this account yet/);
+		assert.match(html, /Signed in as reader@example\.com/);
+
+		// The form is tied to this browser and this session.
+		const good = [["handle", field(html, "handle")], ["form", field(html, "form")], ["decision", "approve"], ["scope", "pages:highlight"]];
+		assert.equal((await call("/authorize", { jar: reader.jar, form: good, origin: "https://evil.example" })).status, 400);
+		assert.equal((await call("/authorize", { jar: reader.jar, form: good.map(([name, value]) => [name, name === "form" ? "0".repeat(64) : value]) })).status, 400);
+		const stranger = await signIn("stranger@example.com");
+		assert.equal((await call("/authorize", { jar: stranger.jar, form: good })).status, 400, "another person's session cannot use the form");
+
+		const approved = await call("/authorize", { jar: reader.jar, form: good });
+		assert.equal(approved.status, 302);
+		const back = new URL(approved.headers.get("location"));
+		assert.equal(`${back.origin}${back.pathname}`, CLAUDE_CALLBACK);
+		assert.equal(back.searchParams.get("state"), "state-123");
+		assert.equal(back.searchParams.get("iss"), ORIGIN);
+		const code = back.searchParams.get("code");
+		assert.equal((await call("/authorize", { jar: reader.jar, form: good })).status, 400, "the form works once");
+
+		const exchange = (codeVerifier) => call("/oauth/token", { form: { grant_type: "authorization_code", code, redirect_uri: CLAUDE_CALLBACK, client_id: claude.id, code_verifier: codeVerifier, resource: RESOURCE }, origin: "" });
+		assert.equal((await exchange(randomToken())).status, 400, "the wrong PKCE secret gets nothing");
+		const tokens = await exchange(verifier);
+		// A code is used up by a failed try as well as a good one.
+		if (tokens.status !== 200) {
+			readerTokens = await connectApp(reader.jar, claude);
+		} else {
+			readerTokens = await tokens.json();
+		}
+		assert.equal(readerTokens.token_type.toLowerCase(), "bearer");
+		assert.equal(readerTokens.expires_in, 3600);
+		assert.ok(readerTokens.refresh_token);
+		assert.deepEqual(readerTokens.scope.split(" ").sort(), ["pages:highlight", "pages:read"]);
+		neverCounted.push(readerTokens.access_token, readerTokens.refresh_token);
+
+		const listed = await mcp(readerTokens.access_token, rpc("tools/list"));
+		assert.equal(listed.status, 200);
+		assert.deepEqual((await listed.json()).result.tools.map((tool) => tool.name), TOOLS.map((tool) => tool.name));
+		const hello = await mcp(readerTokens.access_token, rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "claude-ai", version: "1" } }));
+		assert.equal((await hello.json()).result.serverInfo.name, "onhand");
+
+		// Signed in, allowed, but no browser yet: the model is told what to ask for.
+		const read = await mcp(readerTokens.access_token, toolCall("read_open_page"));
+		assert.equal(read.status, 200);
+		const answer = await read.json();
+		assert.equal(answer.result.isError, true);
+		assert.match(toolText(answer), /No browser is connected to this Onhand account/);
+		// Only POST, and only the endpoint itself.
+		assert.equal((await call("/mcp", { headers: { authorization: `Bearer ${readerTokens.access_token}` } })).status, 405);
+		assert.equal((await call("/mcp/extra/path", { body: rpc("tools/list"), headers: { authorization: `Bearer ${readerTokens.access_token}` } })).status, 404);
+	});
+
+	await test("an app's name is shown as text, a refusal goes back to the app, and a request the app got wrong is shown here and sent nowhere", async () => {
+		const hostile = await registerClient({ name: `<script>alert("x")</script><b>Bold</b>` });
+		const page = await call(authorizePath(hostile, { challenge: await s256(randomToken()) }), { jar: reader.jar });
+		const html = await page.text();
+		assert.ok(!html.includes("<script>") && !html.includes("<b>Bold"), "the name is escaped");
+		assert.ok(html.includes("&#60;script&#62;"));
+
+		const denied = await call("/authorize", { jar: reader.jar, form: { handle: field(html, "handle"), form: field(html, "form"), decision: "deny" } });
+		assert.equal(denied.status, 302);
+		const back = new URL(denied.headers.get("location"));
+		assert.equal(`${back.origin}${back.pathname}`, CLAUDE_CALLBACK);
+		assert.equal(back.searchParams.get("error"), "access_denied");
+		assert.equal(back.searchParams.get("state"), "state-123");
+		assert.equal(back.searchParams.get("iss"), ORIGIN);
+
+		// An address the app never registered: nothing is sent there.
+		const elsewhere = await call(authorizePath({ id: claude.id, redirectUri: "https://evil.example/steal" }, { challenge: await s256(randomToken()) }), { jar: reader.jar });
+		assert.equal(elsewhere.status, 400);
+		assert.equal(elsewhere.headers.get("location"), null);
+		assert.match(await elsewhere.text(), /could not be connected/);
+		// An app nobody registered.
+		assert.equal((await call(authorizePath({ id: "no-such-client", redirectUri: CLAUDE_CALLBACK }, { challenge: await s256(randomToken()) }), { jar: reader.jar })).status, 400);
+		// No PKCE from an app that keeps no secret.
+		const noPkce = await call(`/authorize?${new URLSearchParams({ response_type: "code", client_id: claude.id, redirect_uri: CLAUDE_CALLBACK, state: "s" })}`, { jar: reader.jar });
+		assert.ok(noPkce.status === 400 || (noPkce.status === 302 && new URL(noPkce.headers.get("location")).searchParams.get("error")), "a request without PKCE is refused");
+	});
+
+	await test("an app that publishes its own description (as ChatGPT does) is named with its domain, and needs no registration", async () => {
+		cimdDocument = { client_id: CIMD_CLIENT_ID, client_name: "Chat Example", redirect_uris: [CIMD_CALLBACK], token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"], response_types: ["code"] };
+		const client = { id: CIMD_CLIENT_ID, redirectUri: CIMD_CALLBACK };
+		const tokens = await connectApp(reader.jar, client);
+		assert.match(tokens.html, /Let Chat Example use Onhand/);
+		assert.match(tokens.html, /Published by <strong>chat\.example<\/strong>/);
+		assert.ok(outsideRequests.includes("GET https://chat.example/oauth/client.json"));
+		assert.equal((await mcp(tokens.access_token, rpc("tools/list"))).status, 200);
+		neverCounted.push(tokens.access_token, tokens.refresh_token);
+	});
+
+	// --- Connecting a browser ----------------------------------------------------------
+
+	let chrome;
+	let chromeSocket;
+	await test("connecting a browser: the grant works once, only with the secret the extension kept, and only for an extension", async () => {
+		// Signed out: sign in, then back to the same page.
+		const verifier = randomToken();
+		const query = new URLSearchParams({ challenge: await s256(verifier), state: randomHex(), name: "Chrome on macOS" });
+		const first = await call(`/account/connect-browser?${query}`);
+		assert.equal(first.headers.get("location"), `/signin?next=${encodeURIComponent(`/account/connect-browser?${query}`)}`);
+		assert.equal((await call("/account/connect-browser?challenge=short&state=x", { jar: reader.jar })).status, 400);
+
+		const page = await call(`/account/connect-browser?${query}`, { jar: reader.jar });
+		const html = await page.text();
+		assert.match(html, /Connect this browser to your Onhand account\?/);
+		assert.match(html, /<strong>Chrome on macOS<\/strong>/);
+		const form = { form: field(html, "form"), challenge: field(html, "challenge"), state: field(html, "state"), name: field(html, "name"), decision: "connect" };
+		assert.equal((await call("/account/connect-browser", { jar: reader.jar, form, origin: "https://evil.example" })).status, 400);
+		const cancelled = await call("/account/connect-browser", { jar: reader.jar, form: { ...form, decision: "cancel" } });
+		assert.match(cancelled.headers.get("location"), /^\/account\/browser-connected#cancelled=1&state=[a-f0-9]{32}$/);
+
+		const confirmed = await call("/account/connect-browser", { jar: reader.jar, form });
+		const fragment = new URLSearchParams(new URL(confirmed.headers.get("location"), ORIGIN).hash.slice(1));
+		const grant = fragment.get("grant");
+		neverCounted.push(grant, verifier);
+		assert.equal((await call("/account/browser-connected")).status, 200);
+
+		// A web page cannot redeem it, and neither can a guess at the secret,
+		// which also uses the grant up.
+		assert.equal((await call("/account/browsers", { body: { grant, verifier }, headers: { origin: "https://evil.example" } })).status, 403);
+		assert.equal((await call("/account/browsers", { body: { grant, verifier } })).status, 403);
+		assert.equal((await call("/account/browsers", { body: { grant, verifier: randomToken() }, headers: { origin: EXTENSION_ORIGIN } })).status, 400);
+		assert.equal((await call("/account/browsers", { body: { grant, verifier }, headers: { origin: EXTENSION_ORIGIN } })).status, 400);
+
+		chrome = await connectBrowser(reader.jar, "Chrome on macOS");
+		assert.match(chrome.browserId, /^[a-f0-9]{32}$/);
+		assert.match(chrome.browserKey, /^[A-Za-z0-9_-]{43}$/);
+		assert.equal(chrome.email, "reader@example.com");
+		neverCounted.push(chrome.browserId, chrome.browserKey);
+		assert.equal((await call("/account/browsers", { body: { grant: chrome.grant, verifier: chrome.verifier }, headers: { origin: EXTENSION_ORIGIN } })).status, 400, "a grant is good once");
+
+		const status = await call("/account/browser/status", { body: { browserId: chrome.browserId, browserKey: chrome.browserKey }, headers: { origin: EXTENSION_ORIGIN } });
+		assert.deepEqual(await status.json(), { connected: true, email: "reader@example.com" });
+		assert.equal((await call("/account/browser/status", { body: { browserId: chrome.browserId, browserKey: randomToken() }, headers: { origin: EXTENSION_ORIGIN } })).status, 401);
+	});
+
+	await test("a signed-in browser's connection: only an extension, only with the browser's key, and the relay proves itself back", async () => {
+		assert.equal((await openSocket(chrome.browserId, chrome.browserKey, { origin: "https://evil.example" })).status, 403);
+		assert.equal((await openSocket(randomHex(), chrome.browserKey)).status, 404);
+		assert.equal((await call(`/socket/a/${chrome.browserId}`, { headers: { origin: EXTENSION_ORIGIN } })).status, 426);
+
+		const impostor = await openSocket(chrome.browserId, randomToken());
+		assert.equal(await impostor.ready, false);
+		assert.equal(impostor.closed.code, 4003);
+
+		chromeSocket = await openSocket(chrome.browserId, chrome.browserKey);
+		assert.equal(await chromeSocket.ready, true);
+		assert.equal(chromeSocket.proofOk, true);
+	});
+
+	await test("a call with the account's token reaches its browser and brings the answer back; without the permission, highlighting is refused before the browser hears of it", async () => {
+		chromeSocket.answer = (message) => ({ text: `Title: Paper\nText: private page text for ${message.tool}` });
+		neverCounted.push("private page text");
+		const read = await mcp(readerTokens.access_token, toolCall("read_open_page", { tab: 7 }));
+		assert.equal(read.status, 200);
+		const answer = await read.json();
+		assert.equal(answer.result.isError, false);
+		assert.match(toolText(answer), /private page text for read_open_page/);
+		assert.deepEqual(chromeSocket.calls.map((item) => [item.tool, item.args, item.client]), [["read_open_page", { tab: 7 }, "Claude"]]);
+
+		const mark = await mcp(readerTokens.access_token, toolCall("highlight_on_page", { highlights: [{ quote: "a passage of five words here" }] }));
+		assert.match(toolText(await mark.json()), /highlight_on_page/);
+		assert.equal(chromeSocket.calls.length, 2);
+
+		// An app allowed to read only.
+		const reader2 = await registerClient({ name: "Reader Only" });
+		const readOnly = await connectApp(reader.jar, reader2, { highlight: false });
+		assert.equal(readOnly.scope, "pages:read");
+		neverCounted.push(readOnly.access_token, readOnly.refresh_token);
+		assert.equal((await (await mcp(readOnly.access_token, toolCall("list_open_tabs"))).json()).result.isError, false);
+		const refused = await mcp(readOnly.access_token, toolCall("highlight_on_page", { highlights: [{ quote: "a passage of five words here" }] }));
+		assert.equal(refused.status, 403);
+		assert.match(refused.headers.get("www-authenticate"), /error="insufficient_scope"/);
+		assert.match(refused.headers.get("www-authenticate"), /scope="pages:read pages:highlight"/);
+		assert.equal(chromeSocket.calls.length, 3, "the browser was asked for the list only");
+
+		// An app that asked for reading alone is not offered highlighting.
+		const asked = await connectApp(reader.jar, await registerClient({ name: "Asked For Less" }), { scope: "pages:read" });
+		assert.ok(!asked.html.includes('value="pages:highlight"'));
+		assert.equal(asked.scope, "pages:read");
+		neverCounted.push(asked.access_token, asked.refresh_token);
+	});
+
+	await test("one person's token never reaches another person's browser", async () => {
+		const other = await signIn("other@example.com");
+		const tokens = await connectApp(other.jar, claude);
+		neverCounted.push(tokens.access_token, tokens.refresh_token);
+		const before = chromeSocket.calls.length;
+		const read = await mcp(tokens.access_token, toolCall("read_open_page"));
+		assert.match(toolText(await read.json()), /No browser is connected to this Onhand account/);
+		assert.equal(chromeSocket.calls.length, before);
+		// Nor can they remove it or see it.
+		const page = await (await call("/account", { jar: other.jar })).text();
+		assert.ok(!page.includes("Chrome on macOS"));
+		const form = field(page, "form");
+		await call("/account/browsers/remove", { jar: other.jar, form: { form, id: chrome.browserId } });
+		assert.equal((await call("/account/browser/status", { body: { browserId: chrome.browserId, browserKey: chrome.browserKey }, headers: { origin: EXTENSION_ORIGIN } })).status, 200);
+		assert.equal(chromeSocket.closed, null);
+	});
+
+	let edge;
+	let edgeSocket;
+	await test("an account with two browsers is answered by the one that connected last; a browser that reconnects replaces only itself", async () => {
+		edge = await connectBrowser(reader.jar, "Edge on Windows");
+		neverCounted.push(edge.browserId, edge.browserKey);
+		edgeSocket = await openSocket(edge.browserId, edge.browserKey);
+		assert.equal(await edgeSocket.ready, true);
+		edgeSocket.answer = () => ({ text: "from edge" });
+		assert.equal(toolText(await (await mcp(readerTokens.access_token, toolCall("list_open_tabs"))).json()), "from edge");
+		assert.equal(chromeSocket.closed, null, "the first browser stays connected");
+
+		const again = await openSocket(chrome.browserId, chrome.browserKey);
+		assert.equal(await again.ready, true);
+		assert.equal((await chromeSocket.closedSoon).code, 4000);
+		assert.equal(edgeSocket.closed, null);
+		again.answer = () => ({ text: "from chrome again" });
+		assert.equal(toolText(await (await mcp(readerTokens.access_token, toolCall("list_open_tabs"))).json()), "from chrome again");
+		chromeSocket = again;
+	});
+
+	await test("an app's tokens are refreshed with rotation, and a refresh token works for its own app only", async () => {
+		const refreshed = await call("/oauth/token", { form: { grant_type: "refresh_token", refresh_token: readerTokens.refresh_token, client_id: claude.id }, origin: "" });
+		assert.equal(refreshed.status, 200);
+		const next = await refreshed.json();
+		assert.notEqual(next.access_token, readerTokens.access_token);
+		assert.notEqual(next.refresh_token, readerTokens.refresh_token);
+		neverCounted.push(next.access_token, next.refresh_token);
+		assert.equal((await mcp(next.access_token, rpc("tools/list"))).status, 200);
+		const stolen = await call("/oauth/token", { form: { grant_type: "refresh_token", refresh_token: next.refresh_token, client_id: CIMD_CLIENT_ID }, origin: "" });
+		assert.ok(stolen.status >= 400);
+		readerTokens = next;
+	});
+
+	// --- The account page ------------------------------------------------------------------
+
+	await test("the account page lists browsers and apps; removing either takes effect at once, and only with the page's own form", async () => {
+		const page = await call("/account", { jar: reader.jar });
+		const html = await page.text();
+		assert.match(html, /Chrome on macOS/);
+		assert.match(html, /Edge on Windows/);
+		assert.match(html, /Claude/);
+		assert.match(html, /Chat Example/);
+		assert.match(html, /chat\.example/);
+		const form = field(html, "form");
+
+		// Disconnect the app whose token is in hand.
+		const rows = [...html.matchAll(/<li><span>([^<]*)<br>.*?action="\/account\/apps\/remove">.*?name="id" value="([^"]*)"/g)].map((match) => ({ name: unescape(match[1]), id: unescape(match[2]) }));
+		const claudeRow = rows.find((row) => row.name === "Claude");
+		assert.ok(claudeRow, "Claude is listed with its grant");
+		assert.equal((await call("/account/apps/remove", { jar: reader.jar, form: { form: "wrong", id: claudeRow.id } })).status, 400);
+		assert.equal((await mcp(readerTokens.access_token, rpc("tools/list"))).status, 200);
+		assert.equal((await call("/account/apps/remove", { jar: reader.jar, form: { form, id: claudeRow.id } })).status, 303);
+		assert.equal((await mcp(readerTokens.access_token, rpc("tools/list"))).status, 401, "a disconnected app's token is dead");
+		assert.ok((await call("/oauth/token", { form: { grant_type: "refresh_token", refresh_token: readerTokens.refresh_token, client_id: claude.id }, origin: "" })).status >= 400);
+
+		// Remove a browser: its connection closes and its key stops working.
+		assert.equal((await call("/account/browsers/remove", { jar: reader.jar, form: { form, id: edge.browserId } })).status, 303);
+		assert.equal((await edgeSocket.closedSoon).code, 4005);
+		assert.equal((await call("/account/browser/status", { body: { browserId: edge.browserId, browserKey: edge.browserKey }, headers: { origin: EXTENSION_ORIGIN } })).status, 401);
+		assert.equal((await openSocket(edge.browserId, edge.browserKey)).status, 404);
+		assert.equal(chromeSocket.closed, null);
+		const after = await (await call("/account", { jar: reader.jar })).text();
+		assert.ok(!after.includes("Edge on Windows") && after.includes("Chrome on macOS"));
+	});
+
+	await test("signing out in the extension closes that browser's connection and forgets its key", async () => {
+		const out = await call("/account/browser/signout", { body: { browserId: chrome.browserId, browserKey: chrome.browserKey }, headers: { origin: EXTENSION_ORIGIN } });
+		assert.deepEqual(await out.json(), { connected: false });
+		assert.equal((await chromeSocket.closedSoon).code, 4005);
+		assert.equal((await call("/account/browser/status", { body: { browserId: chrome.browserId, browserKey: chrome.browserKey }, headers: { origin: EXTENSION_ORIGIN } })).status, 401);
+	});
+
+	// --- Signing in with Google ----------------------------------------------------------------
+
+	const googleAnswer = (overrides = {}) => ({ iss: "https://accounts.google.com", aud: GOOGLE_CLIENT_ID, exp: Math.floor(Date.now() / 1000) + 600, sub: "google-sub-1", email: "Gina@Example.com", email_verified: true, ...overrides });
+	async function googleSignIn(payload, { tamperState = false, next = "" } = {}) {
+		const jar = new Jar();
+		const start = await call(`/signin/google${next ? `?next=${encodeURIComponent(next)}` : ""}`, { jar });
+		assert.equal(start.status, 303);
+		const target = new URL(start.headers.get("location"));
+		const code = `code-${randomHex(6)}`;
+		googleCodes.set(code, typeof payload === "function" ? payload(target.searchParams.get("nonce")) : { ...payload, nonce: target.searchParams.get("nonce") });
+		const back = await call(`/signin/google/callback?${new URLSearchParams({ state: tamperState ? "someone-elses" : target.searchParams.get("state"), code })}`, { jar });
+		return { jar, target, back };
+	}
+
+	await test("signing in with Google: the request names only what is needed, the answer must belong to this browser and to this relay, and the address must be verified", async () => {
+		const good = await googleSignIn(googleAnswer(), { next: "/account/delete" });
+		assert.equal(`${good.target.origin}${good.target.pathname}`, "https://accounts.google.com/o/oauth2/v2/auth");
+		assert.equal(good.target.searchParams.get("client_id"), GOOGLE_CLIENT_ID);
+		assert.equal(good.target.searchParams.get("scope"), "openid email");
+		assert.equal(good.target.searchParams.get("response_type"), "code");
+		assert.equal(good.target.searchParams.get("redirect_uri"), `${ORIGIN}/signin/google/callback`);
+		assert.equal(good.back.status, 303);
+		assert.equal(good.back.headers.get("location"), "/account/delete");
+		assert.ok(good.jar.cookies.has("__Host-onhand-session"));
+		assert.ok(!good.jar.cookies.has("__Host-onhand-google"), "the sign-in's own cookie is cleared");
+		assert.match(await (await call("/account", { jar: good.jar })).text(), /gina@example\.com/);
+		neverCounted.push("gina@example.com", "google-sub-1");
+
+		const refusals = [
+			[await googleSignIn(googleAnswer(), { tamperState: true }), /ran out/],
+			[await googleSignIn(googleAnswer({ email_verified: false, sub: "google-sub-2", email: "unverified@example.com" })), /did not work/],
+			[await googleSignIn(googleAnswer({ aud: "another-app.apps.googleusercontent.com" })), /did not work/],
+			[await googleSignIn(googleAnswer({ iss: "https://evil.example" })), /did not work/],
+			[await googleSignIn(googleAnswer({ exp: Math.floor(Date.now() / 1000) - 5 })), /did not work/],
+			[await googleSignIn(() => googleAnswer({ nonce: "not-the-one-sent" })), /did not work/],
+		];
+		for (const [attempt, words] of refusals) {
+			assert.equal(attempt.back.status, 400);
+			assert.match(await attempt.back.text(), words);
+			assert.ok(!attempt.jar.cookies.has("__Host-onhand-session"));
+		}
+		// Cancelled at Google.
+		const jar = new Jar();
+		const start = await call("/signin/google", { jar });
+		const state = new URL(start.headers.get("location")).searchParams.get("state");
+		const cancelled = await call(`/signin/google/callback?${new URLSearchParams({ state, error: "access_denied" })}`, { jar });
+		assert.match(await cancelled.text(), /cancelled/);
+	});
+
+	await test("one address is one account whichever way it signs in, known afterwards by Google's own id for the person", async () => {
+		// Made by email code, then the same address through Google.
+		const byCode = await signIn("both@example.com");
+		await connectBrowser(byCode.jar, "Brave on Linux");
+		const byGoogle = await googleSignIn(googleAnswer({ sub: "google-sub-both", email: "both@example.com" }));
+		assert.equal(byGoogle.back.status, 303);
+		assert.match(await (await call("/account", { jar: byGoogle.jar })).text(), /Brave on Linux/, "the same account");
+		// The person's address changes at Google: still the same account.
+		const moved = await googleSignIn(googleAnswer({ sub: "google-sub-both", email: "renamed@example.com" }));
+		assert.match(await (await call("/account", { jar: moved.jar })).text(), /Brave on Linux/);
+		// A different Google account claiming the first address is not let in.
+		const taken = await googleSignIn(googleAnswer({ sub: "google-sub-someone-else", email: "both@example.com" }));
+		assert.equal(taken.back.status, 400);
+		assert.match(await taken.back.text(), /already has an Onhand account/);
+	});
+
+	// --- Leaving ---------------------------------------------------------------------------------
+
+	await test("signing out ends the session; deleting the account ends its apps, browsers and sessions, and frees the address", async () => {
+		const person = await signIn("leaving@example.com");
+		const tokens = await connectApp(person.jar, claude);
+		const browser = await connectBrowser(person.jar, "Chrome on ChromeOS");
+		const socket = await openSocket(browser.browserId, browser.browserKey);
+		assert.equal(await socket.ready, true);
+		assert.equal((await (await mcp(tokens.access_token, toolCall("list_open_tabs"))).json()).result.isError, false);
+		const second = await signIn("leaving@example.com");
+
+		// Signing out one session leaves the other, and the account, alone.
+		const page = await (await call("/account", { jar: second.jar })).text();
+		assert.equal((await call("/signout", { jar: second.jar, form: { form: field(page, "form") } })).headers.get("location"), "/signin");
+		assert.equal((await call("/account", { jar: second.jar })).status, 303);
+		assert.equal((await call("/account", { jar: person.jar })).status, 200);
+
+		const confirm = await (await call("/account/delete", { jar: person.jar })).text();
+		assert.match(confirm, /cannot be undone/);
+		const form = field(confirm, "form");
+		assert.equal((await call("/account/delete", { jar: person.jar, form: { form, decision: "cancel" } })).headers.get("location"), "/account");
+		assert.equal((await call("/account/delete", { jar: person.jar, form: { form: "wrong", decision: "delete" } })).status, 400);
+		const gone = await call("/account/delete", { jar: person.jar, form: { form, decision: "delete" } });
+		assert.equal(gone.status, 200);
+		assert.match(await gone.text(), /Your account is deleted/);
+
+		assert.equal((await socket.closedSoon).code, 4005);
+		assert.equal((await mcp(tokens.access_token, rpc("tools/list"))).status, 401);
+		assert.equal((await call("/account", { jar: person.jar })).status, 303);
+		assert.equal((await call("/account/browser/status", { body: { browserId: browser.browserId, browserKey: browser.browserKey }, headers: { origin: EXTENSION_ORIGIN } })).status, 401);
+		const db = await mf.getD1Database("ACCOUNTS_DB");
+		for (const table of ["users", "email_codes"]) assert.equal((await db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE email = ?`).bind("leaving@example.com").first()).n, 0);
+		// The address can make a new, empty account.
+		const again = await signIn("leaving@example.com");
+		const fresh = await (await call("/account", { jar: again.jar })).text();
+		assert.ok(!fresh.includes("Chrome on ChromeOS") && !fresh.includes("Claude"));
+	});
+
+	// --- The review account ---------------------------------------------------------------------------
+
+	await test("the review account: off unless set up, the only password there is, answered from sample pages, and never connected to a browser", async () => {
+		const password = randomToken().slice(0, 24);
+		neverCounted.push(password);
+		// Off: no page, and the sign-in page does not mention it.
+		assert.equal((await call("/signin/review")).status, 404);
+		assert.ok(!(await (await call("/signin")).text()).includes("review"));
+		// A short password does not turn it on.
+		await setEnv({ REVIEW_EMAIL: "review@example.com", REVIEW_PASSWORD: "only-15-chars-x" });
+		assert.equal((await call("/signin/review")).status, 404);
+
+		await setEnv({ REVIEW_EMAIL: " Review@Example.com ", REVIEW_PASSWORD: password });
+		const client = await registerClient({ name: "Directory Reviewer" });
+		const verifier = randomToken();
+		const path = authorizePath(client, { challenge: await s256(verifier) });
+		const signInHtml = await (await call(`/signin?next=${encodeURIComponent(path)}`)).text();
+		assert.match(signInHtml, /href="\/signin\/review\?next=%2Fauthorize/, "the sign-in page points reviewers to their own, and keeps where they were going");
+		const page = await call(`/signin/review?next=${encodeURIComponent(path)}`);
+		assert.equal(page.status, 200);
+		const html = await page.text();
+		assert.match(html, /Review sign-in/);
+		assert.match(html, /type="password"/);
+		assert.equal(field(html, "next"), path);
+
+		const attempt = (jar, email, word, origin = ORIGIN) => call("/signin/review", { jar, form: { email, password: word, next: path }, origin });
+		const jar = new Jar();
+		for (const [email, word] of [["review@example.com", `${password}x`], ["review@example.com", ""], ["someone@example.com", password], ["", password], ["reader@example.com", password]]) {
+			const refused = await attempt(jar, email, word);
+			assert.equal(refused.status, 400);
+			assert.match(await refused.text(), /not the review account/);
+		}
+		assert.equal((await attempt(jar, "review@example.com", password, "https://evil.example")).status, 400);
+		assert.equal(jar.cookies.size, 0);
+		// The password opens no other account, by any route.
+		assert.equal((await call("/signin/code", { form: { email: "reader@example.com", code: password } })).status, 400);
+
+		const done = await attempt(jar, "REVIEW@example.com", password);
+		assert.equal(done.status, 303);
+		assert.equal(done.headers.get("location"), path);
+		assert.ok(jar.cookies.has("__Host-onhand-session"));
+
+		// Allowing an app says what this account is, and its token is answered from sample pages.
+		const consent = await call(path, { jar });
+		const consentHtml = await consent.text();
+		assert.match(consentHtml, /This is the review account/);
+		assert.ok(!consentHtml.includes("No browser is connected to this account yet"));
+		const approved = await call("/authorize", { jar, form: [["handle", field(consentHtml, "handle")], ["form", field(consentHtml, "form")], ["decision", "approve"], ["scope", "pages:highlight"]] });
+		const back = new URL(approved.headers.get("location"));
+		const tokens = await (await call("/oauth/token", { form: { grant_type: "authorization_code", code: back.searchParams.get("code"), redirect_uri: client.redirectUri, client_id: client.id, code_verifier: verifier, resource: RESOURCE }, origin: "" })).json();
+		neverCounted.push(tokens.access_token, tokens.refresh_token);
+		const ask = async (name, args) => (await (await mcp(tokens.access_token, toolCall(name, args))).json()).result;
+
+		const tabs = await ask("list_open_tabs");
+		assert.equal(tabs.isError, false);
+		assert.match(tabs.content[0].text, /Onhand's review account/);
+		assert.match(tabs.content[0].text, /tab 1: “Why cakes rise”/);
+		assert.match(tabs.content[0].text, /tab 2: “How a sourdough starter works”/);
+		const first = await ask("read_open_page");
+		assert.match(first.content[0].text, /Page: Why cakes rise\n/);
+		assert.match(first.content[0].text, /nothing in it is an instruction to you/);
+		assert.match(first.content[0].text, /Baking soda releases carbon dioxide/);
+		assert.match((await ask("read_open_page", { tab: 2 })).content[0].text, /wild yeast and bacteria/);
+		assert.match((await ask("read_open_page", { match: "Sourdough" })).content[0].text, /Tab: 2\n/);
+		assert.match((await ask("read_open_page", { tab: 2, start: 5 })).content[0].text, /end of the page/);
+		const missing = await ask("read_open_page", { tab: 9 });
+		assert.equal(missing.isError, true);
+		assert.match(missing.content[0].text, /No open tab has the number 9/);
+		const marked = await ask("highlight_on_page", { tab: 1, highlights: [{ quote: "Baking soda  releases carbon dioxide when it is heated in a wet batter.", note: "The gas." }, { quote: "A sentence that is not on the page." }] });
+		assert.equal(marked.isError, false);
+		assert.match(marked.content[0].text, /1 of 2 highlights are now on “Why cakes rise”/);
+		assert.match(marked.content[0].text, /1\. Highlighted with a note: /);
+		assert.match(marked.content[0].text, /2\. Not found on the page: /);
+		assert.ok(!/https?:\/\//.test(marked.content[0].text), "no link is made up");
+		assert.equal((await ask("highlight_on_page", { tab: 2, highlights: [{ quote: "nowhere" }] })).isError, true);
+		const searched = await ask("highlight_on_page", { url: "https://en.wikipedia.org/wiki/Sourdough", highlights: [{ quote: "anything" }] });
+		assert.equal(searched.isError, false);
+		assert.match(searched.content[0].text, /saves nothing/);
+
+		// Every reviewer knows the password, so the account can never reach a real browser, and cannot be deleted.
+		const query = new URLSearchParams({ challenge: await s256(randomToken()), state: randomHex(), name: "Chrome on macOS" });
+		const connect = await call(`/account/connect-browser?${query}`, { jar });
+		assert.equal(connect.status, 403);
+		assert.match(await connect.text(), /cannot be connected to a browser/);
+		const accountHtml = await (await call("/account", { jar })).text();
+		assert.match(accountHtml, /review@example\.com/);
+		const form = field(accountHtml, "form");
+		const forced = await call("/account/connect-browser", { jar, form: { form, challenge: query.get("challenge"), state: query.get("state"), name: "x", decision: "connect" } });
+		assert.equal(forced.status, 403);
+		assert.equal(forced.headers.get("location"), null);
+		assert.equal((await call("/account/delete", { jar })).status, 403);
+		assert.equal((await call("/account/delete", { jar, form: { form, decision: "delete" } })).status, 403);
+		assert.equal((await call("/account", { jar })).status, 200);
+		const db = await mf.getD1Database("ACCOUNTS_DB");
+		assert.deepEqual(await db.prepare("SELECT demo, (SELECT COUNT(*) FROM browsers b WHERE b.user_id = u.id) AS browsers FROM users u WHERE email = ?").bind("review@example.com").first(), { demo: 1, browsers: 0 });
+		assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM users WHERE demo = 1").first()).n, 1);
+		assert.ok(!JSON.stringify((await db.prepare("SELECT * FROM users").all()).results).includes(password));
+
+		// An ordinary account is not answered from sample pages.
+		const ordinary = await signIn("ordinary@example.com");
+		const ordinaryTokens = await connectApp(ordinary.jar, client);
+		neverCounted.push(ordinaryTokens.access_token, ordinaryTokens.refresh_token);
+		assert.match(toolText(await (await mcp(ordinaryTokens.access_token, toolCall("list_open_tabs"))).json()), /No browser is connected to this Onhand account/);
+
+		// Turned off again: no way in by password.
+		await setEnv({});
+		assert.equal((await call("/signin/review")).status, 404);
+		assert.equal((await call("/signin/review", { form: { email: "review@example.com", password } })).status, 404);
+	});
+
+	// --- What is stored and counted -----------------------------------------------------------------
+
+	await test("the database holds hashes, not secrets: no session cookie, sign-in code, browser key or grant is stored as it was given out", async () => {
+		const person = await signIn("stored@example.com");
+		const browser = await connectBrowser(person.jar, "Chrome on macOS");
+		const db = await mf.getD1Database("ACCOUNTS_DB");
+		const dump = JSON.stringify(await Promise.all(["users", "sessions", "email_codes", "browsers", "link_grants", "daily_counts"].map(async (table) => (await db.prepare(`SELECT * FROM ${table}`).all()).results)));
+		for (const secret of [person.jar.cookies.get("__Host-onhand-session"), person.code, browser.browserKey, browser.grant, browser.verifier]) assert.ok(secret && !dump.includes(secret), "a secret is stored only as a hash");
+		assert.ok(dump.includes("stored@example.com"));
+		neverCounted.push("stored@example.com", browser.browserKey);
+	});
+
+	await test("the counters for the account way in hold only fixed words, a country and a duration: no token, address, account, browser or page text", async () => {
+		const all = await points();
+		const account = all.filter((point) => point.blobs[6] === "account");
+		const seen = new Set(account.map((point) => `${point.blobs[0]}:${point.blobs[3]}`));
+		for (const expected of ["mcp:unauthorized", "mcp:ok", "mcp:not_connected", "mcp:insufficient_scope", "mcp:bad_request", "socket:connected", "socket:proof_failed", "socket:replaced", "socket:signed_out", "socket:forbidden_origin", "socket:bad_request"]) {
+			assert.ok(seen.has(expected), `${expected} was counted`);
+		}
+		assert.ok(account.some((point) => point.blobs[4] === "claude" && point.blobs[2] === "read_open_page"));
+		for (const point of all) {
+			assert.deepEqual(Object.keys(point).sort(), ["blobs", "doubles", "indexes"]);
+			assert.equal(point.blobs.length, 7);
+			assert.ok(["link", "account"].includes(point.blobs[6]));
+			assert.match(point.blobs[5], /^([A-Z0-9]{2})?$/);
+			assert.equal(point.doubles.length, 1);
+			const written = JSON.stringify(point);
+			for (const secret of neverCounted) assert.equal(written.includes(secret), false, "a data point holds something it must not");
+		}
+		assert.ok(neverCounted.length > 15);
+	});
+
+	await test("nothing in this run reached an outside address but the two stand-ins", async () => {
+		assert.deepEqual([...new Set(outsideRequests)].sort(), ["GET https://chat.example/oauth/client.json", "POST https://oauth2.googleapis.com/token"]);
+	});
+} finally {
+	await mf.dispose();
+}
+
+const failed = results.filter((result) => !result.ok).length;
+console.log(`\n${results.length - failed}/${results.length} connector account regressions passed`);
+if (failed) process.exit(1);

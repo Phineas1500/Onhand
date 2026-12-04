@@ -69,7 +69,7 @@
         you are reading. Sessions stay on your device, and content only goes to an
         AI provider when you ask Onhand to help.
       </p>
-      <p class="legal-updated">Last updated: December 2, 2026</p>
+      <p class="legal-updated">Last updated: December 3, 2026</p>
     </div>
   </section>
 
@@ -92,8 +92,10 @@
         <section id="summary" class="legal-section">
           <h2>Summary</h2>
           <p>
-            Onhand does not sell personal information and does not operate a
-            hosted user account database. The extension stores its settings,
+            Onhand does not sell personal information, and using Onhand needs
+            no account. An optional account, used only for connecting other AI
+            apps, holds an email address and what the
+            <a href="#connector">Other AI apps</a> section lists. The extension stores its settings,
             provider configuration, anonymous free-tier token, and saved study
             sessions in the extension's local storage (<code>chrome.storage.local</code>
             and IndexedDB) on your device.
@@ -251,6 +253,7 @@
             <li>Optional screenshots or visible-region captures used for visual grounding.</li>
             <li>Highlights, margin notes, saved sessions, and replay artifacts.</li>
             <li>If you turn on the connector for other AI apps: the titles and sites of your open pages and the text of pages a connected app reads, sent to that app through Onhand's relay, and a pairing code that identifies your browser to the relay.</li>
+            <li>If you choose to make an Onhand account for the connector: your email address, and which browsers and chat apps you connected to it.</li>
             <li>OpenAI Codex sign-in state or provider API keys if you choose to save them.</li>
             <li>An anonymous Onhand Free token, request IP-derived rate-limit counters, and aggregate location/network metadata if you choose Onhand Free or send diagnostics, error reports or answer feedback.</li>
           </ul>
@@ -350,12 +353,15 @@
             For reliability and to prevent abuse, the relay counts each
             request from a chat app and each connection from your browser:
             the kind of request, which of Onhand's three tools it used, which
-            app made it (Claude, ChatGPT or other), the country it came from,
+            app made it (Claude, ChatGPT, Gemini or other), whether it came
+            by a connector link or an account, the country it came from,
             how it turned out, and how long it took. These counts are kept
             for three months. The relay also keeps rate-limit counters, for
             about a minute, based on the IP address a request came from and
-            on a one-way hash of your pairing code. Neither holds page text,
-            page titles, page addresses or your connector link.
+            on a one-way hash of your pairing code or, with an account, the
+            account's random identifier. Neither holds page text, page
+            titles, page addresses, your email address or your connector
+            link.
           </p>
           <p>
             Your connector link contains a pairing code that tells the relay
@@ -363,6 +369,32 @@
             open in your browser while the connector is on, so treat it like a
             password. You can replace it at any time in the options page; the
             old link stops working at once.
+          </p>
+          <p>
+            <strong>An Onhand account is optional.</strong> Onhand works
+            without one, and so does the connector link. If you choose to
+            sign in under "Other AI apps", you connect a chat app by signing
+            in to Onhand from that app, with no link to paste. The relay then
+            keeps: your email address; if you sign in with Google, Google's
+            identifier for your Google account; for each browser you sign in,
+            a name such as "Chrome on macOS" and when it last connected; and
+            for each chat app you allow, the name the app gave and the site
+            it sends you back to. Sign-in sessions, the keys that identify
+            your browsers and the tokens given to apps are stored only as
+            one-way hashes. There is no password. An account never holds
+            page text, page titles or page addresses.
+          </p>
+          <p>
+            Signing in uses either a six-digit code sent to your email
+            address through Cloudflare's email service, or Google sign-in, in
+            which Onhand asks Google only for your email address. The
+            account pages set one cookie on connect.useonhand.com to keep you
+            signed in for up to 30 days; it is not used for anything else.
+            Your account page (connect.useonhand.com/account) lists the
+            browsers and apps on your account, removes any of them at once,
+            and deletes the account with everything above. An email address
+            that asked for a code and never signed in is forgotten within a
+            day or so.
           </p>
           <p>
             On your device, Onhand's options page lists the pages a connected
@@ -436,6 +468,7 @@
             <li>You can disable advanced runtime inspection to prevent model-requested JavaScript inspection on active pages.</li>
             <li>You choose whether to send a one-time anonymized error report after an Onhand error.</li>
             <li>You choose whether to turn on the connector for other AI apps, which apps get your connector link, and when to turn it off or replace the link.</li>
+            <li>You choose whether to make an Onhand account for the connector, and you can remove a browser or an app from it, or delete it, on your account page.</li>
             <li>You can delete saved sessions from the extension UI or by clearing extension storage.</li>
             <li>You can remove provider credentials from the Onhand options page.</li>
             <li>You can uninstall the extension at any time from your browser's extensions page, and skip or close the removal survey.</li>

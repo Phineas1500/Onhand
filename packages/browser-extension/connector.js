@@ -7,6 +7,11 @@
 // on this computer; either way it runs no model. Each has its own switch. This file picks the tab, runs Onhand's ordinary page
 // commands, and keeps the connection to the program.
 //
+// The relay is reached in one of two ways, and a browser can use both: a link
+// the reader pastes into the chat app, which carries this browser's pairing
+// code; or an Onhand account the reader signs this browser in to, after
+// which a chat app is connected by signing in to the same account.
+//
 // Loaded by the service worker and by the options page. Nothing connects on
 // import.
 (() => {
@@ -22,6 +27,16 @@
 	const RELAY_URL_STORAGE_KEY = "onhandConnectorRelayUrl";
 	const STATUS_STORAGE_KEY = "onhandConnectorStatus";
 	const LAST_READ_TAB_STORAGE_KEY = "onhandConnectorLastReadTab";
+	// The Onhand account this browser is signed in to, if any: the browser's
+	// id and key on that account, and the address to show ({ browserId,
+	// browserKey, email }). The key is this browser's alone and never leaves
+	// it except to the relay.
+	const ACCOUNT_STORAGE_KEY = "onhandConnectorAccount";
+	// A sign-in that has been started and not finished ({ state, verifier, at }).
+	const ACCOUNT_PENDING_STORAGE_KEY = "onhandConnectorAccountPending";
+	const ACCOUNT_PENDING_MAX_MS = 15 * 60 * 1000;
+	const BROWSER_ID_PATTERN = /^[a-f0-9]{32}$/;
+	const DEFAULT_RELAY_WEB_BASE = "https://connect.useonhand.com";
 	const EXTENSION_PROOF_PREFIX = "onhand-extension:";
 	const HOST_PROOF_PREFIX = "onhand-host:";
 	const PAIRING_CODE_PATTERN = /^[A-Za-z0-9_-]{43}$/;
@@ -136,6 +151,90 @@
 	// code, which is what makes it this browser's.
 	const connectorLink = (relayUrl, token) => `${String(relayUrl || "").replace(/^ws/i, "http").replace(/\/+$/, "")}/mcp/${token}`;
 
+	// --- Account ---------------------------------------------------------------
+
+	// The relay's web address: its sign-in pages, and the one address every
+	// signed-in person gives a chat app.
+	function relayWebBase(relayUrl) {
+		try {
+			const url = new URL(String(relayUrl || "").replace(/^ws/i, "http"));
+			if (/^https?:$/.test(url.protocol)) return url.origin;
+		} catch {}
+		return DEFAULT_RELAY_WEB_BASE;
+	}
+
+	const accountEndpoint = (relayUrl) => `${relayWebBase(relayUrl)}/mcp`;
+
+	// What is stored for the account, checked: null unless it holds a browser
+	// id and key of the right shape.
+	function accountFromStored(value) {
+		if (!value || typeof value !== "object") return null;
+		const browserId = String(value.browserId || "");
+		const browserKey = String(value.browserKey || "");
+		if (!BROWSER_ID_PATTERN.test(browserId) || !PAIRING_CODE_PATTERN.test(browserKey)) return null;
+		return { browserId, browserKey, email: clip(value.email, 254) };
+	}
+
+	// The name this browser goes by on the account page: "Chrome on macOS".
+	function browserName({ brands, platform, userAgent } = {}) {
+		const agent = String(userAgent || "");
+		const named = (Array.isArray(brands) ? brands : []).map((entry) => String(entry?.brand || "")).filter((brand) => brand && !/not.{0,3}a.{0,3}brand/i.test(brand));
+		const brand = named.find((name) => name !== "Chromium") || named[0] || (/firefox\//i.test(agent) ? "Firefox" : /edg\//i.test(agent) ? "Microsoft Edge" : /chrome\//i.test(agent) ? "Chrome" : "");
+		const browser = brand.replace(/^Google /, "").replace(/^Microsoft /, "") || "Browser";
+		const system = String(platform || "") || (/mac os x|macintosh/i.test(agent) ? "macOS" : /windows/i.test(agent) ? "Windows" : /cros/i.test(agent) ? "ChromeOS" : /linux/i.test(agent) ? "Linux" : "");
+		return system ? `${browser} on ${system.replace(/^Chrome OS$/i, "ChromeOS")}` : browser;
+	}
+
+	// base64url of the SHA-256 of a secret: what the sign-in page is given, so
+	// that only the holder of the secret can finish the sign-in.
+	async function s256(secret) {
+		const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(secret))));
+		return btoa(String.fromCharCode(...digest)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+	}
+
+	// The page that signs the reader in and asks whether to connect this
+	// browser to their account.
+	function accountConnectAddress(relayUrl, { challenge, state, name }) {
+		const url = new URL(`${relayWebBase(relayUrl)}/account/connect-browser`);
+		url.searchParams.set("challenge", challenge);
+		url.searchParams.set("state", state);
+		url.searchParams.set("name", name);
+		return url.href;
+	}
+
+	// A quick look at an address a tab moved to: could it be where the connect
+	// page ends?
+	const couldBeAccountLanding = (address) => /\/account\/browser-connected#/.test(String(address || ""));
+
+	// What the connect page ended with, when the address is that page on the
+	// relay in use: the sign-in it belongs to (`state`) and either a one-time
+	// grant or word that the reader cancelled. The part after "#" is never
+	// sent to a server; this extension reads it from the tab.
+	function accountLanding(address, relayUrl) {
+		try {
+			const url = new URL(String(address || ""));
+			if (`${url.origin}${url.pathname}` !== `${relayWebBase(relayUrl)}/account/browser-connected`) return null;
+			const named = new URLSearchParams(url.hash.slice(1));
+			const state = String(named.get("state") || "");
+			if (!BROWSER_ID_PATTERN.test(state)) return null;
+			if (named.get("cancelled")) return { state, cancelled: true, grant: "" };
+			const grant = String(named.get("grant") || "");
+			return PAIRING_CODE_PATTERN.test(grant) ? { state, cancelled: false, grant } : null;
+		} catch {
+			return null;
+		}
+	}
+
+	// A started sign-in that is still good to finish.
+	function pendingAccountSignIn(value, now = Date.now()) {
+		if (!value || typeof value !== "object") return null;
+		const state = String(value.state || "");
+		const verifier = String(value.verifier || "");
+		if (!BROWSER_ID_PATTERN.test(state) || !PAIRING_CODE_PATTERN.test(verifier)) return null;
+		if (!(now - Number(value.at) < ACCOUNT_PENDING_MAX_MS)) return null;
+		return { state, verifier };
+	}
+
 	// The link page lives on the relay in use, so a relay on this computer
 	// (tests) serves its own.
 	function markLinkBase(relayUrl) {
@@ -246,7 +345,7 @@
 	// so there the family name is shown.
 	const clientNameToShow = (value, via) => {
 		const name = cleanClientName(value);
-		return via === "relay" && name === "Claude Code" ? "Claude" : name;
+		return (via === "relay" || via === "account") && name === "Claude Code" ? "Claude" : name;
 	};
 
 	// The name a call is counted under (ONHAND_FEATURE_NAMES in
@@ -652,7 +751,8 @@
 	}
 
 	// meta.client: the calling app's name for itself, when the program gave
-	// one. meta.via: the link the call came over, "local" or "relay".
+	// one. meta.via: the link the call came over: "local", "relay" (a pasted
+	// link) or "account".
 	async function runTool(tool, args, deps, meta = {}) {
 		// Counted for Onhand's usage numbers, where the reader shares them: which
 		// tool and which app, nothing about the page or the call.
@@ -700,16 +800,25 @@
 	}
 
 	// The relay routes by the pairing code, so it goes in the path there (over
-	// TLS). The local program is one per computer and needs no routing.
-	function socketUrl(baseUrl, token, kind = "local") {
+	// TLS). The local program is one per computer and needs no routing. A
+	// signed-in browser is routed by its id, which is no secret: its key goes
+	// inside the connection, never in an address.
+	function socketUrl(baseUrl, token, kind = "local", id = "") {
 		const base = String(baseUrl || "").replace(/\/+$/, "");
+		if (kind === "account") return `${base}/socket/a/${id}`;
 		return kind === "relay" ? `${base}/socket/${token}` : `${base}/socket`;
 	}
 
 	// One connection to one connector program. The program must prove it holds
 	// the pairing code before any call from it is run, so another program that
 	// takes the local port cannot make Onhand read pages.
-	function createLink({ kind = "local", baseUrl, token, version = "", onCall, onState = () => {}, WebSocketImpl = globalThis.WebSocket, timers = globalThis, log = () => {} }) {
+	//
+	// kind "account": a signed-in browser's link to the relay. `token` is the
+	// browser's key and `id` its id. The relay keeps only the key's hash, so
+	// the key itself is sent (inside the connection, over TLS) where the other
+	// kinds send a proof; the relay still proves it holds the key back.
+	// onClosed(code): told each time a connection ends, with the close code.
+	function createLink({ kind = "local", baseUrl, token, id = "", version = "", onCall, onState = () => {}, onClosed = () => {}, WebSocketImpl = globalThis.WebSocket, timers = globalThis, log = () => {} }) {
 		let socket = null;
 		let state = "idle";
 		let stopped = false;
@@ -745,7 +854,7 @@
 			if (stopped || socket) return;
 			let current;
 			try {
-				current = new WebSocketImpl(socketUrl(baseUrl, token, kind));
+				current = new WebSocketImpl(socketUrl(baseUrl, token, kind, id));
 			} catch (error) {
 				log("connector socket could not be created", error?.message || String(error));
 				scheduleReconnect();
@@ -778,7 +887,8 @@
 				}
 				if (!ready) {
 					if (message?.type === "challenge" && typeof message.nonce === "string") {
-						current.send(JSON.stringify({ type: "auth", proof: await hmacHex(token, `${EXTENSION_PROOF_PREFIX}${message.nonce}`), nonce, version }));
+						const proof = kind === "account" ? { key: token } : { proof: await hmacHex(token, `${EXTENSION_PROOF_PREFIX}${message.nonce}`) };
+						current.send(JSON.stringify({ type: "auth", ...proof, nonce, version }));
 						return;
 					}
 					if (message?.type === "ready") {
@@ -813,12 +923,15 @@
 				if (!text || text === "pong") return;
 				messageChain = messageChain.then(() => handleMessage(text)).catch(() => {});
 			};
-			current.onclose = () => {
+			current.onclose = (event) => {
 				if (socket !== current) return;
 				socket = null;
 				clearTimers();
 				setState(stopped ? "idle" : "waiting");
 				scheduleReconnect();
+				try {
+					onClosed(Number(event?.code) || 0);
+				} catch {}
 			};
 			current.onerror = () => {};
 		}
@@ -862,10 +975,21 @@
 		RELAY_URL_STORAGE_KEY,
 		STATUS_STORAGE_KEY,
 		LAST_READ_TAB_STORAGE_KEY,
+		ACCOUNT_STORAGE_KEY,
+		ACCOUNT_PENDING_STORAGE_KEY,
 		PAIRING_CODE_PATTERN,
 		MAX_HIGHLIGHTS_PER_CALL,
 		MARK_LINK_DEFAULT_BASE,
 		relayUrlInUse,
+		relayWebBase,
+		accountEndpoint,
+		accountFromStored,
+		browserName,
+		s256,
+		accountConnectAddress,
+		couldBeAccountLanding,
+		accountLanding,
+		pendingAccountSignIn,
 		connectorLink,
 		isLocalRelayUrl,
 		switchesFromStored,

@@ -86,6 +86,7 @@
     "test:weekly-digest": "node ./scripts/run-weekly-digest-regressions.mjs",
     "test:connector": "node ./scripts/run-connector-regressions.mjs",
     "test:connector-relay": "node ./scripts/run-connector-relay-regressions.mjs",
+    "test:connector-accounts": "node ./scripts/run-connector-account-regressions.mjs",
     "test:usage-dashboard": "node ./scripts/run-usage-dashboard-regressions.mjs"
   },
   "dependencies": {
@@ -103,6 +104,7 @@
     "node": ">=20"
   },
   "devDependencies": {
+    "@cloudflare/workers-oauth-provider": "1.4.0",
     "@raindrop-ai/pi-agent": "0.2.5",
     "@sentry/cli": "^3.5.0",
     "esbuild": "^0.28.1",

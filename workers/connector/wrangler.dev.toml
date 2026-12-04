@@ -1,0 +1,39 @@
+# Local runs only (never deployed): the relay with accounts on, against stores
+# that live under .wrangler/ on this computer.
+#
+#   cd workers/connector
+#   npx wrangler d1 migrations apply onhand-accounts --local -c wrangler.dev.toml
+#   npx wrangler dev -c wrangler.dev.toml --port 8898 --ip 127.0.0.1 --local-protocol http
+#
+# Sign-in codes are not sent: wrangler prints each email to its own output.
+name = "onhand-connector-dev"
+main = "src/index.mjs"
+compatibility_date = "2026-05-01"
+compatibility_flags = ["global_fetch_strictly_public"]
+workers_dev = false
+
+[[durable_objects.bindings]]
+name = "CONNECTOR_RELAY"
+class_name = "ConnectorRelay"
+
+[[migrations]]
+tag = "v1-connector-relay"
+new_sqlite_classes = ["ConnectorRelay"]
+
+[[kv_namespaces]]
+binding = "OAUTH_KV"
+id = "local-oauth"
+
+[[d1_databases]]
+binding = "ACCOUNTS_DB"
+database_name = "onhand-accounts"
+database_id = "local-accounts"
+migrations_dir = "migrations"
+
+[[send_email]]
+name = "SIGNIN_EMAIL"
+
+[vars]
+CONNECTOR_ORIGIN = "http://127.0.0.1:8898"
+SIGNIN_FROM = "signin@useonhand.com"
+EMAIL_CODES_PER_DAY = "500"

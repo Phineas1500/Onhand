@@ -691,8 +691,10 @@ contextMenuEnabledInput.addEventListener("change", async () => {
 });
 // The connector (connector.js): another AI app reads and highlights the
 // reader's open pages. Two switches: chat websites, which reach this browser
-// through Onhand's relay, and a program on this computer. The background
-// connects when these keys change.
+// through Onhand's relay, and a program on this computer. A chat website
+// finds this browser by a link the reader pastes, or by an Onhand account
+// this browser is signed in to. The background connects when these keys
+// change.
 const connector = globalThis.OnhandConnector;
 const connectorSectionEl = document.getElementById("connectorSection");
 const connectorEnabledInput = document.getElementById("connectorEnabled");
@@ -704,6 +706,10 @@ const connectorLocalDetailsEl = document.getElementById("connectorLocalDetails")
 const connectorLocalStatusEl = document.getElementById("connectorLocalStatus");
 const newConnectorLinkButton = document.getElementById("newConnectorLink");
 const newConnectorLinkConfirmEl = document.getElementById("newConnectorLinkConfirm");
+const connectorAccountSignedOutEl = document.getElementById("connectorAccountSignedOut");
+const connectorAccountSignedInEl = document.getElementById("connectorAccountSignedIn");
+const connectorAccountStatusEl = document.getElementById("connectorAccountStatus");
+const connectorAccountManageEl = document.getElementById("connectorAccountManage");
 let connectorStatusTimer = null;
 let connectorRenderedOnce = false;
 async function readConnectorSettings() {
@@ -712,11 +718,13 @@ async function readConnectorSettings() {
 		[connector.LOCAL_ENABLED_STORAGE_KEY]: null,
 		[connector.TOKEN_STORAGE_KEY]: "",
 		[connector.RELAY_URL_STORAGE_KEY]: "",
+		[connector.ACCOUNT_STORAGE_KEY]: null,
 	});
 	return {
 		...connector.switchesFromStored(stored),
 		token: String(stored[connector.TOKEN_STORAGE_KEY] || ""),
 		relayUrl: connector.relayUrlInUse(stored[connector.RELAY_URL_STORAGE_KEY]),
+		account: connector.accountFromStored(stored[connector.ACCOUNT_STORAGE_KEY]),
 	};
 }
 const connectorLinkState = (links, kind) => (links || []).find((entry) => entry.kind === kind)?.state || "";
@@ -724,6 +732,13 @@ function connectorWebStatusText(links) {
 	return connectorLinkState(links, "relay") === "connected"
 		? "On. A chat website that has your link can reach this browser while it is open."
 		: "On, but not connected yet. Onhand keeps trying to reach its relay (connect.useonhand.com).";
+}
+// email: shown as text, never as markup.
+function connectorAccountStatusText(links, email) {
+	const who = email ? `Signed in as ${email}.` : "Signed in.";
+	return connectorLinkState(links, "account") === "connected"
+		? `${who} An app you signed in to with this account can reach this browser while it is open.`
+		: `${who} Not connected yet: Onhand keeps trying to reach its relay (connect.useonhand.com).`;
 }
 function connectorLocalStatusText(links) {
 	return connectorLinkState(links, "local") === "connected" ? "Connected to a program on this computer." : "On, and waiting. No connector program is running on this computer.";
@@ -733,6 +748,7 @@ async function refreshConnectorStatus() {
 	if (!response?.ok) return;
 	connectorStatusEl.textContent = connectorWebStatusText(response.links);
 	connectorLocalStatusEl.textContent = connectorLocalStatusText(response.links);
+	connectorAccountStatusEl.textContent = connectorAccountStatusText(response.links, response.account?.email || "");
 }
 function showNewConnectorLinkConfirm(shown) {
 	newConnectorLinkButton.hidden = shown;
@@ -744,6 +760,9 @@ async function renderConnector() {
 	connectorLocalEnabledInput.checked = settings.local;
 	connectorDetailsEl.hidden = !settings.web;
 	connectorLocalDetailsEl.hidden = !settings.local;
+	connectorAccountSignedOutEl.hidden = Boolean(settings.account);
+	connectorAccountSignedInEl.hidden = !settings.account;
+	connectorAccountManageEl.href = `${connector.relayWebBase(settings.relayUrl)}/account`;
 	// The developer part opens by itself only for someone already using it.
 	if (!connectorRenderedOnce && settings.local) connectorLocalOptionsEl.open = true;
 	connectorRenderedOnce = true;
@@ -790,6 +809,34 @@ document.getElementById("copyConnectorLink").addEventListener("click", async () 
 		const settings = await readConnectorSettings();
 		await navigator.clipboard.writeText(connector.connectorLink(settings.relayUrl, settings.token));
 		showToast("Connector link copied");
+	} catch (error) {
+		reportError(error);
+	}
+});
+// The account. Signing in happens on the relay's own page, in a tab the
+// background opens; this page shows the result when the stored account
+// changes.
+document.getElementById("connectorAccountSignIn").addEventListener("click", async () => {
+	try {
+		const response = await chrome.runtime.sendMessage({ type: "connector:account:signin" });
+		if (!response?.ok) showToast(response?.error || "Could not start signing in.");
+	} catch (error) {
+		reportError(error);
+	}
+});
+document.getElementById("connectorAccountSignOut").addEventListener("click", async () => {
+	try {
+		await chrome.runtime.sendMessage({ type: "connector:account:signout" });
+		await renderConnector();
+		showToast("Signed out. Apps connected through your account can no longer reach this browser.");
+	} catch (error) {
+		reportError(error);
+	}
+});
+document.getElementById("copyConnectorAccountAddress").addEventListener("click", async () => {
+	try {
+		await navigator.clipboard.writeText(connector.accountEndpoint((await readConnectorSettings()).relayUrl));
+		showToast("Connector address copied");
 	} catch (error) {
 		reportError(error);
 	}
@@ -851,6 +898,9 @@ document.getElementById("clearConnectorReads").addEventListener("click", async (
 });
 chrome.storage.onChanged.addListener((changes, area) => {
 	if (area === "local" && changes[connector.READS_STORAGE_KEY] && !IS_FIREFOX) renderConnectorReads().catch(() => {});
+	// Signed in (in the tab the sign-in opened) or signed out (here, or by
+	// the relay after this browser was removed on the account page).
+	if (area === "local" && changes[connector.ACCOUNT_STORAGE_KEY] && !IS_FIREFOX) renderConnector().catch(() => {});
 });
 
 // Firefox builds leave the connector out for now: it has not been run there.

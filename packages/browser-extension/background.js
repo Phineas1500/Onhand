@@ -17184,7 +17184,18 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 				return;
 			}
 			await syncConnector();
-			sendResponse({ ok: true, links: connectorLinks.map((entry) => ({ kind: entry.kind, state: entry.link.state() })) });
+			const account = await connectorAccount();
+			sendResponse({ ok: true, links: connectorLinks.map((entry) => ({ kind: entry.kind, state: entry.link.state() })), account: account ? { email: account.email } : null });
+			return;
+		}
+
+		// Options page: sign this browser in to an Onhand account, or out of it.
+		if (message?.type === "connector:account:signin" || message?.type === "connector:account:signout") {
+			if (!String(_sender?.url || "").startsWith(chrome.runtime.getURL(""))) {
+				sendResponse({ ok: false, error: "Only Onhand pages can change the connector's account." });
+				return;
+			}
+			sendResponse(message.type === "connector:account:signin" ? await startConnectorAccountSignIn(_sender?.tab) : await signOutConnectorAccount());
 			return;
 		}
 
@@ -18118,13 +18129,15 @@ let connectorReadsQueue = Promise.resolve();
 // open and highlight passages on them: chat websites through Onhand's relay,
 // a program on this computer directly. Each has its own switch in settings,
 // both off unless turned on; with both off nothing here connects anywhere and
-// no alarm is set.
+// no alarm is set. Chat websites find this browser by a link the reader
+// pastes, or by an Onhand account the reader signed this browser in to.
 const ONHAND_CONNECTOR_ALARM = "onhand-connector-reconnect";
 const ONHAND_CONNECTOR_SETTING_KEYS = [
 	globalThis.OnhandConnector.ENABLED_STORAGE_KEY,
 	globalThis.OnhandConnector.LOCAL_ENABLED_STORAGE_KEY,
 	globalThis.OnhandConnector.TOKEN_STORAGE_KEY,
 	globalThis.OnhandConnector.RELAY_URL_STORAGE_KEY,
+	globalThis.OnhandConnector.ACCOUNT_STORAGE_KEY,
 ];
 // The relay in use: Onhand's own unless a development address is stored.
 async function connectorRelayUrl() {
@@ -18323,6 +18336,112 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 	openConnectorMarkLink(tabId, address).catch((error) => log("Could not open a highlight link", error?.message || String(error)));
 });
 
+// --- Connector account --------------------------------------------------------
+//
+// Signing this browser in to an Onhand account (the relay's half is
+// workers/connector/src/accounts.mjs). The reader starts it in settings. A
+// tab opens on the relay's own page, where they sign in and confirm; that
+// page ends at an address carrying a one-time grant after its "#", which
+// this extension reads from the tab and trades, together with a secret it
+// kept, for this browser's key. A page cannot finish a sign-in that was not
+// started here: the grant is no use without the secret, and the secret never
+// leaves the extension.
+const CONNECTOR_ACCOUNT_CHECKED_KEY = "onhandConnectorAccountCheckedAt";
+
+async function connectorAccount() {
+	const key = globalThis.OnhandConnector.ACCOUNT_STORAGE_KEY;
+	const stored = await chrome.storage.local.get({ [key]: null });
+	return globalThis.OnhandConnector.accountFromStored(stored[key]);
+}
+
+const connectorBrowserName = () =>
+	globalThis.OnhandConnector.browserName({ brands: navigator.userAgentData?.brands, platform: navigator.userAgentData?.platform, userAgent: navigator.userAgent });
+
+// The extension's own calls to the relay's account pages. They carry no
+// cookie: the relay answers them for a grant or for this browser's key.
+async function postToConnectorRelay(path, body) {
+	const base = globalThis.OnhandConnector.relayWebBase(await connectorRelayUrl());
+	return fetch(`${base}${path}`, { method: "POST", credentials: "omit", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+}
+
+// openerTab: the settings tab the reader clicked in, so the sign-in tab
+// opens beside it and closing it comes back there.
+async function startConnectorAccountSignIn(openerTab) {
+	const connector = globalThis.OnhandConnector;
+	// Asked only now that the reader has chosen to sign in: does this relay
+	// have accounts at all?
+	const base = connector.relayWebBase(await connectorRelayUrl());
+	const offered = await fetch(`${base}/.well-known/oauth-protected-resource/mcp`, { credentials: "omit" }).then(
+		(response) => response.ok,
+		() => false,
+	);
+	if (!offered) return { ok: false, error: "Onhand accounts cannot be reached right now. The private link below works without one." };
+	const verifier = connector.generatePairingCode();
+	const state = Array.from(crypto.getRandomValues(new Uint8Array(16)), (value) => value.toString(16).padStart(2, "0")).join("");
+	await connectorSessionStorage().set({ [connector.ACCOUNT_PENDING_STORAGE_KEY]: { state, verifier, at: Date.now() } });
+	const url = connector.accountConnectAddress(await connectorRelayUrl(), { challenge: await connector.s256(verifier), state, name: connectorBrowserName() });
+	const beside = typeof openerTab?.id === "number" ? { openerTabId: openerTab.id, index: openerTab.index + 1, windowId: openerTab.windowId } : {};
+	await chrome.tabs.create({ url, ...beside });
+	return { ok: true };
+}
+
+// A tab reached the address the connect page ends at.
+async function finishConnectorAccountSignIn(tabId, address) {
+	const connector = globalThis.OnhandConnector;
+	const landing = connector.accountLanding(address, await connectorRelayUrl());
+	if (!landing) return { finished: false, reason: "not-a-landing" };
+	const key = connector.ACCOUNT_PENDING_STORAGE_KEY;
+	const pending = connector.pendingAccountSignIn((await connectorSessionStorage().get({ [key]: null }))[key]);
+	// Not a sign-in this browser started, or one that ran out: left alone.
+	if (!pending || pending.state !== landing.state) return { finished: false, reason: "not-started-here" };
+	await connectorSessionStorage().remove(key);
+	if (landing.cancelled) {
+		await chrome.tabs.remove(tabId).catch(() => {});
+		return { finished: false, reason: "cancelled" };
+	}
+	const response = await postToConnectorRelay("/account/browsers", { grant: landing.grant, verifier: pending.verifier, name: connectorBrowserName() });
+	const account = response.ok ? connector.accountFromStored(await response.json().catch(() => null)) : null;
+	// The page says what to do when its tab stays open.
+	if (!account) return { finished: false, reason: "refused" };
+	await chrome.storage.local.set({ [connector.ACCOUNT_STORAGE_KEY]: account });
+	await chrome.tabs.remove(tabId).catch(() => {});
+	return { finished: true };
+}
+
+async function signOutConnectorAccount() {
+	const connector = globalThis.OnhandConnector;
+	const account = await connectorAccount();
+	await chrome.storage.local.remove(connector.ACCOUNT_STORAGE_KEY);
+	// The relay is told too, so the key stops working there. If it cannot be
+	// reached the browser is signed out here all the same, and can be removed
+	// on the account page.
+	if (account) await postToConnectorRelay("/account/browser/signout", { browserId: account.browserId, browserKey: account.browserKey }).catch(() => {});
+	return { ok: true };
+}
+
+// Asks the relay whether this browser is still on its account, and signs it
+// out here when the relay says it is not. Only that clear answer does: a
+// relay that cannot be reached says nothing either way.
+async function checkConnectorAccount({ minGapMs = 30 * 1000 } = {}) {
+	// When it last asked is kept where it outlives this worker's sleeps.
+	const store = connectorSessionStorage();
+	const last = Number((await store.get({ [CONNECTOR_ACCOUNT_CHECKED_KEY]: 0 }))[CONNECTOR_ACCOUNT_CHECKED_KEY]) || 0;
+	if (Date.now() - last < minGapMs) return;
+	await store.set({ [CONNECTOR_ACCOUNT_CHECKED_KEY]: Date.now() });
+	const account = await connectorAccount();
+	if (!account) return;
+	const response = await postToConnectorRelay("/account/browser/status", { browserId: account.browserId, browserKey: account.browserKey }).catch(() => null);
+	if (response?.status !== 401) return;
+	// Unless the reader has signed in again in the meantime.
+	if ((await connectorAccount())?.browserId === account.browserId) await chrome.storage.local.remove(globalThis.OnhandConnector.ACCOUNT_STORAGE_KEY);
+}
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+	const address = String(changeInfo?.url || "");
+	if (!globalThis.OnhandConnector.couldBeAccountLanding(address)) return;
+	finishConnectorAccountSignIn(tabId, address).catch((error) => log("Could not finish signing in to the Onhand account", error?.message || String(error)));
+});
+
 // Brings the open connections in line with the settings. A wake-up with
 // unchanged settings only retries a connection that is down.
 function syncConnector() {
@@ -18337,34 +18456,48 @@ async function syncConnectorNow() {
 		[connector.LOCAL_ENABLED_STORAGE_KEY]: null,
 		[connector.TOKEN_STORAGE_KEY]: "",
 		[connector.RELAY_URL_STORAGE_KEY]: "",
+		[connector.ACCOUNT_STORAGE_KEY]: null,
 	});
 	const token = String(stored[connector.TOKEN_STORAGE_KEY] || "");
 	const paired = connector.PAIRING_CODE_PATTERN.test(token);
 	const switches = connector.switchesFromStored(stored);
+	const account = connector.accountFromStored(stored[connector.ACCOUNT_STORAGE_KEY]);
+	const relayUrl = connector.relayUrlInUse(stored[connector.RELAY_URL_STORAGE_KEY]);
 	// Each switch opens its own link: a program on this computer is dialed
 	// only when its switch is on, and the relay only when chat websites are.
-	const targets = paired
-		? [
-				...(switches.local ? [{ kind: "local", baseUrl: connector.DEFAULT_LOCAL_URL }] : []),
-				...(switches.web ? [{ kind: "relay", baseUrl: connector.relayUrlInUse(stored[connector.RELAY_URL_STORAGE_KEY]) }] : []),
-			]
-		: [];
+	// With that switch on, a signed-in browser has a second link to the
+	// relay, proved with the browser's key and not the pairing code: the
+	// one an app that signed in to the same account is sent down.
+	const targets = [
+		...(paired && switches.local ? [{ kind: "local", baseUrl: connector.DEFAULT_LOCAL_URL, token }] : []),
+		...(paired && switches.web ? [{ kind: "relay", baseUrl: relayUrl, token }] : []),
+		...(account && switches.web ? [{ kind: "account", baseUrl: relayUrl, token: account.browserKey, id: account.browserId }] : []),
+	];
 	const enabled = targets.length > 0;
-	const configKey = JSON.stringify([token, targets]);
+	const configKey = JSON.stringify(targets);
 	if (configKey === connectorConfigKey) {
 		for (const entry of connectorLinks) entry.link.nudge();
 		return;
 	}
 	connectorConfigKey = configKey;
 	for (const entry of connectorLinks) entry.link.stop();
-	connectorLinks = targets.map(({ kind, baseUrl }) => ({
+	connectorLinks = targets.map(({ kind, baseUrl, token: secret, id }) => ({
 		kind,
 		link: connector.createLink({
 			kind,
 			baseUrl,
-			token,
+			token: secret,
+			id,
 			version: chrome.runtime.getManifest().version,
 			onCall: (tool, args, meta) => connector.runTool(tool, args, connectorToolDeps, meta),
+			// The relay closes a signed-in browser's link with these codes when
+			// the browser was signed out or its key is not the one on record.
+			// A link that will not open at all may mean the same, so that is
+			// asked about too, now and then.
+			onClosed: (code) => {
+				if (kind !== "account") return;
+				checkConnectorAccount({ minGapMs: code === 4005 || code === 4003 ? 30 * 1000 : 10 * 60 * 1000 }).catch(() => {});
+			},
 			log,
 		}),
 	}));

@@ -1160,6 +1160,150 @@ await test("forwarding: a call needs a fresh nonce from the owner and a proof ma
 	await owner.close();
 });
 
+// --- An Onhand account -------------------------------------------------------------
+
+await test("account: one address for everyone, a stored account only of the right shape, and a browser's name for the account page", () => {
+	assert.equal(connector.relayWebBase(connector.relayUrlInUse("")), "https://connect.useonhand.com");
+	assert.equal(connector.relayWebBase("ws://127.0.0.1:8898/"), "http://127.0.0.1:8898");
+	assert.equal(connector.relayWebBase("not an address"), "https://connect.useonhand.com");
+	assert.equal(connector.accountEndpoint(connector.relayUrlInUse("")), "https://connect.useonhand.com/mcp");
+
+	const browserId = "ab".repeat(16);
+	const browserKey = connector.generatePairingCode();
+	assert.deepEqual(connector.accountFromStored({ browserId, browserKey, email: "reader@example.com", extra: "dropped" }), { browserId, browserKey, email: "reader@example.com" });
+	for (const bad of [null, undefined, "", {}, { browserId }, { browserKey }, { browserId: "AB".repeat(16), browserKey }, { browserId, browserKey: "short" }, { browserId: `${browserId}0`, browserKey }]) {
+		assert.equal(connector.accountFromStored(bad), null);
+	}
+
+	assert.equal(connector.browserName({ brands: [{ brand: "Not)A;Brand" }, { brand: "Chromium" }, { brand: "Google Chrome" }], platform: "macOS" }), "Chrome on macOS");
+	assert.equal(connector.browserName({ brands: [{ brand: "Chromium" }, { brand: "Microsoft Edge" }, { brand: "Not.A/Brand" }], platform: "Windows" }), "Edge on Windows");
+	assert.equal(connector.browserName({ brands: [{ brand: "Chromium" }, { brand: "Not_A Brand" }], platform: "Linux" }), "Chromium on Linux");
+	assert.equal(connector.browserName({ brands: [{ brand: "Brave" }, { brand: "Chromium" }], platform: "Chrome OS" }), "Brave on ChromeOS");
+	assert.equal(connector.browserName({ userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36" }), "Chrome on macOS");
+	assert.equal(connector.browserName({ userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0" }), "Firefox on Windows");
+	assert.equal(connector.browserName({}), "Browser");
+});
+
+await test("account sign-in: the page is given only a hash of the browser's secret, and only the relay's own landing address, for a sign-in started here, finishes it", async () => {
+	const verifier = connector.generatePairingCode();
+	const challenge = await connector.s256(verifier);
+	assert.match(challenge, /^[A-Za-z0-9_-]{43}$/);
+	assert.notEqual(challenge, verifier);
+	// RFC 7636's own example.
+	assert.equal(await connector.s256("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+
+	const state = "0f".repeat(16);
+	const address = new URL(connector.accountConnectAddress(connector.relayUrlInUse(""), { challenge, state, name: "Chrome on macOS" }));
+	assert.equal(`${address.origin}${address.pathname}`, "https://connect.useonhand.com/account/connect-browser");
+	assert.deepEqual(Object.fromEntries(address.searchParams), { challenge, state, name: "Chrome on macOS" });
+	assert.ok(!address.href.includes(verifier), "the secret is not in the address");
+
+	const grant = connector.generatePairingCode();
+	const relay = connector.relayUrlInUse("");
+	const landing = `https://connect.useonhand.com/account/browser-connected#grant=${grant}&state=${state}`;
+	assert.equal(connector.couldBeAccountLanding(landing), true);
+	assert.equal(connector.couldBeAccountLanding("https://example.org/article#grant"), false);
+	assert.deepEqual(connector.accountLanding(landing, relay), { state, cancelled: false, grant });
+	assert.deepEqual(connector.accountLanding(`https://connect.useonhand.com/account/browser-connected#cancelled=1&state=${state}`, relay), { state, cancelled: true, grant: "" });
+	// Another site's look-alike, a made-up grant or state, the page without a fragment.
+	for (const other of [
+		`https://evil.example/account/browser-connected#grant=${grant}&state=${state}`,
+		`https://connect.useonhand.com.evil.example/account/browser-connected#grant=${grant}&state=${state}`,
+		`https://connect.useonhand.com/account/browser-connected/x#grant=${grant}&state=${state}`,
+		`https://connect.useonhand.com/account/browser-connected#grant=short&state=${state}`,
+		`https://connect.useonhand.com/account/browser-connected#grant=${grant}&state=nope`,
+		`https://connect.useonhand.com/account/browser-connected#grant=${grant}`,
+		"https://connect.useonhand.com/account/browser-connected",
+		"not an address",
+	]) {
+		assert.equal(connector.accountLanding(other, relay), null, other);
+	}
+	// A development relay's landing page counts only while that relay is the one in use.
+	const local = `http://127.0.0.1:8898/account/browser-connected#grant=${grant}&state=${state}`;
+	assert.equal(connector.accountLanding(local, relay), null);
+	assert.deepEqual(connector.accountLanding(local, "ws://127.0.0.1:8898"), { state, cancelled: false, grant });
+
+	// A started sign-in is good for a quarter of an hour.
+	const now = Date.now();
+	assert.deepEqual(connector.pendingAccountSignIn({ state, verifier, at: now - 60_000 }, now), { state, verifier });
+	assert.equal(connector.pendingAccountSignIn({ state, verifier, at: now - 16 * 60_000 }, now), null);
+	assert.equal(connector.pendingAccountSignIn({ state, verifier }, now), null);
+	assert.equal(connector.pendingAccountSignIn({ state: "x", verifier, at: now }, now), null);
+	assert.equal(connector.pendingAccountSignIn(null, now), null);
+});
+
+await test("account link: a signed-in browser is routed by its id, sends its key only inside the connection, runs calls only for a relay that proves it holds the key, and says why a connection ended", async () => {
+	const { WebSocketServer } = await import("ws");
+	const browserId = "c4".repeat(16);
+	const browserKey = connector.generatePairingCode();
+	assert.equal(connector.socketUrl("wss://relay.example/", browserKey, "account", browserId), `wss://relay.example/socket/a/${browserId}`);
+
+	const port = await freePort();
+	const server = new WebSocketServer({ port, host: "127.0.0.1" });
+	const seen = { paths: [], auth: [], results: [] };
+	let honest = true;
+	let relaySocket = null;
+	server.on("connection", (socket, request) => {
+		relaySocket = socket;
+		seen.paths.push(request.url);
+		socket.send(JSON.stringify({ type: "challenge", nonce: "aa".repeat(16) }));
+		socket.on("message", async (data) => {
+			const message = JSON.parse(String(data));
+			if (message.type === "auth") {
+				seen.auth.push(message);
+				const proof = honest ? await hmacHex(message.key, `onhand-host:${message.nonce}`) : "deadbeef";
+				socket.send(JSON.stringify({ type: "ready", proof }));
+				socket.send(JSON.stringify({ type: "call", id: "1", tool: "list_open_tabs", args: {}, client: "Claude Code" }));
+			} else if (message.type === "result") seen.results.push(message);
+		});
+	});
+	const calls = [];
+	const closes = [];
+	const make = () =>
+		connector.createLink({
+			kind: "account",
+			baseUrl: `ws://127.0.0.1:${port}`,
+			token: browserKey,
+			id: browserId,
+			version: "9.9.9",
+			WebSocketImpl: WebSocket,
+			onCall: async (tool, args, meta) => (calls.push({ tool, via: meta?.via, client: meta?.client }), { text: "tabs", isError: false }),
+			onClosed: (code) => closes.push(code),
+		});
+
+	const link = make();
+	link.start();
+	assert.equal(await waitFor(() => seen.results.length === 1), true);
+	assert.equal(link.state(), "connected");
+	assert.deepEqual(seen.paths, [`/socket/a/${browserId}`]);
+	assert.ok(!seen.paths[0].includes(browserKey), "the key is not in the address");
+	assert.equal(seen.auth[0].key, browserKey);
+	assert.equal(seen.auth[0].proof, undefined);
+	assert.equal(seen.auth[0].version, "9.9.9");
+	assert.deepEqual(calls, [{ tool: "list_open_tabs", via: "account", client: "Claude Code" }]);
+	assert.equal(seen.results[0].text, "tabs");
+	// The relay signs the browser out: the close code is handed on.
+	relaySocket.close(4005, "Signed out");
+	assert.equal(await waitFor(() => closes.includes(4005)), true);
+	link.stop();
+
+	// A relay that cannot prove it holds the key gets no calls answered.
+	honest = false;
+	const wary = make();
+	wary.start();
+	await sleep(400);
+	assert.notEqual(wary.state(), "connected");
+	assert.equal(calls.length, 1);
+	wary.stop();
+	await new Promise((resolve) => server.close(resolve));
+
+	// Over the account, as over a pasted link, Claude's servers give Claude
+	// Code's name for every surface: the family name is shown and counted.
+	const counted = [];
+	await connector.runTool("list_open_tabs", {}, { countUse: (name) => counted.push(name), queryTabs: async () => [], getFocusedWindowId: async () => 1 }, { client: "Claude Code", via: "account" }).catch(() => {});
+	assert.deepEqual(counted, ["connector_tabs_claude"]);
+});
+
 await test("stdio: an agent's handshake, tool list and call go through line by line", async () => {
 	const input = new PassThrough();
 	const output = new PassThrough();
