@@ -73,17 +73,22 @@ export const TOOLS = Object.freeze([
 	{
 		name: "highlight_on_page",
 		title: "Highlight on the page",
+		// What the tool does, what it needs and what it gives back, and nothing
+		// about how an answer should be written. ChatGPT's check of a call once
+		// stopped on an earlier wording, which told the model to cite each
+		// passage as a link and what to do on later calls, as a "suspicious
+		// instruction". That guidance is in INSTRUCTIONS, where it belongs.
 		description: [
 			"Highlight passages on a page read with read_open_page, each with an optional short note shown beside it: the page read last, or the tab whose number is given. The person sees the marks in their own browser tab.",
-			"When an answer draws on several open tabs, call this once for each tab.",
-			"Each conversation has its own highlights: the result gives a code for this conversation, to pass as chat on later calls, so that its highlights are shown together. A call without the code counts as a new conversation: the page then shows that conversation's highlights only. The earlier ones are not lost: they stay in Onhand's history, and the person can bring them back.",
-			"Use it to show where an answer comes from: mark the one to four passages that carry the answer, not everything that is relevant.",
-			"Each quote must be copied exactly from the page text: one sentence or a distinctive phrase of 5 to 40 words from a single paragraph.",
-			"The result says which quotes were found; fix and resend only the ones that were not.",
-			"It also gives each highlight a link that takes the person to that passage in their browser: cite the passage in your answer as a markdown link to it.",
-			"To mark a page you found by searching the web, which is not open in the person's browser, give its address as url instead of a tab number, one call for each page.",
+			"One call marks one tab: an answer that draws on several open tabs takes one call for each.",
+			"Each conversation has its own highlights. The result gives a code for the conversation, and a later call that carries it as chat adds to the same highlights. A call without the code counts as a new conversation: the page then shows that conversation's highlights only. The earlier ones are not lost: they stay in Onhand's history, and the person can bring them back.",
+			"It is for showing where an answer comes from: the one to four passages that carry the answer, not everything that is relevant.",
+			"A quote is found by matching it against the page text, so it has to be the page's own words, exactly: one sentence or a distinctive phrase of 5 to 40 words from a single paragraph.",
+			"The result says which quotes were found and which were not. One that was not found can be sent again, corrected.",
+			"It also gives each highlight a link that takes the person to that passage in their browser.",
+			"A page that is not open in the person's browser, such as one found by a web search, is marked by its address, given as url in place of a tab number: one call for each page.",
 			"Onhand saves those highlights without opening anything: the page opens, with its highlight, when the person follows a highlight's link.",
-			"Their quotes cannot be checked against the page until then, so copy each one word for word from the page text your search returned, never from memory or from a summary.",
+			"Their quotes cannot be checked against the page until then, so each has to be word for word from the page text the search returned, not from memory or from a summary.",
 		].join(" "),
 		inputSchema: {
 			type: "object",
