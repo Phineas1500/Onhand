@@ -1,6 +1,7 @@
 // The relay's own pages: signing in, allowing a chat app, connecting a
 // browser, and the account page. Plain HTML with no script; every value that
 // came from a person or an app is escaped.
+import { readCookie } from "./accounts.mjs";
 
 export const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (character) => `&#${character.charCodeAt(0)};`);
 
@@ -10,9 +11,14 @@ export const SCOPE_TEXT = Object.freeze({
 	"pages:highlight": "Highlight passages and add notes on those pages",
 });
 
+// Light and dark follow the system unless the page was given Onhand's own
+// theme (data-theme on <html>, see withTheme).
+const DARK = "--bg:#191724;--elev:#1f1d2e;--fg:#e0def4;--muted:#908caa;--line:#44415a;--pine:#9ccfd8;--foam:#c4e3e8;--love:#eb6f92;--on-pine:#191724";
 const STYLE = `
 :root{color-scheme:light dark;--bg:#eee6dd;--elev:#e6dbd1;--fg:#575279;--muted:#797593;--line:#cac1b9;--pine:#286983;--foam:#56949f;--love:#b4637a;--on-pine:#eee6dd}
-@media (prefers-color-scheme:dark){:root{--bg:#191724;--elev:#1f1d2e;--fg:#e0def4;--muted:#908caa;--line:#44415a;--pine:#9ccfd8;--foam:#c4e3e8;--love:#eb6f92;--on-pine:#191724}}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){${DARK}}}
+:root[data-theme=light]{color-scheme:light}
+:root[data-theme=dark]{color-scheme:dark;${DARK}}
 *{box-sizing:border-box}
 html,body{margin:0;background:var(--bg);color:var(--fg);font:18px/1.55 'New York','Charter','Iowan Old Style',Georgia,serif;-webkit-font-smoothing:antialiased}
 main{max-width:31rem;margin:0 auto;padding:clamp(2rem,9vh,5rem) 1.25rem 3rem}
@@ -37,8 +43,10 @@ button.link{border:0;padding:0;font:inherit;color:var(--pine);text-decoration:un
 .card{border:1px solid var(--line);border-radius:4px;padding:1rem 1.1rem;margin:1.25rem 0;background:var(--elev)}
 .card p:last-child{margin-bottom:0}
 ul.plain{list-style:none;margin:0;padding:0}
-ul.plain li{display:flex;align-items:center;justify-content:space-between;gap:1rem;padding:.6rem 0;border-top:1px solid var(--line)}
+ul.plain li{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.6rem 1rem;padding:.6rem 0;border-top:1px solid var(--line)}
+ul.plain li>span:first-child{flex:1 1 16rem;min-width:0}
 ul.plain li:first-child{border-top:0}
+.row-actions{display:flex;flex:0 0 auto;gap:.5rem}
 .check{display:flex;gap:.6rem;align-items:flex-start;margin:.6rem 0;font-size:1rem;color:var(--fg)}
 .check input{margin-top:.4rem}
 .or{display:flex;align-items:center;gap:.8rem;color:var(--muted);font-size:.85rem;margin:1.5rem 0 0}
@@ -87,6 +95,35 @@ ${body}
 	return new Response(html, { status, headers: out });
 }
 
+// --- Theme -------------------------------------------------------------------
+//
+// These pages follow the system's light or dark setting unless Onhand's own
+// theme is known. The extension names it when it opens a page here
+// (?theme=light, dark or system). A cookie that holds only that word keeps it
+// for the pages that follow, including the ones a chat app sends the person
+// to in the same browser. "system" forgets it.
+export const THEME_COOKIE = "__Host-onhand-theme";
+const THEME_COOKIE_SECONDS = 365 * 24 * 60 * 60;
+const fixedTheme = (value) => (value === "light" || value === "dark" ? value : "");
+
+// Gives a page the theme, and keeps or forgets it when the request named one.
+// Anything that is not one of this file's pages or a redirect to one is
+// returned as it came.
+export async function withTheme(request, response) {
+	if (response.status === 101 || response.webSocket) return response;
+	const html = /^text\/html\b/i.test(response.headers.get("content-type") || "");
+	const redirect = response.status >= 300 && response.status < 400;
+	if (!html && !redirect) return response;
+	const named = request.method === "GET" ? String(new URL(request.url).searchParams.get("theme") || "") : "";
+	const asked = named === "system" || fixedTheme(named) ? named : "";
+	const theme = asked ? fixedTheme(asked) : fixedTheme(readCookie(request, THEME_COOKIE));
+	if (!asked && !(html && theme)) return response;
+	const headers = new Headers(response.headers);
+	if (asked) headers.append("set-cookie", `${THEME_COOKIE}=${theme}; Path=/; Max-Age=${theme ? THEME_COOKIE_SECONDS : 0}; HttpOnly; Secure; SameSite=Lax`);
+	const body = html && theme ? (await response.text()).replace('<html lang="en">', `<html lang="en" data-theme="${theme}">`) : response.body;
+	return new Response(body, { status: response.status, statusText: response.statusText, headers });
+}
+
 const hidden = (name, value) => `<input type="hidden" name="${escapeHtml(name)}" value="${escapeHtml(value)}">`;
 const notice = (text) => (text ? `<p class="notice" role="alert">${escapeHtml(text)}</p>` : "");
 // Said wherever someone signs in, since the first sign-in makes the account.
@@ -129,7 +166,7 @@ ${google}
 ${google && emailForm ? `<p class="or">or</p>` : ""}
 ${emailForm}
 ${AGREEMENT}
-<p class="muted">An account is optional. Onhand works without one; it is for connecting chat apps such as ChatGPT and Claude to your browser.</p>
+<p class="muted">An account is for connecting chat apps such as ChatGPT and Claude to your browser. The rest of Onhand works without one.</p>
 ${reviewOn ? `<p class="muted">Reviewing Onhand for a store or directory? <a href="/signin/review${next ? `?next=${encodeURIComponent(next)}` : ""}">Use the review sign-in</a>.</p>` : ""}`,
 	});
 }
@@ -204,13 +241,13 @@ ${hidden("handle", handle)}${hidden("form", formToken)}
 ${permissions}
 <p class="muted">It works while the browser with Onhand is open, and only on pages open there. Each page it reads is listed in Onhand's settings.</p>
 </div>
-${user.demo ? `<p class="notice">This is the review account. It has no browser: the app will be answered from two sample pages.</p>` : hasBrowser ? "" : `<p class="notice">No browser is connected to this account yet. After this, open Onhand's settings in your browser and sign in there with the same email.</p>`}
+${user.demo ? `<p class="notice">This is the review account. It has no browser: the app will be answered from two sample pages.</p>` : hasBrowser ? "" : `<p class="notice">No browser is connected to this account yet. After this, open Onhand in your browser, choose Sign in on its menu, and sign in there with the same email.</p>`}
 <div class="actions">
 <button class="primary" name="decision" value="approve" type="submit">Allow</button>
 <button name="decision" value="deny" type="submit">Cancel</button>
 </div>
 </form>
-<p class="muted" style="margin-top:1.5rem">Signed in as ${escapeHtml(user.email)}. You can disconnect ${name} at any time on your <a href="/account">account page</a>.</p>`,
+<p class="muted" style="margin-top:1.5rem">Signed in as ${escapeHtml(user.email)}. You can change this or disconnect ${name} at any time on your <a href="/account">account page</a>.</p>`,
 	});
 }
 
@@ -247,7 +284,7 @@ export function browserConnectedPage() {
 		title: "Browser connected",
 		body: `<h1>This browser is connected</h1>
 <p>Onhand is finishing up and will close this tab.</p>
-<p class="muted">If the tab stays open, go back to Onhand's settings and choose <strong>Sign in</strong> again.</p>`,
+<p class="muted">If the tab stays open, go back to Onhand and choose <strong>Sign in</strong> again.</p>`,
 	});
 }
 
@@ -261,12 +298,12 @@ export function accountPage({ user, browsers, apps, formToken, notice: note = ""
 						`<li><span>${escapeHtml(browser.label)}<br><span class="muted">Connected ${dateText(browser.createdAt)} · last seen ${dateText(browser.lastSeenAt)}</span></span><form method="post" action="/account/browsers/remove">${hidden("form", formToken)}${hidden("id", browser.id)}<button class="quiet" type="submit">Remove</button></form></li>`,
 				)
 				.join("")}</ul>`
-		: `<p class="muted">None yet. Open Onhand's settings in your browser and choose <strong>Sign in</strong>.</p>`;
+		: `<p class="muted">None yet. Open Onhand in your browser and choose <strong>Sign in</strong> on its menu.</p>`;
 	const appRows = apps.length
 		? `<ul class="plain">${apps
 				.map(
 					(app) =>
-						`<li><span>${escapeHtml(app.name)}<br><span class="muted">${escapeHtml(app.host)} · connected ${dateText(app.createdAt)}</span></span><form method="post" action="/account/apps/remove">${hidden("form", formToken)}${hidden("id", app.id)}<button class="quiet" type="submit">Disconnect</button></form></li>`,
+						`<li><span>${escapeHtml(app.name)}<br><span class="muted">${escapeHtml(app.host)} · connected ${dateText(app.createdAt)}<br>${app.highlight ? "Reads your open pages, highlights and adds notes on them" : "Reads your open pages. Highlights and notes are off"}</span></span><span class="row-actions"><form method="post" action="/account/apps/highlight">${hidden("form", formToken)}${hidden("id", app.id)}${hidden("allow", app.highlight ? "0" : "1")}<button class="quiet" type="submit">${app.highlight ? "Stop highlights" : "Allow highlights"}</button></form><form method="post" action="/account/apps/remove">${hidden("form", formToken)}${hidden("id", app.id)}<button class="quiet" type="submit">Disconnect</button></form></span></li>`,
 				)
 				.join("")}</ul>`
 		: `<p class="muted">None yet. Add Onhand in a chat app and sign in from there.</p>`;
@@ -279,7 +316,7 @@ ${notice(note)}
 <p class="muted">The browsers chat apps can reach through this account.</p>
 ${browserRows}
 <h2>Connected apps</h2>
-<p class="muted">The chat apps you have allowed to read and highlight pages in those browsers.</p>
+<p class="muted">The chat apps you have allowed to read pages in those browsers, and whether each may highlight and add notes on them. If an app does not notice a change, start a new chat in it.</p>
 ${appRows}
 <h2>Account</h2>
 <div class="actions">

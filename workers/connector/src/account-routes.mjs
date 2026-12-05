@@ -12,9 +12,12 @@ import { AuthorizationError, CimdFetchError, OAuthProvider, insufficientScope } 
 import {
 	BROWSER_ID_PATTERN,
 	CHALLENGE_PATTERN,
+	appHighlightChoice,
+	appHighlightChoices,
 	browserById,
 	browserByKey,
 	browserLabel,
+	clearAppHighlightChoice,
 	clearedSessionCookie,
 	createBrowser,
 	createLinkGrant,
@@ -33,6 +36,7 @@ import {
 	sameText,
 	sessionCookie,
 	sessionFor,
+	setAppHighlightChoice,
 	touchBrowser,
 	verifyEmailCode,
 	withinDailyCeiling,
@@ -51,7 +55,7 @@ import {
 	tooManyRequests,
 	withinLimit,
 } from "./common.mjs";
-import { SCOPE_TEXT, accountPage, browserConnectedPage, codePage, connectBrowserPage, consentPage, deleteAccountPage, messagePage, reviewSignInPage, signInPage } from "./pages.mjs";
+import { SCOPE_TEXT, accountPage, browserConnectedPage, codePage, connectBrowserPage, consentPage, deleteAccountPage, messagePage, reviewSignInPage, signInPage, withTheme } from "./pages.mjs";
 import { answerReviewCall, reviewEmail, reviewSignInMatches, reviewSignInOn } from "./review-account.mjs";
 
 const DEFAULT_ORIGIN = "https://connect.useonhand.com";
@@ -65,11 +69,9 @@ const REGISTER_PATH = "/oauth/register";
 export const SCOPE_READ = "pages:read";
 export const SCOPE_HIGHLIGHT = "pages:highlight";
 export const SCOPES = Object.freeze([SCOPE_READ, SCOPE_HIGHLIGHT]);
-const TOOL_SCOPES = Object.freeze({
-	read_open_page: [SCOPE_READ],
-	list_open_tabs: [SCOPE_READ],
-	highlight_on_page: [SCOPE_READ, SCOPE_HIGHLIGHT],
-});
+// Said in place of a highlight when the record of the person's choice cannot
+// be read just then.
+const HIGHLIGHT_UNCHECKED_TEXT = "Onhand could not check just now whether the person allows this app to highlight their pages. Answer in the conversation without highlights for now; highlighting may work again in a moment.";
 
 const DAY_SECONDS = 86_400;
 const FORM_MAX_BYTES = 16 * 1024;
@@ -109,6 +111,7 @@ const mcpHandler = {
 		const userId = String(ctx.props?.userId || "");
 		if (!userId) return done(json({ error: "Unauthorized" }, 401), "unauthorized");
 		const granted = new Set(ctx.auth?.scope || []);
+		const clientId = String(ctx.auth?.clientId || "");
 		const name = accountObjectName(userId);
 		return answerMcp(request, env, {
 			objectName: name,
@@ -118,11 +121,28 @@ const mcpHandler = {
 			// The review account has no browser: its calls are answered from
 			// sample pages (src/review-account.mjs).
 			...(ctx.props?.review === true ? { answerCall: (tool, args) => answerReviewCall(tool, args) } : {}),
+			// Reading is the base of every permission: a token without it
+			// calls nothing.
 			refuse: (message) => {
-				if (message?.method !== "tools/call") return null;
-				const needed = TOOL_SCOPES[message?.params?.name];
-				if (!needed || needed.every((scope) => granted.has(scope))) return null;
-				return { response: insufficientScope(ctx.auth, needed, "The person has not allowed this app to do that with Onhand."), outcome: "insufficient_scope" };
+				if (message?.method !== "tools/call" || granted.has(SCOPE_READ)) return null;
+				return { response: insufficientScope(ctx.auth, [SCOPE_READ], "The person has not allowed this app to do that with Onhand."), outcome: "insufficient_scope" };
+			},
+			// Whether this app may highlight: what the person last chose for
+			// it, when they allowed it or since then on the account page. An
+			// app allowed before choices were recorded has the scope of its
+			// token. An app that may not is not offered the highlight tool.
+			highlighting: async (use) => {
+				let chosen = null;
+				try {
+					chosen = await appHighlightChoice(env.ACCOUNTS_DB, userId, clientId);
+				} catch {
+					// The record cannot be read. What the app is offered falls
+					// back on its token. A call is not let through on a guess:
+					// the person may have turned highlighting off since.
+					if (use === "call") return { allowed: false, text: HIGHLIGHT_UNCHECKED_TEXT };
+				}
+				if (chosen === null ? granted.has(SCOPE_HIGHLIGHT) : chosen) return { allowed: true };
+				return { allowed: false, allowAt: `${connectorOrigin(env)}/account` };
 			},
 		});
 	},
@@ -414,6 +434,9 @@ async function authorizeRoutes(request, env, url) {
 		// The request comes back from storage, not from the form.
 		const details = await oauth.describeConsent(approved.request);
 		const granted = offeredScopes(details.scope).filter((item) => scope.includes(item));
+		// The person's latest choice for this app, which the account page can
+		// change later. Written first: if it cannot be, nothing is allowed.
+		await setAppHighlightChoice(db, session.user.id, String(approved.request.clientId || ""), granted.includes(SCOPE_HIGHLIGHT));
 		const { redirectTo } = await oauth.completeAuthorization({
 			request: approved.request,
 			userId: session.user.id,
@@ -458,12 +481,14 @@ async function accountRoutes(request, env, url) {
 	if (url.pathname === "/account" && request.method === "GET") {
 		const session = await sessionFor(db, request);
 		if (!session) return redirect(signInAddress("/account"));
-		const [browsers, grants] = await Promise.all([listBrowsers(db, session.user.id), grantsFor(oauth, session.user.id)]);
+		const [browsers, grants, choices] = await Promise.all([listBrowsers(db, session.user.id), grantsFor(oauth, session.user.id), appHighlightChoices(db, session.user.id)]);
 		const apps = grants.map((grant) => ({
 			id: grant.id,
 			name: String(grant.metadata?.name || "An app"),
 			host: String(grant.metadata?.host || ""),
 			createdAt: Number(grant.createdAt) * 1000,
+			// As the endpoint decides it: the latest choice, else the scope.
+			highlight: choices.get(String(grant.clientId)) ?? (grant.scope || []).includes(SCOPE_HIGHLIGHT),
 		}));
 		return accountPage({ user: session.user, browsers, apps, formToken: session.formToken });
 	}
@@ -479,9 +504,27 @@ async function accountRoutes(request, env, url) {
 	if (url.pathname === "/account/apps/remove" && request.method === "POST") {
 		const checked = await signedInForm(request, env);
 		if (!checked) return badForm();
+		const userId = checked.session.user.id;
+		const id = String(checked.form.get("id") || "");
+		const grants = await grantsFor(oauth, userId);
 		// The library takes the owner's id with the grant's, so one person
 		// cannot end another's.
-		await oauth.revokeGrant(String(checked.form.get("id") || ""), checked.session.user.id);
+		await oauth.revokeGrant(id, userId);
+		// The choice kept for the app goes with its last connection.
+		const removed = grants.find((grant) => grant.id === id);
+		if (removed && !grants.some((grant) => grant.id !== id && grant.clientId === removed.clientId)) await clearAppHighlightChoice(db, userId, String(removed.clientId));
+		return redirect("/account");
+	}
+
+	// Allow an app to highlight and add notes, or stop it. The app is found
+	// among this person's own, so the form cannot change anyone else's.
+	if (url.pathname === "/account/apps/highlight" && request.method === "POST") {
+		const checked = await signedInForm(request, env);
+		if (!checked) return badForm();
+		const userId = checked.session.user.id;
+		const allow = String(checked.form.get("allow") || "");
+		const grant = (await grantsFor(oauth, userId)).find((item) => item.id === String(checked.form.get("id") || ""));
+		if (grant && (allow === "1" || allow === "0")) await setAppHighlightChoice(db, userId, String(grant.clientId), allow === "1");
 		return redirect("/account");
 	}
 
@@ -512,7 +555,7 @@ async function accountRoutes(request, env, url) {
 		if (request.method === "GET") {
 			const challenge = String(url.searchParams.get("challenge") || "");
 			const state = String(url.searchParams.get("state") || "");
-			if (!CHALLENGE_PATTERN.test(challenge) || !BROWSER_ID_PATTERN.test(state)) return messagePage({ title: "That link is not complete", text: "Go back to Onhand's settings and choose Sign in again.", status: 400 });
+			if (!CHALLENGE_PATTERN.test(challenge) || !BROWSER_ID_PATTERN.test(state)) return messagePage({ title: "That link is not complete", text: "Go back to Onhand and choose Sign in again.", status: 400 });
 			const session = await sessionFor(db, request);
 			if (!session) return redirect(signInAddress(`${url.pathname}${url.search}`));
 			if (session.user.demo) return reviewAccountOnly(REVIEW_NO_BROWSER_TEXT);
@@ -545,7 +588,7 @@ async function accountRoutes(request, env, url) {
 
 		if (url.pathname === "/account/browsers") {
 			const userId = await redeemLinkGrant(db, body.grant, body.verifier);
-			if (!userId) return json({ error: "That sign-in ran out. Start again from Onhand's settings." }, 400);
+			if (!userId) return json({ error: "That sign-in ran out. Start again from Onhand." }, 400);
 			const browser = await createBrowser(db, userId, body.name);
 			for (const old of browser.removed) await accountObject(env, userId).dropBrowsers(old);
 			const user = await db.prepare("SELECT email FROM users WHERE id = ?").bind(userId).first();
@@ -648,5 +691,6 @@ export async function accountsFetch(request, env, ctx) {
 	// A call without a token, or with one that is not good: answered by the
 	// library, counted here.
 	if (underMcp && response.status === 401) count(env, { kind: "mcp", outcome: "unauthorized", country: request.cf?.country, ms: Date.now() - started, via: "account" });
-	return response;
+	// The relay's own pages take Onhand's light or dark theme when it is known.
+	return underMcp ? response : withTheme(request, response);
 }

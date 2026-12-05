@@ -98,11 +98,13 @@ const mf = new Miniflare(convertV4MiniflareOptions ? convertV4MiniflareOptions(m
 // The tables, one statement at a time.
 {
 	const db = await mf.getD1Database("ACCOUNTS_DB");
-	const sql = readFileSync(new URL("../workers/connector/migrations/0001_accounts.sql", import.meta.url), "utf8")
-		.split("\n")
-		.filter((line) => !line.trim().startsWith("--"))
-		.join("\n");
-	for (const statement of sql.split(";").map((part) => part.trim()).filter(Boolean)) await db.prepare(statement).run();
+	for (const file of ["0001_accounts.sql", "0002_app_permissions.sql"]) {
+		const sql = readFileSync(new URL(`../workers/connector/migrations/${file}`, import.meta.url), "utf8")
+			.split("\n")
+			.filter((line) => !line.trim().startsWith("--"))
+			.join("\n");
+		for (const statement of sql.split(";").map((part) => part.trim()).filter(Boolean)) await db.prepare(statement).run();
+	}
 }
 
 // --- A person's browser, as far as cookies go --------------------------------
@@ -418,11 +420,77 @@ try {
 		assert.equal(location, "/account/delete");
 	});
 
+	await test("pages take Onhand's own theme when the extension names it: kept in a cookie that holds only that word, through the sign-in and after, and forgotten on “system”", async () => {
+		const themed = (html) => /<html lang="en" data-theme="(light|dark)">/.exec(html)?.[1] || "";
+		const themeCookies = (jar) => (jar.lines || []).filter((line) => line.startsWith("__Host-onhand-theme="));
+		const jar = new Jar();
+		// Nothing said: the page follows the system, and no cookie is set.
+		const plain = await (await call("/signin", { jar })).text();
+		assert.match(plain, /<html lang="en">/);
+		assert.match(plain, /@media \(prefers-color-scheme:dark\)\{:root:not\(\[data-theme=light\]\)\{--bg:#191724/);
+		assert.match(plain, /:root\[data-theme=dark\]\{color-scheme:dark;--bg:#191724/);
+		assert.deepEqual(themeCookies(jar), []);
+
+		// The extension opens the connect page with Onhand's theme. Signed out,
+		// that is a redirect to the sign-in, which keeps the theme on the way.
+		const query = new URLSearchParams({ challenge: await s256(randomToken()), state: randomHex(), name: "Chrome on macOS", theme: "light" });
+		const opened = await call(`/account/connect-browser?${query}`, { jar });
+		assert.match(opened.headers.get("location"), /^\/signin\?next=/);
+		assert.deepEqual(themeCookies(jar), ["__Host-onhand-theme=light; Path=/; Max-Age=31536000; HttpOnly; Secure; SameSite=Lax"]);
+		const signInHtml = await (await call(opened.headers.get("location"), { jar })).text();
+		assert.equal(themed(signInHtml), "light");
+		assert.match(signInHtml, /Sign in to Onhand/);
+		// A page a form answers with, where the address says nothing.
+		const email = "themed@example.com";
+		neverCounted.push(email);
+		const codeHtml = await (await call("/signin", { jar, form: { email, next: field(signInHtml, "next") } })).text();
+		assert.match(codeHtml, /Enter your code/);
+		assert.equal(themed(codeHtml), "light");
+		const [message] = await takeEmails();
+		const done = await call("/signin/code", { jar, form: { email, code: /\b(\d{6})\b/.exec(message.text)[1], next: field(signInHtml, "next") } });
+		assert.equal(done.headers.get("location"), `/account/connect-browser?${query}`);
+		const connectHtml = await (await call(done.headers.get("location"), { jar })).text();
+		assert.match(connectHtml, /Connect this browser to your Onhand account\?/);
+		assert.equal(themed(connectHtml), "light");
+		// Later pages in the same browser, such as the one a chat app sends the person to.
+		assert.equal(themed(await (await call("/account", { jar })).text()), "light");
+
+		// Onhand switched to dark, then to following the system.
+		assert.equal(themed(await (await call("/account?theme=dark", { jar })).text()), "dark");
+		assert.equal(jar.cookies.get("__Host-onhand-theme"), "dark");
+		const system = await call("/account?theme=system", { jar });
+		assert.equal(themed(await system.text()), "");
+		assert.equal(jar.cookies.has("__Host-onhand-theme"), false);
+		assert.match(themeCookies(jar).at(-1), /^__Host-onhand-theme=; Path=\/; Max-Age=0;/);
+
+		// Only the three words mean anything, from the address or from a cookie.
+		for (const value of ["purple", "Light", 'dark"><script>', "light dark", ""]) {
+			const other = new Jar();
+			const html = await (await call(`/signin?theme=${encodeURIComponent(value)}`, { jar: other })).text();
+			assert.equal(themed(html), "", value);
+			assert.match(html, /<html lang="en">/, value);
+			assert.deepEqual(themeCookies(other), [], value);
+			const forged = await (await call("/signin", { headers: { cookie: `__Host-onhand-theme=${encodeURIComponent(value)}` } })).text();
+			assert.match(forged, /<html lang="en">/, value);
+		}
+		// What is not a page is left alone: the endpoint, a discovery document, the extension's own calls.
+		for (const [path, init] of [["/mcp?theme=dark", { body: { jsonrpc: "2.0", id: 1, method: "tools/list" } }], ["/.well-known/oauth-protected-resource/mcp?theme=dark", {}], ["/account/browser/status?theme=dark", { body: { browserId: randomHex(), browserKey: randomToken() }, headers: { origin: EXTENSION_ORIGIN } }]]) {
+			const response = await call(path, init);
+			assert.deepEqual(response.headers.getSetCookie().filter((line) => line.startsWith("__Host-onhand-theme")), [], path);
+		}
+		// A form's own cookies still arrive with a themed page.
+		const signedOut = await call("/signout", { jar, form: { form: field(connectHtml, "form"), next: "" } });
+		assert.ok(signedOut.headers.getSetCookie().some((line) => line.startsWith("__Host-onhand-session=;")));
+	});
+
 	// --- Allowing a chat app ---------------------------------------------------------
 
 	let reader;
 	let claude;
 	let readerTokens;
+	// An app the reader allowed to read only, and its tokens.
+	let readerOnlyApp;
+	let readOnlyTokens;
 	await test("allowing an app: sign in first, see who is asking and where access goes, and the app gets tokens only with the PKCE secret", async () => {
 		claude = await registerClient({ name: "Claude" });
 		const verifier = randomToken();
@@ -593,7 +661,7 @@ try {
 		assert.equal(chromeSocket.proofOk, true);
 	});
 
-	await test("a call with the account's token reaches its browser and brings the answer back; without the permission, highlighting is refused before the browser hears of it", async () => {
+	await test("a call with the account's token reaches its browser and brings the answer back; an app allowed to read only is not offered highlighting, and a highlight call from it stops before the browser hears of it", async () => {
 		chromeSocket.answer = (message) => ({ text: `Title: Paper\nText: private page text for ${message.tool}` });
 		neverCounted.push("private page text");
 		const read = await mcp(readerTokens.access_token, toolCall("read_open_page", { tab: 7 }));
@@ -608,15 +676,32 @@ try {
 		assert.equal(chromeSocket.calls.length, 2);
 
 		// An app allowed to read only.
-		const reader2 = await registerClient({ name: "Reader Only" });
-		const readOnly = await connectApp(reader.jar, reader2, { highlight: false });
+		readerOnlyApp = await registerClient({ name: "Reader Only" });
+		const readOnly = await connectApp(reader.jar, readerOnlyApp, { highlight: false });
+		readOnlyTokens = readOnly;
 		assert.equal(readOnly.scope, "pages:read");
 		neverCounted.push(readOnly.access_token, readOnly.refresh_token);
 		assert.equal((await (await mcp(readOnly.access_token, toolCall("list_open_tabs"))).json()).result.isError, false);
+		// It is not offered the highlight tool, and nothing it is told asks it to highlight:
+		// its model reads and answers, and does not try a tool that would be refused each time.
+		const offered = (await (await mcp(readOnly.access_token, rpc("tools/list"))).json()).result.tools;
+		assert.deepEqual(offered.map((tool) => tool.name).sort(), ["list_open_tabs", "read_open_page"]);
+		assert.equal(JSON.stringify(offered).includes("highlight"), false);
+		const told = (await (await mcp(readOnly.access_token, rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "Reader Only", version: "1" } }))).json()).result.instructions;
+		assert.equal(told.includes("highlight_on_page"), false);
+		assert.match(told, /not to highlight or add notes on them/);
+		assert.ok(told.includes(`${ORIGIN}/account`), "it can say where highlights are allowed");
+		// The app the reader allowed everything is offered all three, and the usual instructions.
+		assert.equal((await (await mcp(readerTokens.access_token, rpc("tools/list"))).json()).result.tools.length, 3);
+		assert.match((await (await mcp(readerTokens.access_token, rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {} }))).json()).result.instructions, /call highlight_on_page to mark the passages/);
+		// A highlight call all the same is answered as a tool result, for the model to read and pass on.
 		const refused = await mcp(readOnly.access_token, toolCall("highlight_on_page", { highlights: [{ quote: "a passage of five words here" }] }));
-		assert.equal(refused.status, 403);
-		assert.match(refused.headers.get("www-authenticate"), /error="insufficient_scope"/);
-		assert.match(refused.headers.get("www-authenticate"), /scope="pages:read pages:highlight"/);
+		assert.equal(refused.status, 200);
+		assert.equal(refused.headers.get("www-authenticate"), null);
+		const refusedBody = await refused.json();
+		assert.equal(refusedBody.result.isError, true);
+		assert.match(toolText(refusedBody), /not to highlight or add notes on them/);
+		assert.ok(toolText(refusedBody).includes(`${ORIGIN}/account`));
 		assert.equal(chromeSocket.calls.length, 3, "the browser was asked for the list only");
 
 		// An app that asked for reading alone is not offered highlighting.
@@ -677,6 +762,123 @@ try {
 	});
 
 	// --- The account page ------------------------------------------------------------------
+
+	await test("highlighting can be allowed later, or stopped, on the account page: it applies at once and by app, only to the person's own apps, and is never let through on a guess", async () => {
+		const page = async (jar = reader.jar) => (await call("/account", { jar })).text();
+		const appRows = (html) =>
+			[...html.matchAll(/<li><span>([^<]*)<br><span class="muted">[^<]*<br>([^<]*)<\/span><\/span><span class="row-actions"><form method="post" action="\/account\/apps\/highlight">.*?name="id" value="([^"]*)"><input type="hidden" name="allow" value="([01])"><button class="quiet" type="submit">([^<]*)<\/button>/g)].map((match) => ({
+				name: unescape(match[1]),
+				state: unescape(match[2]),
+				id: unescape(match[3]),
+				allow: match[4],
+				button: match[5],
+			}));
+		const row = async (name) => appRows(await page()).find((item) => item.name === name);
+		const tools = async (token) => (await (await mcp(token, rpc("tools/list"))).json()).result.tools.map((tool) => tool.name).sort();
+		const mark = async (token) => (await mcp(token, toolCall("highlight_on_page", { highlights: [{ quote: "a passage of five words here" }] }))).json();
+		const marksSeen = () => chromeSocket.calls.filter((item) => item.tool === "highlight_on_page").length;
+		const READ_ONLY = ["list_open_tabs", "read_open_page"];
+		const ALL = ["highlight_on_page", "list_open_tabs", "read_open_page"];
+		const db = await mf.getD1Database("ACCOUNTS_DB");
+		const kept = async (clientId) => (await db.prepare("SELECT highlight FROM app_permissions WHERE client_id = ?").bind(clientId).all()).results.map((item) => item.highlight);
+
+		// The page says what each app may do, and offers the other.
+		const form = field(await page(), "form");
+		const full = await row("Claude");
+		const limited = await row("Reader Only");
+		assert.deepEqual([full.state, full.button, full.allow], ["Reads your open pages, highlights and adds notes on them", "Stop highlights", "0"]);
+		assert.deepEqual([limited.state, limited.button, limited.allow], ["Reads your open pages. Highlights and notes are off", "Allow highlights", "1"]);
+		// Allowing an app records the box as it was left.
+		assert.deepEqual(await kept(readerOnlyApp.id), [0]);
+
+		// Not without the page's own form, and not for an app on another person's account.
+		assert.equal((await call("/account/apps/highlight", { jar: reader.jar, form: { form: "wrong", id: limited.id, allow: "1" } })).status, 400);
+		const nosy = await signIn("nosy@example.com");
+		assert.equal((await call("/account/apps/highlight", { jar: nosy.jar, form: { form: field(await page(nosy.jar), "form"), id: limited.id, allow: "1" } })).status, 303);
+		// Nor with a value that is neither.
+		assert.equal((await call("/account/apps/highlight", { jar: reader.jar, form: { form, id: limited.id, allow: "yes" } })).status, 303);
+		assert.deepEqual(await tools(readOnlyTokens.access_token), READ_ONLY, "none of them changed it");
+		assert.deepEqual(await kept(readerOnlyApp.id), [0]);
+
+		// Allowed later: the token the app already holds is offered the tool, and its call reaches the browser.
+		const before = marksSeen();
+		assert.equal((await call("/account/apps/highlight", { jar: reader.jar, form: { form, id: limited.id, allow: "1" } })).status, 303);
+		assert.deepEqual(await tools(readOnlyTokens.access_token), ALL);
+		assert.equal((await mark(readOnlyTokens.access_token)).result.isError, false);
+		assert.equal(marksSeen(), before + 1);
+		assert.deepEqual([(await row("Reader Only")).state, (await row("Reader Only")).button], ["Reads your open pages, highlights and adds notes on them", "Stop highlights"]);
+
+		// Stopped: an app that was allowed everything goes on reading and no longer highlights.
+		assert.equal((await call("/account/apps/highlight", { jar: reader.jar, form: { form, id: full.id, allow: "0" } })).status, 303);
+		assert.deepEqual(await tools(readerTokens.access_token), READ_ONLY);
+		const stopped = await mark(readerTokens.access_token);
+		assert.equal(stopped.result.isError, true);
+		assert.match(toolText(stopped), /not to highlight or add notes on them/);
+		assert.equal((await (await mcp(readerTokens.access_token, toolCall("list_open_tabs"))).json()).result.isError, false);
+		assert.equal(marksSeen(), before + 1, "the browser heard nothing of it");
+		assert.equal((await row("Claude")).button, "Allow highlights");
+		// The same app on another person's account is as that person left it.
+		assert.equal((await kept(claude.id)).length, 2);
+		assert.deepEqual((await kept(claude.id)).sort(), [0, 1]);
+		// And allowed again.
+		assert.equal((await call("/account/apps/highlight", { jar: reader.jar, form: { form, id: full.id, allow: "1" } })).status, 303);
+		assert.deepEqual(await tools(readerTokens.access_token), ALL);
+
+		// The record cannot be read: what an app is offered falls back on its token and reading goes on,
+		// but a highlight is not let through on a guess, since the person may have stopped it.
+		await db.prepare("ALTER TABLE app_permissions RENAME TO app_permissions_away").run();
+		try {
+			assert.deepEqual(await tools(readerTokens.access_token), ALL);
+			assert.deepEqual(await tools(readOnlyTokens.access_token), READ_ONLY);
+			assert.equal((await (await mcp(readerTokens.access_token, toolCall("read_open_page", { tab: 7 }))).json()).result.isError, false);
+			const unsure = await mark(readerTokens.access_token);
+			assert.equal(unsure.result.isError, true);
+			assert.match(toolText(unsure), /could not check just now/);
+			assert.equal(marksSeen(), before + 1);
+		} finally {
+			await db.prepare("ALTER TABLE app_permissions_away RENAME TO app_permissions").run();
+		}
+		assert.equal((await mark(readerTokens.access_token)).result.isError, false);
+
+		// Allowing an app again, the box decides. A registered app has one connection for a person (the newer
+		// replaces the older), and the choice goes when that is disconnected.
+		const brief = await registerClient({ name: "Short Lived" });
+		const first = await connectApp(reader.jar, brief);
+		assert.deepEqual(await kept(brief.id), [1]);
+		const second = await connectApp(reader.jar, brief, { highlight: false });
+		neverCounted.push(first.access_token, first.refresh_token, second.access_token, second.refresh_token);
+		assert.deepEqual(await kept(brief.id), [0]);
+		assert.equal((await mcp(first.access_token, rpc("tools/list"))).status, 401);
+		assert.deepEqual(await tools(second.access_token), READ_ONLY);
+		const briefRows = appRows(await page()).filter((item) => item.name === "Short Lived");
+		assert.equal(briefRows.length, 1);
+		assert.equal((await call("/account/apps/remove", { jar: reader.jar, form: { form, id: briefRows[0].id } })).status, 303);
+		assert.deepEqual(await kept(brief.id), []);
+
+		// An app that publishes its own description, as Claude does, has one id for every device and account
+		// of it, and each keeps its own connection. The choice is by app: both follow the latest, on the page
+		// and at the endpoint, and it is kept until the last of them is disconnected.
+		const shared = { id: CIMD_CLIENT_ID, redirectUri: CIMD_CALLBACK };
+		const sharedBefore = appRows(await page()).filter((item) => item.name === "Chat Example");
+		assert.equal(sharedBefore.length, 1);
+		assert.equal(sharedBefore[0].button, "Stop highlights");
+		const elsewhere = await connectApp(reader.jar, shared, { highlight: false });
+		neverCounted.push(elsewhere.access_token, elsewhere.refresh_token);
+		assert.deepEqual(await tools(elsewhere.access_token), READ_ONLY);
+		const sharedRows = appRows(await page()).filter((item) => item.name === "Chat Example");
+		assert.equal(sharedRows.length, 2);
+		assert.deepEqual(sharedRows.map((item) => item.button), ["Allow highlights", "Allow highlights"], "the earlier connection follows the latest choice");
+		assert.equal((await call("/account/apps/highlight", { jar: reader.jar, form: { form, id: sharedRows[0].id, allow: "1" } })).status, 303);
+		assert.deepEqual(await tools(elsewhere.access_token), ALL);
+		assert.deepEqual(appRows(await page()).filter((item) => item.name === "Chat Example").map((item) => item.button), ["Stop highlights", "Stop highlights"]);
+		// Disconnect the newer one: the choice stays for the one that is left.
+		const newer = sharedRows.find((item) => item.id !== sharedBefore[0].id);
+		assert.ok(newer, "the new connection has its own row");
+		assert.equal((await call("/account/apps/remove", { jar: reader.jar, form: { form, id: newer.id } })).status, 303);
+		assert.equal((await mcp(elsewhere.access_token, rpc("tools/list"))).status, 401);
+		assert.deepEqual(await kept(CIMD_CLIENT_ID), [1]);
+		assert.equal(appRows(await page()).filter((item) => item.name === "Chat Example").length, 1);
+	});
 
 	await test("the account page lists browsers and apps; removing either takes effect at once, and only with the page's own form", async () => {
 		const page = await call("/account", { jar: reader.jar });

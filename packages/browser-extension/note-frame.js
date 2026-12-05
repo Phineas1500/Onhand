@@ -29,7 +29,15 @@
 	// The page learns the note's size and nothing more. Measured on demand,
 	// because a hidden tab runs no resize callbacks.
 	let lastSize = "";
+	// Until the browser has given this frame's window a size, nothing in it
+	// is laid out and the note measures as nothing (or, for a moment, as one
+	// letter wide and very tall). On a tab in the background, which is where
+	// a chat app's notes are usually drawn since the person is in the chat,
+	// that size can arrive after the note is ready to be measured, and no
+	// event says when: a hidden tab gets no resize callbacks.
+	const sized = () => window.innerWidth > 0;
 	const report = () => {
+		if (!sized()) return;
 		let width = content.getBoundingClientRect().width;
 		if (!fill) {
 			// The width the note would take with room to spare: the page sizes
@@ -47,6 +55,25 @@
 		window.parent.postMessage({ type: "onhand-note-frame-size", token: name, ...size }, "*");
 	};
 	report();
+	if (!sized()) {
+		// Looked for between tasks, which a hidden tab does not slow down as
+		// it does timers; the size usually comes within a few milliseconds.
+		// Timers after that, for a frame that is given a size late.
+		const channel = new MessageChannel();
+		const started = performance.now();
+		channel.port1.onmessage = () => {
+			if (sized()) {
+				channel.port1.close();
+				report();
+			} else if (performance.now() - started < 300) {
+				channel.port2.postMessage(0);
+			} else {
+				channel.port1.close();
+				for (const ms of [500, 1500, 4000]) setTimeout(report, ms);
+			}
+		};
+		channel.port2.postMessage(0);
+	}
 	new ResizeObserver(report).observe(content);
 	document.fonts.addEventListener("loadingdone", report);
 	document.addEventListener("visibilitychange", report);

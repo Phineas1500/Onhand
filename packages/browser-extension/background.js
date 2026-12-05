@@ -17177,7 +17177,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 			return;
 		}
 
-		// Options page: is the connector on, and has a program connected to it?
+		// Options page and the side panel's menu: is the connector on, and has a
+		// program connected to it?
 		if (message?.type === "connector:status") {
 			if (!String(_sender?.url || "").startsWith(chrome.runtime.getURL(""))) {
 				sendResponse({ ok: false, error: "Only Onhand pages can read the connector's status." });
@@ -17185,14 +17186,22 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 			}
 			await syncConnector();
 			const account = await connectorAccount();
-			sendResponse({ ok: true, links: connectorLinks.map((entry) => ({ kind: entry.kind, state: entry.link.state() })), account: account ? { email: account.email } : null });
+			const switches = globalThis.OnhandConnector.switchesFromStored(
+				await chrome.storage.local.get({ [globalThis.OnhandConnector.ENABLED_STORAGE_KEY]: false, [globalThis.OnhandConnector.LOCAL_ENABLED_STORAGE_KEY]: null }),
+			);
+			sendResponse({ ok: true, web: switches.web, links: connectorLinks.map((entry) => ({ kind: entry.kind, state: entry.link.state() })), account: account ? { email: account.email } : null });
 			return;
 		}
 
-		// Options page: sign this browser in to an Onhand account, or out of it.
-		if (message?.type === "connector:account:signin" || message?.type === "connector:account:signout") {
+		// Options page and the side panel's menu: sign this browser in to an
+		// Onhand account, or out of it.
+		if (message?.type === "connector:account:signin" || message?.type === "connector:account:signout" || message?.type === "connector:account:manage") {
 			if (!String(_sender?.url || "").startsWith(chrome.runtime.getURL(""))) {
 				sendResponse({ ok: false, error: "Only Onhand pages can change the connector's account." });
+				return;
+			}
+			if (message.type === "connector:account:manage") {
+				sendResponse(await openConnectorAccountPage(_sender?.tab));
 				return;
 			}
 			sendResponse(message.type === "connector:account:signin" ? await startConnectorAccountSignIn(_sender?.tab) : await signOutConnectorAccount());
@@ -18172,11 +18181,11 @@ const connectorToolDeps = {
 	// link the app can cite. Returns one link per mark, in order.
 	// Which conversation in the chat app a call belongs to, with the tab made
 	// ready for it (another conversation's marks are cleared from it).
-	async beginMarks({ client, chat, question, tab }) {
-		return await getOnhandBrowserRuntime().beginConnectorMarks({ client, chat, question, tabId: tab?.id });
+	async beginMarks({ client, chat, tab }) {
+		return await getOnhandBrowserRuntime().beginConnectorMarks({ client, chat, tabId: tab?.id });
 	},
-	async recordMarks({ client, chat, question, marks }) {
-		const saved = await getOnhandBrowserRuntime().recordConnectorMarks({ client, chat, question, marks });
+	async recordMarks({ client, chat, marks }) {
+		const saved = await getOnhandBrowserRuntime().recordConnectorMarks({ client, chat, marks });
 		const sessionId = String(saved?.sessionId || "");
 		const actionKeys = Array.isArray(saved?.actionKeys) ? saved.actionKeys : [];
 		const sites = Array.isArray(saved?.sites) ? saved.sites : [];
@@ -18371,18 +18380,35 @@ async function startConnectorAccountSignIn(openerTab) {
 	// Asked only now that the reader has chosen to sign in: does this relay
 	// have accounts at all?
 	const base = connector.relayWebBase(await connectorRelayUrl());
-	const offered = await fetch(`${base}/.well-known/oauth-protected-resource/mcp`, { credentials: "omit" }).then(
+	// With a time limit: the reader is waiting on a button, and a relay that
+	// never answers should end in the message below, not in nothing.
+	const offered = await fetch(`${base}/.well-known/oauth-protected-resource/mcp`, { credentials: "omit", signal: AbortSignal.timeout(8000) }).then(
 		(response) => response.ok,
 		() => false,
 	);
-	if (!offered) return { ok: false, error: "Onhand accounts cannot be reached right now. The private link below works without one." };
+	if (!offered) return { ok: false, error: "Onhand's sign-in cannot be reached right now. Check your connection and try again." };
 	const verifier = connector.generatePairingCode();
 	const state = Array.from(crypto.getRandomValues(new Uint8Array(16)), (value) => value.toString(16).padStart(2, "0")).join("");
 	await connectorSessionStorage().set({ [connector.ACCOUNT_PENDING_STORAGE_KEY]: { state, verifier, at: Date.now() } });
-	const url = connector.accountConnectAddress(await connectorRelayUrl(), { challenge: await connector.s256(verifier), state, name: connectorBrowserName() });
+	const theme = (await chrome.storage.local.get({ [ONHAND_THEME_STORAGE_KEY]: "light" }))[ONHAND_THEME_STORAGE_KEY];
+	const url = connector.accountConnectAddress(await connectorRelayUrl(), { challenge: await connector.s256(verifier), state, name: connectorBrowserName(), theme });
 	const beside = typeof openerTab?.id === "number" ? { openerTabId: openerTab.id, index: openerTab.index + 1, windowId: openerTab.windowId } : {};
 	await chrome.tabs.create({ url, ...beside });
 	return { ok: true };
+}
+
+// The account's page on the relay, in a new tab and in Onhand's theme. The
+// page asks for a sign-in of its own when this browser has none there.
+async function openConnectorAccountPage(openerTab) {
+	const theme = (await chrome.storage.local.get({ [ONHAND_THEME_STORAGE_KEY]: "light" }))[ONHAND_THEME_STORAGE_KEY];
+	const url = globalThis.OnhandConnector.accountPageAddress(await connectorRelayUrl(), theme);
+	const beside = typeof openerTab?.id === "number" ? { openerTabId: openerTab.id, index: openerTab.index + 1, windowId: openerTab.windowId } : {};
+	try {
+		await chrome.tabs.create({ url, ...beside });
+		return { ok: true };
+	} catch (error) {
+		return { ok: false, error: error?.message || "Could not open your account page." };
+	}
 }
 
 // A tab reached the address the connect page ends at.
@@ -18403,7 +18429,11 @@ async function finishConnectorAccountSignIn(tabId, address) {
 	const account = response.ok ? connector.accountFromStored(await response.json().catch(() => null)) : null;
 	// The page says what to do when its tab stays open.
 	if (!account) return { finished: false, reason: "refused" };
-	await chrome.storage.local.set({ [connector.ACCOUNT_STORAGE_KEY]: account });
+	// Signed in, and chat websites on: the reader said yes to both on the
+	// relay's page, wherever they started from (the side panel's menu has no
+	// switch to turn on first).
+	const switches = await chrome.storage.local.get({ [connector.ENABLED_STORAGE_KEY]: false, [connector.LOCAL_ENABLED_STORAGE_KEY]: null });
+	await chrome.storage.local.set(connector.signedInUpdate(switches, account));
 	await chrome.tabs.remove(tabId).catch(() => {});
 	return { finished: true };
 }
@@ -18464,13 +18494,12 @@ async function syncConnectorNow() {
 	const account = connector.accountFromStored(stored[connector.ACCOUNT_STORAGE_KEY]);
 	const relayUrl = connector.relayUrlInUse(stored[connector.RELAY_URL_STORAGE_KEY]);
 	// Each switch opens its own link: a program on this computer is dialed
-	// only when its switch is on, and the relay only when chat websites are.
-	// With that switch on, a signed-in browser has a second link to the
-	// relay, proved with the browser's key and not the pairing code: the
-	// one an app that signed in to the same account is sent down.
+	// only when its switch is on, with the pairing code. The relay is dialed
+	// only when chat websites are on and this browser is signed in to an
+	// Onhand account, and that link is proved with the browser's key: it is
+	// the one an app that signed in to the same account is sent down.
 	const targets = [
 		...(paired && switches.local ? [{ kind: "local", baseUrl: connector.DEFAULT_LOCAL_URL, token }] : []),
-		...(paired && switches.web ? [{ kind: "relay", baseUrl: relayUrl, token }] : []),
 		...(account && switches.web ? [{ kind: "account", baseUrl: relayUrl, token: account.browserKey, id: account.browserId }] : []),
 	];
 	const enabled = targets.length > 0;

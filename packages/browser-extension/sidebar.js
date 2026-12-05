@@ -10,6 +10,10 @@
 	const HOST_ID = "onhand-extension-sidebar-host";
 	const HOST_SELECTOR = `[id="${HOST_ID}"]`;
 	const SIDEBAR_THEME_STORAGE_KEY = "onhandSidebarTheme";
+	// The Onhand account this browser is signed in to, for the menu's Account
+	// row (connector.js keeps it; the service worker answers what it holds).
+	const CONNECTOR_ACCOUNT_STORAGE_KEY = "onhandConnectorAccount";
+	const CONNECTOR_ENABLED_STORAGE_KEY = "onhandConnectorEnabled";
 	// Spaced-review nudge is hidden for now; the scheduling backend
 	// (listDueReviews/snoozeReview) still runs so this can flip back on.
 	const REVIEW_NUDGE_ENABLED = false;
@@ -2052,6 +2056,50 @@
 				flex-wrap: wrap;
 				gap: 7px;
 			}
+			.onhand-menu-account[hidden] {
+				display: none;
+			}
+			.onhand-menu-account-row {
+				flex-wrap: wrap;
+				align-items: center;
+				justify-content: space-between;
+				gap: 7px 10px;
+			}
+			.onhand-menu-account-buttons {
+				display: flex;
+				flex: 0 0 auto;
+				gap: 7px;
+			}
+			.onhand-menu-account-row .session-button {
+				flex: 0 0 auto;
+			}
+			.onhand-menu-account-row .session-button[hidden] {
+				display: none;
+			}
+			.onhand-menu-account-status {
+				flex: 1 1 9rem;
+				min-width: 0;
+				overflow-wrap: anywhere;
+				color: var(--rm-text);
+				font: 12px/1.4 var(--rm-font-serif);
+				text-transform: none;
+				letter-spacing: 0;
+			}
+			.onhand-menu-account-guide {
+				align-self: flex-start;
+				padding: 0;
+				border: 0;
+				background: none;
+				color: var(--rm-pine);
+				font: 12px/1.4 var(--rm-font-serif);
+				text-transform: none;
+				letter-spacing: 0;
+				text-decoration: underline;
+				cursor: pointer;
+			}
+			.onhand-menu-account-guide[hidden] {
+				display: none;
+			}
 			.onhand-menu-actions .session-button {
 				border: 1px solid var(--rm-surface-2);
 				background: var(--rm-mantle);
@@ -3910,6 +3958,17 @@
 								<option value="system">System</option>
 							</select>
 							</label>
+						<div id="accountField" class="onhand-menu-field onhand-menu-account" hidden>
+							<span>Account</span>
+							<div class="onhand-menu-actions onhand-menu-account-row">
+								<span id="accountStatus" class="onhand-menu-account-status" role="status"></span>
+								<span class="onhand-menu-account-buttons">
+									<button id="accountManageButton" class="session-button" type="button" hidden>Manage account ↗</button>
+									<button id="accountButton" class="session-button" type="button">Sign in</button>
+								</span>
+							</div>
+							<button id="accountGuideButton" class="onhand-menu-account-guide" type="button" hidden>How to add Onhand to ChatGPT or Claude ↗</button>
+						</div>
 								<div class="onhand-menu-actions">
 									<button id="newSessionButton" class="session-button" type="button">New</button>
 									<button id="openPdfViewerButton" class="session-button" type="button">Open PDF</button>
@@ -4033,6 +4092,11 @@
 	const copyNotesButton = shadow.getElementById("copyNotesButton");
 	const downloadNotesButton = shadow.getElementById("downloadNotesButton");
 	const optionsButton = shadow.getElementById("optionsButton");
+	const accountFieldEl = shadow.getElementById("accountField");
+	const accountStatusEl = shadow.getElementById("accountStatus");
+	const accountButton = shadow.getElementById("accountButton");
+	const accountGuideButton = shadow.getElementById("accountGuideButton");
+	const accountManageButton = shadow.getElementById("accountManageButton");
 	const deleteSessionButton = shadow.getElementById("deleteSessionButton");
 	const messagesEl = shadow.getElementById("messages");
 	const activityEl = shadow.getElementById("activity");
@@ -8506,7 +8570,105 @@
 	function setMenuOpen(nextOpen) {
 		menuPanel.hidden = !nextOpen;
 		menuButton.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+		if (nextOpen) void refreshAccountMenu();
 	}
+
+	// The menu's Account row: the Onhand account that lets ChatGPT or Claude
+	// read and highlight this browser's pages (the connector). Signing in
+	// starts here or in Options; the rest of Onhand needs no account. Not in
+	// Firefox builds, which leave the connector out.
+	const ACCOUNT_SIGNED_OUT_TEXT = "Lets ChatGPT or Claude read and highlight your open pages.";
+	const ACCOUNT_GUIDE_URL = "https://useonhand.com/use-onhand-with-chatgpt-and-claude.html";
+	const ACCOUNT_NOTE_MS = 8000;
+	const ACCOUNT_SIGN_IN_WAIT_MS = 15 * 60 * 1000;
+	let accountSignedIn = false;
+	// A line that answers what the reader just did, shown for a few seconds
+	// in place of the usual one.
+	let accountNote = "";
+	let accountNoteUntil = 0;
+	// When a sign-in was started from this menu, so its result can be shown
+	// here when the sign-in tab closes.
+	let accountSignInStartedAt = 0;
+	function setAccountNote(text) {
+		accountNote = text;
+		accountNoteUntil = Date.now() + ACCOUNT_NOTE_MS;
+	}
+	// email: shown as text, never as markup.
+	function renderAccountMenu({ signedIn, email = "", web = true }) {
+		accountSignedIn = signedIn;
+		accountFieldEl.hidden = false;
+		accountButton.textContent = signedIn ? "Sign out" : "Sign in";
+		accountGuideButton.hidden = !signedIn;
+		accountManageButton.hidden = !signedIn;
+		const usual = !signedIn ? ACCOUNT_SIGNED_OUT_TEXT : `${email || "Signed in"}${web ? "" : " · chat apps are turned off in Options"}`;
+		accountStatusEl.textContent = Date.now() < accountNoteUntil ? accountNote : usual;
+	}
+	async function refreshAccountMenu() {
+		if (IS_FIREFOX) return;
+		const response = await chrome.runtime.sendMessage({ type: "connector:status" }).catch(() => null);
+		if (!response?.ok) return;
+		const signedIn = Boolean(response.account);
+		// The sign-in this menu started has finished: say so where it began.
+		if (signedIn && !accountSignedIn && Date.now() - accountSignInStartedAt < ACCOUNT_SIGN_IN_WAIT_MS) {
+			accountSignInStartedAt = 0;
+			setAccountNote(`Signed in${response.account?.email ? ` as ${response.account.email}` : ""}. Next, add Onhand in ChatGPT or Claude.`);
+			menuPanel.hidden = false;
+			menuButton.setAttribute("aria-expanded", "true");
+		}
+		renderAccountMenu({ signedIn, email: response.account?.email || "", web: response.web !== false });
+	}
+	accountButton.addEventListener("click", async () => {
+		accountButton.disabled = true;
+		try {
+			if (accountSignedIn) {
+				// The row is redrawn as soon as the stored account goes, which
+				// is when this browser is signed out. The answer is not waited
+				// for: it comes only once the relay has been told, and a slow
+				// relay would leave the button dead in the meantime.
+				setAccountNote("Signed out. Chat apps can no longer reach this browser.");
+				chrome.runtime.sendMessage({ type: "connector:account:signout" }).then(
+					(response) => (response?.ok ? null : response?.error || "Could not sign out."),
+					(error) => error?.message || String(error),
+				).then((failure) => {
+					if (!failure) return;
+					setAccountNote(failure);
+					void refreshAccountMenu();
+				});
+				return;
+			}
+			// The sign-in page opens in a tab; the row is redrawn when the
+			// stored account changes.
+			const response = await chrome.runtime.sendMessage({ type: "connector:account:signin" });
+			if (response?.ok) {
+				accountSignInStartedAt = Date.now();
+				setMenuOpen(false);
+			} else {
+				setAccountNote(response?.error || "Could not start signing in.");
+				await refreshAccountMenu();
+			}
+		} catch (error) {
+			setAccountNote(error?.message || String(error));
+			await refreshAccountMenu();
+		} finally {
+			accountButton.disabled = false;
+		}
+	});
+	accountGuideButton.addEventListener("click", () => {
+		void chrome.tabs.create({ url: ACCOUNT_GUIDE_URL, active: true }).catch(() => {});
+	});
+	// The account's own page on the relay: the browsers and chat apps on the
+	// account, what each app may do, and deleting the account. The service
+	// worker opens it, since it knows the relay and Onhand's theme.
+	accountManageButton.addEventListener("click", async () => {
+		const response = await chrome.runtime.sendMessage({ type: "connector:account:manage" }).catch((error) => ({ ok: false, error: error?.message || String(error) }));
+		if (response?.ok) {
+			setMenuOpen(false);
+			return;
+		}
+		setAccountNote(response?.error || "Could not open your account page.");
+		await refreshAccountMenu();
+	});
+	void refreshAccountMenu();
 
 	function eventTargetsMenu(event) {
 		const path = typeof event.composedPath === "function" ? event.composedPath() : [];
@@ -9387,6 +9549,9 @@
 				applySidebarTheme(changes[SIDEBAR_THEME_STORAGE_KEY].newValue);
 				themeSelect.value = sidebarTheme;
 			}
+			// Signed in (in the tab the sign-in opened), signed out, or the
+			// chat-websites switch changed in Options.
+			if (changes[CONNECTOR_ACCOUNT_STORAGE_KEY] || changes[CONNECTOR_ENABLED_STORAGE_KEY]) void refreshAccountMenu();
 			const quickOpenRequest = changes[SIDEBAR_QUICK_OPEN_REQUEST_KEY]?.newValue;
 			if (quickOpenRequest) void handleQuickOpenRequest(quickOpenRequest);
 			if (changes[ANSWERED_QUESTIONS_STORAGE_KEY]) {

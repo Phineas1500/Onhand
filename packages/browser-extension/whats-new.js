@@ -8,6 +8,14 @@
 // releases sees the newest few lines.
 globalThis.ONHAND_WHATS_NEW = Object.freeze([
 	{
+		version: "0.5.1",
+		items: [
+			"Chrome and Edge: ChatGPT and Claude now connect through a free Onhand account. Choose Sign in on Onhand's menu. Private links are retired.",
+			"Chrome and Edge: you decide whether each chat app may highlight or only read your pages. Change it any time under Manage account.",
+			"Questions that compare a paper with your own work or another source read further into it, not only its opening pages.",
+		],
+	},
+	{
 		version: "0.5.0",
 		items: [
 			"New in Chrome and Edge (experimental): ChatGPT and Claude can read and highlight your open pages. Turn it on in options, “Other AI apps”.",

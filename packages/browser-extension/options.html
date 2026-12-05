@@ -255,6 +255,31 @@
         cursor: not-allowed;
       }
 
+      button.small {
+        padding: 4px 8px;
+        font-size: 10.5px;
+      }
+
+      /* The address a chat app is given: shown as text, since it is the same
+         for everyone, with a small Copy beside it. */
+      .connector-address {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px 8px;
+        margin: 8px 0 6px;
+        color: var(--rm-subtext);
+        font-size: 12.5px;
+        line-height: 1.45;
+      }
+
+      .connector-address code {
+        color: var(--rm-text);
+        font-size: 12px;
+        overflow-wrap: anywhere;
+        user-select: all;
+      }
+
       button.primary {
         border: 0;
         border-radius: 3px;
@@ -633,36 +658,27 @@
             <input id="connectorEnabled" type="checkbox" />
             <span>Let chat websites I connect (ChatGPT, Claude) read and highlight my open pages (experimental)</span>
           </label>
-          <p class="help">A chat website you connect below can see which pages you have open, read them and highlight passages on them, so its answers can point at the page. It can also save highlights for pages it found by searching the web: Onhand opens such a page only when you follow a highlight's link, or choose Restore pages for that conversation. The model is the chat app's, not Onhand's. Page text reaches the chat app through Onhand's relay (connect.useonhand.com), which passes it on and does not store it. Every page an app reads is listed below, under “Pages these apps have read”.</p>
+          <p class="help">A chat website you connect with your Onhand account can see which pages you have open, read them and highlight passages on them, so its answers can point at the page. It can also save highlights for pages it found by searching the web: Onhand opens such a page only when you follow a highlight's link, or choose Restore pages for that conversation. The model is the chat app's, not Onhand's. Page text reaches the chat app through Onhand's relay (connect.useonhand.com), which passes it on and does not store it. Every page an app reads is listed below, under “Pages these apps have read”.</p>
         </div>
         <div id="connectorDetails" hidden>
           <div id="connectorAccountField" class="field">
-            <label>Connect with an Onhand account (optional)</label>
+            <label>Onhand account</label>
             <div id="connectorAccountSignedOut">
+              <p class="help" role="status">On, but no app can reach this browser until you sign in.</p>
               <button id="connectorAccountSignIn" type="button">Sign in</button>
-              <p class="help">With an account there is nothing to paste and no link to keep secret: you add Onhand to a chat app once and sign in there. Onhand works the same without an account. The account holds your email address and which browsers and apps you connected, never your pages.</p>
+              <p class="help">A chat website finds this browser through an Onhand account, so sign in here first. Then add Onhand to ChatGPT or Claude and sign in to the same account there. <a href="https://useonhand.com/use-onhand-with-chatgpt-and-claude.html" target="_blank" rel="noopener">Setup steps</a>. The account holds your email address and which browsers and apps you connected, never your pages. The rest of Onhand needs no account.</p>
+              <p id="connectorLinkRetiredNote" class="help" hidden>Private connector links have been replaced by signing in. If you pasted a link into a chat app, remove that connector there, then add Onhand again with the address you get after signing in.</p>
             </div>
             <div id="connectorAccountSignedIn" hidden>
               <p id="connectorAccountStatus" class="help" role="status"></p>
-              <button id="copyConnectorAccountAddress" type="button">Copy connector address</button>
+              <p class="connector-address">
+                <span>Address for ChatGPT or Claude:</span>
+                <code id="connectorAccountAddress">https://connect.useonhand.com/mcp</code>
+                <button id="copyConnectorAccountAddress" type="button" class="small" aria-label="Copy the address">Copy</button>
+              </p>
+              <p class="help">Paste it where ChatGPT or Claude asks for a custom connector's address, then sign in to Onhand when the app asks. <a href="https://useonhand.com/use-onhand-with-chatgpt-and-claude.html" target="_blank" rel="noopener">Setup steps</a>. The address is the same for everyone and is no secret: signing in is what makes it yours. <a id="connectorAccountManage" href="https://connect.useonhand.com/account" target="_blank" rel="noopener">See the browsers and apps on your account</a>.</p>
               <button id="connectorAccountSignOut" type="button">Sign out</button>
-              <p class="help">Give this address to ChatGPT or Claude where it asks for a custom connector's address, then sign in to Onhand when the app asks. The address is the same for everyone and is no secret: signing in is what makes it yours. <a id="connectorAccountManage" href="https://connect.useonhand.com/account" target="_blank" rel="noopener">See the browsers and apps on your account</a>.</p>
             </div>
-          </div>
-          <div id="connectorLinkField" class="field">
-            <label>Or use a private link, with no account</label>
-            <p id="connectorStatus" class="help" role="status"></p>
-            <button id="copyConnectorLink" type="button">Copy connector link</button>
-            <p class="help">Paste it where ChatGPT or Claude asks for a custom connector's address. <a href="https://useonhand.com/use-onhand-with-chatgpt-and-claude.html" target="_blank" rel="noopener">Setup steps</a>. Anyone who has this link can read the pages open in this browser, so treat it like a password.</p>
-          </div>
-          <div class="field">
-            <label>Replace the link</label>
-            <button id="newConnectorLink" type="button">Make a new link</button>
-            <span id="newConnectorLinkConfirm" hidden>
-              <button id="confirmNewConnectorLink" type="button" class="danger">Replace it</button>
-              <button id="cancelNewConnectorLink" type="button">Keep it</button>
-            </span>
-            <p id="newConnectorLinkHelp" class="help">Use this if the link may have reached someone else. The old link stops working at once, so each app you connected needs the new one.</p>
           </div>
         </div>
         <details id="connectorReads">
@@ -688,7 +704,12 @@
             <div class="field">
               <label>Pairing code</label>
               <button id="copyConnectorToken" type="button">Copy pairing code</button>
-              <p class="help">The connector program needs this code. Anyone who has it can read pages open in this browser, so treat it like a password. It is the same code the link above carries: making a new link makes a new code.</p>
+              <button id="newConnectorCode" type="button">Make a new code</button>
+              <span id="newConnectorCodeConfirm" hidden>
+                <button id="confirmNewConnectorCode" type="button" class="danger">Replace it</button>
+                <button id="cancelNewConnectorCode" type="button">Keep it</button>
+              </span>
+              <p class="help">The connector program needs this code. A program on this computer that has it can read pages open in this browser, so treat it like a password. If it may have reached someone else, make a new one: the old code stops working at once, and the program needs the new one.</p>
             </div>
           </div>
         </details>

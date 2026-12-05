@@ -6,7 +6,7 @@ It is experimental and off until the reader turns it on. Reader-facing setup ste
 
 ## Two paths, two switches
 
-Both switches are in the options page under **Other AI apps**.
+Both switches are in the options page under **Other AI apps**. Signing in, which a chat website needs, is also on the side panel's menu (its **Account** row), so a reader never has to open the options page to connect a chat app.
 
 | | Chat websites | A program on this computer |
 |---|---|---|
@@ -14,35 +14,36 @@ Both switches are in the options page under **Other AI apps**.
 | Storage key | `onhandConnectorEnabled` | `onhandConnectorLocalEnabled` |
 | What the extension connects to | The relay, `wss://connect.useonhand.com` | `ws://127.0.0.1:8793` |
 | Code | `workers/connector/` | `connector/local-server.mjs` ([readme](../connector/README.md)) |
-| What the app is given | The connector link, `https://connect.useonhand.com/mcp/<pairing code>` | The pairing code, as `ONHAND_CONNECTOR_TOKEN` |
+| What the app is given | One address for everyone, `https://connect.useonhand.com/mcp`, and a sign-in to the reader's Onhand account | The pairing code, as `ONHAND_CONNECTOR_TOKEN` |
+| What else it needs | This browser signed in to that account (**Sign in**, on the side panel's menu or under the switch) | Nothing |
 
-Each switch opens only its own connection. An install from before there were two switches (the one old switch turned both on) keeps both until the reader changes either.
+Each switch opens only its own connection. The chat-websites switch opens one only once the browser is signed in: an account is the only way a chat website reaches a browser (see "Accounts", and "Pasted links, being phased out"). An install from before there were two switches (the one old switch turned both on) keeps both until the reader changes either.
 
 The shared MCP logic, including the tool definitions, is `connector/mcp-core.mjs`. The extension side is `packages/browser-extension/connector.js`, wired up at the end of `background.js`.
 
 Firefox builds hide the section: the connector has not been run in Onhand's Firefox build.
 
-## Pairing
+## Pairing (a program on this computer)
 
-The pairing code is 43 random characters, made in the options page the first time a switch is turned on. The extension and the program or relay prove to each other that they hold it by signing each other's nonces; the code itself is sent only inside the relay's address, over TLS.
+The pairing code is 43 random characters, made in the options page the first time the developers' switch is turned on. The extension and the program prove to each other that they hold it by signing each other's nonces; the code itself is never sent.
 
-Anyone who has the code, or the link that carries it, can read the pages open in that browser while a switch is on. **Make a new link** in the options page replaces the code: the extension closes its connections and opens them with the new one, so the old link and code stop working at once.
+A program on the same computer that has the code can read the pages open in that browser while the switch is on. **Make a new code** in the options page replaces it: the extension closes its connection and opens it with the new one, so the old code stops working at once.
 
-## Accounts (on at the relay, not yet in a release)
+## Accounts (the way in for chat websites)
 
-An optional Onhand account is a second way for a chat website to find a reader's browser. The pasted link stays, and Onhand itself needs no account. With an account, every reader gives a chat app the same address, `https://connect.useonhand.com/mcp`, and the app sends them to Onhand to sign in (OAuth 2.1 with PKCE). That is what the Claude, ChatGPT and Gemini directories ask for: one address for a listing, and a sign-in.
+A chat website finds a reader's browser through an Onhand account, and no other way. Every reader gives a chat app the same address, `https://connect.useonhand.com/mcp`, and the app sends them to Onhand to sign in (OAuth 2.1 with PKCE). That is also what the Claude, ChatGPT and Gemini directories ask for: one address for a listing, and a sign-in. The rest of Onhand needs no account.
 
-| | Pasted link | Account |
-|---|---|---|
-| Address the app is given | `https://connect.useonhand.com/mcp/<pairing code>` | `https://connect.useonhand.com/mcp` |
-| What tells the relay whose browser | The pairing code in the address | A token the app got when the reader signed in and allowed it |
-| The extension's connection | `/socket/<pairing code>` | `/socket/a/<browser id>`, proved with that browser's key |
-| Relay object (one class, `ConnectorRelay`) | Named by the SHA-256 of the pairing code | Named `account:<user id>`, one connection per signed-in browser |
-| Ended by | **Make a new link** | **Sign out** in settings, or removing the browser or the app on the account page |
+| | |
+|---|---|
+| Address the app is given | `https://connect.useonhand.com/mcp` |
+| What tells the relay whose browser | A token the app got when the reader signed in and allowed it |
+| The extension's connection | `/socket/a/<browser id>`, proved with that browser's key |
+| Relay object (`ConnectorRelay`) | Named `account:<user id>`, one connection per signed-in browser |
+| Ended by | **Sign out** on the menu or in settings, or removing the browser or the app on the account page |
 
-Both need the chat-websites switch on. Turning it off closes both connections and keeps the sign-in.
+The connection needs the chat-websites switch on. Turning it off closes the connection and keeps the sign-in.
 
-**Where the code is.** `workers/connector/src/`: `account-routes.mjs` (sign-in, consent, the account page, the endpoint), `accounts.mjs` (the tables), `pages.mjs` (the HTML), `review-account.mjs`, `common.mjs` (what both ways in share), and `migrations/0001_accounts.sql`. The OAuth protocol itself (discovery documents, client registration, the token endpoint, token storage as hashes) is `@cloudflare/workers-oauth-provider`. The extension's half is in `connector.js` (the "Account" part) and at the end of `background.js`.
+**Where the code is.** `workers/connector/src/`: `account-routes.mjs` (sign-in, consent, the account page, the endpoint), `accounts.mjs` (the tables), `pages.mjs` (the HTML), `review-account.mjs`, `common.mjs` (what the endpoints share), and `migrations/0001_accounts.sql`. The OAuth protocol itself (discovery documents, client registration, the token endpoint, token storage as hashes) is `@cloudflare/workers-oauth-provider`. The extension's half is in `connector.js` (the "Account" part) and at the end of `background.js`.
 
 **Signing in.** No passwords. Either or both of:
 
@@ -51,23 +52,25 @@ Both need the chat-websites switch on. Turning it off closes both connections an
 
 The sign-in page shows whichever is configured. The first sign-in makes the account.
 
-**Signing a browser in.** The reader chooses **Sign in** under Other AI apps. The extension keeps a secret and opens the relay's page with a hash of it; the reader signs in and confirms; the page ends at an address with a one-time grant after its `#`, which the extension reads from the tab and trades, with the secret, for that browser's key. A page cannot finish a sign-in the extension did not start, and the key is stored at the relay only as a hash.
+**Signing a browser in.** The reader chooses **Sign in** on the side panel's menu, or under Other AI apps in the options page. Both send the service worker the same message (`connector:account:signin`). The extension keeps a secret and opens the relay's page with a hash of it; the reader signs in and confirms; the page ends at an address with a one-time grant after its `#`, which the extension reads from the tab and trades, with the secret, for that browser's key. A page cannot finish a sign-in the extension did not start, and the key is stored at the relay only as a hash.
+
+A finished sign-in also turns the chat-websites switch on (`signedInUpdate` in `connector.js`). The relay's page has just asked the reader whether apps on the account may read this browser's pages, and the menu has no switch to turn on first. It writes the developers' switch as it stands, so an install from before there were two switches does not have it turned on by this. Signing out leaves the switch alone.
+
+**The pages' theme.** The relay's pages are light or dark as Onhand is, not as the system is: Onhand is light unless the reader picks otherwise, and a light side panel that opens a dark sign-in page looks like a different product. The extension names its theme when it opens a page (`?theme=light`, `dark` or `system`). The relay keeps `light` or `dark` in a cookie, `__Host-onhand-theme`, that holds only that word, for a year, and writes it on `<html>` as `data-theme` for every page it serves (`withTheme` in `pages.mjs`), so the pages a chat app later sends the reader to in the same browser match too. `system` clears the cookie, and with no cookie the pages follow the system. Nothing under `/mcp` is touched. A relay from before this ignores the word, and an extension from before this sends none, so the two can ship in either order.
 
 **Allowing an app.** The consent page names the app, says whether Onhand could check that name (an app that publishes its own description is named with its domain; one that registered itself is not), shows where access goes, and lets the reader leave highlighting out. Two permissions: `pages:read` and `pages:highlight`. Access tokens last an hour; an app unused for 90 days has to be allowed again.
 
-**The account page** (`/account`) lists the browsers and apps and removes either at once, and deletes the account.
+**An app that may read but not highlight** is not offered `highlight_on_page` and is told nothing that asks it to highlight (`READ_ONLY_TOOLS` and `readOnlyInstructions` in `connector/mcp-core.mjs`), so its model reads and answers and does not spend a call on a tool that would be refused each time. Its instructions say where the reader can allow highlights. A highlight call from it all the same (it listed its tools before the reader stopped highlighting) is answered as a tool result that says so, and nothing reaches the browser.
+
+**Changing it later.** The reader's latest choice is kept by app in `app_permissions` (written when they allow the app, and by **Allow highlights** / **Stop highlights** on the account page) and comes before the scope of the app's token, which records only the first choice. So a change applies to the token the app already holds, with nothing to reconnect; an app that keeps its list of tools for a conversation notices in its next one. It is by app, not by connection: an app that publishes its own description (Claude) has one id for every device and account of it, and all of a reader's connections of it follow the latest choice. An app allowed before choices were recorded has no row, and its token's scope stands. If the record cannot be read, what the app is offered falls back on its token, and a highlight call is refused for the moment rather than let through on a guess, since the reader may have stopped highlighting.
+
+**The account page** (`/account`) lists the browsers and apps and removes either at once, says what each app may do and changes it, and deletes the account. A signed-in reader reaches it from **Manage account** in the side panel's menu, beside Sign out, or from the link in settings; both open it in Onhand's theme.
 
 **The review account** (`REVIEW_EMAIL`, `REVIEW_PASSWORD`) is for store and directory reviewers, who cannot read an inbox for a code. It is the only account with a password, it is answered from two sample pages in `review-account.mjs`, and no browser can be connected to it, since every reviewer knows the password.
 
-**What the relay keeps for an account.** The email address; Google's id for the person if they signed in with Google; for each browser a label such as "Chrome on macOS", a hash of its key and when it was last seen; for each app the name it gave and the site access goes to; hashes of sessions and tokens. Never page text, titles or addresses. A code asked for and never used is forgotten a day later.
+**What the relay keeps for an account.** The email address; Google's id for the person if they signed in with Google; for each browser a label such as "Chrome on macOS", a hash of its key and when it was last seen; for each app the name it gave, the site access goes to and whether it may highlight; hashes of sessions and tokens. Never page text, titles or addresses. A code asked for and never used is forgotten a day later.
 
-**Where it stands.** The relay has served accounts since 2026-12-04: both stores are bound in `wrangler.toml`, the tables are applied, and the sign-in is the emailed code. Pasted links were checked on the real relay before and after. No released extension has the **Sign in** control yet, so nothing links to the account pages.
-
-Still to do (each step is the owner's to approve):
-
-1. **Continue with Google** shows once the two Google secrets are set (an OAuth client whose redirect address is `https://connect.useonhand.com/signin/google/callback`).
-2. Release the extension with the **Sign in** control.
-3. With it: the setup guide's account steps, the stores' data-use forms (an email address is now collected for those who sign in), and, before any directory listing, the review account's secrets.
+**Where it stands.** The relay has served accounts since 2026-12-04, with the emailed code and Google. Onhand 0.5.0 has no **Sign in** control: 0.5.1 is the first release where a reader can use an account, and the first where they must.
 
 The sign-in pages say that signing in agrees to the [terms of use](https://useonhand.com/terms.html) and the privacy policy, since the first sign-in makes the account.
 
@@ -75,25 +78,45 @@ A new file in `workers/connector/migrations/` has to be applied (`npx wrangler d
 
 To run it on this computer, see `workers/connector/wrangler.dev.toml`.
 
+## Pasted links, being phased out
+
+Onhand 0.5.0 had no accounts. It gave each reader a private link, `https://connect.useonhand.com/mcp/<pairing code>`, to paste into a chat app, and connected to the relay at `/socket/<pairing code>`. The owner decided on 2026-12-04 that an account is required instead: a link is a password inside an address, shared by every app it is pasted into, and it never expires.
+
+What changed in the extension: it makes no link, has no control to copy or replace one, and never connects to the relay for one. An install that updates keeps its pairing code for the local program only. Its settings page tells a reader who may have pasted a link that links were replaced by signing in.
+
+What the relay does is set by `PASTED_LINKS` in `wrangler.toml`:
+
+| `PASTED_LINKS` | A tool call on a link | A browser connecting for a link |
+|---|---|---|
+| `"on"` (now) | Passed to the browser if a 0.5.0 extension is connected. Otherwise a tool error that says the browser is not connected and what to do in either case, told apart by Onhand's menu: with an **Account** row (an extension after 0.5.0, which never connects for a link), sign in and add the shared address; without one (0.5.0), check the switch. | Accepted |
+| `"retired"` | A tool error that says private links no longer work and how to sign in. The link still answers `initialize` and `tools/list`, so the app stays connected and its model can pass that on. Nothing reaches a browser or a relay object. | Refused with 410 before any object is reached |
+
+The order (each step is the owner's to approve):
+
+1. Release the extension that has **Sign in** and no link, with the setup guide, the privacy page and the terms that describe it. They are in the same change, because the site deploys from `main`: merge it when releasing, not before.
+2. Deploy the relay from the same change with `PASTED_LINKS = "on"`, so people still on 0.5.0 keep working and people who updated are told what to do. This step can come before step 1: nothing the relay says in this mode assumes the release has happened.
+3. Once the stores have served the release long enough for 0.5.0 installs to have updated, set `PASTED_LINKS = "retired"` and deploy. The counters say when: calls that came by `link` with outcome `ok` are 0.5.0 browsers still in use.
+4. Later, delete the pasted-link code: the route and `mode: "link"` in `src/index.mjs`, its limits and tests, and the legacy paragraph on the privacy page.
+
 ## What the relay sees and keeps
 
 A chat website's servers cannot reach a browser, so their calls go to the relay, which passes each one to that reader's extension over a WebSocket the extension opened.
 
 - **Passes through, in memory:** tool calls, and the page text, titles and addresses sent back. None of it is stored or logged.
-- **Request logs are off** (`[observability]` in `wrangler.toml`), because a request's address contains the pairing code. Keep them off.
-- **Counters:** one Analytics Engine data point (`onhand_connector_events`) per `/mcp` request and per connection outcome, made only of fixed words: the kind (`mcp` or `socket`), the JSON-RPC method, the tool, the outcome, the app family (`claude`, `chatgpt`, `gemini` or `other`), the caller's country, a duration, and which way in it came by (`link` or `account`). Never the pairing code or a hash of it, an account, an email address, a browser's id, a token, the caller's address, page text, a page's title or address, a tool's arguments, or the name an app gives for itself. The lists are in `workers/connector/src/common.mjs`, and the tests assert on every point written.
+- **Request logs are off** (`[observability]` in `wrangler.toml`), because a sign-in's address can carry one-time values and a pasted link's address contains the pairing code. Keep them off.
+- **Counters:** one Analytics Engine data point (`onhand_connector_events`) per `/mcp` request and per connection outcome, made only of fixed words: the kind (`mcp` or `socket`), the JSON-RPC method, the tool, the outcome, the app family (`claude`, `chatgpt`, `gemini` or `other`), the caller's country, a duration, and which way in it came by (`link`, for a pasted link, or `account`). Never the pairing code or a hash of it, an account, an email address, a browser's id, a token, the caller's address, page text, a page's title or address, a tool's arguments, or the name an app gives for itself. The lists are in `workers/connector/src/common.mjs`, and the tests assert on every point written.
 - **Limits** (Cloudflare rate-limit bindings, counted per location and approximately):
   - 600 requests a minute to `/mcp` from one address (generous, because a chat app's servers share addresses);
   - 30 connections a minute to `/socket` from one address;
-  - 120 tool calls a minute for one pairing code or one account, answered as a tool error the model can read;
+  - 120 tool calls a minute for one account (or one pasted link's pairing code), answered as a tool error the model can read;
   - for accounts: 20 sign-in requests, 60 app registrations and 300 token requests a minute from one address.
-- **Connections:** one that has not proved the pairing code (or, for an account, the browser's key) within 10 seconds is closed. A pairing code holds at most four at once, an account sixteen.
+- **Connections:** one that has not proved the browser's key (or, for a pasted link, the pairing code) within 10 seconds is closed. An account holds at most sixteen at once, a pasted link's pairing code four.
 
 The privacy page's "Other AI apps" section says the same in the reader's terms. Change them together.
 
 ## What the reader sees
 
-- **Marks:** each conversation in a chat app is a session in Onhand's history, named "<App>: <question>". A tab shows one conversation's marks at a time.
+- **Marks:** each conversation in a chat app is a session in Onhand's history, named "<App>: <the first marked page's title>". A tab shows one conversation's marks at a time. No tool asks the app's model for what the person typed: `highlight_on_page` took an optional `question` until 2026-12-04, to name the session by, and it was dropped before any directory listing (Claude's and OpenAI's rules against collecting conversation data a tool does not need, and Google's against asking for the user's prompt). One that an app still sends is discarded in `mcp-core.mjs` and never reaches the browser. The runtime still accepts a question (`recordConnectorMarks`), which nothing sends. Without it, a conversation started with no code within three minutes of the same app's last highlights joins that session.
 - **Reads:** every page an app reads, and every look at the list of open pages, is added to a list in the options page under **Other AI apps** ("Pages these apps have read"): the app, the time, the page's title and its site and path, never its text, and no title or address for a page in a private window. The list is kept on the device (`onhandConnectorReads`, the most recent 100) and can be cleared there. It was a session in history for a day; the owner found it in the way of the conversations. Before this, an app could read any open page without leaving a trace.
 - **Nothing an app wrote reaches Onhand's own model.** These sessions are records; a question typed while one is open starts a new session.
 - **Usage counts:** where the reader shares diagnostics, each tool call is counted as a `feature_used` event named `connector_<read|highlight|tabs>_<claude|chatgpt|claude_code|codex|other>`.
@@ -121,6 +144,7 @@ npx wrangler deploy
 
 Before a release that carries the connector, the stores' data-use forms need to match the privacy page:
 
+- **An email address is collected** from people who sign in to an Onhand account, which the connector now needs. Declare it (Chrome Web Store: "Personally identifiable information"), with the justification that it identifies the account a reader connects their chat apps to and is used for nothing else.
 - **Chrome Web Store, Privacy practices:** page content ("Website content") has to be declared, if it is not already for Onhand's own answers. Say in its justification that, with the optional connector on, page content the reader's chat app asks for is sent to that app through Onhand's relay. The new `alarms` permission needs its own justification: it wakes the extension to retry the connector's connection.
 - **Edge Add-ons:** the same notes in the certification notes.
 - **Firefox:** nothing to change while the section is hidden there.
@@ -128,8 +152,8 @@ Before a release that carries the connector, the stores' data-use forms need to 
 ## Tests
 
 ```sh
-node scripts/run-connector-regressions.mjs         # MCP logic, tab choice, tools, pairing, switches, links, the list of reads
-node scripts/run-connector-relay-regressions.mjs   # the relay: limits, connections, counters
+node scripts/run-connector-regressions.mjs         # MCP logic, tab choice, tools, pairing, switches, no private link, the list of reads
+node scripts/run-connector-relay-regressions.mjs   # the relay's pasted links: limits, connections, counters, and what a retired link answers
 node scripts/run-connector-account-regressions.mjs # accounts, in Cloudflare's local runtime: sign-in, allowing an app, tokens, a signed-in browser, the review account
 node scripts/run-browser-runtime-regressions.mjs   # history sessions for marks
 ```

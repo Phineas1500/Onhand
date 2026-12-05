@@ -7,10 +7,11 @@
 // on this computer; either way it runs no model. Each has its own switch. This file picks the tab, runs Onhand's ordinary page
 // commands, and keeps the connection to the program.
 //
-// The relay is reached in one of two ways, and a browser can use both: a link
-// the reader pastes into the chat app, which carries this browser's pairing
-// code; or an Onhand account the reader signs this browser in to, after
-// which a chat app is connected by signing in to the same account.
+// A chat website finds this browser through an Onhand account: the reader
+// signs this browser in, and connects a chat app by signing in to the same
+// account there. A program on this computer is paired with a code instead.
+// (Until accounts, the relay was reached with a link that carried the
+// pairing code. This extension no longer makes or answers one.)
 //
 // Loaded by the service worker and by the options page. Nothing connects on
 // import.
@@ -23,6 +24,7 @@
 	// LOCAL_ENABLED is the one for a program on this computer.
 	const ENABLED_STORAGE_KEY = "onhandConnectorEnabled";
 	const LOCAL_ENABLED_STORAGE_KEY = "onhandConnectorLocalEnabled";
+	// The pairing code a program on this computer is given.
 	const TOKEN_STORAGE_KEY = "onhandConnectorToken";
 	const RELAY_URL_STORAGE_KEY = "onhandConnectorRelayUrl";
 	const STATUS_STORAGE_KEY = "onhandConnectorStatus";
@@ -147,10 +149,6 @@
 		return { web, local: local === true || (web && typeof local !== "boolean") };
 	}
 
-	// The address a chat website is given: the relay's, ending in the pairing
-	// code, which is what makes it this browser's.
-	const connectorLink = (relayUrl, token) => `${String(relayUrl || "").replace(/^ws/i, "http").replace(/\/+$/, "")}/mcp/${token}`;
-
 	// --- Account ---------------------------------------------------------------
 
 	// The relay's web address: its sign-in pages, and the one address every
@@ -192,14 +190,36 @@
 		return btoa(String.fromCharCode(...digest)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 	}
 
+	// Onhand's own theme, in the three words the relay's pages take: light
+	// unless the reader picked Dark or System in the side panel's menu.
+	function pageTheme(value) {
+		const theme = String(value || "light").toLowerCase();
+		return theme === "dark" || theme === "system" ? theme : "light";
+	}
+
 	// The page that signs the reader in and asks whether to connect this
-	// browser to their account.
-	function accountConnectAddress(relayUrl, { challenge, state, name }) {
+	// browser to their account. It is told Onhand's theme, so the page is
+	// light or dark as Onhand is and not as the system is.
+	function accountConnectAddress(relayUrl, { challenge, state, name, theme }) {
 		const url = new URL(`${relayWebBase(relayUrl)}/account/connect-browser`);
 		url.searchParams.set("challenge", challenge);
 		url.searchParams.set("state", state);
 		url.searchParams.set("name", name);
+		url.searchParams.set("theme", pageTheme(theme));
 		return url.href;
+	}
+
+	// The reader's account page, in Onhand's theme.
+	const accountPageAddress = (relayUrl, theme) => `${relayWebBase(relayUrl)}/account?theme=${pageTheme(theme)}`;
+
+	// What a finished sign-in stores: the account, and the chat-websites
+	// switch on. The reader has just confirmed, on the relay's page, that
+	// apps on this account may read this browser's pages, so no second step
+	// in settings is asked of them. The other switch is written as it
+	// stands: an install from before there were two switches would otherwise
+	// have it turned on by this (switchesFromStored).
+	function signedInUpdate(stored, account) {
+		return { [ACCOUNT_STORAGE_KEY]: account, [ENABLED_STORAGE_KEY]: true, [LOCAL_ENABLED_STORAGE_KEY]: switchesFromStored(stored).local };
 	}
 
 	// A quick look at an address a tab moved to: could it be where the connect
@@ -345,7 +365,7 @@
 	// so there the family name is shown.
 	const clientNameToShow = (value, via) => {
 		const name = cleanClientName(value);
-		return (via === "relay" || via === "account") && name === "Claude Code" ? "Claude" : name;
+		return via === "account" && name === "Claude Code" ? "Claude" : name;
 	};
 
 	// The name a call is counted under (ONHAND_FEATURE_NAMES in
@@ -579,9 +599,9 @@
 		return outcome;
 	}
 
-	// deps.recordMarks({ client, chat, question, marks }) → one link per mark
+	// deps.recordMarks({ client, chat, marks }) → one link per mark
 	// ("" for none), in order. Optional: without it the marks are made and not
-	// kept. deps.beginMarks({ client, chat, question, tab }) → { chat }: the
+	// kept. deps.beginMarks({ client, chat, tab }) → { chat }: the
 	// code of the conversation the call belongs to, after the tab has been
 	// made ready for it. Optional too.
 	async function highlightOnPage(args, deps, meta = {}) {
@@ -620,7 +640,6 @@
 		if (!picked.tab) return { text: picked.reason, isError: true };
 		const tab = picked.tab;
 		const client = clientNameToShow(meta?.client, meta?.via);
-		const question = clip(args.question, 200);
 		// Which conversation in the chat app this call belongs to. Onhand gives
 		// each one a code with its first highlights, and the app's model passes
 		// it back. A call without one is a new conversation, and a tab showing
@@ -629,7 +648,7 @@
 		let chat = "";
 		if (typeof deps.beginMarks === "function") {
 			try {
-				chat = String((await deps.beginMarks({ client, chat: typeof args.chat === "string" ? args.chat : "", question, tab }))?.chat || "");
+				chat = String((await deps.beginMarks({ client, chat: typeof args.chat === "string" ? args.chat : "", tab }))?.chat || "");
 			} catch {}
 		}
 		if (args.replace_existing === true) await deps.runCommand("clear_annotations", { tabId: tab.id }).catch(() => {});
@@ -682,7 +701,7 @@
 		let links = [];
 		if (marked.length && typeof deps.recordMarks === "function") {
 			try {
-				const recorded = await deps.recordMarks({ client, chat, question, marks: marked.map((entry) => entry.mark) });
+				const recorded = await deps.recordMarks({ client, chat, marks: marked.map((entry) => entry.mark) });
 				links = Array.isArray(recorded) ? recorded : [];
 			} catch {}
 		}
@@ -710,11 +729,10 @@
 		const unavailable = { text: `Onhand could not save highlights for ${page.site}. Ask the person to open the page, then mark it by its tab number.`, isError: true };
 		if (typeof deps.recordMarks !== "function") return unavailable;
 		const client = clientNameToShow(meta?.client, meta?.via);
-		const question = clip(args.question, 200);
 		let chat = "";
 		if (typeof deps.beginMarks === "function") {
 			try {
-				chat = String((await deps.beginMarks({ client, chat: typeof args.chat === "string" ? args.chat : "", question, tab: null }))?.chat || "");
+				chat = String((await deps.beginMarks({ client, chat: typeof args.chat === "string" ? args.chat : "", tab: null }))?.chat || "");
 			} catch {}
 		}
 		const entries = highlights.map((item) => {
@@ -728,7 +746,7 @@
 		if (!saved.length) return { text: "“highlights” must list at least one passage with a quote.", isError: true };
 		let links = [];
 		try {
-			const recorded = await deps.recordMarks({ client, chat, question, marks: saved.map((entry) => entry.mark) });
+			const recorded = await deps.recordMarks({ client, chat, marks: saved.map((entry) => entry.mark) });
 			links = Array.isArray(recorded) ? recorded : [];
 		} catch {}
 		let kept = 0;
@@ -751,8 +769,8 @@
 	}
 
 	// meta.client: the calling app's name for itself, when the program gave
-	// one. meta.via: the link the call came over: "local", "relay" (a pasted
-	// link) or "account".
+	// one. meta.via: the link the call came over: "local", or "account" (a
+	// chat website, through the relay).
 	async function runTool(tool, args, deps, meta = {}) {
 		// Counted for Onhand's usage numbers, where the reader shares them: which
 		// tool and which app, nothing about the page or the call.
@@ -799,14 +817,12 @@
 		return difference === 0;
 	}
 
-	// The relay routes by the pairing code, so it goes in the path there (over
-	// TLS). The local program is one per computer and needs no routing. A
-	// signed-in browser is routed by its id, which is no secret: its key goes
-	// inside the connection, never in an address.
-	function socketUrl(baseUrl, token, kind = "local", id = "") {
+	// The local program is one per computer and needs no routing. At the
+	// relay a signed-in browser is routed by its id, which is no secret: its
+	// key goes inside the connection, never in an address.
+	function socketUrl(baseUrl, kind = "local", id = "") {
 		const base = String(baseUrl || "").replace(/\/+$/, "");
-		if (kind === "account") return `${base}/socket/a/${id}`;
-		return kind === "relay" ? `${base}/socket/${token}` : `${base}/socket`;
+		return kind === "account" ? `${base}/socket/a/${id}` : `${base}/socket`;
 	}
 
 	// One connection to one connector program. The program must prove it holds
@@ -815,8 +831,8 @@
 	//
 	// kind "account": a signed-in browser's link to the relay. `token` is the
 	// browser's key and `id` its id. The relay keeps only the key's hash, so
-	// the key itself is sent (inside the connection, over TLS) where the other
-	// kinds send a proof; the relay still proves it holds the key back.
+	// the key itself is sent (inside the connection, over TLS) where the local
+	// link sends a proof; the relay still proves it holds the key back.
 	// onClosed(code): told each time a connection ends, with the close code.
 	function createLink({ kind = "local", baseUrl, token, id = "", version = "", onCall, onState = () => {}, onClosed = () => {}, WebSocketImpl = globalThis.WebSocket, timers = globalThis, log = () => {} }) {
 		let socket = null;
@@ -854,7 +870,7 @@
 			if (stopped || socket) return;
 			let current;
 			try {
-				current = new WebSocketImpl(socketUrl(baseUrl, token, kind, id));
+				current = new WebSocketImpl(socketUrl(baseUrl, kind, id));
 			} catch (error) {
 				log("connector socket could not be created", error?.message || String(error));
 				scheduleReconnect();
@@ -987,10 +1003,11 @@
 		browserName,
 		s256,
 		accountConnectAddress,
+		accountPageAddress,
+		signedInUpdate,
 		couldBeAccountLanding,
 		accountLanding,
 		pendingAccountSignIn,
-		connectorLink,
 		isLocalRelayUrl,
 		switchesFromStored,
 		usageFeatureName,

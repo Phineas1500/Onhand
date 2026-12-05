@@ -146,11 +146,13 @@ function fakeLimiter(limit) {
 
 // env: the Worker's bindings. `objects` holds each Durable Object made, by
 // name, so a test can see that none was.
-function fakeEnv({ limits = {}, dataset = fakeDataset(), bare = false } = {}) {
+// `vars`: plain settings from wrangler.toml, such as PASTED_LINKS.
+function fakeEnv({ limits = {}, dataset = fakeDataset(), bare = false, vars = {} } = {}) {
 	const objects = new Map();
 	const env = bare
 		? {}
 		: {
+				...vars,
 				EVENTS: dataset,
 				MCP_CALLER_LIMIT: fakeLimiter(limits.mcp ?? 1000),
 				SOCKET_CALLER_LIMIT: fakeLimiter(limits.socket ?? 1000),
@@ -299,6 +301,16 @@ await test("a call for a pairing code no browser has used is answered at once as
 	const body = await response.json();
 	assert.equal(body.result.isError, true);
 	assert.match(toolText(body), /extension is not connected/);
+	// An extension newer than 0.5.0 never connects for a link, so the model is told what replaced it.
+	assert.match(toolText(body), /choose Sign in/);
+	assert.match(toolText(body), /add Onhand again with the address https:\/\/connect\.useonhand\.com\/mcp/);
+	// The relay cannot tell that from a 0.5.0 browser that is closed or switched off, which has
+	// no Sign in: the message says how to tell, and does not guess that Onhand has updated.
+	assert.match(toolText(body), /If that menu has an Account row/);
+	assert.match(toolText(body), /If the menu has no Account row, ask them to check that the connector is turned on/);
+	assert.doesNotMatch(toolText(body), /has updated|likely/);
+	assert.match(toolText(body), /https:\/\/connect\.useonhand\.com\/mcp,/);
+	assert.equal(toolText(body).includes(code), false);
 	assert.ok(realNow() - started < 1000, "no waiting for a browser that was never there");
 	assert.equal("outcome" in body.result, false, "the relay's own word for what happened is not sent to the app");
 	assert.deepEqual(world.points.map((point) => point.blobs), [["mcp", "tools/call", "read_open_page", "not_connected", "other", "US", "link"]]);
@@ -609,6 +621,63 @@ await test("a request that is not a connection, or does not come from an extensi
 	assert.equal(server.deserializeAttachment().country, "FR");
 });
 
+// --- Retiring pasted links -------------------------------------------------------
+
+await test("retired links: a link still speaks the protocol and answers every tool call with how to sign in instead; no browser is asked and no object is reached", async () => {
+	const world = fakeEnv({ vars: { PASTED_LINKS: "retired" } });
+	const code = await newPairingCode();
+	const first = await relay.fetch(mcpRequest(code, { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "claude-ai", version: "1" } } }), world.env);
+	assert.equal(first.status, 200);
+	assert.equal((await first.json()).result.serverInfo.name, "onhand");
+	const listed = await (await relay.fetch(mcpRequest(code, { jsonrpc: "2.0", id: 2, method: "tools/list" }), world.env)).json();
+	assert.deepEqual(listed.result.tools.map((tool) => tool.name).sort(), ["highlight_on_page", "list_open_tabs", "read_open_page"]);
+	for (const [name, args] of [["read_open_page", {}], ["list_open_tabs", {}], ["highlight_on_page", { highlights: [{ quote: "a passage" }] }]]) {
+		const body = await (await relay.fetch(mcpRequest(code, legacyCall(name, args)), world.env)).json();
+		assert.equal(body.result.isError, true, name);
+		assert.match(toolText(body), /private links no longer work/, name);
+		assert.match(toolText(body), /update the Onhand extension/, name);
+		assert.match(toolText(body), /choose Sign in/, name);
+		assert.match(toolText(body), /https:\/\/connect\.useonhand\.com\/mcp,/, name);
+		assert.equal(toolText(body).includes(code), false, "the answer does not repeat the code");
+		assert.equal("outcome" in body.result, false);
+		assert.deepEqual(world.points.at(-1).blobs, ["mcp", "tools/call", name, "retired", "other", "US", "link"]);
+	}
+	assert.equal(world.objects.size, 0, "nothing is passed to any browser");
+	// What is not a pairing code is still not found, and the limits still come first.
+	assert.equal((await relay.fetch(mcpRequest("short", legacyCall("read_open_page")), world.env)).status, 404);
+	const tight = fakeEnv({ vars: { PASTED_LINKS: "retired" }, limits: { mcp: 1 } });
+	await relay.fetch(mcpRequest(code, legacyCall("read_open_page")), tight.env);
+	assert.equal((await relay.fetch(mcpRequest(code, legacyCall("read_open_page")), tight.env)).status, 429);
+});
+
+await test("retired links: a browser's connection for one is refused before any object is reached, and counted; a browser that was connected is not asked again", async () => {
+	const world = fakeEnv({ vars: { PASTED_LINKS: "retired" } });
+	const code = await newPairingCode();
+	const refused = await connectBrowser(world, code);
+	assert.equal(refused.response.status, 410);
+	assert.match((await refused.response.json()).error, /sign in/i);
+	assert.deepEqual(world.points.at(-1).blobs, ["socket", "", "", "retired", "", "US", "link"]);
+	assert.equal(world.objects.size, 0);
+
+	// Switched off while a 0.5.0 browser is still connected: its calls stop at the Worker.
+	const live = fakeEnv();
+	const browser = await connectBrowser(live, code);
+	assert.match(toolText(await (await relay.fetch(mcpRequest(code, legacyCall("read_open_page")), live.env)).json()), /read_open_page done/);
+	live.env.PASTED_LINKS = "retired";
+	assert.match(toolText(await (await relay.fetch(mcpRequest(code, legacyCall("read_open_page")), live.env)).json()), /private links no longer work/);
+	assert.equal(browser.calls.length, 1, "the browser saw only the call made while links were on");
+});
+
+await test("retired links: only the word “retired” switches them off", async () => {
+	const code = await newPairingCode();
+	for (const [value, retired] of [[undefined, false], ["", false], ["on", false], ["off", false], ["retired", true], ["Retired", true]]) {
+		const world = fakeEnv({ vars: value === undefined ? {} : { PASTED_LINKS: value } });
+		const text = toolText(await (await relay.fetch(mcpRequest(code, legacyCall("read_open_page")), world.env)).json());
+		assert.equal(/private links no longer work/.test(text), retired, String(value));
+		assert.equal(/extension is not connected/.test(text), !retired, String(value));
+	}
+});
+
 await test("the highlight link page and unknown paths are served as before and not counted", async () => {
 	const world = fakeEnv();
 	const page = await relay.fetch(new Request("https://relay.test/go"), world.env);
@@ -644,6 +713,7 @@ await test("no data point in this whole run holds a pairing code or its hash, a 
 		"proof_failed",
 		"unproven_closed",
 		"replaced",
+		"retired",
 	]);
 	const apps = new Set(["", "claude", "chatgpt", "other"]);
 	assert.ok(everyPoint.length > 40, "the run wrote data points");

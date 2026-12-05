@@ -692,24 +692,25 @@ contextMenuEnabledInput.addEventListener("change", async () => {
 // The connector (connector.js): another AI app reads and highlights the
 // reader's open pages. Two switches: chat websites, which reach this browser
 // through Onhand's relay, and a program on this computer. A chat website
-// finds this browser by a link the reader pastes, or by an Onhand account
-// this browser is signed in to. The background connects when these keys
-// change.
+// finds this browser by the Onhand account it is signed in to; a program on
+// this computer is paired with a code. The background connects when these
+// keys change.
 const connector = globalThis.OnhandConnector;
 const connectorSectionEl = document.getElementById("connectorSection");
 const connectorEnabledInput = document.getElementById("connectorEnabled");
 const connectorLocalEnabledInput = document.getElementById("connectorLocalEnabled");
 const connectorDetailsEl = document.getElementById("connectorDetails");
-const connectorStatusEl = document.getElementById("connectorStatus");
 const connectorLocalOptionsEl = document.getElementById("connectorLocalOptions");
 const connectorLocalDetailsEl = document.getElementById("connectorLocalDetails");
 const connectorLocalStatusEl = document.getElementById("connectorLocalStatus");
-const newConnectorLinkButton = document.getElementById("newConnectorLink");
-const newConnectorLinkConfirmEl = document.getElementById("newConnectorLinkConfirm");
+const newConnectorCodeButton = document.getElementById("newConnectorCode");
+const newConnectorCodeConfirmEl = document.getElementById("newConnectorCodeConfirm");
+const connectorLinkRetiredNoteEl = document.getElementById("connectorLinkRetiredNote");
 const connectorAccountSignedOutEl = document.getElementById("connectorAccountSignedOut");
 const connectorAccountSignedInEl = document.getElementById("connectorAccountSignedIn");
 const connectorAccountStatusEl = document.getElementById("connectorAccountStatus");
 const connectorAccountManageEl = document.getElementById("connectorAccountManage");
+const connectorAccountAddressEl = document.getElementById("connectorAccountAddress");
 let connectorStatusTimer = null;
 let connectorRenderedOnce = false;
 async function readConnectorSettings() {
@@ -728,11 +729,6 @@ async function readConnectorSettings() {
 	};
 }
 const connectorLinkState = (links, kind) => (links || []).find((entry) => entry.kind === kind)?.state || "";
-function connectorWebStatusText(links) {
-	return connectorLinkState(links, "relay") === "connected"
-		? "On. A chat website that has your link can reach this browser while it is open."
-		: "On, but not connected yet. Onhand keeps trying to reach its relay (connect.useonhand.com).";
-}
 // email: shown as text, never as markup.
 function connectorAccountStatusText(links, email) {
 	const who = email ? `Signed in as ${email}.` : "Signed in.";
@@ -746,13 +742,12 @@ function connectorLocalStatusText(links) {
 async function refreshConnectorStatus() {
 	const response = await chrome.runtime.sendMessage({ type: "connector:status" }).catch(() => null);
 	if (!response?.ok) return;
-	connectorStatusEl.textContent = connectorWebStatusText(response.links);
 	connectorLocalStatusEl.textContent = connectorLocalStatusText(response.links);
 	connectorAccountStatusEl.textContent = connectorAccountStatusText(response.links, response.account?.email || "");
 }
-function showNewConnectorLinkConfirm(shown) {
-	newConnectorLinkButton.hidden = shown;
-	newConnectorLinkConfirmEl.hidden = !shown;
+function showNewConnectorCodeConfirm(shown) {
+	newConnectorCodeButton.hidden = shown;
+	newConnectorCodeConfirmEl.hidden = !shown;
 }
 async function renderConnector() {
 	const settings = await readConnectorSettings();
@@ -762,11 +757,18 @@ async function renderConnector() {
 	connectorLocalDetailsEl.hidden = !settings.local;
 	connectorAccountSignedOutEl.hidden = Boolean(settings.account);
 	connectorAccountSignedInEl.hidden = !settings.account;
-	connectorAccountManageEl.href = `${connector.relayWebBase(settings.relayUrl)}/account`;
+	// The one address every reader gives a chat app, shown as text: it is no
+	// private link, and a button that copied something unseen read like one.
+	connectorAccountAddressEl.textContent = connector.accountEndpoint(settings.relayUrl);
+	connectorAccountManageEl.href = connector.accountPageAddress(settings.relayUrl, (await chrome.storage.local.get({ [THEME_STORAGE_KEY]: "light" }))[THEME_STORAGE_KEY]);
+	// Before accounts, turning this switch on made a pairing code and a link
+	// that carried it. A browser that still holds a code and has not signed
+	// in may have such a link pasted into a chat app, where it no longer works.
+	connectorLinkRetiredNoteEl.hidden = !connector.PAIRING_CODE_PATTERN.test(settings.token);
 	// The developer part opens by itself only for someone already using it.
 	if (!connectorRenderedOnce && settings.local) connectorLocalOptionsEl.open = true;
 	connectorRenderedOnce = true;
-	showNewConnectorLinkConfirm(false);
+	showNewConnectorCodeConfirm(false);
 	clearInterval(connectorStatusTimer);
 	connectorStatusTimer = null;
 	if (!settings.web && !settings.local) return;
@@ -782,9 +784,10 @@ async function saveConnectorSwitches() {
 			[connector.ENABLED_STORAGE_KEY]: Boolean(connectorEnabledInput.checked),
 			[connector.LOCAL_ENABLED_STORAGE_KEY]: Boolean(connectorLocalEnabledInput.checked),
 		};
-		// The code is made the first time either switch is turned on and kept
-		// after that, so turning one off and on doesn't break a paired app.
-		if ((connectorEnabledInput.checked || connectorLocalEnabledInput.checked) && !connector.PAIRING_CODE_PATTERN.test(settings.token)) {
+		// The pairing code is for a program on this computer. It is made the
+		// first time that switch is turned on and kept after that, so turning
+		// it off and on doesn't break a paired program.
+		if (connectorLocalEnabledInput.checked && !connector.PAIRING_CODE_PATTERN.test(settings.token)) {
 			update[connector.TOKEN_STORAGE_KEY] = connector.generatePairingCode();
 		}
 		await chrome.storage.local.set(update);
@@ -800,15 +803,6 @@ document.getElementById("copyConnectorToken").addEventListener("click", async ()
 	try {
 		await navigator.clipboard.writeText((await readConnectorSettings()).token);
 		showToast("Pairing code copied");
-	} catch (error) {
-		reportError(error);
-	}
-});
-document.getElementById("copyConnectorLink").addEventListener("click", async () => {
-	try {
-		const settings = await readConnectorSettings();
-		await navigator.clipboard.writeText(connector.connectorLink(settings.relayUrl, settings.token));
-		showToast("Connector link copied");
 	} catch (error) {
 		reportError(error);
 	}
@@ -841,16 +835,16 @@ document.getElementById("copyConnectorAccountAddress").addEventListener("click",
 		reportError(error);
 	}
 });
-// A new link is a new pairing code. The background closes its connections
-// and opens them again with the new code, so the old link and code stop
+// A new pairing code. The background closes its connection to the program on
+// this computer and opens it again with the new code, so the old code stops
 // working at once.
-newConnectorLinkButton.addEventListener("click", () => showNewConnectorLinkConfirm(true));
-document.getElementById("cancelNewConnectorLink").addEventListener("click", () => showNewConnectorLinkConfirm(false));
-document.getElementById("confirmNewConnectorLink").addEventListener("click", async () => {
+newConnectorCodeButton.addEventListener("click", () => showNewConnectorCodeConfirm(true));
+document.getElementById("cancelNewConnectorCode").addEventListener("click", () => showNewConnectorCodeConfirm(false));
+document.getElementById("confirmNewConnectorCode").addEventListener("click", async () => {
 	try {
 		await chrome.storage.local.set({ [connector.TOKEN_STORAGE_KEY]: connector.generatePairingCode() });
 		await renderConnector();
-		showToast("New link made. Copy it into each app you connected.");
+		showToast("New code made. Give it to the connector program.");
 	} catch (error) {
 		reportError(error);
 	}
@@ -900,7 +894,8 @@ chrome.storage.onChanged.addListener((changes, area) => {
 	if (area === "local" && changes[connector.READS_STORAGE_KEY] && !IS_FIREFOX) renderConnectorReads().catch(() => {});
 	// Signed in (in the tab the sign-in opened) or signed out (here, or by
 	// the relay after this browser was removed on the account page).
-	if (area === "local" && changes[connector.ACCOUNT_STORAGE_KEY] && !IS_FIREFOX) renderConnector().catch(() => {});
+	// The account link carries Onhand's theme, so a new theme redraws it too.
+	if (area === "local" && (changes[connector.ACCOUNT_STORAGE_KEY] || changes[THEME_STORAGE_KEY]) && !IS_FIREFOX) renderConnector().catch(() => {});
 });
 
 // Firefox builds leave the connector out for now: it has not been run there.

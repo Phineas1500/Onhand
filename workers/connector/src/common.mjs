@@ -49,6 +49,8 @@ export const COUNTED_OUTCOMES = new Set([
 	// both
 	"rate_limited_caller",
 	"bad_request",
+	// a pasted link after pasted links were switched off
+	"retired",
 	// connections
 	"forbidden_origin",
 	"too_many_sockets",
@@ -162,7 +164,10 @@ export async function sha256Hex(text) {
 //   instead of a browser (the reviewers' demo account).
 // - `account` says the calls are for an account's browsers, for the wording of
 //   the answer when none is connected.
-export async function answerMcp(request, env, { objectName, limitKey, done, refuse, answerCall, account = false }) {
+// - `highlighting(use)`, when given, says whether this app may highlight
+//   (connector/mcp-core.mjs, handleRpcMessage). An app that may not is not
+//   offered the tool, and a highlight call from it is answered here.
+export async function answerMcp(request, env, { objectName, limitKey, done, refuse, answerCall, highlighting, account = false }) {
 	// The MCP endpoint takes POST only: no session, no stream to open.
 	if (request.method !== "POST") return done(json({ error: "Method not allowed" }, 405, { allow: "POST" }), "bad_request");
 	const text = await readLimitedText(request, MAX_BODY_BYTES);
@@ -179,8 +184,9 @@ export async function answerMcp(request, env, { objectName, limitKey, done, refu
 	if (refused) return done(refused.response, refused.outcome, fields);
 	// Set when the request reaches a tool call: what became of it.
 	let callOutcome = "";
-	const { response, status } = await handleRpcMessage(message, {
+	const { response, status, refused: notAllowed } = await handleRpcMessage(message, {
 		headers,
+		highlighting,
 		callExtension: async (tool, args, meta) => {
 			if (!(await withinLimit(env.CODE_LIMIT, limitKey))) {
 				callOutcome = "rate_limited_code";
@@ -194,6 +200,6 @@ export async function answerMcp(request, env, { objectName, limitKey, done, refu
 	});
 	// A tool call that never reached the browser (an unknown tool, bad
 	// arguments) is answered as a tool error or a protocol error.
-	const outcome = callOutcome || (response?.error ? "rpc_error" : response?.result?.isError ? "tool_error" : "ok");
+	const outcome = callOutcome || (notAllowed ? "insufficient_scope" : response?.error ? "rpc_error" : response?.result?.isError ? "tool_error" : "ok");
 	return done(json(response, status), outcome, fields);
 }
