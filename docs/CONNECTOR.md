@@ -72,6 +72,8 @@ A finished sign-in also turns the chat-websites switch on (`signedInUpdate` in `
 
 **The review account** (`REVIEW_EMAIL`, `REVIEW_PASSWORD`) is for store and directory reviewers, who cannot read an inbox for a code. It is the only account with a password, it is answered from two sample pages in `review-account.mjs`, and no browser can be connected to it, since every reviewer knows the password.
 
+**OpenAI's domain check.** ChatGPT's plugin directory asks the address in a listing to prove it is the developer's: its portal gives a token, and the relay serves that token alone, as plain text, at `/.well-known/openai-apps-challenge` (`OPENAI_APPS_CHALLENGE` in `wrangler.toml`). The token is public by design. Without the setting the address answers 404.
+
 **What the relay keeps for an account.** The email address; Google's id for the person if they signed in with Google; for each browser a label such as "Chrome on macOS", a hash of its key and when it was last seen; for each app the name it gave, the site access goes to and whether it may highlight; hashes of sessions and tokens. Never page text, titles or addresses. A code asked for and never used is forgotten a day later.
 
 **Where it stands.** The relay has served accounts since 2026-12-04, with the emailed code and Google. Onhand 0.5.0 has no **Sign in** control: 0.5.1 is the first release where a reader can use an account, and the first where they must.

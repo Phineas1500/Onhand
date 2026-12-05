@@ -117,10 +117,27 @@ const markLinkPage = (request) =>
 		},
 	});
 
+// OpenAI's check that this address is Onhand's, for ChatGPT's plugin
+// directory: the token its portal gave for this address, alone, as plain
+// text. Anyone can fetch it, so it is a plain setting and not a secret.
+const OPENAI_CHALLENGE_PATH = "/.well-known/openai-apps-challenge";
+const OPENAI_CHALLENGE_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
+
+function openAiChallenge(request, env) {
+	const token = String(env.OPENAI_APPS_CHALLENGE || "");
+	if (!OPENAI_CHALLENGE_PATTERN.test(token)) return json({ error: "Not found" }, 404);
+	if (request.method !== "GET" && request.method !== "HEAD") return json({ error: "Method not allowed" }, 405, { allow: "GET, HEAD" });
+	return new Response(request.method === "HEAD" ? null : token, {
+		status: 200,
+		headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", "x-robots-tag": "noindex" },
+	});
+}
+
 export default {
 	async fetch(request, env, ctx) {
 		const started = Date.now();
 		const url = new URL(request.url);
+		if (url.pathname === OPENAI_CHALLENGE_PATH) return openAiChallenge(request, env);
 		if (url.pathname === "/go") {
 			if (request.method !== "GET" && request.method !== "HEAD") return json({ error: "Method not allowed" }, 405, { allow: "GET, HEAD" });
 			return markLinkPage(request);
