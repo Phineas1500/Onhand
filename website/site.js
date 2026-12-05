@@ -223,8 +223,11 @@ function storeBrowser(){
   const browserStore = isHandheldDevice() ? null : ONHAND_BROWSER_STORES[storeBrowser()];
   document.querySelectorAll('[data-onhand-store-link]').forEach((node) => {
     if (node.hasAttribute('data-onhand-send-to-computer')) return;
-    const store = browserStore && node.matches('.nav-cta, .btn-primary, .release-download, .inline-action') ? browserStore : null;
-    if (store) {
+    // A guide about one browser (the Firefox guide) names that browser's
+    // store on its own buttons and links, whatever the visitor is using.
+    const fixedStore = ONHAND_BROWSER_STORES[node.getAttribute('data-onhand-fixed-store')] || null;
+    const store = fixedStore || (browserStore && node.matches('.nav-cta, .btn-primary, .release-download, .inline-action') ? browserStore : null);
+    if (store && !fixedStore) {
       const labelNode = node.querySelector('.nav-cta-label, span:not(.mc)') || node;
       labelNode.textContent = labelNode.textContent.replace('Chrome', store.browser);
     }
