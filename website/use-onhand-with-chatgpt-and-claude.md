@@ -10,7 +10,7 @@ If you already do your thinking in ChatGPT or Claude, you can connect it to Onha
 
 [Add to Chrome](https://chromewebstore.google.com/detail/ogjmncmkpgdkkcibdiacmagaehjohljb)
 
-Needs a version of Onhand newer than 0.5.0 and a free Onhand account, in Chrome or [Edge](https://microsoftedge.microsoft.com/addons/detail/icbhigkjjhkcheejmdfkfhiljnkommoj). Experimental, and off until you turn it on.
+Needs Onhand 0.5.1 or later and a free Onhand account, in Chrome or [Edge](https://microsoftedge.microsoft.com/addons/detail/icbhigkjjhkcheejmdfkfhiljnkommoj). Experimental, and off until you turn it on.
 
 ## What you get
 

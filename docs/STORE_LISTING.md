@@ -193,7 +193,8 @@ options.
 `alarms`
 
 Used only by the optional connector under "Other AI apps", which is off
-until the user turns it on. While it is on, a timer wakes the extension
+until the user signs in to an Onhand account or turns it on. While it is
+on, a timer wakes the extension
 every half minute to restore its connection to Onhand's relay when the
 browser has put the extension to sleep. No timer is set while the
 connector is off.
@@ -276,9 +277,16 @@ Disclose collection/handling of:
 - Web history: titles and URLs of eligible open tabs, indexed locally for
   the workspace scan that finds clearly related sources; unrelated tabs
   are not read merely because they are open.
+- Personally identifiable information: an email address, only for a user
+  who signs in to the optional Onhand account that connects another AI
+  app (ChatGPT, Claude) to their browser. It is kept by Onhand's relay
+  with the browsers and apps the user connected, and deleted with the
+  account. The rest of Onhand needs no account. (New in 0.5.1: tick this
+  box in the dashboard.)
 - Authentication information: provider API keys and ChatGPT (OpenAI Codex) sign-in
   state, stored locally in extension storage when the user chooses those
-  modes.
+  modes; and, for a user who signs in to the Onhand account, the key
+  that identifies their browser to Onhand's relay, also stored locally.
 - User-generated content: saved highlights, notes, transcripts, local
   study sessions, and replay artifacts.
 

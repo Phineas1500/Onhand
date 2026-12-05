@@ -70,7 +70,7 @@ A finished sign-in also turns the chat-websites switch on (`signedInUpdate` in `
 
 **What the relay keeps for an account.** The email address; Google's id for the person if they signed in with Google; for each browser a label such as "Chrome on macOS", a hash of its key and when it was last seen; for each app the name it gave, the site access goes to and whether it may highlight; hashes of sessions and tokens. Never page text, titles or addresses. A code asked for and never used is forgotten a day later.
 
-**Where it stands.** The relay has served accounts since 2026-12-04, with the emailed code and Google. Onhand 0.5.0, the released version, has no **Sign in** control: the release after it is the first where a reader can use an account, and the first where they must.
+**Where it stands.** The relay has served accounts since 2026-12-04, with the emailed code and Google. Onhand 0.5.0 has no **Sign in** control: 0.5.1 is the first release where a reader can use an account, and the first where they must.
 
 The sign-in pages say that signing in agrees to the [terms of use](https://useonhand.com/terms.html) and the privacy policy, since the first sign-in makes the account.
 
