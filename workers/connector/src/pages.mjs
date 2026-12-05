@@ -302,20 +302,42 @@ export function browserConnectedPage() {
 
 const dateText = (ms) => new Date(Number(ms)).toISOString().slice(0, 10);
 
+// The review account is one account that every reviewer signs in to. Its
+// page says what it is and offers nothing one reviewer could take from
+// another: no browser to connect, no app to disconnect, no highlights to
+// stop, no account to delete. Highlights that are off can still be allowed,
+// which is where a read-only app sends the person (connector/mcp-core.mjs).
 export function accountPage({ user, browsers, apps, formToken, notice: note = "" }) {
-	const browserRows = browsers.length
-		? `<ul class="plain">${browsers
-				.map(
-					(browser) =>
-						`<li><span>${escapeHtml(browser.label)}<br><span class="muted">Connected ${dateText(browser.createdAt)} · last seen ${dateText(browser.lastSeenAt)}</span></span><form method="post" action="/account/browsers/remove">${hidden("form", formToken)}${hidden("id", browser.id)}<button class="quiet" type="submit">Remove</button></form></li>`,
-				)
-				.join("")}</ul>`
-		: `<p class="muted">None yet. Open Onhand in your browser and choose <strong>Sign in</strong> on its menu. Onhand is a free extension for Chrome and Edge: if you do not have it, get it at ${GET_ONHAND_LINK}.</p>`;
+	const review = Boolean(user.demo);
+	const browserRows = review
+		? `<p class="muted">None, and none can be connected. This is the review account: a chat app connected to it is answered from two sample pages. To use Onhand with your own pages, sign out and sign in with your own email.</p>`
+		: browsers.length
+			? `<ul class="plain">${browsers
+					.map(
+						(browser) =>
+							`<li><span>${escapeHtml(browser.label)}<br><span class="muted">Connected ${dateText(browser.createdAt)} · last seen ${dateText(browser.lastSeenAt)}</span></span><form method="post" action="/account/browsers/remove">${hidden("form", formToken)}${hidden("id", browser.id)}<button class="quiet" type="submit">Remove</button></form></li>`,
+					)
+					.join("")}</ul>`
+			: `<p class="muted">None yet. Open Onhand in your browser and choose <strong>Sign in</strong> on its menu. Onhand is a free extension for Chrome and Edge: if you do not have it, get it at ${GET_ONHAND_LINK}.</p>`;
+	const appState = (app) =>
+		review
+			? app.highlight
+				? "Reads the sample pages, highlights and adds notes on them"
+				: "Reads the sample pages. Highlights and notes are off"
+			: app.highlight
+				? "Reads your open pages, highlights and adds notes on them"
+				: "Reads your open pages. Highlights and notes are off";
+	const highlightForm = (app) =>
+		`<form method="post" action="/account/apps/highlight">${hidden("form", formToken)}${hidden("id", app.id)}${hidden("allow", app.highlight ? "0" : "1")}<button class="quiet" type="submit">${app.highlight ? "Stop highlights" : "Allow highlights"}</button></form>`;
+	const appActions = (app) => {
+		if (review) return app.highlight ? "" : `<span class="row-actions">${highlightForm(app)}</span>`;
+		return `<span class="row-actions">${highlightForm(app)}<form method="post" action="/account/apps/remove">${hidden("form", formToken)}${hidden("id", app.id)}<button class="quiet" type="submit">Disconnect</button></form></span>`;
+	};
 	const appRows = apps.length
 		? `<ul class="plain">${apps
 				.map(
 					(app) =>
-						`<li><span>${escapeHtml(app.name)}<br><span class="muted">${escapeHtml(app.host)} · connected ${dateText(app.createdAt)}<br>${app.highlight ? "Reads your open pages, highlights and adds notes on them" : "Reads your open pages. Highlights and notes are off"}</span></span><span class="row-actions"><form method="post" action="/account/apps/highlight">${hidden("form", formToken)}${hidden("id", app.id)}${hidden("allow", app.highlight ? "0" : "1")}<button class="quiet" type="submit">${app.highlight ? "Stop highlights" : "Allow highlights"}</button></form><form method="post" action="/account/apps/remove">${hidden("form", formToken)}${hidden("id", app.id)}<button class="quiet" type="submit">Disconnect</button></form></span></li>`,
+						`<li><span>${escapeHtml(app.name)}<br><span class="muted">${escapeHtml(app.host)} · connected ${dateText(app.createdAt)}<br>${appState(app)}</span></span>${appActions(app)}</li>`,
 				)
 				.join("")}</ul>`
 		: `<p class="muted">None yet. Add Onhand in a chat app and sign in from there.</p>`;
@@ -328,12 +350,12 @@ ${notice(note)}
 <p class="muted">The browsers chat apps can reach through this account.</p>
 ${browserRows}
 <h2>Connected apps</h2>
-<p class="muted">The chat apps you have allowed to read pages in those browsers, and whether each may highlight and add notes on them. If an app does not notice a change, start a new chat in it.</p>
+<p class="muted">${review ? "The chat apps reviewers have connected to this account. The account is shared, so an app cannot be disconnected here, and its highlights can be allowed but not stopped." : "The chat apps you have allowed to read pages in those browsers, and whether each may highlight and add notes on them. If an app does not notice a change, start a new chat in it."}</p>
 ${appRows}
 <h2>Account</h2>
 <div class="actions">
 <form method="post" action="/signout">${hidden("form", formToken)}<button type="submit">Sign out</button></form>
-<form method="get" action="/account/delete"><button type="submit">Delete account…</button></form>
+${review ? "" : `<form method="get" action="/account/delete"><button type="submit">Delete account…</button></form>`}
 </div>`,
 	});
 }

@@ -1050,7 +1050,7 @@ try {
 
 	// --- The review account ---------------------------------------------------------------------------
 
-	await test("the review account: off unless set up, the only password there is, answered from sample pages, and never connected to a browser", async () => {
+	await test("the review account: off unless set up, the only password there is, answered from sample pages, never connected to a browser, and with nothing one reviewer can take from another", async () => {
 		const password = randomToken().slice(0, 24);
 		neverCounted.push(password);
 		// Off: no page, and the sign-in page does not mention it.
@@ -1146,6 +1146,46 @@ try {
 		assert.deepEqual(await db.prepare("SELECT demo, (SELECT COUNT(*) FROM browsers b WHERE b.user_id = u.id) AS browsers FROM users u WHERE email = ?").bind("review@example.com").first(), { demo: 1, browsers: 0 });
 		assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM users WHERE demo = 1").first()).n, 1);
 		assert.ok(!JSON.stringify((await db.prepare("SELECT * FROM users").all()).results).includes(password));
+
+		// Every reviewer signs in to this one account, so its page says what it is and offers nothing one of them could take from another.
+		assert.match(accountHtml, /None, and none can be connected\. This is the review account: a chat app connected to it is answered from two sample pages\./);
+		assert.ok(!accountHtml.includes("Open Onhand in your browser"), "a reviewer is not sent to connect a browser, which is refused");
+		assert.match(accountHtml, /Directory Reviewer<br><span class="muted">[^<]* · connected [^<]*<br>Reads the sample pages, highlights and adds notes on them<\/span><\/span><\/li>/);
+		assert.match(accountHtml, /The account is shared, so an app cannot be disconnected here/);
+		for (const gone of ["Stop highlights", "Allow highlights", "Disconnect", "Delete account", "/account/apps/remove", "/account/apps/highlight", "/account/delete"]) assert.ok(!accountHtml.includes(gone), `the review account's page has no “${gone}”`);
+		assert.match(accountHtml, /action="\/signout"/);
+		// Nor do the actions work when sent by hand, with the app's real id.
+		const offered = async (token) => (await (await mcp(token, rpc("tools/list"))).json()).result.tools.map((tool) => tool.name).sort();
+		const ALL_TOOLS = ["highlight_on_page", "list_open_tabs", "read_open_page"];
+		const reviewUser = await db.prepare("SELECT id FROM users WHERE demo = 1").first();
+		const grantIds = async () => (await (await mf.getKVNamespace("OAUTH_KV")).list({ prefix: `grant:${reviewUser.id}:` })).keys.map((key) => key.name.split(":").pop());
+		const [grantId] = await grantIds();
+		assert.equal((await grantIds()).length, 1);
+		for (const fields of [{ path: "/account/apps/remove" }, { path: "/account/apps/highlight", allow: "0" }, { path: "/account/apps/highlight", allow: "" }, { path: "/account/apps/highlight" }]) {
+			const { path: action, ...extra } = fields;
+			const refused = await call(action, { jar, form: { form, id: grantId, ...extra } });
+			assert.equal(refused.status, 403, `${action} ${JSON.stringify(extra)}`);
+			assert.match(await refused.text(), /shared by reviewers, so an app connected to it cannot be disconnected here, and its highlights cannot be stopped/);
+		}
+		assert.deepEqual(await grantIds(), [grantId], "the app is still connected");
+		assert.deepEqual(await offered(tokens.access_token), ALL_TOOLS);
+		assert.equal((await ask("highlight_on_page", { tab: 1, highlights: [{ quote: "Baking soda releases carbon dioxide when it is heated in a wet batter." }] })).isError, false);
+		// A reviewer who connects the app without highlights leaves them off for it. The page then offers to allow them, which is where the app sends the person, and only that.
+		const readOnly = await connectApp(jar, client, { highlight: false });
+		neverCounted.push(readOnly.access_token, readOnly.refresh_token);
+		assert.deepEqual(await offered(tokens.access_token), ["list_open_tabs", "read_open_page"]);
+		const offHtml = await (await call("/account", { jar })).text();
+		assert.match(offHtml, /Reads the sample pages\. Highlights and notes are off/);
+		const allowIds = [...offHtml.matchAll(/<form method="post" action="\/account\/apps\/highlight">.*?name="id" value="([^"]*)"><input type="hidden" name="allow" value="1"><button class="quiet" type="submit">Allow highlights<\/button>/g)].map((match) => unescape(match[1]));
+		assert.equal(allowIds.length, 2, "one for each time the app was connected");
+		for (const gone of ["Stop highlights", "Disconnect", "Delete account", "/account/apps/remove", 'name="allow" value="0"']) assert.ok(!offHtml.includes(gone), `still no “${gone}”`);
+		assert.equal((await call("/account/apps/highlight", { jar, form: { form, id: allowIds[0], allow: "1" } })).status, 303);
+		assert.deepEqual(await offered(tokens.access_token), ALL_TOOLS);
+		const onHtml = await (await call("/account", { jar })).text();
+		assert.ok(!onHtml.includes("Allow highlights") && !onHtml.includes("Stop highlights"));
+		assert.equal((await call("/account/apps/highlight", { jar, form: { form, id: allowIds[0], allow: "0" } })).status, 403);
+		assert.deepEqual(await offered(tokens.access_token), ALL_TOOLS);
+		assert.equal((await grantIds()).length, 2);
 
 		// An ordinary account is not answered from sample pages.
 		const ordinary = await signIn("ordinary@example.com");
