@@ -221,7 +221,10 @@ async function signedInAccount(request, env) {
 	try {
 		const answer = await withTimeout(Promise.resolve(accounts.account(sent[1], sent[2])), ACCOUNT_CHECK_TIMEOUT_MS);
 		account = ACCOUNT_NAME_PATTERN.test(String(answer?.account || "")) ? answer.account : "";
-	} catch {
+	} catch (error) {
+		// The request goes on as signed out. Logged so that a relay or a binding
+		// that stops answering shows up; never with the browser's id or signature.
+		console.error("free_tier_account_check_failed", error?.message === "timed out" ? "timeout" : "error");
 		return "";
 	}
 	if (accountChecks.size >= ACCOUNT_CACHE_ENTRIES) accountChecks.clear();

@@ -128,12 +128,23 @@ export async function runAccountLimitRegressions({ fixture, providerResponse, co
 			assert.deepEqual(f.relay.asked, [browser("d"), browser("a")], "only well-formed ones are asked about, once each");
 
 			forgetAccountChecks();
-			f.env.ONHAND_ACCOUNTS = { async account() { throw new Error("relay down"); } };
-			assert.equal((await ask(f, { headers: sent("a") })).code, "daily_request_cap");
-			f.env.ONHAND_ACCOUNTS = { account: () => new Promise(() => {}) };
-			const started = Date.now();
-			assert.equal((await ask(f, { headers: sent("a") })).code, "daily_request_cap");
-			assert.ok(Date.now() - started < 4000, "a relay that never answers holds a request up for a moment only");
+			// A relay that fails or hangs: the request goes on as signed out, and
+			// a line is logged that names neither the browser nor its signature.
+			const logged = [];
+			const originalError = console.error;
+			console.error = (...args) => { logged.push(args.map(String).join(" ")); };
+			try {
+				f.env.ONHAND_ACCOUNTS = { async account() { throw new Error(`relay down for ${browser("a")}`); } };
+				assert.equal((await ask(f, { headers: sent("a") })).code, "daily_request_cap");
+				f.env.ONHAND_ACCOUNTS = { account: () => new Promise(() => {}) };
+				const started = Date.now();
+				assert.equal((await ask(f, { headers: sent("a") })).code, "daily_request_cap");
+				assert.ok(Date.now() - started < 4000, "a relay that never answers holds a request up for a moment only");
+			} finally {
+				console.error = originalError;
+			}
+			assert.deepEqual(logged.filter((line) => line.startsWith("free_tier_account_check_failed")), ["free_tier_account_check_failed error", "free_tier_account_check_failed timeout"]);
+			assert.equal(logged.some((line) => line.includes(browser("a")) || line.includes(proof("a"))), false);
 			// A failure is not remembered: the next request asks again.
 			f.env.ONHAND_ACCOUNTS = f.relay;
 			assert.equal((await ask(f, { headers: sent("a") })).status, 200);

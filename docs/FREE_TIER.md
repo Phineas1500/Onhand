@@ -80,6 +80,10 @@ make an account; up to then very few devices had reached 300 calls in a day.
 - **Anything short of a yes is signed out.** A malformed header, an unknown
   browser, a relay that is slow (1.5 s) or down: the request is held to the
   ordinary limit. A question is never failed or held up because of the relay.
+  A relay that fails or times out is logged as
+  `free_tier_account_check_failed` (`error` or `timeout`), without the
+  browser's id or signature; an unknown browser is not a failure and logs
+  nothing.
 - **What the reader sees.** `POST /v1/usage` (device token, optional account
   header) answers `{ used, limit, signedIn, signedInLimit }` and counts
   nothing. The extension asks after each Onhand Free turn. From it the side
