@@ -203,6 +203,9 @@ async function renderSidebar(state, runtimeMessages, options = {}) {
 			},
 			async sendMessage(message) {
 				runtimeMessages.push(message);
+				// A test's own answer to a message, when it gives one.
+				const answered = typeof options.respond === "function" ? options.respond(message, state) : undefined;
+				if (answered !== undefined) return answered;
 				if (message?.type === "sidebar:fetch-state") {
 					// A test can hold the first answer back, as a slow background does.
 					if (options.fetchStateGate) await options.fetchStateGate;
@@ -3195,6 +3198,188 @@ async function assertFollowUpSuggestionFillsComposerOnTab() {
 	dom.window.close();
 }
 
+// Onhand Free's daily limit is higher for a browser signed in to an Onhand
+// account. The panel says so once the day's limit is near (until "Not now"),
+// under a turn the limit refused, and in the menu, and never when the server
+// has not said that signing in gives more.
+async function assertFreeLimitNoticeOffersAnAccount() {
+	const today = new Date().toISOString().slice(0, 10);
+	const usage = (overrides = {}) => ({ day: today, used: 100, limit: 300, signedIn: false, signedInLimit: 1000, at: Date.now(), ...overrides });
+	const shadowOf = (dom) => dom.window.document.querySelector("#onhand-extension-sidebar-host").shadowRoot;
+	const notice = (dom) => shadowOf(dom).getElementById("freeLimitNotice");
+	const said = (dom) => notice(dom).querySelector(".onhand-rating-text")?.textContent || "";
+	const buttons = (dom) => [...notice(dom).querySelectorAll("button")].map((button) => button.textContent);
+	const settle = async (dom) => {
+		for (let index = 0; index < 6; index += 1) await waitForSidebarTick(dom);
+	};
+	const keep = async (dom, value) => {
+		await dom.window.chrome.storage.local.set({ onhandFreeTierUsage: value });
+		await settle(dom);
+	};
+	const redraw = async (dom) => {
+		await dom.window.__onhandSidebarTestHooks.requestState();
+		await settle(dom);
+	};
+	const onFree = () => {
+		const state = createState();
+		state.preferences = { ...state.preferences, aiProvider: "onhand-free" };
+		return state;
+	};
+	const REFUSED = "Error: You've reached today's Onhand Free limit. It resets tomorrow, or switch to your own API key in options.";
+	const refusedTurn = (overrides = {}) => ({ id: "turn-limit", userPrompt: "When was the bridge finished?", reply: REFUSED, error: true, pending: false, activities: [], pageActions: [], ...overrides });
+	const NEAR = "You are close to today's Onhand Free limit. A free Onhand account raises it to more than three times as much.";
+	// Messages are objects from the page's realm; compare them as plain data.
+	const signIns = (messages) => JSON.parse(JSON.stringify(messages.filter((message) => message?.type === "connector:account:signin")));
+	const submitted = (messages) => messages.filter((message) => message?.type === "sidebar:submit-prompt").map((message) => message.prompt);
+
+	// --- Near the limit -------------------------------------------------------
+	const state = onFree();
+	const runtimeMessages = [];
+	const dom = await renderSidebar(state, runtimeMessages, { storage: { onhandFreeTierUsage: usage() } });
+	await redraw(dom);
+	assert.equal(notice(dom).hidden, true, "a third of the day used: nothing to say");
+	await keep(dom, usage({ used: 239 }));
+	assert.equal(notice(dom).hidden, true, "just under four fifths: still nothing");
+	await keep(dom, usage({ used: 240 }));
+	assert.equal(notice(dom).hidden, false, "four fifths of the day used: the notice shows");
+	assert.equal(notice(dom).dataset.kind, "near");
+	assert.equal(said(dom), NEAR);
+	assert.deepEqual(buttons(dom), ["Sign in", "Not now"]);
+
+	// The menu's Account row says it too, and only while it is true.
+	const accountStatus = shadowOf(dom).getElementById("accountStatus");
+	shadowOf(dom).getElementById("menuButton").click();
+	await settle(dom);
+	assert.equal(accountStatus.textContent, "Raises Onhand Free's daily limit to more than three times as much, and lets ChatGPT or Claude read and highlight your open pages.");
+	shadowOf(dom).getElementById("menuButton").click();
+	await settle(dom);
+
+	for (const [label, value] of [
+		["the server has not said an account gives more", usage({ used: 240, signedInLimit: 300 })],
+		["an older server's answer names no account limit", { day: today, used: 240, limit: 300 }],
+		["this browser is signed in already", usage({ used: 900, limit: 1000, signedIn: true })],
+		["the count is from another day", usage({ used: 240, day: "2000-01-01" })],
+		["nothing is known", null],
+	]) {
+		await keep(dom, value);
+		assert.equal(notice(dom).hidden, true, `no notice when ${label}`);
+		await keep(dom, usage({ used: 240 }));
+		assert.equal(notice(dom).hidden, false);
+	}
+	await keep(dom, usage({ used: 240, signedInLimit: 300 }));
+	shadowOf(dom).getElementById("menuButton").click();
+	await settle(dom);
+	assert.doesNotMatch(accountStatus.textContent, /daily limit/, "the menu promises nothing the server has not said");
+	shadowOf(dom).getElementById("menuButton").click();
+	await keep(dom, usage({ used: 240 }));
+
+	state.preferences = { ...state.preferences, aiProvider: "openai" };
+	await redraw(dom);
+	assert.equal(notice(dom).hidden, true, "no notice on another provider");
+	state.preferences = { ...state.preferences, aiProvider: "onhand-free" };
+	await redraw(dom);
+	assert.equal(notice(dom).hidden, false);
+
+	// "Not now" holds for the day, and is kept.
+	notice(dom).querySelector("[data-free-limit-dismiss]").click();
+	await settle(dom);
+	assert.equal(notice(dom).hidden, true);
+	assert.equal(dom.getStorageValue("onhandFreeLimitNoticeClosedDay"), today);
+	await keep(dom, usage({ used: 270 }));
+	assert.equal(notice(dom).hidden, true, "closed for the day");
+
+	// --- At the limit ---------------------------------------------------------
+	// Shown under the refused turn even after "Not now", and the turn offers
+	// no error report: the limit is not a fault.
+	state.turns.push(refusedTurn({ reply: "Error: The model stopped answering." }));
+	await redraw(dom);
+	assert.ok(shadowOf(dom).querySelector(".onhand-error-report-button"), "an ordinary failed turn offers an error report");
+	state.turns.at(-1).reply = REFUSED;
+	await keep(dom, usage({ used: 300 }));
+	await redraw(dom);
+	assert.equal(shadowOf(dom).querySelector(".onhand-error-report-button"), null, "a turn refused at the limit does not");
+	assert.equal(notice(dom).hidden, false);
+	assert.equal(notice(dom).dataset.kind, "reached");
+	assert.equal(said(dom), "A free Onhand account raises the daily limit to more than three times as much. Sign in, and your question is sent again.");
+	assert.deepEqual(buttons(dom), ["Sign in"]);
+
+	// Sign in asks for a sign-in that is for the limit alone.
+	notice(dom).querySelector("[data-free-limit-sign-in]").click();
+	await settle(dom);
+	assert.deepEqual(signIns(runtimeMessages), [{ type: "connector:account:signin", purpose: "usage" }]);
+	assert.deepEqual(submitted(runtimeMessages), [], "nothing is sent before the sign-in finishes");
+
+	// The sign-in finishes: the refused question is sent again, once.
+	await dom.window.chrome.storage.local.set({ onhandConnectorAccount: { email: "reader@example.com" } });
+	await settle(dom);
+	assert.deepEqual(submitted(runtimeMessages), ["When was the bridge finished?"]);
+	await dom.window.chrome.storage.local.set({ onhandConnectorAccount: { email: "reader@example.com", again: true } });
+	await settle(dom);
+	assert.equal(submitted(runtimeMessages).length, 1, "a later change to the account sends nothing more");
+	dom.window.close();
+
+	// --- A sign-in from the notice before the limit: a line says it worked ----
+	const nearMessages = [];
+	const near = await renderSidebar(onFree(), nearMessages, { storage: { onhandFreeTierUsage: usage({ used: 250 }) } });
+	await redraw(near);
+	notice(near).querySelector("[data-free-limit-sign-in]").click();
+	await settle(near);
+	await near.window.chrome.storage.local.set({ onhandConnectorAccount: { email: "reader@example.com" } });
+	await keep(near, usage({ used: 250, limit: 1000, signedIn: true }));
+	assert.equal(notice(near).dataset.kind, "note");
+	assert.equal(said(near), "Signed in. Your Onhand Free limit is now the higher one.");
+	assert.deepEqual(buttons(near), []);
+	assert.deepEqual(submitted(nearMessages), [], "with no refused question, nothing is sent");
+	near.window.close();
+
+	// --- An account stored by a sign-in started elsewhere sends nothing -------
+	const elsewhereState = onFree();
+	elsewhereState.turns.push(refusedTurn());
+	const elsewhereMessages = [];
+	const elsewhere = await renderSidebar(elsewhereState, elsewhereMessages, { storage: { onhandFreeTierUsage: usage({ used: 300 }) } });
+	await redraw(elsewhere);
+	assert.equal(notice(elsewhere).dataset.kind, "reached");
+	await elsewhere.window.chrome.storage.local.set({ onhandConnectorAccount: { email: "reader@example.com" } });
+	await settle(elsewhere);
+	assert.deepEqual(submitted(elsewhereMessages), [], "only a sign-in started from the notice sends the question again");
+	elsewhere.window.close();
+
+	// --- A voice turn refused at the limit has no question to send again ------
+	const voiceState = onFree();
+	voiceState.turns.push(refusedTurn({ userPrompt: "[Voice] When was the bridge finished?" }));
+	const voice = await renderSidebar(voiceState, [], { storage: { onhandFreeTierUsage: usage({ used: 300 }) } });
+	await redraw(voice);
+	assert.equal(said(voice), "A free Onhand account raises the daily limit to more than three times as much. Sign in to keep going today.");
+	voice.window.close();
+
+	// --- A sign-in that cannot start says why, and can be tried again ----------
+	const failingState = onFree();
+	failingState.turns.push(refusedTurn());
+	const failing = await renderSidebar(failingState, [], {
+		storage: { onhandFreeTierUsage: usage({ used: 300 }) },
+		respond: (message) => (message?.type === "connector:account:signin" ? { ok: false, error: "Could not reach Onhand's sign-in." } : undefined),
+	});
+	await redraw(failing);
+	notice(failing).querySelector("[data-free-limit-sign-in]").click();
+	await settle(failing);
+	assert.equal(notice(failing).dataset.kind, "error");
+	assert.equal(said(failing), "Could not reach Onhand's sign-in.");
+	assert.deepEqual(buttons(failing), ["Sign in", "Not now"]);
+	failing.window.close();
+
+	// --- A limit turn from before the server's answer was kept: ask once -------
+	const unknownState = onFree();
+	unknownState.turns.push(refusedTurn());
+	const unknownMessages = [];
+	const unknown = await renderSidebar(unknownState, unknownMessages, {});
+	await redraw(unknown);
+	await redraw(unknown);
+	assert.equal(notice(unknown).hidden, true, "nothing is offered before the server has said what an account gives");
+	assert.equal(unknownMessages.filter((message) => message?.type === "free-tier:refresh-usage").length, 1, "the usage is asked for, once");
+	unknown.window.close();
+	console.log("Onhand Free limit notice: near the limit, at the limit, the menu line, and the sign-in for the limit passed");
+}
+
 // A store install asks for a rating between questions. An ignored prompt
 // comes back a couple of times, "Not now" asks once more after ten more
 // answers, and the rating link or a second "Not now" ends it.
@@ -3590,6 +3775,7 @@ await assertWhatsNewCoversManifestVersion();
 await assertFollowUpSuggestionFillsComposerOnTab();
 await assertFollowUpSuggestionIsCountedOnlyWhenSentUnchanged();
 await assertRatingPromptAsksOnceAfterThirdAnswer();
+await assertFreeLimitNoticeOffersAnAccount();
 await assertContextMenuRequestAsksAboutTheSelection();
 await assertStarterQuestionsFitThePageAndAsk();
 await assertLocalFileNoticeOffersPickAndAllow();

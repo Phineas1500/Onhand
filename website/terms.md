@@ -30,7 +30,7 @@ Onhand's hosted services are not offered in every country or region. You may not
 
 ## Accounts
 
-Onhand works without an account, with one exception: connecting another AI app, such as ChatGPT or Claude, to your browser needs one. That is an account's only purpose.
+Onhand works without an account. An account does two things: connecting another AI app, such as ChatGPT or Claude, to your browser needs one, and a browser signed in to one gets a higher daily limit on Onhand Free.
 
 If you make an account:
 
@@ -44,7 +44,7 @@ If you make an account:
 Onhand answers by sending your question, and the page content needed to answer it, to an AI model.
 
 -   **Your own provider.** When you use your own API key or sign in with a provider's account, that provider's terms apply to you, and any charges from the provider are yours to pay.
--   **Onhand Free.** Onhand Free is a free allowance that Onhand pays for. It has daily limits, it is not offered everywhere, and it can change, shrink or end at any time.
+-   **Onhand Free.** Onhand Free is a free allowance that Onhand pays for. It has daily limits, with a higher one for a browser signed in to an Onhand account. The higher limit is shared by every browser on the account. Onhand Free is not offered everywhere, and it can change, shrink or end at any time.
 
 AI answers can be wrong, incomplete or out of date, and a highlight or note can land on the wrong passage. Check anything that matters against the source. Onhand does not give medical, legal, financial or other professional advice.
 

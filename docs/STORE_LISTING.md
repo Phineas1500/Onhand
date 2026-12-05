@@ -278,15 +278,19 @@ Disclose collection/handling of:
   the workspace scan that finds clearly related sources; unrelated tabs
   are not read merely because they are open.
 - Personally identifiable information: an email address, only for a user
-  who signs in to the optional Onhand account that connects another AI
-  app (ChatGPT, Claude) to their browser. It is kept by Onhand's relay
-  with the browsers and apps the user connected, and deleted with the
-  account. The rest of Onhand needs no account. (New in 0.5.1: tick this
-  box in the dashboard.)
+  who signs in to the optional Onhand account. The account connects
+  another AI app (ChatGPT, Claude) to their browser and raises Onhand
+  Free's daily limit. The address is kept by Onhand's relay with the
+  browsers and apps the user connected, and deleted with the account.
+  Onhand Free never receives it: for a signed-in browser it keeps a daily
+  request count under a label that says nothing about the person. The
+  rest of Onhand needs no account. (New in 0.5.1: tick this box in the
+  dashboard.)
 - Authentication information: provider API keys and ChatGPT (OpenAI Codex) sign-in
   state, stored locally in extension storage when the user chooses those
   modes; and, for a user who signs in to the Onhand account, the key
   that identifies their browser to Onhand's relay, also stored locally.
+  Onhand Free is sent a signature made with that key, never the key.
 - User-generated content: saved highlights, notes, transcripts, local
   study sessions, and replay artifacts.
 

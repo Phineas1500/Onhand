@@ -2,12 +2,13 @@
 // extension's tab choice and tools, pairing, and a full round trip between
 // the local program and the extension's connection code. No browser needed.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import net from "node:net";
 import { readFileSync } from "node:fs";
 import { PassThrough } from "node:stream";
 import WebSocket from "ws";
 import "../packages/browser-extension/connector.js";
-import { INSTRUCTIONS, LEGACY_PROTOCOL_VERSIONS, READ_ONLY_TOOLS, TOOLS, clientLabel, handleRpcMessage, hmacHex, readOnlyInstructions, validateToolArguments } from "../connector/mcp-core.mjs";
+import { INSTRUCTIONS, LEGACY_PROTOCOL_VERSIONS, READ_ONLY_TOOLS, TOOLS, clientLabel, handleRpcMessage, hmacHex, readOnlyInstructions, usageDay, usageProof, validateToolArguments } from "../connector/mcp-core.mjs";
 import { createLocalConnector, serveStdio } from "../connector/local-server.mjs";
 
 const connector = globalThis.OnhandConnector;
@@ -1343,7 +1344,10 @@ await test("account sign-in: the page is given only a hash of the browser's secr
 
 	// A started sign-in is good for a quarter of an hour.
 	const now = Date.now();
-	assert.deepEqual(connector.pendingAccountSignIn({ state, verifier, at: now - 60_000 }, now), { state, verifier });
+	assert.deepEqual(connector.pendingAccountSignIn({ state, verifier, at: now - 60_000 }, now), { state, verifier, usageOnly: false });
+	// What the sign-in was started for is kept with it, and only a plain yes counts.
+	assert.equal(connector.pendingAccountSignIn({ state, verifier, at: now, usageOnly: true }, now).usageOnly, true);
+	assert.equal(connector.pendingAccountSignIn({ state, verifier, at: now, usageOnly: "true" }, now).usageOnly, false);
 	assert.equal(connector.pendingAccountSignIn({ state, verifier, at: now - 16 * 60_000 }, now), null);
 	assert.equal(connector.pendingAccountSignIn({ state, verifier }, now), null);
 	assert.equal(connector.pendingAccountSignIn({ state: "x", verifier, at: now }, now), null);
@@ -1386,9 +1390,68 @@ await test("account sign-in from the menu or from settings: the page is told Onh
 	assert.match(worker, /async function openConnectorAccountPage\(openerTab\) \{[\s\S]{0,300}?accountPageAddress\(await connectorRelayUrl\(\), theme\)/);
 	// Asked for by an Onhand page only, like signing in and out.
 	assert.match(worker, /message\?\.type === "connector:account:manage"\) \{\n\t\t\tif \(!String\(_sender\?\.url \|\| ""\)\.startsWith\(chrome\.runtime\.getURL\(""\)\)\)/);
-	assert.match(sidebar, /async function refreshAccountMenu\(\) \{\n\t\tif \(IS_FIREFOX\) return;/);
+	// In Firefox, which leaves the connector out, the row is about Onhand
+	// Free's limit alone: it offers no guide to chat apps, and shows only
+	// when there is something to say.
+	assert.ok(sidebar.includes("accountGuideButton.hidden = !signedIn || IS_FIREFOX;"));
+	assert.ok(sidebar.includes("accountFieldEl.hidden = !signedIn && !usual && !note;"));
+	assert.match(sidebar, /if \(IS_FIREFOX\) return said \? `\$\{said\}\.` : "";/);
+	// And no connection to the relay is ever opened there.
+	assert.match(worker, /const targets = IS_FIREFOX \? \[\] : \[/);
 	// The email is set as text, never as markup.
 	assert.doesNotMatch(sidebar, /accountStatusEl\.innerHTML/);
+});
+
+await test("Onhand Free's higher limit: a signed-in browser signs its id and the day with the hash of its key, as the relay's check expects, and a sign-in for the limit alone turns nothing on", async () => {
+	const account = { browserId: "ab".repeat(16), browserKey: connector.generatePairingCode(), email: "reader@example.com" };
+	const now = Date.UTC(2026, 11, 4, 12);
+	const header = await connector.usageHeader(account, now);
+	assert.match(header, /^[a-f0-9]{32}\.[a-f0-9]{64}$/);
+	const [browserId, proof] = header.split(".");
+	assert.equal(browserId, account.browserId);
+	// The relay keeps the hash of the key and signs with that (mcp-core.mjs).
+	const keyHash = createHash("sha256").update(account.browserKey).digest("hex");
+	assert.equal(usageDay(now), 20791);
+	assert.equal(proof, await usageProof(keyHash, account.browserId, usageDay(now)));
+	// Neither the key nor its hash is in what is sent, nor the email.
+	for (const secret of [account.browserKey, keyHash, account.email]) assert.equal(header.includes(secret), false);
+	// The same all day, another the next day, and another for another browser or key.
+	assert.equal(await connector.usageHeader(account, now + 11 * 3_600_000), header);
+	assert.notEqual(await connector.usageHeader(account, now + 12 * 3_600_000), header);
+	assert.notEqual(await connector.usageHeader({ ...account, browserKey: connector.generatePairingCode() }, now), header);
+	assert.notEqual((await connector.usageHeader({ ...account, browserId: "cd".repeat(16) }, now)).split(".")[1], proof);
+	// Not signed in, or a stored account that is not one: nothing is sent.
+	for (const none of [null, undefined, {}, { browserId: "x", browserKey: account.browserKey }, { browserId: account.browserId, browserKey: "short" }]) assert.equal(await connector.usageHeader(none, now), "");
+
+	// The page for such a sign-in is told so; any other sign-in is not.
+	const base = { challenge: "c".repeat(43), state: "ab".repeat(16), name: "Chrome on macOS", theme: "light" };
+	assert.equal(new URL(connector.accountConnectAddress("", { ...base, usageOnly: true })).searchParams.get("for"), "usage");
+	assert.equal(new URL(connector.accountConnectAddress("", base)).searchParams.has("for"), false);
+	assert.equal(new URL(connector.accountConnectAddress("", { ...base, usageOnly: false })).searchParams.has("for"), false);
+
+	// It stores the account and leaves both switches as they are.
+	const WEB = connector.ENABLED_STORAGE_KEY;
+	const LOCAL = connector.LOCAL_ENABLED_STORAGE_KEY;
+	for (const stored of [{}, { [WEB]: false, [LOCAL]: null }, { [WEB]: false, [LOCAL]: true }, { [WEB]: true, [LOCAL]: false }]) {
+		assert.deepEqual(connector.signedInUpdate(stored, account, { usageOnly: true }), { [connector.ACCOUNT_STORAGE_KEY]: account });
+	}
+	assert.equal(connector.signedInUpdate({}, account, { usageOnly: false })[WEB], true);
+
+	// The service worker: a sign-in asked for by the limit's notice is for the
+	// limit alone unless chat websites are already on, and always in Firefox;
+	// the runtime gets the header from the stored account and nowhere else.
+	const worker = readFileSync(new URL("../packages/browser-extension/background.js", import.meta.url), "utf8");
+	assert.ok(worker.includes("const usageOnly = IS_FIREFOX || (forUsage === true && !switches.web);"));
+	assert.ok(worker.includes('startConnectorAccountSignIn(_sender?.tab, { forUsage: message.purpose === "usage" })'));
+	assert.ok(worker.includes("connector.signedInUpdate(switches, account, { usageOnly: pending.usageOnly })"));
+	assert.ok(worker.includes("getFreeTierAccountHeader: async () => globalThis.OnhandConnector.usageHeader(await connectorAccount()),"));
+	// The side panel asks for that kind of sign-in from its notice, and in
+	// Firefox asks the reader's leave first, from the click.
+	const sidebar = readFileSync(new URL("../packages/browser-extension/sidebar.js", import.meta.url), "utf8");
+	assert.ok(sidebar.includes('{ type: "connector:account:signin", purpose: "usage" }'));
+	assert.ok(sidebar.includes('globalThis.browser.permissions.request({ data_collection: ["authenticationInfo", "personallyIdentifyingInfo"] })'));
+	const packaging = readFileSync(new URL("./package-extension.mjs", import.meta.url), "utf8");
+	assert.ok(packaging.includes('optional: ["technicalAndInteraction", "authenticationInfo", "personallyIdentifyingInfo"]'), "the Firefox build declares what an account sends as optional");
 });
 
 await test("account link: a signed-in browser is routed by its id, sends its key only inside the connection, runs calls only for a relay that proves it holds the key, and says why a connection ended", async () => {

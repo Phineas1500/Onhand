@@ -111,6 +111,9 @@ function getOnhandBrowserRuntime() {
 			onPromptFinished: (event) => {
 				void recordAnsweredQuestion(event).catch((error) => log("Could not count the answered question", error?.message || String(error)));
 			},
+			// Signed in to an Onhand account, this browser gets Onhand Free's
+			// higher daily limit: its requests carry a signature, never its key.
+			getFreeTierAccountHeader: async () => globalThis.OnhandConnector.usageHeader(await connectorAccount()),
 		});
 	}
 	return onhandBrowserRuntime;
@@ -17204,7 +17207,18 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 				sendResponse(await openConnectorAccountPage(_sender?.tab));
 				return;
 			}
-			sendResponse(message.type === "connector:account:signin" ? await startConnectorAccountSignIn(_sender?.tab) : await signOutConnectorAccount());
+			sendResponse(message.type === "connector:account:signin" ? await startConnectorAccountSignIn(_sender?.tab, { forUsage: message.purpose === "usage" }) : await signOutConnectorAccount());
+			return;
+		}
+
+		// The side panel, when it opens: how much of today's Onhand Free limit
+		// is used, for its notice that the limit is near.
+		if (message?.type === "free-tier:refresh-usage") {
+			if (!String(_sender?.url || "").startsWith(chrome.runtime.getURL(""))) {
+				sendResponse({ ok: false, error: "Only Onhand pages can ask for Onhand Free's usage." });
+				return;
+			}
+			sendResponse(await getOnhandBrowserRuntime().refreshFreeTierUsage());
 			return;
 		}
 
@@ -18375,7 +18389,14 @@ async function postToConnectorRelay(path, body) {
 
 // openerTab: the settings tab the reader clicked in, so the sign-in tab
 // opens beside it and closing it comes back there.
-async function startConnectorAccountSignIn(openerTab) {
+//
+// forUsage: asked for by one of the side panel's Onhand Free prompts, by a
+// reader who wants the higher daily limit an account gives. That sign-in
+// leaves chat apps off, and the relay's page says so. Not when chat websites
+// are already on here: apps on the account would then reach this browser,
+// so the usual page, which says they will, is the honest one. In Firefox,
+// which has no connector, a sign-in is never for anything but the limit.
+async function startConnectorAccountSignIn(openerTab, { forUsage = false } = {}) {
 	const connector = globalThis.OnhandConnector;
 	// Asked only now that the reader has chosen to sign in: does this relay
 	// have accounts at all?
@@ -18389,9 +18410,11 @@ async function startConnectorAccountSignIn(openerTab) {
 	if (!offered) return { ok: false, error: "Onhand's sign-in cannot be reached right now. Check your connection and try again." };
 	const verifier = connector.generatePairingCode();
 	const state = Array.from(crypto.getRandomValues(new Uint8Array(16)), (value) => value.toString(16).padStart(2, "0")).join("");
-	await connectorSessionStorage().set({ [connector.ACCOUNT_PENDING_STORAGE_KEY]: { state, verifier, at: Date.now() } });
+	const switches = connector.switchesFromStored(await chrome.storage.local.get({ [connector.ENABLED_STORAGE_KEY]: false, [connector.LOCAL_ENABLED_STORAGE_KEY]: null }));
+	const usageOnly = IS_FIREFOX || (forUsage === true && !switches.web);
+	await connectorSessionStorage().set({ [connector.ACCOUNT_PENDING_STORAGE_KEY]: { state, verifier, at: Date.now(), usageOnly } });
 	const theme = (await chrome.storage.local.get({ [ONHAND_THEME_STORAGE_KEY]: "light" }))[ONHAND_THEME_STORAGE_KEY];
-	const url = connector.accountConnectAddress(await connectorRelayUrl(), { challenge: await connector.s256(verifier), state, name: connectorBrowserName(), theme });
+	const url = connector.accountConnectAddress(await connectorRelayUrl(), { challenge: await connector.s256(verifier), state, name: connectorBrowserName(), theme, usageOnly });
 	const beside = typeof openerTab?.id === "number" ? { openerTabId: openerTab.id, index: openerTab.index + 1, windowId: openerTab.windowId } : {};
 	await chrome.tabs.create({ url, ...beside });
 	return { ok: true };
@@ -18431,10 +18454,13 @@ async function finishConnectorAccountSignIn(tabId, address) {
 	if (!account) return { finished: false, reason: "refused" };
 	// Signed in, and chat websites on: the reader said yes to both on the
 	// relay's page, wherever they started from (the side panel's menu has no
-	// switch to turn on first).
+	// switch to turn on first). A sign-in for Onhand Free's limit alone
+	// stores the account and turns nothing on, as its page said.
 	const switches = await chrome.storage.local.get({ [connector.ENABLED_STORAGE_KEY]: false, [connector.LOCAL_ENABLED_STORAGE_KEY]: null });
-	await chrome.storage.local.set(connector.signedInUpdate(switches, account));
+	await chrome.storage.local.set(connector.signedInUpdate(switches, account, { usageOnly: pending.usageOnly }));
 	await chrome.tabs.remove(tabId).catch(() => {});
+	// The limit is the higher one from now on: the side panel is told.
+	void getOnhandBrowserRuntime().refreshFreeTierUsage().catch(() => {});
 	return { finished: true };
 }
 
@@ -18446,6 +18472,8 @@ async function signOutConnectorAccount() {
 	// reached the browser is signed out here all the same, and can be removed
 	// on the account page.
 	if (account) await postToConnectorRelay("/account/browser/signout", { browserId: account.browserId, browserKey: account.browserKey }).catch(() => {});
+	// Onhand Free's limit is the ordinary one again.
+	void getOnhandBrowserRuntime().refreshFreeTierUsage().catch(() => {});
 	return { ok: true };
 }
 
@@ -18465,6 +18493,19 @@ async function checkConnectorAccount({ minGapMs = 30 * 1000 } = {}) {
 	// Unless the reader has signed in again in the meantime.
 	if ((await connectorAccount())?.browserId === account.browserId) await chrome.storage.local.remove(globalThis.OnhandConnector.ACCOUNT_STORAGE_KEY);
 }
+
+// A browser signed in only for Onhand Free's limit keeps no connection to the
+// relay, so nothing tells it when it is signed out from the account's page.
+// Onhand Free does: its answer about today's usage says whether the request
+// counted as signed in. When it did not, though an account is stored here,
+// the relay is asked.
+const ONHAND_FREE_USAGE_STORAGE_KEY = "onhandFreeTierUsage";
+chrome.storage.onChanged.addListener((changes, areaName) => {
+	if (areaName !== "local" || changes[ONHAND_FREE_USAGE_STORAGE_KEY]?.newValue?.signedIn !== false) return;
+	connectorAccount()
+		.then((account) => (account ? checkConnectorAccount({ minGapMs: 10 * 60 * 1000 }) : null))
+		.catch(() => {});
+});
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 	const address = String(changeInfo?.url || "");
@@ -18498,7 +18539,9 @@ async function syncConnectorNow() {
 	// only when chat websites are on and this browser is signed in to an
 	// Onhand account, and that link is proved with the browser's key: it is
 	// the one an app that signed in to the same account is sent down.
-	const targets = [
+	// Never in Firefox, which leaves the connector out: an account there is
+	// for Onhand Free's higher limit and nothing else.
+	const targets = IS_FIREFOX ? [] : [
 		...(paired && switches.local ? [{ kind: "local", baseUrl: connector.DEFAULT_LOCAL_URL, token }] : []),
 		...(account && switches.web ? [{ kind: "account", baseUrl: relayUrl, token: account.browserKey, id: account.browserId }] : []),
 	];

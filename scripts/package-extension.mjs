@@ -92,8 +92,12 @@ function toFirefoxManifest(manifest, english) {
 			// Page content, and the addresses and titles of the pages Onhand reads,
 			// go to the chosen AI provider to answer. Anonymous diagnostics are the
 			// technical data, which Mozilla only allows as optional, so the runtime
-			// sends them only when Firefox reports consent. See the privacy policy.
-			data_collection_permissions: { required: ["websiteContent", "browsingActivity"], optional: ["technicalAndInteraction"] },
+			// sends them only when Firefox reports consent. The other two are for
+			// the optional Onhand account, which raises Onhand Free's daily limit:
+			// an email address and this browser's sign-in to it. Firefox asks the
+			// reader for them when they choose Sign in, and Onhand starts no
+			// sign-in without that yes (sidebar.js). See the privacy policy.
+			data_collection_permissions: { required: ["websiteContent", "browsingActivity"], optional: ["technicalAndInteraction", "authenticationInfo", "personallyIdentifyingInfo"] },
 		},
 	};
 	return firefox;

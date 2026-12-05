@@ -14,7 +14,7 @@ Last updated: December 4, 2026
 
 ## Summary
 
-Onhand does not sell personal information, and using Onhand needs no account, with one exception: connecting another AI app, such as ChatGPT or Claude, needs an Onhand account. That account holds an email address and what the [Other AI apps](https://useonhand.com/privacy.html#connector) section lists. The extension stores its settings, provider configuration, anonymous free-tier token, and saved study sessions in the extension's local storage (`chrome.storage.local` and IndexedDB) on your device.
+Onhand does not sell personal information, and using Onhand needs no account. An Onhand account is optional and does two things: connecting another AI app, such as ChatGPT or Claude, needs one, and a browser signed in to one gets a higher daily limit on Onhand Free. That account holds an email address and what the [Other AI apps](https://useonhand.com/privacy.html#connector) section lists. The extension stores its settings, provider configuration, anonymous free-tier token, and saved study sessions in the extension's local storage (`chrome.storage.local` and IndexedDB) on your device.
 
 When you ask Onhand a question, the extension starts with the active page. It may rank metadata (titles and URLs) from eligible open tabs and read clearly related tabs when they can help answer your request; unrelated tabs are not read merely because they are open. The extension may send relevant page content from the active page or those related sources, your prompt, selected text, screenshots, voice input, or a generated transcript to the AI provider you configured so the model can answer in context.
 
@@ -34,7 +34,7 @@ Diagnostics events carry identifiers. All of them are random values made on your
 
 Once a day while your browser is running, diagnostics also send an event that says Onhand is still installed, with roughly how many questions that install has had answered (none, one, two to five, or more). An event that cannot be delivered waits in extension storage and is tried again for up to a day; turning diagnostics off discards any that are waiting.
 
-In Firefox, Firefox asks whether to share technical data when you install Onhand, and you can change that choice in about:addons under Onhand's Permissions and data. That choice decides whether Onhand sends diagnostics, in every mode including Onhand Free, which works either way. Firefox versions of Onhand do not include advanced runtime inspection.
+In Firefox, Firefox asks whether to share technical data when you install Onhand, and you can change that choice in about:addons under Onhand's Permissions and data. That choice decides whether Onhand sends diagnostics, in every mode including Onhand Free, which works either way. Firefox also asks before Onhand signs this browser in to an Onhand account, because an account means an email address and a sign-in for this browser; without your yes, no sign-in starts. Firefox versions of Onhand do not include advanced runtime inspection.
 
 If Onhand shows an error, you may also choose to send a one-time anonymized error report even when diagnostics are off. Error reports include a redacted error message and stack trace, extension version, runtime revision, selected provider/model category, coarse error category, tool activity names/states, and aggregate counts. They do not include prompts, page content, URLs, page titles, screenshots, saved sessions, transcripts, or keys. The same redacted error may be sent to Sentry so repeated failures can be grouped by release.
 
@@ -52,9 +52,10 @@ When you remove Onhand installed from a browser's add-on store, the browser open
 -   Optional screenshots or visible-region captures used for visual grounding.
 -   Highlights, margin notes, saved sessions, and replay artifacts.
 -   If you turn on the connector for other AI apps: the titles and sites of your open pages and the text of pages a connected app reads, sent to that app through Onhand's relay.
--   The Onhand account you sign in to for that connector: your email address, and which browsers and chat apps you connected to it.
+-   The Onhand account, if you make one (for that connector, or for Onhand Free's higher daily limit): your email address, and which browsers and chat apps you connected to it.
 -   OpenAI Codex sign-in state or provider API keys if you choose to save them.
 -   An anonymous Onhand Free token, request IP-derived rate-limit counters, and aggregate location/network metadata if you choose Onhand Free or send diagnostics, error reports or answer feedback.
+-   If you use Onhand Free while signed in to an Onhand account: a count of that day's Onhand Free requests for the account.
 
 ## Local storage
 
@@ -63,6 +64,8 @@ Onhand saves extension settings, provider configuration, sessions, highlights, n
 Onhand also keeps a count of the questions it has answered, which it uses to ask once for a store rating, for the survey and for the daily diagnostics event described above. The count itself stays in extension storage; the survey and the daily event carry only which of four ranges it falls in.
 
 Onhand does not intentionally upload saved sessions to an Onhand server. Provider credentials are stored by the extension so it can make user-requested model calls. The Onhand Free anonymous token is stored locally so the hosted Worker can enforce daily usage caps without requiring an account.
+
+If this browser is signed in to an Onhand account, its daily limit on Onhand Free is higher. To get it, each Onhand Free request also carries the browser's identifier on that account and a signature that changes every day. Neither is the browser's key or your email address. Onhand Free checks them with the service that keeps accounts, which answers with a label for the account that says nothing about you. Onhand Free keeps a count of the account's requests for the day under that label, for up to a week, and its usage records note only that a request came from a signed-in browser. It does not receive your email address, and it keeps no question or page with the account.
 
 ## AI providers
 
@@ -80,7 +83,7 @@ The chat app's model does the answering, not Onhand's, and the page text it read
 
 For reliability and to prevent abuse, the relay counts each request from a chat app and each connection from your browser: the kind of request, which of Onhand's three tools it used, which app made it (Claude, ChatGPT, Gemini or other), whether it came by a connector link or an account, the country it came from, how it turned out, and how long it took. These counts are kept for three months. The relay also keeps rate-limit counters, for about a minute, based on the IP address a request came from and on your account's random identifier. Neither holds page text, page titles, page addresses or your email address.
 
-**The connector needs an Onhand account.** The rest of Onhand works without one. You sign this browser in from Onhand's menu or under "Other AI apps" in its options, and connect a chat app by signing in to the same account from that app. The relay keeps: your email address; if you sign in with Google, Google's identifier for your Google account; for each browser you sign in, a name such as "Chrome on macOS" and when it last connected; and for each chat app you allow, the name the app gave, the site it sends you back to and whether you let it highlight. Sign-in sessions, the keys that identify your browsers and the tokens given to apps are stored only as one-way hashes. There is no password. An account never holds page text, page titles or page addresses.
+**The connector needs an Onhand account.** The rest of Onhand works without one. Signing in also raises Onhand Free's daily limit for this browser. A sign-in started from Onhand Free's own notices about its limit is for the limit alone: it leaves the connector off, so no chat app can read your pages through it. The same is true of every sign-in in Firefox, which has no connector. You sign this browser in from Onhand's menu or under "Other AI apps" in its options, and connect a chat app by signing in to the same account from that app. The relay keeps: your email address; if you sign in with Google, Google's identifier for your Google account; for each browser you sign in, a name such as "Chrome on macOS" and when it last connected; and for each chat app you allow, the name the app gave, the site it sends you back to and whether you let it highlight. Sign-in sessions, the keys that identify your browsers and the tokens given to apps are stored only as one-way hashes. There is no password. An account never holds page text, page titles or page addresses.
 
 Signing in uses either a six-digit code sent to your email address through Cloudflare's email service, or Google sign-in, in which Onhand asks Google only for your email address. The account pages set one cookie on connect.useonhand.com to keep you signed in for up to 30 days; it is not used for anything else. A second cookie holds only the word "light" or "dark", so that these pages match the theme you chose in Onhand. Your account page (connect.useonhand.com/account) lists the browsers and apps on your account, removes any of them at once, and deletes the account with everything above. An email address that asked for a code and never signed in is forgotten within a day or so.
 
@@ -113,7 +116,7 @@ The extension uses powerful browser APIs, including debugging and scripting APIs
 -   You can disable advanced runtime inspection to prevent model-requested JavaScript inspection on active pages.
 -   You choose whether to send a one-time anonymized error report after an Onhand error.
 -   You choose whether to turn on the connector for other AI apps, which apps you connect, and when to turn it off.
--   You choose whether to make the Onhand account the connector needs, and you can remove a browser or an app from it, or delete it, on your account page.
+-   You choose whether to make an Onhand account, and you can remove a browser or an app from it, or delete it, on your account page.
 -   You can delete saved sessions from the extension UI or by clearing extension storage.
 -   You can remove provider credentials from the Onhand options page.
 -   You can uninstall the extension at any time from your browser's extensions page, and skip or close the removal survey.

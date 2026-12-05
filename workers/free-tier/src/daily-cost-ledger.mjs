@@ -67,10 +67,15 @@ export class DailyCostLedger {
 		});
 	}
 
-	async admit({ day, id, deviceHash, dailyKey, turnKey, dailyCap, turnCap, costCap, reserve, concurrencyCap, deviceConcurrencyCap }) {
+	// accountKey names the day's count for an Onhand account, when the request
+	// comes from a signed-in browser. Such a request is counted twice, against
+	// its device and against its account, and either count can refuse it: one
+	// device gains nothing from many accounts, and one account nothing from
+	// many devices.
+	async admit({ day, id, deviceHash, dailyKey, turnKey, dailyCap, turnCap, costCap, reserve, concurrencyCap, deviceConcurrencyCap, accountKey = "", accountCap = 0 }) {
 		await this.initialize(day);
 		if (!id || !deviceHash || !(reserve > 0) || !Number.isFinite(reserve)) throw new Error("Invalid admission");
-		const [dailyCounter, turnCounter] = await this.counterSeeds([dailyKey, turnKey]);
+		const [dailyCounter, turnCounter, accountCounter] = await this.counterSeeds([dailyKey, turnKey, accountKey]);
 		return await this.storage.transaction(async (txn) => {
 			const prior = await txn.get(`request:${id}`);
 			if (prior) return prior.active && prior.expiresAt > Date.now()
@@ -82,8 +87,10 @@ export class DailyCostLedger {
 			const deviceActive = (await txn.get(`active:${deviceHash}`)) || 0;
 			const current = (await txn.get(dailyCounter.storageKey)) ?? dailyCounter.seed;
 			const turnCurrent = turnKey ? (await txn.get(turnCounter.storageKey)) ?? turnCounter.seed : 0;
+			const accountCurrent = accountKey ? (await txn.get(accountCounter.storageKey)) ?? accountCounter.seed : 0;
 			if (total + reserved + reserve > costCap + 1e-10) return { allowed: false, reason: "daily_cost_cap", current: total + reserved, cap: costCap };
 			if (current >= dailyCap) return { allowed: false, reason: "daily_request_cap", current, cap: dailyCap };
+			if (accountKey && accountCurrent >= accountCap) return { allowed: false, reason: "daily_request_cap", current: accountCurrent, cap: accountCap };
 			if (turnKey && turnCurrent >= turnCap) return { allowed: false, reason: "turn_model_call_cap", current: turnCurrent, cap: turnCap };
 			if (active >= concurrencyCap || deviceActive >= deviceConcurrencyCap) return { allowed: false, reason: "concurrency_cap", current: active, cap: concurrencyCap };
 			const expiresAt = Date.now() + REQUEST_LEASE_MS;
@@ -93,12 +100,24 @@ export class DailyCostLedger {
 				[`lease:${id}`]: expiresAt,
 				[dailyCounter.storageKey]: current + 1,
 				...(turnKey ? { [turnCounter.storageKey]: turnCurrent + 1 } : {}),
+				...(accountKey ? { [accountCounter.storageKey]: accountCurrent + 1 } : {}),
 				reserved: reserved + reserve, active: active + 1, [`active:${deviceHash}`]: deviceActive + 1,
 			});
 			const alarm = await txn.getAlarm();
 			if (alarm == null || alarm > expiresAt) await txn.setAlarm(expiresAt);
 			return admission;
 		});
+	}
+
+	// How much of the day is used, without using any: the device's count and,
+	// for a signed-in browser, its account's.
+	async usage({ day, dailyKey, accountKey = "" }) {
+		await this.initialize(day);
+		const [dailyCounter, accountCounter] = await this.counterSeeds([dailyKey, accountKey]);
+		return {
+			device: (await this.storage.get(dailyCounter.storageKey)) ?? dailyCounter.seed,
+			account: accountKey ? (await this.storage.get(accountCounter.storageKey)) ?? accountCounter.seed : 0,
+		};
 	}
 
 	// Commit the provider identity before forwarding its first bytes. If the

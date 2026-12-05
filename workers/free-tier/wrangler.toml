@@ -26,6 +26,16 @@ new_sqlite_classes = ["FreeTierCostLedger"]
 binding = "ONHAND_ANALYTICS"
 dataset = "onhand_events"
 
+# The relay Worker (workers/connector) keeps the Onhand accounts. Over this
+# binding the free tier asks it one thing: is this request from a signed-in
+# browser? It answers with a name for the account that says nothing about the
+# person, and no address on the internet reaches the question. The relay must
+# be deployed first, since this names a class it exports.
+[[services]]
+binding = "ONHAND_ACCOUNTS"
+service = "onhand-connector"
+entrypoint = "UsageAccounts"
+
 [vars]
 # An ordinary question is 2-4 model calls (5-11 for heavy ones); a Learning
 # research turn is ~7-11, or 22-25 with an extra research round, and each
@@ -36,6 +46,13 @@ dataset = "onhand_events"
 # (27-68 calls) hit 80 after 1-3 questions, and from 150 on 2026-11-01, when a
 # Free user used 98 calls on 22 questions (~4.5 calls each) in 16 minutes.
 DAILY_REQUEST_CAP = "300"
+# The limit for a browser signed in to an Onhand account (the binding
+# ONHAND_ACCOUNTS above). Counted for the device and for the account, so one
+# account on several devices shares it. Up to 2026-12-04 very few devices
+# had reached 300 in a day; a device that uses all 1,000 costs about
+# $0.41/day. Set equal to DAILY_REQUEST_CAP to stop offering more for an
+# account.
+ACCOUNT_DAILY_REQUEST_CAP = "1000"
 # Shared daily hosted-model spend cap. Set higher/lower in production as needed.
 DAILY_COST_CAP_USD = "5"
 # Reserved before dispatch, reconciled against provider cost. This is an

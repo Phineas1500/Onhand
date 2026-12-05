@@ -77,6 +77,10 @@ interface RuntimeHost {
 	// opened) to look whether the page still has it: see keepMarksOnTab.
 	// Left out, nothing is looked for again.
 	keepMarksChecksMs?: number[];
+	// What a browser signed in to an Onhand account adds to its Onhand Free
+	// requests, for the higher daily limit an account gives; "" when it is
+	// not signed in (background.js, connector.js: usageHeader).
+	getFreeTierAccountHeader?: () => Promise<string>;
 }
 
 interface RuntimeSession {
@@ -606,6 +610,12 @@ const ONHAND_FREE_SESSION_ID_HEADER = "X-Onhand-Session-Id";
 const ONHAND_FREE_QUOTA_BYPASS_STORAGE_KEY = "onhandFreeTierQuotaBypassSecret";
 const ONHAND_FREE_QUOTA_BYPASS_EXPIRES_AT_STORAGE_KEY = "onhandFreeTierQuotaBypassExpiresAt";
 const ONHAND_FREE_QUOTA_BYPASS_HEADER = "X-Onhand-Quota-Bypass";
+// Named to match workers/free-tier (which says why it ends in "Auth").
+const ONHAND_FREE_ACCOUNT_HEADER = "X-Onhand-Account-Auth";
+// { day, used, limit, signedIn, signedInLimit, at }: how much of the day's
+// Onhand Free limit this device has used, as the free-tier server last said.
+// The side panel reads it for its notice that the limit is near.
+const ONHAND_FREE_USAGE_STORAGE_KEY = "onhandFreeTierUsage";
 const ONHAND_SENTRY_DSN = "https://f08b1742f4020abed600bca50fbb7458@o4511248777478144.ingest.us.sentry.io/4511565377110016";
 // Each store build uploads its own source map under its browser's dist.
 const ONHAND_SENTRY_CHROME_DIST = "chrome";
@@ -3110,6 +3120,65 @@ async function getFreeTierBaseUrl(): Promise<string> {
 	return baseUrl;
 }
 
+// Set by createOnhandBrowserRuntime from its host. A browser signed in to an
+// Onhand account names itself to the free-tier server with a signature, never
+// its key, and gets the higher daily limit an account gives.
+let freeTierAccountHeaderSource: (() => Promise<string>) | null = null;
+async function getFreeTierAccountHeader(): Promise<string> {
+	if (!freeTierAccountHeaderSource) return "";
+	try {
+		const header = String((await freeTierAccountHeaderSource()) || "");
+		return /^[a-f0-9]{32}\.[a-f0-9]{64}$/.test(header) ? header : "";
+	} catch {
+		return "";
+	}
+}
+
+// Asks the free-tier server how much of today's limit this device has used
+// and keeps the answer for the side panel. Asking uses none of it. A device
+// that has never used Onhand Free is not registered just to ask, and a server
+// that does not answer leaves what was kept as it is.
+async function refreshFreeTierUsage(): Promise<boolean> {
+	try {
+		const stored = await chrome.storage.local.get({ [ONHAND_FREE_TOKEN_STORAGE_KEY]: "" });
+		const token = String(stored[ONHAND_FREE_TOKEN_STORAGE_KEY] || "");
+		if (!token) return false;
+		const [baseUrl, quotaBypassSecret, accountHeader] = await Promise.all([getFreeTierBaseUrl(), getFreeTierQuotaBypassSecret(), getFreeTierAccountHeader()]);
+		const response = await fetch(`${baseUrl}/usage`, {
+			method: "POST",
+			headers: {
+				Authorization: `Bearer ${token}`,
+				...(quotaBypassSecret ? { [ONHAND_FREE_QUOTA_BYPASS_HEADER]: quotaBypassSecret } : {}),
+				...(accountHeader ? { [ONHAND_FREE_ACCOUNT_HEADER]: accountHeader } : {}),
+			},
+			signal: AbortSignal.timeout(8000),
+		});
+		if (!response.ok) return false;
+		const data: any = await response.json().catch(() => null);
+		const used = Number(data?.used);
+		const limit = Number(data?.limit);
+		// A device the limits do not apply to (limit: null) has nothing to show.
+		if (data?.limit == null || !Number.isFinite(used) || !(limit > 0)) {
+			await chrome.storage.local.remove(ONHAND_FREE_USAGE_STORAGE_KEY);
+			return true;
+		}
+		const signedInLimit = Number(data?.signedInLimit);
+		await chrome.storage.local.set({
+			[ONHAND_FREE_USAGE_STORAGE_KEY]: {
+				day: new Date().toISOString().slice(0, 10),
+				used: Math.max(0, Math.floor(used)),
+				limit: Math.floor(limit),
+				signedIn: data?.signedIn === true,
+				signedInLimit: Number.isFinite(signedInLimit) && signedInLimit > 0 ? Math.floor(signedInLimit) : Math.floor(limit),
+				at: Date.now(),
+			},
+		});
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 async function getFreeTierQuotaBypassSecret(): Promise<string> {
 	const stored = await chrome.storage.local.get({
 		[ONHAND_FREE_QUOTA_BYPASS_STORAGE_KEY]: "",
@@ -3181,6 +3250,11 @@ async function registerFreeTierToken(): Promise<string> {
 async function buildFreeTierModel() {
 	const baseUrl = await getFreeTierBaseUrl();
 	const quotaBypassSecret = await getFreeTierQuotaBypassSecret();
+	const accountHeader = await getFreeTierAccountHeader();
+	const headers = {
+		...(quotaBypassSecret ? { [ONHAND_FREE_QUOTA_BYPASS_HEADER]: quotaBypassSecret } : {}),
+		...(accountHeader ? { [ONHAND_FREE_ACCOUNT_HEADER]: accountHeader } : {}),
+	};
 	// Always the worker's allowlisted model: anything else stored in
 	// settings (e.g. from an older UI) would only bounce off the worker.
 	// Image-capable input is advertised here so user attachments and visual
@@ -3196,9 +3270,7 @@ async function buildFreeTierModel() {
 		input: ["text", "image"],
 		contextWindow: ONHAND_FREE_TEXT_CONTEXT_WINDOW,
 		maxTokens: 32768,
-		...(quotaBypassSecret
-			? { headers: { [ONHAND_FREE_QUOTA_BYPASS_HEADER]: quotaBypassSecret } }
-			: {}),
+		...(Object.keys(headers).length ? { headers } : {}),
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 	};
 }
@@ -15135,6 +15207,7 @@ async function withAbortSignal<T>(signal: AbortSignal | undefined, run: () => Pr
 }
 
 export function createOnhandBrowserRuntime(host: RuntimeHost) {
+	freeTierAccountHeaderSource = typeof host.getFreeTierAccountHeader === "function" ? host.getFreeTierAccountHeader : null;
 	let storePromise: Promise<any> | null = null;
 	let uiState: any | null = null;
 	// A worker-local epoch prevents a sidebar's cached history from matching a
@@ -18441,6 +18514,9 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		try {
 			host.onPromptFinished?.({ result: activeRequest.aborted ? "stopped" : finalError ? "error" : "ok", source: requestSource || "sidebar" });
 		} catch {}
+		// After each Onhand Free turn, whether it answered or was refused at
+		// the limit: the side panel shows how near the limit is from this.
+		if ((activeRequest.settings as RuntimeSettings)?.aiProvider === ONHAND_FREE_PROVIDER) void refreshFreeTierUsage();
 		if (finalError) {
 			captureSentryException(finalError, activeRequest.settings as RuntimeSettings, "prompt_failed", {
 				error_kind: classifyTelemetryError(finalError),
@@ -20454,6 +20530,12 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		// empty session. Resolves with { fresh } once that is settled.
 		async panelOpened(params: { now?: number } = {}) {
 			return await panelOpened(typeof params.now === "number" ? params.now : Date.now());
+		},
+
+		// Asked for when the reader signs in to or out of an Onhand account,
+		// which changes the limit, and when the side panel opens.
+		async refreshFreeTierUsage() {
+			return { ok: await refreshFreeTierUsage() };
 		},
 
 		async getSidebarState(params: { knownHistoryRevision?: string; activeUrl?: string; now?: number } = {}) {

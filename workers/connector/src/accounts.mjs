@@ -4,6 +4,8 @@
 // connected by signing in instead of by pasting a link: the app holds an OAuth
 // token for the account (src/oauth.mjs), and each browser the person signed in
 // from is listed here, so a call made with that token reaches their browser.
+// A signed-in browser also gets a higher daily limit on Onhand Free
+// (src/usage.mjs).
 //
 // What is kept: the email address, when the account was made and last used,
 // and for each connected browser a name ("Chrome on macOS") and the hash of

@@ -559,7 +559,7 @@ async function accountRoutes(request, env, url) {
 			const session = await sessionFor(db, request);
 			if (!session) return redirect(signInAddress(`${url.pathname}${url.search}`));
 			if (session.user.demo) return reviewAccountOnly(REVIEW_NO_BROWSER_TEXT);
-			return connectBrowserPage({ user: session.user, label: browserLabel(url.searchParams.get("name")), challenge, state, formToken: session.formToken });
+			return connectBrowserPage({ user: session.user, label: browserLabel(url.searchParams.get("name")), challenge, state, formToken: session.formToken, usageOnly: url.searchParams.get("for") === "usage" });
 		}
 		if (request.method !== "POST") return methodNotAllowed("GET, POST");
 		const checked = await signedInForm(request, env);
