@@ -132,7 +132,7 @@ function highlightPage(args) {
 			REVIEW_NOTE,
 			"",
 			summary,
-			"In a person's browser each highlight is drawn on the page and comes back with a link to it, to cite in the answer. The review account has no page to draw on, so there are no links.",
+			"In a person's browser each highlight is drawn on the page and comes back with a link to that passage. The review account has no page to draw on, so there are no links.",
 			...entries.map((entry, index) => `${index + 1}. ${entry.text}`),
 		].join("\n"),
 		isError: placed === 0,

@@ -1090,6 +1090,17 @@ await test("saved pages: the tool takes an address or a tab number, not both", (
 	const tool = TOOLS.find((candidate) => candidate.name === "highlight_on_page");
 	assert.equal(tool.inputSchema.properties.url.type, "string");
 	assert.match(tool.description, /Onhand saves those highlights without opening anything/);
+	// The description says what the tool does and gives back. It does not
+	// address the model or say how an answer is to be written: ChatGPT's own
+	// check of a call stopped on such wording as a "suspicious instruction".
+	assert.doesNotMatch(tool.description, /\byou\b|\byour\b/i);
+	assert.doesNotMatch(tool.description, /\bcite\b|\bmarkdown\b|\bresend\b|\bmust\b|\bnever\b|\balways\b/i);
+	assert.match(tool.description, /gives each highlight a link that takes the person to that passage/);
+	assert.match(tool.description, /a later call that carries it as chat adds to the same highlights/);
+	// How to use what comes back (cite with the link, keep the code) is said
+	// once, in the server's instructions.
+	assert.match(INSTRUCTIONS, /cite it with that link/);
+	assert.match(INSTRUCTIONS, /Pass that code as chat on every later highlight_on_page call/);
 });
 
 const freePort = () =>
