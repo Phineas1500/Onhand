@@ -1,7 +1,7 @@
 // site.js — small bits of vanilla JS for the Onhand landing page.
 
 const ONHAND_RELEASE = {
-  version: '0.5.0',
+  version: '0.5.1',
   repo: 'https://github.com/Phineas1500/Onhand',
   sponsor: 'https://github.com/sponsors/Phineas1500',
 };
