@@ -169,7 +169,7 @@ await test("modern: missing metadata, an unknown version, header mismatches and 
 	assert.equal(unknown.status, 404);
 });
 
-await test("a question an app still sends with its highlights goes no further than the relay or the local program", async () => {
+await test("an input highlight_on_page no longer takes, which an app may still send, goes no further than the relay or the local program", async () => {
 	const seen = [];
 	const callExtension = async (name, args) => {
 		seen.push([name, args]);
@@ -181,6 +181,12 @@ await test("a question an app still sends with its highlights goes no further th
 	// The other tools' arguments go on as they came.
 	await handleRpcMessage({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "read_open_page", arguments: { match: "question" } } }, { callExtension });
 	assert.deepEqual(seen[1], ["read_open_page", { match: "question" }]);
+	// "replace_existing" once cleared every mark on the page first. It is dropped the same way, whatever its value.
+	for (const value of [true, false, "true"]) {
+		const reply = await handleRpcMessage({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "highlight_on_page", arguments: { tab: 2, replace_existing: value, question: "Why?", highlights } } }, { callExtension });
+		assert.equal(reply.response.result.isError, false);
+		assert.deepEqual(seen.at(-1), ["highlight_on_page", { tab: 2, highlights }]);
+	}
 });
 
 await test("tool definitions are well formed and arguments are checked", () => {
@@ -195,7 +201,13 @@ await test("tool definitions are well formed and arguments are checked", () => {
 	assert.match(validateToolArguments("highlight_on_page", { highlights: Array.from({ length: 9 }, () => ({ quote: "x" })) }), /At most 8/);
 	// No tool asks the model for what the person typed: nothing of the kind is among the inputs.
 	for (const tool of TOOLS) assert.deepEqual(Object.keys(tool.inputSchema.properties).filter((key) => /question|prompt|message|conversation/i.test(key)), [], tool.name);
-	assert.deepEqual(Object.keys(TOOLS.find((tool) => tool.name === "highlight_on_page").inputSchema.properties), ["tab", "url", "highlights", "replace_existing", "chat"]);
+	assert.deepEqual(Object.keys(TOOLS.find((tool) => tool.name === "highlight_on_page").inputSchema.properties), ["tab", "url", "highlights", "chat"]);
+	// The tool only adds marks, as its "not destructive" annotation says: nothing in its inputs or its description removes any.
+	const highlightTool = TOOLS.find((tool) => tool.name === "highlight_on_page");
+	assert.equal(highlightTool.annotations.destructiveHint, false);
+	assert.doesNotMatch(JSON.stringify(highlightTool.inputSchema), /remove|replace|clear|delete/i);
+	// "replace_existing" was an input once too: no error when an app still sends it.
+	assert.equal(validateToolArguments("highlight_on_page", { highlights: [{ quote: "a b c" }], replace_existing: true }), "");
 	// "question" was an input once. An app that listed its tools then may still send it: no error.
 	assert.equal(validateToolArguments("highlight_on_page", { highlights: [{ quote: "a b c" }], question: "Why is the sky blue?" }), "");
 	assert.equal(validateToolArguments("highlight_on_page", { highlights: [{ quote: "a b c" }], chat: "k7q2mx4h" }), "");
@@ -531,6 +543,7 @@ await test("highlight: marks go on the page that was read, notes carry their tit
 	await connector.runTool("read_open_page", { match: "read" }, browser.deps);
 	const outcome = await connector.runTool(
 		"highlight_on_page",
+		// "replace_existing" was an input once: the extension does nothing with it, so no mark already on the page is removed.
 		{ replace_existing: true, highlights: [{ quote: "first passage", note: "Why it matters.", title: "Main claim" }, { quote: "a missing passage" }, { quote: "third passage" }] },
 		browser.deps,
 	);
@@ -540,11 +553,11 @@ await test("highlight: marks go on the page that was read, notes carry their tit
 	assert.match(outcome.text, /2\. Not found on the page: “a missing passage”\. Copy the passage exactly/);
 	assert.match(outcome.text, /3\. Highlighted: “third passage”\./);
 	const marks = browser.calls.filter((call) => call.name !== "extract_content");
-	assert.deepEqual(marks.map((call) => `${call.name}@${call.args.tabId}`), ["clear_annotations@1", "highlight_text@1", "show_note@1", "highlight_text@1", "highlight_text@1"]);
-	assert.deepEqual(marks[1].args, { tabId: 1, text: "first passage", clearExisting: false, scrollIntoView: true, reuseExisting: true });
+	assert.deepEqual(marks.map((call) => `${call.name}@${call.args.tabId}`), ["highlight_text@1", "show_note@1", "highlight_text@1", "highlight_text@1"]);
+	assert.deepEqual(marks[0].args, { tabId: 1, text: "first passage", clearExisting: false, scrollIntoView: true, reuseExisting: true });
 	// framed: a note from an outside app is drawn where the page cannot read it.
-	assert.deepEqual(marks[2].args, { tabId: 1, annotationId: "a1", note: "Why it matters.", label: "Main claim", scrollIntoView: false, framed: true });
-	assert.equal(marks[4].args.scrollIntoView, false);
+	assert.deepEqual(marks[1].args, { tabId: 1, annotationId: "a1", note: "Why it matters.", label: "Main claim", scrollIntoView: false, framed: true });
+	assert.equal(marks[3].args.scrollIntoView, false);
 	const none = await connector.runTool("highlight_on_page", { highlights: [{ quote: "missing one" }] }, browser.deps);
 	assert.equal(none.isError, true);
 	assert.match(none.text, /^No highlight could be placed/);
@@ -790,7 +803,7 @@ await test("conversations: the first highlights come back with a code, later cal
 	};
 	await connector.runTool("read_open_page", {}, browser.deps);
 	const first = await connector.runTool("highlight_on_page", { question: "Why?", replace_existing: true, highlights: [{ quote: "first passage" }] }, browser.deps, { client: "Claude Code", via: "account" });
-	assert.deepEqual(order, ["begin", "clear", "highlight"], "the conversation is settled before the page is touched");
+	assert.deepEqual(order, ["begin", "highlight"], "the conversation is settled before the page is touched, and the call itself clears nothing");
 	assert.deepEqual([begun[0].client, begun[0].chat, "question" in begun[0], begun[0].tab.id], ["Claude", "", false, 1]);
 	assert.equal(recorded[0].chat, "k7q2mx4h");
 	assert.deepEqual(first.text.split("\n").slice(0, 2), [

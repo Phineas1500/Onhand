@@ -76,7 +76,7 @@ export const TOOLS = Object.freeze([
 		description: [
 			"Highlight passages on a page read with read_open_page, each with an optional short note shown beside it: the page read last, or the tab whose number is given. The person sees the marks in their own browser tab.",
 			"When an answer draws on several open tabs, call this once for each tab.",
-			"Each conversation has its own highlights: the result gives a code for this conversation, to pass as chat on later calls. A call without it starts over on a clean copy of the page.",
+			"Each conversation has its own highlights: the result gives a code for this conversation, to pass as chat on later calls, so that its highlights are shown together. A call without the code counts as a new conversation: the page then shows that conversation's highlights only. The earlier ones are not lost: they stay in Onhand's history, and the person can bring them back.",
 			"Use it to show where an answer comes from: mark the one to four passages that carry the answer, not everything that is relevant.",
 			"Each quote must be copied exactly from the page text: one sentence or a distinctive phrase of 5 to 40 words from a single paragraph.",
 			"The result says which quotes were found; fix and resend only the ones that were not.",
@@ -111,10 +111,6 @@ export const TOOLS = Object.freeze([
 						required: ["quote"],
 						additionalProperties: false,
 					},
-				},
-				replace_existing: {
-					type: "boolean",
-					description: "Remove the highlights Onhand already put on that page first. Use when starting a new question on the same page.",
 				},
 				chat: {
 					type: "string",
@@ -271,14 +267,18 @@ function headerMismatch(headers, method, params, version) {
 	return "";
 }
 
-// highlight_on_page once took "question", the person's question in a few
-// words, to name the saved highlights by. No tool asks a model for what the
-// person typed any more. An app that listed its tools before that may still
-// send it: it is dropped here and goes no further.
-function withoutQuestion(name, args) {
-	if (name !== "highlight_on_page" || !isPlainObject(args) || !("question" in args)) return args;
-	const { question: _dropped, ...rest } = args;
-	return rest;
+// Inputs highlight_on_page once took. An app that listed its tools back then
+// may still send them: they are dropped here and go no further.
+// "question": the person's question in a few words, to name the saved
+// highlights by. No tool asks a model for what the person typed any more.
+// "replace_existing": true removed every mark Onhand had on the page before
+// the new ones were drawn, the reader's own among them. The tool only adds
+// marks now; a new conversation still starts on a page without another's.
+const RETIRED_HIGHLIGHT_INPUTS = ["question", "replace_existing"];
+
+function withoutRetiredInputs(name, args) {
+	if (name !== "highlight_on_page" || !isPlainObject(args) || !RETIRED_HIGHLIGHT_INPUTS.some((input) => input in args)) return args;
+	return Object.fromEntries(Object.entries(args).filter(([input]) => !RETIRED_HIGHLIGHT_INPUTS.includes(input)));
 }
 
 async function callTool(params, callExtension, meta = {}) {
@@ -288,7 +288,7 @@ async function callTool(params, callExtension, meta = {}) {
 	const problem = validateToolArguments(name, args);
 	if (problem) return { result: toolResult(problem, true) };
 	try {
-		const outcome = await callExtension(name, withoutQuestion(name, args), meta);
+		const outcome = await callExtension(name, withoutRetiredInputs(name, args), meta);
 		return { result: toolResult(outcome?.text || "Onhand returned nothing.", outcome?.isError) };
 	} catch (error) {
 		return { result: toolResult(`Onhand could not be reached: ${error?.message || String(error)}`, true) };

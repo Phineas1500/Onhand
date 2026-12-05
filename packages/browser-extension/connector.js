@@ -680,7 +680,6 @@
 				chat = String((await deps.beginMarks({ client, chat: typeof args.chat === "string" ? args.chat : "", tab }))?.chat || "");
 			} catch {}
 		}
-		if (args.replace_existing === true) await deps.runCommand("clear_annotations", { tabId: tab.id }).catch(() => {});
 		// One entry per requested highlight: what to say about it, and for a
 		// placed one the command results that history is built from.
 		const entries = [];
