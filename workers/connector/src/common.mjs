@@ -37,6 +37,9 @@ export const COUNTED_OUTCOMES = new Set([
 	"ok",
 	"tool_error",
 	"not_connected",
+	// an account that has no browser at all: Onhand is not installed yet, or
+	// was never signed in
+	"no_browser",
 	"timeout",
 	"disconnected",
 	"rate_limited_code",
@@ -167,7 +170,7 @@ export async function sha256Hex(text) {
 // - `highlighting(use)`, when given, says whether this app may highlight
 //   (connector/mcp-core.mjs, handleRpcMessage). An app that may not is not
 //   offered the tool, and a highlight call from it is answered here.
-export async function answerMcp(request, env, { objectName, limitKey, done, refuse, answerCall, highlighting, account = false }) {
+export async function answerMcp(request, env, { objectName, limitKey, done, refuse, answerCall, whenNotConnected, highlighting, account = false }) {
 	// The MCP endpoint takes POST only: no session, no stream to open.
 	if (request.method !== "POST") return done(json({ error: "Method not allowed" }, 405, { allow: "POST" }), "bad_request");
 	const text = await readLimitedText(request, MAX_BODY_BYTES);
@@ -193,7 +196,10 @@ export async function answerMcp(request, env, { objectName, limitKey, done, refu
 				return { text: CODE_LIMIT_TEXT, isError: true };
 			}
 			const client = String(meta?.client || "");
-			const answer = typeof answerCall === "function" ? await answerCall(tool, args, client) : await env.CONNECTOR_RELAY.get(env.CONNECTOR_RELAY.idFromName(objectName)).callExtension(tool, args, client, { account });
+			let answer = typeof answerCall === "function" ? await answerCall(tool, args, client) : await env.CONNECTOR_RELAY.get(env.CONNECTOR_RELAY.idFromName(objectName)).callExtension(tool, args, client, { account });
+			// The caller may know why no browser answered, and say more
+			// (an account with no browser yet, in account-routes.mjs).
+			if (answer?.outcome === "not_connected" && typeof whenNotConnected === "function") answer = (await whenNotConnected()) || answer;
 			callOutcome = COUNTED_OUTCOMES.has(answer?.outcome) ? answer.outcome : answer?.isError ? "tool_error" : "ok";
 			return { text: answer?.text, isError: answer?.isError };
 		},

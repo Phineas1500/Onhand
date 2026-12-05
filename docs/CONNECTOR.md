@@ -68,6 +68,8 @@ A finished sign-in also turns the chat-websites switch on (`signedInUpdate` in `
 
 **The account page** (`/account`) lists the browsers and apps and removes either at once, says what each app may do and changes it, and deletes the account. A signed-in reader reaches it from **Manage account** in the side panel's menu, beside Sign out, or from the link in settings; both open it in Onhand's theme.
 
+**An account with no browser yet.** Someone who finds Onhand in a chat app's directory signs in before they have the extension. The consent page and the account page then say that Onhand is a free extension for Chrome and Edge and link to useonhand.com (in a new tab, so the page is still there afterwards), and a tool call is answered with the same thing for the model to pass on (`ACCOUNT_NO_BROWSER_TEXT` in `account-routes.mjs`). It is counted as `no_browser`, apart from `not_connected`, which is an account whose browser is closed or asleep and which is only asked to open it.
+
 **The review account** (`REVIEW_EMAIL`, `REVIEW_PASSWORD`) is for store and directory reviewers, who cannot read an inbox for a code. It is the only account with a password, it is answered from two sample pages in `review-account.mjs`, and no browser can be connected to it, since every reviewer knows the password.
 
 **What the relay keeps for an account.** The email address; Google's id for the person if they signed in with Google; for each browser a label such as "Chrome on macOS", a hash of its key and when it was last seen; for each app the name it gave, the site access goes to and whether it may highlight; hashes of sessions and tokens. Never page text, titles or addresses. A code asked for and never used is forgotten a day later.
