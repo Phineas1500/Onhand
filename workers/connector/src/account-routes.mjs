@@ -458,6 +458,12 @@ async function authorizeRoutes(request, env, url) {
 			scope: granted,
 			// What a token issued for this approval carries to the endpoint.
 			props: { userId: session.user.id, ...(session.user.demo ? { review: true } : {}) },
+			// When a person allows an app they had already allowed, the library
+			// ends the earlier connection (unless the app has one id for all
+			// its users, as Claude does). On the review account that "person"
+			// is every reviewer: one of them connecting must not disconnect
+			// another, so each connection is kept.
+			...(session.user.demo ? { revokeExistingGrants: false } : {}),
 		});
 		approved.headers.set("location", redirectTo);
 		approved.headers.set("cache-control", "no-store");
@@ -484,6 +490,9 @@ async function grantsFor(oauth, userId) {
 // The review account's password is known to every reviewer, so it must
 // never lead to a real person's pages: no browser can be connected to it.
 const REVIEW_NO_BROWSER_TEXT = "The review account answers from sample pages and cannot be connected to a browser. To use Onhand with your own pages, sign out and sign in with your own email.";
+// Nor may one reviewer take away what another connected: an app stays
+// connected, and its highlights stay on. Turning them on is still allowed.
+const REVIEW_SHARED_APPS_TEXT = "The review account is shared by reviewers, so an app connected to it cannot be disconnected here, and its highlights cannot be stopped. To stop using it, remove Onhand in the chat app.";
 const reviewAccountOnly = (text) => messagePage({ title: "Not with the review account", text, status: 403, link: { href: "/account", text: "Back to the account page" } });
 
 async function accountRoutes(request, env, url) {
@@ -517,6 +526,7 @@ async function accountRoutes(request, env, url) {
 	if (url.pathname === "/account/apps/remove" && request.method === "POST") {
 		const checked = await signedInForm(request, env);
 		if (!checked) return badForm();
+		if (checked.session.user.demo) return reviewAccountOnly(REVIEW_SHARED_APPS_TEXT);
 		const userId = checked.session.user.id;
 		const id = String(checked.form.get("id") || "");
 		const grants = await grantsFor(oauth, userId);
@@ -536,6 +546,7 @@ async function accountRoutes(request, env, url) {
 		if (!checked) return badForm();
 		const userId = checked.session.user.id;
 		const allow = String(checked.form.get("allow") || "");
+		if (checked.session.user.demo && allow !== "1") return reviewAccountOnly(REVIEW_SHARED_APPS_TEXT);
 		const grant = (await grantsFor(oauth, userId)).find((item) => item.id === String(checked.form.get("id") || ""));
 		if (grant && (allow === "1" || allow === "0")) await setAppHighlightChoice(db, userId, String(grant.clientId), allow === "1");
 		return redirect("/account");
