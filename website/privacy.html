@@ -69,7 +69,7 @@
         you are reading. Sessions stay on your device, and content only goes to an
         AI provider when you ask Onhand to help.
       </p>
-      <p class="legal-updated">Last updated: December 4, 2026</p>
+      <p class="legal-updated">Last updated: December 5, 2026</p>
     </div>
   </section>
 
@@ -93,8 +93,10 @@
           <h2>Summary</h2>
           <p>
             Onhand does not sell personal information, and using Onhand needs
-            no account, with one exception: connecting another AI app, such as
-            ChatGPT or Claude, needs an Onhand account. That account holds an
+            no account. An Onhand account is optional and does two things:
+            connecting another AI app, such as ChatGPT or Claude, needs one,
+            and a browser signed in to one gets a higher daily limit on
+            Onhand Free. That account holds an
             email address and what the
             <a href="#connector">Other AI apps</a> section lists. The extension stores its settings,
             provider configuration, anonymous free-tier token, and saved study
@@ -199,7 +201,10 @@
             install Onhand, and you can change that choice in about:addons under
             Onhand's Permissions and data. That choice decides whether Onhand
             sends diagnostics, in every mode including Onhand Free, which works
-            either way. Firefox versions of Onhand do not include advanced runtime
+            either way. Firefox also asks before Onhand signs this browser in
+            to an Onhand account, because an account means an email address
+            and a sign-in for this browser; without your yes, no sign-in
+            starts. Firefox versions of Onhand do not include advanced runtime
             inspection.
           </p>
           <p>
@@ -254,9 +259,10 @@
             <li>Optional screenshots or visible-region captures used for visual grounding.</li>
             <li>Highlights, margin notes, saved sessions, and replay artifacts.</li>
             <li>If you turn on the connector for other AI apps: the titles and sites of your open pages and the text of pages a connected app reads, sent to that app through Onhand's relay.</li>
-            <li>The Onhand account you sign in to for that connector: your email address, and which browsers and chat apps you connected to it.</li>
+            <li>The Onhand account, if you make one (for that connector, or for Onhand Free's higher daily limit): your email address, and which browsers and chat apps you connected to it.</li>
             <li>OpenAI Codex sign-in state or provider API keys if you choose to save them.</li>
             <li>An anonymous Onhand Free token, request IP-derived rate-limit counters, and aggregate location/network metadata if you choose Onhand Free or send diagnostics, error reports or answer feedback.</li>
+            <li>If you use Onhand Free while signed in to an Onhand account: a count of that day's Onhand Free requests for the account.</li>
           </ul>
         </section>
 
@@ -281,6 +287,19 @@
             user-requested model calls. The Onhand Free anonymous token is stored
             locally so the hosted Worker can enforce daily usage caps without
             requiring an account.
+          </p>
+          <p>
+            If this browser is signed in to an Onhand account, its daily limit
+            on Onhand Free is higher. To get it, each Onhand Free request also
+            carries the browser's identifier on that account and a signature
+            that changes every day. Neither is the browser's key or your email
+            address. Onhand Free checks them with the service that keeps
+            accounts, which answers with a label for the account that says
+            nothing about you. Onhand Free keeps a count of the account's
+            requests for the day under that label, for up to a week, and its
+            usage records note only that a request came from a signed-in
+            browser. It does not receive your email address, and it keeps no
+            question or page with the account.
           </p>
         </section>
 
@@ -366,7 +385,12 @@
           </p>
           <p>
             <strong>The connector needs an Onhand account.</strong> The rest
-            of Onhand works without one. You sign this browser in from
+            of Onhand works without one. Signing in also raises Onhand Free's
+            daily limit for this browser. A sign-in started from Onhand Free's
+            own notices about its limit is for the limit alone: it leaves the
+            connector off, so no chat app can read your pages through it. The
+            same is true of every sign-in in Firefox, which has no connector.
+            You sign this browser in from
             Onhand's menu or under "Other AI apps" in its options, and
             connect a chat app by signing in to the
             same account from that app. The relay keeps: your email address; if you sign in with Google, Google's
@@ -475,7 +499,7 @@
             <li>You can disable advanced runtime inspection to prevent model-requested JavaScript inspection on active pages.</li>
             <li>You choose whether to send a one-time anonymized error report after an Onhand error.</li>
             <li>You choose whether to turn on the connector for other AI apps, which apps you connect, and when to turn it off.</li>
-            <li>You choose whether to make the Onhand account the connector needs, and you can remove a browser or an app from it, or delete it, on your account page.</li>
+            <li>You choose whether to make an Onhand account, and you can remove a browser or an app from it, or delete it, on your account page.</li>
             <li>You can delete saved sessions from the extension UI or by clearing extension storage.</li>
             <li>You can remove provider credentials from the Onhand options page.</li>
             <li>You can uninstall the extension at any time from your browser's extensions page, and skip or close the removal survey.</li>

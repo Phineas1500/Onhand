@@ -28,6 +28,10 @@ const UPSTREAM_REQUEST_TIMEOUT_MS = 4 * 60_000;
 // before releasing the admission by id instead.
 const ADMISSION_DISCONNECT_WAIT_MS = 3_000;
 const DEFAULT_DAILY_REQUEST_CAP = 300;
+// The daily limit for a browser signed in to an Onhand account (the header
+// below, checked by the relay). Equal to DAILY_REQUEST_CAP, an account gives
+// nothing more and the extension offers nothing.
+const DEFAULT_ACCOUNT_DAILY_REQUEST_CAP = 1000;
 const DEFAULT_TURN_MODEL_CALL_CAP = 50;
 const DEFAULT_HEAVY_TURN_MODEL_CALLS = 10;
 // Warning threshold remains independently configurable from model pricing.
@@ -51,6 +55,22 @@ const UNINSTALL_QUESTION_BUCKETS = new Set(["0", "1", "2-5", "6+"]);
 const MAX_COMPLETION_BODY_BYTES = 8 * 1024 * 1024;
 const QUOTA_BYPASS_HEADER = "X-Onhand-Quota-Bypass";
 const QUOTA_BYPASS_SOURCE = "free-tier-bypass";
+// What a signed-in browser sends: its id on its Onhand account and a
+// signature only it can make. Neither is its key, and neither says who the
+// person is. The relay, which keeps the accounts, says whether they are good
+// (signedInAccount below). The name ends in "Auth" on purpose: Cloudflare
+// blanks, in the request records it keeps for a Worker, the value of any
+// header whose name contains "auth", as it does for Authorization.
+const ACCOUNT_HEADER = "X-Onhand-Account-Auth";
+const ACCOUNT_HEADER_PATTERN = /^([a-f0-9]{32})\.([a-f0-9]{64})$/;
+const ACCOUNT_NAME_PATTERN = /^[a-f0-9]{32}$/;
+const ACCOUNT_CHECK_TIMEOUT_MS = 1500;
+// How long a yes from the relay is believed (ACCOUNT_KNOWN_SECONDS), and a
+// no. A browser signed out on the account's page keeps the higher limit for
+// at most the first.
+const DEFAULT_ACCOUNT_KNOWN_SECONDS = 300;
+const ACCOUNT_UNKNOWN_MS = 60_000;
+const ACCOUNT_CACHE_ENTRIES = 500;
 const TELEMETRY_EVENT_NAMES = new Set([
 	"diagnostics_enabled",
 	"extension_installed",
@@ -86,7 +106,7 @@ const ERROR_REPORT_TYPES = new Set(["prompt_error", "runtime_error", "voice_erro
 const CORS_HEADERS = {
 	"Access-Control-Allow-Origin": "*",
 	"Access-Control-Allow-Methods": "POST, OPTIONS",
-	"Access-Control-Allow-Headers": `Authorization, Content-Type, X-Onhand-Turn-Id, X-Onhand-Session-Id, ${QUOTA_BYPASS_HEADER}`,
+	"Access-Control-Allow-Headers": `Authorization, Content-Type, X-Onhand-Turn-Id, X-Onhand-Session-Id, ${ACCOUNT_HEADER}, ${QUOTA_BYPASS_HEADER}`,
 	"Access-Control-Max-Age": "86400",
 };
 
@@ -180,6 +200,46 @@ function quotaBypassAuthorized(request, env, deviceHash = "") {
 	const expiresAtMs = envDateMs(env?.ONHAND_FREE_QUOTA_BYPASS_EXPIRES_AT);
 	return expiresAtMs > Date.now();
 }
+
+// The relay's name for the Onhand account a request's browser is signed in
+// to, or "" for a request that is not from a signed-in browser. The name says
+// nothing about the person: it is only what one account's requests share, so
+// that a day's count can be kept for it.
+//
+// Asked over a service binding (ONHAND_ACCOUNTS, wrangler.toml), and what was
+// learned is remembered for a few minutes in this isolate. Anything short of
+// a clear yes counts as signed out, which costs the reader only the higher
+// limit: a relay that is slow or down never holds up or fails a question.
+const accountChecks = new Map();
+async function signedInAccount(request, env) {
+	const sent = ACCOUNT_HEADER_PATTERN.exec(String(request.headers.get(ACCOUNT_HEADER) || "").trim());
+	const accounts = env?.ONHAND_ACCOUNTS;
+	if (!sent || !accounts || typeof accounts.account !== "function") return "";
+	const known = accountChecks.get(sent[0]);
+	if (known && known.until > Date.now()) return known.account;
+	let account;
+	try {
+		const answer = await withTimeout(Promise.resolve(accounts.account(sent[1], sent[2])), ACCOUNT_CHECK_TIMEOUT_MS);
+		account = ACCOUNT_NAME_PATTERN.test(String(answer?.account || "")) ? answer.account : "";
+	} catch (error) {
+		// The request goes on as signed out. Logged so that a relay or a binding
+		// that stops answering shows up; never with the browser's id or signature.
+		console.error("free_tier_account_check_failed", error?.message === "timed out" ? "timeout" : "error");
+		return "";
+	}
+	if (accountChecks.size >= ACCOUNT_CACHE_ENTRIES) accountChecks.clear();
+	const knownMs = envNumber(env, "ACCOUNT_KNOWN_SECONDS", DEFAULT_ACCOUNT_KNOWN_SECONDS) * 1000;
+	accountChecks.set(sent[0], { account, until: Date.now() + (account ? knownMs : Math.min(knownMs, ACCOUNT_UNKNOWN_MS)) });
+	return account;
+}
+
+// The two daily limits, and which one a request is held to.
+function dailyRequestCaps(env, account) {
+	const signedOut = envNumber(env, "DAILY_REQUEST_CAP", DEFAULT_DAILY_REQUEST_CAP);
+	const signedIn = Math.max(signedOut, envNumber(env, "ACCOUNT_DAILY_REQUEST_CAP", DEFAULT_ACCOUNT_DAILY_REQUEST_CAP));
+	return { signedOut, signedIn, cap: account ? signedIn : signedOut };
+}
+const accountDailyKey = (account, day) => (account ? `account:${account}:${day}` : "");
 
 function firstFiniteNumber(...values) {
 	for (const value of values) {
@@ -702,7 +762,11 @@ async function handleChatCompletions(request, env, ctx) {
 
 	const quotaBypassed = quotaBypassAuthorized(request, env, deviceHash);
 	const source = quotaBypassed ? QUOTA_BYPASS_SOURCE : "free-tier";
-	const dailyRequestCap = envNumber(env, "DAILY_REQUEST_CAP", DEFAULT_DAILY_REQUEST_CAP);
+	const account = quotaBypassed ? "" : await signedInAccount(request, env);
+	// "account" on a chat event: the request came from a signed-in browser.
+	// Which account is not recorded.
+	const authMode = account ? "account" : "";
+	const dailyRequestCap = dailyRequestCaps(env, account).cap;
 	if (regionUnavailable(env, request)) {
 		writeAnalytics(ctx, env, "chat_request_rejected", {
 			...telemetryIds,
@@ -780,7 +844,7 @@ async function handleChatCompletions(request, env, ctx) {
 	const accountingId = crypto.randomUUID();
 	let upstreamTimeoutMs = UPSTREAM_REQUEST_TIMEOUT_MS;
 	if (request.signal.aborted) return json(499, { error: { message: "Request cancelled." } });
-	const fieldsFor = (admission = null) => ({ ...telemetryIds, source, quotaBypassed, accountingDay, accountingId, deviceHash,
+	const fieldsFor = (admission = null) => ({ ...telemetryIds, source, quotaBypassed, accountingDay, accountingId, deviceHash, authMode,
 		startedAtMs: startedAt, current: admission?.current ?? usage.current, cap: dailyRequestCap,
 		actionCount: admission?.turnCurrent ?? turnUsage.current });
 	// Until the response body takes over its own disconnect handling, a client
@@ -826,6 +890,8 @@ async function handleChatCompletions(request, env, ctx) {
 				dailyKey: `use:${token}:${accountingDay}`,
 				turnKey: turnModelCallKey(deviceHash, telemetryIds, accountingDay),
 				dailyCap: dailyRequestCap,
+				accountKey: accountDailyKey(account, accountingDay),
+				accountCap: dailyRequestCap,
 				turnCap: envNumber(env, "TURN_MODEL_CALL_CAP", DEFAULT_TURN_MODEL_CALL_CAP),
 				costCap: envNumber(env, "DAILY_COST_CAP_USD", DEFAULT_DAILY_COST_CAP_USD),
 				reserve: envNumber(env, "REQUEST_COST_RESERVATION_USD", DEFAULT_REQUEST_COST_RESERVATION_USD),
@@ -848,7 +914,7 @@ async function handleChatCompletions(request, env, ctx) {
 				admission_expired: "The request took too long to start. Please try again.",
 			};
 			const event = admission.reason === "daily_cost_cap" ? "chat_cost_quota_denied" : admission.reason === "turn_model_call_cap" ? "chat_turn_quota_denied" : "chat_quota_denied";
-			writeAnalytics(ctx, env, event, { ...telemetryIds, ...admission, source, deviceHash, result: "denied", status: 429, errorCode: admission.reason }, request);
+			writeAnalytics(ctx, env, event, { ...telemetryIds, ...admission, source, deviceHash, authMode, result: "denied", status: 429, errorCode: admission.reason }, request);
 			const response = json(429, { error: { message: messages[admission.reason], code: admission.reason } });
 			if (admission.reason === "concurrency_cap") response.headers.set("Retry-After", "5");
 			return response;
@@ -930,6 +996,29 @@ async function handleChatCompletions(request, env, ctx) {
 // own per-device daily cap rather than the chat-request cap, so moving the
 // classifier here frees the chat request it used to cost; it stops at the
 // shared daily cost cap and records its actual cost there.
+// How much of today's limit this device has used, for the extension's notice
+// that the limit is near and its offer of the higher one. Nothing is counted
+// or recorded for asking. `signedInLimit` is what a signed-in browser gets:
+// when it is no more than `limit`, signing in would add nothing.
+async function handleUsage(request, env) {
+	const day = todayKey();
+	const auth = request.headers.get("Authorization") || "";
+	const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+	if (!token || !token.startsWith("oft_")) return json(401, { error: { message: "Missing free-tier token." } });
+	if (!(await env.FREE_TIER_KV.get(`token:${token}`))) return json(401, { error: { message: "Unknown free-tier token." } });
+	// A device the limits do not apply to has nothing to be told.
+	if (quotaBypassAuthorized(request, env, await hashIdentifier(token))) return json(200, { used: 0, limit: null, signedIn: false, signedInLimit: null });
+	const account = await signedInAccount(request, env);
+	const caps = dailyRequestCaps(env, account);
+	let counts;
+	try {
+		counts = await ledgerOperation(env, day, "usage", { day, dailyKey: `use:${token}:${day}`, accountKey: accountDailyKey(account, day) });
+	} catch {
+		return json(503, { error: { message: "Onhand Free usage accounting is temporarily unavailable." } });
+	}
+	return json(200, { used: Math.max(counts.device, counts.account), limit: caps.cap, signedIn: Boolean(account), signedInLimit: caps.signedIn });
+}
+
 const DEFAULT_DAILY_DECISIONS_CAP = 400;
 const DECISIONS_TIMEOUT_MS = 10_000;
 const MAX_DECISIONS_BODY_BYTES = 64_000;
@@ -1375,6 +1464,9 @@ export default {
 		if (request.method === "POST" && url.pathname === "/v1/chat/completions") {
 			return await handleChatCompletions(request, env, ctx);
 		}
+		if (request.method === "POST" && url.pathname === "/v1/usage") {
+			return await handleUsage(request, env);
+		}
 		if (request.method === "POST" && url.pathname === "/v1/decisions") {
 			return await handleDecisions(request, env, ctx);
 		}
@@ -1395,6 +1487,9 @@ export default {
 };
 
 export const __freeTierTest = {
+	ACCOUNT_HEADER,
+	// What was learned about signed-in browsers is kept for the isolate's life.
+	forgetAccountChecks: () => accountChecks.clear(),
 	MAX_BODY_BYTES,
 	QUOTA_BYPASS_HEADER,
 	quotaBypassAuthorized,

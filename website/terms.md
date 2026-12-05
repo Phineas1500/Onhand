@@ -8,7 +8,7 @@ url: https://useonhand.com/terms.html
 
 These terms cover the Onhand browser extension, this website, and the services Onhand runs for it: Onhand Free, the connector's relay and the optional Onhand account. They are an agreement between you and the person who makes Onhand.
 
-Last updated: December 4, 2026
+Last updated: December 5, 2026
 
 [Summary](https://useonhand.com/terms.html#summary) [Who can use Onhand](https://useonhand.com/terms.html#eligibility) [Accounts](https://useonhand.com/terms.html#accounts) [AI providers and answers](https://useonhand.com/terms.html#ai) [Other AI apps](https://useonhand.com/terms.html#connector) [Acceptable use](https://useonhand.com/terms.html#use) [Your content](https://useonhand.com/terms.html#content) [Code and name](https://useonhand.com/terms.html#code) [Cost](https://useonhand.com/terms.html#cost) [Changes and ending](https://useonhand.com/terms.html#changes) [No warranty](https://useonhand.com/terms.html#warranty) [Limits on liability](https://useonhand.com/terms.html#liability) [Governing law](https://useonhand.com/terms.html#law) [Changes to these terms](https://useonhand.com/terms.html#updates) [Contact](https://useonhand.com/terms.html#contact)
 
@@ -30,7 +30,7 @@ Onhand's hosted services are not offered in every country or region. You may not
 
 ## Accounts
 
-Onhand works without an account, with one exception: connecting another AI app, such as ChatGPT or Claude, to your browser needs one. That is an account's only purpose.
+Onhand works without an account. An account does two things: connecting another AI app, such as ChatGPT or Claude, to your browser needs one, and a browser signed in to one gets a higher daily limit on Onhand Free.
 
 If you make an account:
 
@@ -44,7 +44,7 @@ If you make an account:
 Onhand answers by sending your question, and the page content needed to answer it, to an AI model.
 
 -   **Your own provider.** When you use your own API key or sign in with a provider's account, that provider's terms apply to you, and any charges from the provider are yours to pay.
--   **Onhand Free.** Onhand Free is a free allowance that Onhand pays for. It has daily limits, it is not offered everywhere, and it can change, shrink or end at any time.
+-   **Onhand Free.** Onhand Free is a free allowance that Onhand pays for. It has daily limits, with a higher one for a browser signed in to an Onhand account. The higher limit is shared by every browser on the account. Onhand Free is not offered everywhere, and it can change, shrink or end at any time.
 
 AI answers can be wrong, incomplete or out of date, and a highlight or note can land on the wrong passage. Check anything that matters against the source. Onhand does not give medical, legal, financial or other professional advice.
 

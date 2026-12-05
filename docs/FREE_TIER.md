@@ -1,6 +1,8 @@
 # Onhand Free Tier
 
-The free tier lets users run Onhand without any API key or account. The
+The free tier lets users run Onhand without any API key or account (a
+browser signed in to the optional Onhand account gets a higher daily limit:
+see "The account limit" below). The
 extension's "Onhand Free (beta)" provider talks to a small Cloudflare
 Worker (`workers/free-tier/`) that forwards chat completions directly to
 OpenAI using Onhand's server-side `OPENAI_API_KEY`. Usage is billed to that
@@ -45,9 +47,67 @@ key's OpenAI project and draws from its applicable API credits.
 - The Worker forces Standard processing, one completion, and `store: false`.
   The funding key never enters the extension.
 - Devices are identified by an anonymous token issued at first use; no
-  accounts, emails, or page content are stored. The worker keeps only
+  emails or page content are stored. The worker keeps only
   daily request counters and a seven-day charge ledger containing generation
-  IDs and aggregate usage metadata.
+  IDs and aggregate usage metadata. For a signed-in browser one of those
+  counters is its account's, kept under a label the relay makes up for the
+  account; the worker never learns whose account it is.
+
+## The account limit
+
+A browser signed in to an Onhand account (the relay's accounts,
+`workers/connector`, docs/CONNECTOR.md) is held to `ACCOUNT_DAILY_REQUEST_CAP`
+in place of `DAILY_REQUEST_CAP`. Added 2026-12-04 to give people a reason to
+make an account; up to then very few devices had reached 300 calls in a day.
+
+- **How the worker knows.** The extension adds `X-Onhand-Account-Auth:
+  <browser id>.<signature>` to its requests: the browser's id on its account
+  and an HMAC of that id and the UTC day, keyed with the hash of the
+  browser's key (`connector/mcp-core.mjs`: `usageProof`). The key itself is
+  never sent. The header's name contains "auth" so that Cloudflare blanks its
+  value in the request records Workers Logs keeps (its documented rule for
+  header names; this worker samples 10% of requests into those logs). The
+  worker asks the relay over a service binding
+  (`ONHAND_ACCOUNTS`, the relay's `UsageAccounts` entrypoint, which no
+  internet address reaches), and the relay answers with a 32-character label
+  for the account or nothing. A yes is believed for `ACCOUNT_KNOWN_SECONDS`
+  (default 300), so a browser signed out on the account's page keeps the
+  higher limit for at most that long.
+- **Two counts.** A signed-in request is counted against its device and
+  against its account, and either count can refuse it. One device gains
+  nothing from many accounts, and one account nothing from many devices: an
+  account's 1,000 calls are shared by all its browsers.
+- **Anything short of a yes is signed out.** A malformed header, an unknown
+  browser, a relay that is slow (1.5 s) or down: the request is held to the
+  ordinary limit. A question is never failed or held up because of the relay.
+  A relay that fails or times out is logged as
+  `free_tier_account_check_failed` (`error` or `timeout`), without the
+  browser's id or signature; an unknown browser is not a failure and logs
+  nothing.
+- **What the reader sees.** `POST /v1/usage` (device token, optional account
+  header) answers `{ used, limit, signedIn, signedInLimit }` and counts
+  nothing. The extension asks after each Onhand Free turn. From it the side
+  panel shows a notice once 80% of the day is used, an offer under a turn
+  refused at the limit (the question is sent again after the sign-in), and a
+  line in the menu's Account row. When `signedInLimit` is no more than
+  `limit` nothing is offered, so setting `ACCOUNT_DAILY_REQUEST_CAP` equal to
+  `DAILY_REQUEST_CAP` turns the whole thing off without a release.
+- **Chat apps stay off.** A sign-in started from those notices is for the
+  limit alone: the extension stores the account and leaves the connector's
+  switches as they are, and the relay's page says so. In Firefox, which has
+  no connector, every sign-in is of that kind, and Firefox's own consent
+  prompt (optional `authenticationInfo` and `personallyIdentifyingInfo`) comes
+  first.
+- **Events.** Chat events from a signed-in browser carry `account` in the
+  auth-mode field (blob 11). Which account is not recorded.
+- **Cost.** At about $0.0004 a call, a device that uses all 1,000 costs about
+  $0.41 a day; `DAILY_COST_CAP_USD` still bounds the total.
+- **Deploying.** The relay first (it exports `UsageAccounts`), then this
+  worker, whose `[[services]]` binding names that class.
+- **Trying it locally.** `tmp/account-usage/` (untracked) has the kit: both
+  workers run on this computer with a stand-in model, and a headless browser
+  goes through the notice, the offer, both kinds of sign-in and a sign-out
+  made on the account's page.
 
 ## Cost controls
 
@@ -58,6 +118,8 @@ key's OpenAI project and draws from its applicable API credits.
   150 on 2026-11-01). Each
   answer adds one short call for the composer's follow-up suggestion, tagged
   with that answer's turn id.
+- `ACCOUNT_DAILY_REQUEST_CAP` (default 1,000 model calls a day for a browser
+  signed in to an Onhand account; see "The account limit" below)
 - `DAILY_COST_CAP_USD` (default `$5` shared hosted-model spend/day)
 - `REQUEST_COST_RESERVATION_USD` (default `$0.25` estimated hold before dispatch)
 - `CONCURRENT_REQUEST_CAP` (default 4 active requests per UTC day)

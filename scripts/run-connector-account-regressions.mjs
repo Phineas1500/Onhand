@@ -9,11 +9,11 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
-import { HOST_PROOF_PREFIX, TOOLS, hmacHex } from "../connector/mcp-core.mjs";
+import { HOST_PROOF_PREFIX, TOOLS, hmacHex, usageDay, usageProof } from "../connector/mcp-core.mjs";
 
 const require = createRequire(import.meta.url);
 const wranglerRequire = createRequire(require.resolve("wrangler/package.json"));
-const { Miniflare, convertV4MiniflareOptions } = await import(pathToFileURL(wranglerRequire.resolve("miniflare")).href);
+const { Miniflare, convertV4MiniflareOptions, kCurrentWorker } = await import(pathToFileURL(wranglerRequire.resolve("miniflare")).href);
 
 const ORIGIN = "https://connect.useonhand.com";
 const RESOURCE = `${ORIGIN}/mcp`;
@@ -28,7 +28,10 @@ const CIMD_CALLBACK = "https://chat.example/connector/callback";
 const entry = fileURLToPath(new URL("../workers/connector/src/index.mjs", import.meta.url));
 const { outputFiles } = await build({
 	stdin: {
-		contents: `import worker, { ConnectorRelay as Relay } from ${JSON.stringify(entry)};
+		contents: `import worker, { ConnectorRelay as Relay, UsageAccounts } from ${JSON.stringify(entry)};
+			// What Onhand Free is bound to. USAGE below is such a binding, so
+			// the tests ask as Onhand Free does.
+			export { UsageAccounts };
 			const emails = [];
 			const points = [];
 			let overrides = {};
@@ -40,6 +43,7 @@ const { outputFiles } = await build({
 				if (url.pathname === "/fixture/emails") return Response.json(emails.splice(0));
 				if (url.pathname === "/fixture/points") return Response.json(points);
 				if (url.pathname === "/fixture/env") { overrides = await request.json(); return Response.json({}); }
+				if (url.pathname === "/fixture/usage-account") { const asked = await request.json(); return Response.json(await env.USAGE.account(asked.browserId, asked.proof)); }
 				return worker.fetch(request, {
 					...env,
 					SIGNIN_EMAIL: { async send(message) { if (overrides.EMAIL_FAILS) throw new Error("E_DELIVERY_FAILED"); emails.push(message); return { messageId: "fixture" }; } },
@@ -75,6 +79,7 @@ const miniflareOptions = {
 	kvNamespaces: ["OAUTH_KV"],
 	d1Databases: ["ACCOUNTS_DB"],
 	durableObjects: { CONNECTOR_RELAY: { className: "ConnectorRelay", useSQLite: true } },
+	serviceBindings: { USAGE: { name: kCurrentWorker, entrypoint: "UsageAccounts" } },
 	bindings: { CONNECTOR_ORIGIN: ORIGIN, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET: "test-google-secret", SIGNIN_FROM: "signin@useonhand.com", EMAIL_CODES_PER_DAY: "500" },
 	outboundService: async (request) => {
 		const url = new URL(request.url);
@@ -1141,6 +1146,83 @@ try {
 		for (const secret of [person.jar.cookies.get("__Host-onhand-session"), person.code, browser.browserKey, browser.grant, browser.verifier]) assert.ok(secret && !dump.includes(secret), "a secret is stored only as a hash");
 		assert.ok(dump.includes("stored@example.com"));
 		neverCounted.push("stored@example.com", browser.browserKey);
+	});
+
+	// --- Onhand Free's higher limit ---------------------------------------------------------
+
+	await test("Onhand Free learns that a request comes from a signed-in browser, and one name for the account across its browsers, from a signature and never the key", async () => {
+		const ask = async (browserId, proof) => (await call("/fixture/usage-account", { body: { browserId, proof } })).json();
+		const keyHash = async (key) => Buffer.from(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key))).toString("hex");
+		const today = usageDay();
+
+		const person = await signIn("usage-reader@example.com");
+		const laptop = await connectBrowser(person.jar, "Chrome on macOS");
+		const desktop = await connectBrowser(person.jar, "Firefox on Windows");
+		const other = await signIn("usage-other@example.com");
+		const theirs = await connectBrowser(other.jar, "Edge on Windows");
+		neverCounted.push(laptop.browserKey, desktop.browserKey, theirs.browserKey);
+
+		const laptopProof = await usageProof(await keyHash(laptop.browserKey), laptop.browserId, today);
+		const answer = await ask(laptop.browserId, laptopProof);
+		assert.match(answer.account, /^[a-f0-9]{32}$/);
+		assert.deepEqual(Object.keys(answer), ["account"], "the answer is the name and nothing else");
+		// The name is not the account's id, its email or anything made from the email.
+		const row = await (await mf.getD1Database("ACCOUNTS_DB")).prepare("SELECT id FROM users WHERE email = ?").bind("usage-reader@example.com").first();
+		assert.notEqual(answer.account, row.id);
+		assert.equal(JSON.stringify(answer).includes("usage-reader"), false);
+
+		// The same person's other browser gives the same name; another person's, another.
+		assert.deepEqual(await ask(desktop.browserId, await usageProof(await keyHash(desktop.browserKey), desktop.browserId, today)), answer);
+		const theirAnswer = await ask(theirs.browserId, await usageProof(await keyHash(theirs.browserKey), theirs.browserId, today));
+		assert.match(theirAnswer.account, /^[a-f0-9]{32}$/);
+		assert.notEqual(theirAnswer.account, answer.account);
+
+		// A clock a day off still passes; two days does not.
+		for (const day of [today - 1, today + 1]) assert.deepEqual(await ask(laptop.browserId, await usageProof(await keyHash(laptop.browserKey), laptop.browserId, day)), answer);
+		for (const day of [today - 2, today + 2]) assert.equal(await ask(laptop.browserId, await usageProof(await keyHash(laptop.browserKey), laptop.browserId, day)), null);
+
+		// One browser's signature is not another's, the key itself is not a
+		// signature, and nothing malformed is looked up.
+		assert.equal(await ask(desktop.browserId, laptopProof), null);
+		assert.equal(await ask(laptop.browserId, await usageProof(laptop.browserKey, laptop.browserId, today)), null, "signed with the key, not its hash");
+		assert.equal(await ask(laptop.browserId, await keyHash(laptop.browserKey)), null, "the key's hash alone is not a signature");
+		for (const [browserId, proof] of [["", laptopProof], [laptop.browserId, ""], [laptop.browserId, "zz"], ["0".repeat(32), laptopProof], [laptop.browserId.toUpperCase(), laptopProof], [null, null]]) assert.equal(await ask(browserId, proof), null);
+
+		// Signed out, the browser no longer counts as signed in.
+		const out = await call("/account/browser/signout", { body: { browserId: laptop.browserId, browserKey: laptop.browserKey }, headers: { origin: EXTENSION_ORIGIN } });
+		assert.equal(out.status, 200);
+		assert.equal(await ask(laptop.browserId, laptopProof), null);
+		assert.deepEqual(await ask(desktop.browserId, await usageProof(await keyHash(desktop.browserKey), desktop.browserId, today)), answer);
+
+		// No address on the internet answers this question.
+		for (const path of ["/account/usage", "/usage", "/account/browser/usage-pass"]) {
+			const response = await call(path, { body: { browserId: desktop.browserId, proof: laptopProof }, headers: { origin: EXTENSION_ORIGIN } });
+			assert.equal(response.status, 404);
+		}
+	});
+
+	await test("a sign-in started only for the higher limit says so, and says that no chat app can read the pages", async () => {
+		const person = await signIn("usage-page@example.com");
+		const base = { challenge: await s256(randomToken()), state: randomHex(), name: "Firefox on macOS" };
+		const forUsage = await (await call(`/account/connect-browser?${new URLSearchParams({ ...base, for: "usage" })}`, { jar: person.jar })).text();
+		assert.match(forUsage, /Onhand Free in this browser \(<strong>Firefox on macOS<\/strong>\) gets the higher daily limit/);
+		assert.match(forUsage, /does not let any chat app read your pages/);
+		assert.doesNotMatch(forUsage, /will be able to read the pages/);
+		assert.match(forUsage, /name="decision" value="connect"/);
+		assert.match(forUsage, /name="decision" value="cancel"/);
+
+		// Anything else is the usual page, which promises both.
+		for (const extra of [{}, { for: "connect" }, { for: "USAGE" }]) {
+			const usual = await (await call(`/account/connect-browser?${new URLSearchParams({ ...base, ...extra })}`, { jar: person.jar })).text();
+			assert.match(usual, /will be able to read the pages open in this browser/);
+			assert.match(usual, /also gets the higher daily limit/);
+			assert.doesNotMatch(usual, /does not let any chat app/);
+		}
+
+		// The page signed out first keeps the word through the sign-in.
+		const query = new URLSearchParams({ ...base, for: "usage" });
+		const first = await call(`/account/connect-browser?${query}`);
+		assert.equal(first.headers.get("location"), `/signin?next=${encodeURIComponent(`/account/connect-browser?${query}`)}`);
 	});
 
 	await test("the counters for the account way in hold only fixed words, a country and a duration: no token, address, account, browser or page text", async () => {

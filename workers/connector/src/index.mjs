@@ -13,7 +13,7 @@
 // PASTED_LINKS is "on" (wrangler.toml) the relay still serves the ones in
 // use; once it is "retired" a link answers every tool call with what to do
 // instead, and no browser can connect for one.
-import { DurableObject } from "cloudflare:workers";
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { EXTENSION_PROOF_PREFIX, HOST_PROOF_PREFIX, PAIRING_CODE_PATTERN, hmacHex, randomHex, sameText } from "../../../connector/mcp-core.mjs";
 import { accountsFetch, accountsReady } from "./account-routes.mjs";
 import {
@@ -30,6 +30,7 @@ import {
 	tooManyRequests,
 	withinLimit,
 } from "./common.mjs";
+import { usageAccount } from "./usage.mjs";
 
 const CALL_TIMEOUT_MS = 45000;
 const EXTENSION_WAIT_MS = 5000;
@@ -166,6 +167,14 @@ export default {
 		return answerMcp(request, env, { objectName: name, limitKey: name, done });
 	},
 };
+
+// What Onhand Free may ask this Worker, over a service binding and nowhere
+// else: whether a request comes from a signed-in browser (src/usage.mjs).
+export class UsageAccounts extends WorkerEntrypoint {
+	async account(browserId, proof) {
+		return accountsReady(this.env) ? await usageAccount(this.env.ACCOUNTS_DB, browserId, proof) : null;
+	}
+}
 
 // One of these per pairing code (a pasted link) and one per account. It holds
 // the connections of the browsers behind it and passes tool calls to them.

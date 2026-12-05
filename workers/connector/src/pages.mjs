@@ -252,15 +252,23 @@ ${user.demo ? `<p class="notice">This is the review account. It has no browser: 
 }
 
 // Opened by the extension: connect the browser it runs in to this account.
-export function connectBrowserPage({ user, label, challenge, state, formToken, error = "" }) {
+// usageOnly: the sign-in was started for Onhand Free's higher daily limit, in
+// a browser where chat apps are turned off (or, in Firefox, cannot be turned
+// on). The extension leaves them off, so the page promises only the limit.
+export function connectBrowserPage({ user, label, challenge, state, formToken, usageOnly = false, error = "" }) {
+	const card = usageOnly
+		? `<p>Onhand Free in this browser (<strong>${escapeHtml(label)}</strong>) gets the higher daily limit that comes with an account.</p>
+<p class="muted">This does not let any chat app read your pages. You can sign this browser out in Onhand's menu.</p>`
+		: `<p>Chat apps you connect to this account will be able to read the pages open in this browser (<strong>${escapeHtml(label)}</strong>) and highlight on them, through Onhand.</p>
+<p>Onhand Free in this browser also gets the higher daily limit that comes with an account.</p>
+<p class="muted">Each page an app reads is listed in Onhand's settings, and you can sign this browser out there.</p>`;
 	return htmlPage({
 		title: "Connect this browser",
 		body: `<h1>Connect this browser to your Onhand account?</h1>
 <p>Signed in as <strong>${escapeHtml(user.email)}</strong>.</p>
 ${notice(error)}
 <div class="card">
-<p>Chat apps you connect to this account will be able to read the pages open in this browser (<strong>${escapeHtml(label)}</strong>) and highlight on them, through Onhand.</p>
-<p class="muted">Each page an app reads is listed in Onhand's settings, and you can sign this browser out there.</p>
+${card}
 </div>
 <form method="post" action="/account/connect-browser">
 ${hidden("form", formToken)}${hidden("challenge", challenge)}${hidden("state", state)}${hidden("name", label)}

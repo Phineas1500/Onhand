@@ -883,6 +883,87 @@ async function assertRejectedKeysAndFreeTierRegionAreExplained() {
 	console.log("Rejected API keys and an unserved Onhand Free region are explained passed");
 }
 
+// The runtime asks the free-tier server how much of the day is used and keeps
+// the answer for the side panel's notice. A browser signed in to an Onhand
+// account names itself in that request with what its host gives it, and only
+// if that has the shape of an id and a signature.
+async function assertFreeTierUsageIsKeptForTheSidePanel() {
+	installChromeStorageStub();
+	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+	const storage = globalThis.chrome.storage.local.data;
+	storage.onhandFreeTierBaseUrl = "https://free.test/v1";
+	const originalFetch = globalThis.fetch;
+	const asked = [];
+	const other = [];
+	let answer = () => Response.json({ used: 240, limit: 300, signedIn: false, signedInLimit: 1000 });
+	globalThis.fetch = async (url, init = {}) => {
+		if (String(url) === "https://free.test/v1/usage") { asked.push({ method: init.method, headers: { ...init.headers } }); return answer(); }
+		other.push(String(url));
+		return new Response("", { status: 200 });
+	};
+	const ACCOUNT_HEADER = "X-Onhand-Account-Auth";
+	const signedIn = `${"ab".repeat(16)}.${"cd".repeat(32)}`;
+	let accountHeader = async () => "";
+	const today = new Date().toISOString().slice(0, 10);
+	const kept = () => { const { at, ...rest } = storage.onhandFreeTierUsage || {}; return storage.onhandFreeTierUsage ? rest : null; };
+	try {
+		const host = createReplayHost();
+		host.getFreeTierAccountHeader = () => accountHeader();
+		const runtime = createOnhandBrowserRuntime(host);
+
+		assert.deepEqual(await runtime.refreshFreeTierUsage(), { ok: false }, "a device that never used Onhand Free has nothing to ask");
+		assert.deepEqual([asked.length, other.length], [0, 0], "and is not registered just to ask");
+
+		storage.onhandFreeTierToken = "oft_fixture";
+		assert.deepEqual(await runtime.refreshFreeTierUsage(), { ok: true });
+		assert.equal(asked[0].method, "POST");
+		assert.equal(asked[0].headers.Authorization, "Bearer oft_fixture");
+		assert.equal(ACCOUNT_HEADER in asked[0].headers, false, "a signed-out browser sends no account header");
+		assert.deepEqual(kept(), { day: today, used: 240, limit: 300, signedIn: false, signedInLimit: 1000 });
+		assert.equal(typeof storage.onhandFreeTierUsage.at, "number");
+
+		accountHeader = async () => signedIn;
+		answer = () => Response.json({ used: 240, limit: 1000, signedIn: true, signedInLimit: 1000 });
+		await runtime.refreshFreeTierUsage();
+		assert.equal(asked.at(-1).headers[ACCOUNT_HEADER], signedIn, "a signed-in browser names itself");
+		assert.deepEqual(kept(), { day: today, used: 240, limit: 1000, signedIn: true, signedInLimit: 1000 });
+
+		// Only an id and a signature are ever sent: never whatever else a host hands over.
+		for (const [label, source] of [
+			["a browser key", async () => "f".repeat(64)],
+			["a signature with something after it", async () => `${signedIn}.more`],
+			["an object", async () => ({ id: "ab".repeat(16) })],
+			["a host that fails", async () => { throw new Error("no account"); }],
+		]) {
+			accountHeader = source;
+			assert.deepEqual(await runtime.refreshFreeTierUsage(), { ok: true }, label);
+			assert.equal(ACCOUNT_HEADER in asked.at(-1).headers, false, `${label} is not sent`);
+		}
+
+		// A server that does not answer leaves what was kept as it is.
+		const before = JSON.stringify(storage.onhandFreeTierUsage);
+		answer = () => Response.json({ error: { message: "down" } }, { status: 503 });
+		assert.deepEqual(await runtime.refreshFreeTierUsage(), { ok: false });
+		answer = () => { throw new Error("offline"); };
+		assert.deepEqual(await runtime.refreshFreeTierUsage(), { ok: false });
+		assert.equal(JSON.stringify(storage.onhandFreeTierUsage), before);
+
+		// An older server that knows no account limit: nothing more to offer.
+		answer = () => Response.json({ used: 12, limit: 300 });
+		await runtime.refreshFreeTierUsage();
+		assert.deepEqual(kept(), { day: today, used: 12, limit: 300, signedIn: false, signedInLimit: 300 });
+
+		// A device the limits do not apply to has nothing to show.
+		answer = () => Response.json({ used: 0, limit: null, signedIn: false, signedInLimit: null });
+		assert.deepEqual(await runtime.refreshFreeTierUsage(), { ok: true });
+		assert.equal(storage.onhandFreeTierUsage, undefined);
+	} finally {
+		globalThis.fetch = originalFetch;
+		installChromeStorageStub();
+	}
+	console.log("Onhand Free usage is asked for with the account's signature and kept for the side panel passed");
+}
+
 // Registration takes about a second. Choosing Onhand Free again before it
 // answers (repeated clicks) used to register one device per click, each one
 // counting against the network's daily registrations.
@@ -15251,6 +15332,7 @@ async function main() {
 	// and Sentry keeps the fetch it first starts with.
 	await assertRejectedKeysAndFreeTierRegionAreExplained();
 	await assertConcurrentFreeTierRegistrationsShareOneDevice();
+	await assertFreeTierUsageIsKeptForTheSidePanel();
 	await assertOAuthSignInSharesOneTabAndRecordsTimeoutPage();
 	await assertSelectionFormatting();
 	await assertDocumentReviewMarkupLane();

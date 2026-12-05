@@ -200,12 +200,15 @@
 	// The page that signs the reader in and asks whether to connect this
 	// browser to their account. It is told Onhand's theme, so the page is
 	// light or dark as Onhand is and not as the system is.
-	function accountConnectAddress(relayUrl, { challenge, state, name, theme }) {
+	// usageOnly: the sign-in is for Onhand Free's higher daily limit alone, and
+	// the page says so (see signedInUpdate).
+	function accountConnectAddress(relayUrl, { challenge, state, name, theme, usageOnly = false }) {
 		const url = new URL(`${relayWebBase(relayUrl)}/account/connect-browser`);
 		url.searchParams.set("challenge", challenge);
 		url.searchParams.set("state", state);
 		url.searchParams.set("name", name);
 		url.searchParams.set("theme", pageTheme(theme));
+		if (usageOnly) url.searchParams.set("for", "usage");
 		return url.href;
 	}
 
@@ -218,8 +221,34 @@
 	// in settings is asked of them. The other switch is written as it
 	// stands: an install from before there were two switches would otherwise
 	// have it turned on by this (switchesFromStored).
-	function signedInUpdate(stored, account) {
+	//
+	// usageOnly: a sign-in made for Onhand Free's higher daily limit, where
+	// the relay's page promised that no chat app can read the pages. It
+	// stores the account and leaves both switches as they are.
+	function signedInUpdate(stored, account, { usageOnly = false } = {}) {
+		if (usageOnly) return { [ACCOUNT_STORAGE_KEY]: account };
 		return { [ACCOUNT_STORAGE_KEY]: account, [ENABLED_STORAGE_KEY]: true, [LOCAL_ENABLED_STORAGE_KEY]: switchesFromStored(stored).local };
+	}
+
+	// --- Onhand Free's higher limit ---------------------------------------------
+	//
+	// A signed-in browser shows Onhand Free that it is, for the higher daily
+	// limit an account gives. It never sends its key: it signs its own id and
+	// the day with the hash of the key, which the relay can check because the
+	// hash is what it keeps. connector/mcp-core.mjs has the same two helpers,
+	// and workers/connector/src/usage.mjs the check.
+	const USAGE_PROOF_PREFIX = "onhand-free-usage:";
+	const usageDay = (now = Date.now()) => Math.floor(now / 86_400_000);
+	async function sha256Hex(text) {
+		const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(text)));
+		return Array.from(new Uint8Array(digest), (value) => value.toString(16).padStart(2, "0")).join("");
+	}
+	// The header a signed-in browser adds to its Onhand Free requests, or ""
+	// for a browser that is not signed in.
+	async function usageHeader(account, now = Date.now()) {
+		const signedIn = accountFromStored(account);
+		if (!signedIn) return "";
+		return `${signedIn.browserId}.${await hmacHex(await sha256Hex(signedIn.browserKey), `${USAGE_PROOF_PREFIX}${signedIn.browserId}:${usageDay(now)}`)}`;
 	}
 
 	// A quick look at an address a tab moved to: could it be where the connect
@@ -252,7 +281,7 @@
 		const verifier = String(value.verifier || "");
 		if (!BROWSER_ID_PATTERN.test(state) || !PAIRING_CODE_PATTERN.test(verifier)) return null;
 		if (!(now - Number(value.at) < ACCOUNT_PENDING_MAX_MS)) return null;
-		return { state, verifier };
+		return { state, verifier, usageOnly: value.usageOnly === true };
 	}
 
 	// The link page lives on the relay in use, so a relay on this computer
@@ -1005,6 +1034,7 @@
 		accountConnectAddress,
 		accountPageAddress,
 		signedInUpdate,
+		usageHeader,
 		couldBeAccountLanding,
 		accountLanding,
 		pendingAccountSignIn,

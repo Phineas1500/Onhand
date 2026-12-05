@@ -87992,6 +87992,8 @@ var ONHAND_FREE_SESSION_ID_HEADER = "X-Onhand-Session-Id";
 var ONHAND_FREE_QUOTA_BYPASS_STORAGE_KEY = "onhandFreeTierQuotaBypassSecret";
 var ONHAND_FREE_QUOTA_BYPASS_EXPIRES_AT_STORAGE_KEY = "onhandFreeTierQuotaBypassExpiresAt";
 var ONHAND_FREE_QUOTA_BYPASS_HEADER = "X-Onhand-Quota-Bypass";
+var ONHAND_FREE_ACCOUNT_HEADER = "X-Onhand-Account-Auth";
+var ONHAND_FREE_USAGE_STORAGE_KEY = "onhandFreeTierUsage";
 var ONHAND_SENTRY_DSN = "https://f08b1742f4020abed600bca50fbb7458@o4511248777478144.ingest.us.sentry.io/4511565377110016";
 var ONHAND_SENTRY_CHROME_DIST = "chrome";
 var ONHAND_SENTRY_FIREFOX_DIST = "firefox";
@@ -89992,6 +89994,55 @@ async function getFreeTierBaseUrl() {
   }
   return baseUrl;
 }
+var freeTierAccountHeaderSource = null;
+async function getFreeTierAccountHeader() {
+  if (!freeTierAccountHeaderSource) return "";
+  try {
+    const header = String(await freeTierAccountHeaderSource() || "");
+    return /^[a-f0-9]{32}\.[a-f0-9]{64}$/.test(header) ? header : "";
+  } catch {
+    return "";
+  }
+}
+async function refreshFreeTierUsage() {
+  try {
+    const stored = await chrome.storage.local.get({ [ONHAND_FREE_TOKEN_STORAGE_KEY]: "" });
+    const token = String(stored[ONHAND_FREE_TOKEN_STORAGE_KEY] || "");
+    if (!token) return false;
+    const [baseUrl, quotaBypassSecret, accountHeader] = await Promise.all([getFreeTierBaseUrl(), getFreeTierQuotaBypassSecret(), getFreeTierAccountHeader()]);
+    const response = await fetch(`${baseUrl}/usage`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        ...quotaBypassSecret ? { [ONHAND_FREE_QUOTA_BYPASS_HEADER]: quotaBypassSecret } : {},
+        ...accountHeader ? { [ONHAND_FREE_ACCOUNT_HEADER]: accountHeader } : {}
+      },
+      signal: AbortSignal.timeout(8e3)
+    });
+    if (!response.ok) return false;
+    const data = await response.json().catch(() => null);
+    const used = Number(data?.used);
+    const limit3 = Number(data?.limit);
+    if (data?.limit == null || !Number.isFinite(used) || !(limit3 > 0)) {
+      await chrome.storage.local.remove(ONHAND_FREE_USAGE_STORAGE_KEY);
+      return true;
+    }
+    const signedInLimit = Number(data?.signedInLimit);
+    await chrome.storage.local.set({
+      [ONHAND_FREE_USAGE_STORAGE_KEY]: {
+        day: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+        used: Math.max(0, Math.floor(used)),
+        limit: Math.floor(limit3),
+        signedIn: data?.signedIn === true,
+        signedInLimit: Number.isFinite(signedInLimit) && signedInLimit > 0 ? Math.floor(signedInLimit) : Math.floor(limit3),
+        at: Date.now()
+      }
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
 async function getFreeTierQuotaBypassSecret() {
   const stored = await chrome.storage.local.get({
     [ONHAND_FREE_QUOTA_BYPASS_STORAGE_KEY]: "",
@@ -90049,6 +90100,11 @@ async function registerFreeTierToken() {
 async function buildFreeTierModel() {
   const baseUrl = await getFreeTierBaseUrl();
   const quotaBypassSecret = await getFreeTierQuotaBypassSecret();
+  const accountHeader = await getFreeTierAccountHeader();
+  const headers = {
+    ...quotaBypassSecret ? { [ONHAND_FREE_QUOTA_BYPASS_HEADER]: quotaBypassSecret } : {},
+    ...accountHeader ? { [ONHAND_FREE_ACCOUNT_HEADER]: accountHeader } : {}
+  };
   return {
     id: ONHAND_FREE_MODEL,
     name: ONHAND_FREE_MODEL_LABEL,
@@ -90059,7 +90115,7 @@ async function buildFreeTierModel() {
     input: ["text", "image"],
     contextWindow: ONHAND_FREE_TEXT_CONTEXT_WINDOW,
     maxTokens: 32768,
-    ...quotaBypassSecret ? { headers: { [ONHAND_FREE_QUOTA_BYPASS_HEADER]: quotaBypassSecret } } : {},
+    ...Object.keys(headers).length ? { headers } : {},
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
   };
 }
@@ -98829,6 +98885,7 @@ async function withAbortSignal(signal, run) {
   }
 }
 function createOnhandBrowserRuntime(host) {
+  freeTierAccountHeaderSource = typeof host.getFreeTierAccountHeader === "function" ? host.getFreeTierAccountHeader : null;
   let storePromise = null;
   let uiState = null;
   const sidebarHistoryEpoch = crypto.randomUUID();
@@ -101624,6 +101681,7 @@ ${notice}` : text;
       host.onPromptFinished?.({ result: activeRequest.aborted ? "stopped" : finalError ? "error" : "ok", source: requestSource || "sidebar" });
     } catch {
     }
+    if (activeRequest.settings?.aiProvider === ONHAND_FREE_PROVIDER) void refreshFreeTierUsage();
     if (finalError) {
       captureSentryException(finalError, activeRequest.settings, "prompt_failed", {
         error_kind: classifyTelemetryError(finalError),
@@ -103395,6 +103453,11 @@ ${notice}` : text;
     // empty session. Resolves with { fresh } once that is settled.
     async panelOpened(params = {}) {
       return await panelOpened(typeof params.now === "number" ? params.now : Date.now());
+    },
+    // Asked for when the reader signs in to or out of an Onhand account,
+    // which changes the limit, and when the side panel opens.
+    async refreshFreeTierUsage() {
+      return { ok: await refreshFreeTierUsage() };
     },
     async getSidebarState(params = {}) {
       await notePanelSeen(typeof params.now === "number" ? params.now : Date.now());

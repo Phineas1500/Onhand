@@ -419,3 +419,18 @@ export function sameText(left, right) {
 
 export const EXTENSION_PROOF_PREFIX = "onhand-extension:";
 export const HOST_PROOF_PREFIX = "onhand-host:";
+
+// --- Onhand Free's higher limit for a signed-in browser -----------------------
+//
+// A browser signed in to an Onhand account shows Onhand Free that it is,
+// without sending its key: it signs its own id and the day with the hash of
+// that key, which is the one thing about the key the relay keeps. The relay
+// checks the signature when Onhand Free asks (workers/connector/src/usage.mjs).
+// packages/browser-extension/connector.js carries the same helpers.
+
+export const USAGE_PROOF_PREFIX = "onhand-free-usage:";
+export const USAGE_PROOF_PATTERN = /^[a-f0-9]{64}$/;
+// Days since 1970 in UTC: a signature is good for the day it names and the
+// one on either side, so a clock that is hours off still passes.
+export const usageDay = (now = Date.now()) => Math.floor(now / 86_400_000);
+export const usageProof = (keyHash, browserId, day) => hmacHex(keyHash, `${USAGE_PROOF_PREFIX}${browserId}:${day}`);

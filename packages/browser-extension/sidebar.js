@@ -14,6 +14,12 @@
 	// row (connector.js keeps it; the service worker answers what it holds).
 	const CONNECTOR_ACCOUNT_STORAGE_KEY = "onhandConnectorAccount";
 	const CONNECTOR_ENABLED_STORAGE_KEY = "onhandConnectorEnabled";
+	// How much of today's Onhand Free limit this device has used, as the
+	// free-tier server last said: { day, used, limit, signedIn, signedInLimit }
+	// (browser-runtime.ts keeps it). And the UTC day on which the reader last
+	// closed the notice that the limit is near.
+	const FREE_USAGE_STORAGE_KEY = "onhandFreeTierUsage";
+	const FREE_LIMIT_NOTICE_CLOSED_STORAGE_KEY = "onhandFreeLimitNoticeClosedDay";
 	// Spaced-review nudge is hidden for now; the scheduling backend
 	// (listDueReviews/snoozeReview) still runs so this can flip back on.
 	const REVIEW_NUDGE_ENABLED = false;
@@ -201,6 +207,8 @@
 	// turn with this message (BrowserOAuthSignInExpiredError); the question is
 	// put back once per failed turn.
 	const SIGN_IN_EXPIRED_PATTERN = /\bsign-in expired\b/i;
+	// The free-tier server's refusal at the day's limit (workers/free-tier).
+	const FREE_LIMIT_REACHED_PATTERN = /today's onhand free limit/i;
 	let restoredSignInExpiredTurnId = "";
 	let sidebarTheme = "light";
 	let attachmentDrafts = [];
@@ -4003,6 +4011,7 @@
 			</div>
 				<button id="jumpToLatestButton" class="onhand-jump-latest" type="button" aria-label="Jump to latest answer" hidden>Jump to latest ↓</button>
 			</div>
+			<section id="freeLimitNotice" class="onhand-rating-prompt onhand-free-limit-notice" aria-label="Onhand Free's daily limit" hidden></section>
 			<section id="localFileNotice" class="onhand-rating-prompt onhand-local-file-notice" aria-label="File on your computer" hidden></section>
 			<section id="firstAnswerTip" class="onhand-rating-prompt onhand-first-answer-tip" aria-label="Tip" hidden></section>
 			<section id="ratingPrompt" class="onhand-rating-prompt" aria-label="Rate Onhand" hidden></section>
@@ -4106,6 +4115,7 @@
 	const learnerPanelEl = shadow.getElementById("learnerPanel");
 	const reviewNudgeEl = shadow.getElementById("reviewNudge");
 	const ratingPromptEl = shadow.getElementById("ratingPrompt");
+	const freeLimitNoticeEl = shadow.getElementById("freeLimitNotice");
 	const localFileNoticeEl = shadow.getElementById("localFileNotice");
 	const firstAnswerTipEl = shadow.getElementById("firstAnswerTip");
 	const whatsNewEl = shadow.getElementById("whatsNew");
@@ -5452,6 +5462,188 @@
 			: "esc dismiss · enter ask · shift+enter newline";
 	}
 
+	// --- Onhand Free's daily limit, and the higher one an account gives ---------
+	//
+	// A browser signed in to a free Onhand account gets a higher daily limit on
+	// Onhand Free. The offer is made in three places: here when the limit is
+	// near (once a day, until closed), here when it is reached (with the failed
+	// question sent again after the sign-in), and in the menu's Account row.
+	// It is made only when the free-tier server has said what signing in would
+	// give, so nothing is promised that the server does not offer.
+	const FREE_LIMIT_NEAR_SHARE = 0.8;
+	const FREE_LIMIT_NOTE_MS = 8000;
+	const FREE_LIMIT_SIGN_IN_WAIT_MS = 15 * 60 * 1000;
+	let freeUsage = null;
+	let freeLimitNoticeClosedDay = "";
+	// A sign-in started from the notice: when, and what it was started for.
+	let freeLimitSignInStartedAt = 0;
+	let freeLimitNote = "";
+	let freeLimitNoteUntil = 0;
+	let freeLimitError = "";
+	let freeUsageAskedFor = false;
+	let resentFreeLimitTurnId = "";
+
+	function freeUsageFromStored(value) {
+		if (!value || typeof value !== "object") return null;
+		const used = Number(value.used);
+		const limit = Number(value.limit);
+		const signedInLimit = Number(value.signedInLimit);
+		if (!Number.isFinite(used) || !(limit > 0)) return null;
+		return { day: String(value.day || ""), used, limit, signedIn: value.signedIn === true, signedInLimit: Number.isFinite(signedInLimit) ? signedInLimit : limit };
+	}
+
+	// "more than three times as much", from the two limits; "" when signing
+	// in would add nothing, or nothing is known.
+	function freeLimitRaise(usage) {
+		if (!usage || !(usage.signedInLimit > usage.limit)) return "";
+		const times = usage.signedInLimit / usage.limit;
+		const whole = Math.floor(times);
+		const words = ["", "", "twice", "three times", "four times", "five times"];
+		if (whole >= 2 && whole < words.length) return `${times > whole ? "more than " : ""}${words[whole]} as much`;
+		return whole >= words.length ? "several times as much" : "a higher limit";
+	}
+	// "raises the daily limit to more than three times as much"
+	function freeLimitRaiseSentence(usage, subject = "the daily limit") {
+		const raise = freeLimitRaise(usage);
+		if (!raise) return "";
+		return raise === "a higher limit" ? `raises ${subject}` : `raises ${subject} to ${raise}`;
+	}
+
+	function latestFreeLimitTurn(state) {
+		const turns = Array.isArray(state?.turns) ? [...state.turns] : [];
+		const currentTurn = deriveCurrentTurn(state);
+		if (currentTurn && !turns.some((turn) => turn?.id === currentTurn.id)) turns.push(currentTurn);
+		const latest = turns.at(-1);
+		return latest?.error && !latest.pending && FREE_LIMIT_REACHED_PATTERN.test(String(latest.reply || "")) ? latest : null;
+	}
+
+	// What the notice says now: { kind: "reached" | "near" | "note" | "error", text }, or null.
+	function freeLimitNoticeFor(state) {
+		if (replayState.open || state?.preferences?.aiProvider !== "onhand-free") return null;
+		if (freeLimitError) return { kind: "error", text: freeLimitError };
+		if (Date.now() < freeLimitNoteUntil) return { kind: "note", text: freeLimitNote };
+		const reached = latestFreeLimitTurn(state);
+		// A turn refused at the limit by a version from before this one left
+		// nothing to go by: ask once.
+		if (reached && !freeUsage && !freeUsageAskedFor) {
+			freeUsageAskedFor = true;
+			void chrome.runtime.sendMessage({ type: "free-tier:refresh-usage" }).catch(() => {});
+		}
+		const raise = freeLimitRaiseSentence(freeUsage);
+		if (!raise || freeUsage.signedIn) return null;
+		if (reached) {
+			const resend = String(reached.userPrompt || "").trim() && !/^\[Voice\]/i.test(String(reached.userPrompt || ""));
+			return { kind: "reached", text: `A free Onhand account ${raise}. Sign in${resend ? ", and your question is sent again" : " to keep going today"}.` };
+		}
+		const today = new Date().toISOString().slice(0, 10);
+		if (freeUsage.day !== today || freeLimitNoticeClosedDay === today) return null;
+		if (freeUsage.used < freeUsage.limit * FREE_LIMIT_NEAR_SHARE || freeUsage.used >= freeUsage.limit) return null;
+		return { kind: "near", text: `You are close to today's Onhand Free limit. A free Onhand account ${freeLimitRaiseSentence(freeUsage, "it")}.` };
+	}
+
+	// In Firefox the reader is asked first, by Firefox itself, whether Onhand
+	// may send what an account needs. Asked from the click, as Firefox requires.
+	function firefoxAccountConsent() {
+		if (!IS_FIREFOX) return Promise.resolve(true);
+		try {
+			return Promise.resolve(globalThis.browser.permissions.request({ data_collection: ["authenticationInfo", "personallyIdentifyingInfo"] })).then(Boolean, () => false);
+		} catch {
+			return Promise.resolve(false);
+		}
+	}
+
+	async function signInForFreeLimit() {
+		freeLimitError = "";
+		// Before anything is awaited: Firefox takes its question only from the click.
+		const consent = firefoxAccountConsent();
+		if (!(await consent)) {
+			freeLimitError = "Firefox needs your OK before Onhand can sign you in. Choose Sign in again to be asked.";
+			renderFreeLimitNotice(currentState || {});
+			return;
+		}
+		const response = await chrome.runtime.sendMessage({ type: "connector:account:signin", purpose: "usage" }).catch((error) => ({ ok: false, error: error?.message || String(error) }));
+		if (response?.ok) freeLimitSignInStartedAt = Date.now();
+		else freeLimitError = response?.error || "Could not start signing in.";
+		renderFreeLimitNotice(currentState || {});
+	}
+
+	// The stored account changed. A sign-in started from the notice has
+	// finished: say so, and send the question the limit refused again.
+	function freeLimitAccountChanged(account) {
+		if (!account || !(Date.now() - freeLimitSignInStartedAt < FREE_LIMIT_SIGN_IN_WAIT_MS)) return;
+		freeLimitSignInStartedAt = 0;
+		freeLimitError = "";
+		const reached = latestFreeLimitTurn(currentState || {});
+		const question = String(reached?.userPrompt || "").trim();
+		const idle = !currentState?.activeRequestId && !sending && !liveVoice;
+		if (reached && question && !/^\[Voice\]/i.test(question) && idle && !input.value.trim() && !attachmentDrafts.length && resentFreeLimitTurnId !== String(reached.id || "")) {
+			resentFreeLimitTurnId = String(reached.id || "");
+			input.value = question;
+			queueMicrotask(submitComposerInput);
+			return;
+		}
+		freeLimitNote = "Signed in. Your Onhand Free limit is now the higher one.";
+		freeLimitNoteUntil = Date.now() + FREE_LIMIT_NOTE_MS;
+		setTimeout(() => renderFreeLimitNotice(currentState || {}), FREE_LIMIT_NOTE_MS + 50);
+		renderFreeLimitNotice(currentState || {});
+	}
+
+	function renderFreeLimitNotice(state) {
+		if (!(freeLimitNoticeEl instanceof HTMLElement)) return;
+		const notice = freeLimitNoticeFor(state);
+		if (!notice) {
+			freeLimitNoticeEl.hidden = true;
+			freeLimitNoticeEl.replaceChildren();
+			delete freeLimitNoticeEl.dataset.key;
+			return;
+		}
+		// State polls re-render often; rebuilding the buttons mid-click would drop the click.
+		const key = `${notice.kind}|${notice.text}`;
+		if (!freeLimitNoticeEl.hidden && freeLimitNoticeEl.dataset.key === key) return;
+		freeLimitNoticeEl.dataset.key = key;
+		freeLimitNoticeEl.dataset.kind = notice.kind;
+		const text = document.createElement("span");
+		text.className = "onhand-rating-text";
+		text.textContent = notice.text;
+		const actions = document.createElement("span");
+		actions.className = "onhand-rating-actions";
+		if (notice.kind !== "note") {
+			const signIn = document.createElement("button");
+			signIn.type = "button";
+			signIn.className = "primary";
+			signIn.textContent = "Sign in";
+			signIn.setAttribute("data-free-limit-sign-in", "");
+			signIn.addEventListener("click", () => {
+				signIn.disabled = true;
+				void signInForFreeLimit().finally(() => {
+					signIn.disabled = false;
+				});
+			});
+			actions.append(signIn);
+		}
+		if (notice.kind === "near" || notice.kind === "error") {
+			const later = document.createElement("button");
+			later.type = "button";
+			later.textContent = "Not now";
+			later.setAttribute("data-free-limit-dismiss", "");
+			later.addEventListener("click", () => {
+				freeLimitError = "";
+				freeLimitNoticeClosedDay = new Date().toISOString().slice(0, 10);
+				void chrome.storage.local.set({ [FREE_LIMIT_NOTICE_CLOSED_STORAGE_KEY]: freeLimitNoticeClosedDay }).catch(() => {});
+				renderFreeLimitNotice(currentState || {});
+			});
+			actions.append(later);
+		}
+		freeLimitNoticeEl.replaceChildren(...(actions.childElementCount ? [text, actions] : [text]));
+		freeLimitNoticeEl.hidden = false;
+	}
+
+	void chrome.storage.local.get({ [FREE_USAGE_STORAGE_KEY]: null, [FREE_LIMIT_NOTICE_CLOSED_STORAGE_KEY]: "" }).then((stored) => {
+		freeUsage = freeUsageFromStored(stored[FREE_USAGE_STORAGE_KEY]);
+		freeLimitNoticeClosedDay = String(stored[FREE_LIMIT_NOTICE_CLOSED_STORAGE_KEY] || "");
+		renderFreeLimitNotice(currentState || {});
+	}).catch(() => {});
+
 	function renderRatingPrompt(state) {
 		if (!(ratingPromptEl instanceof HTMLElement)) return;
 		// Out of the way while a question runs, and off the first-run and replay views.
@@ -6503,6 +6695,8 @@
 			if (!turn?.error || turn?.pending) return "";
 			// An expired sign-in is fixed by signing in again, not by a bug report.
 			if (SIGN_IN_EXPIRED_PATTERN.test(String(turn?.reply || ""))) return "";
+			// The day's Onhand Free limit is not a fault to report either.
+			if (FREE_LIMIT_REACHED_PATTERN.test(String(turn?.reply || ""))) return "";
 			const turnId = String(turn?.id || "").trim();
 			if (!turnId) return "";
 			const reportId = String(turn?.errorReport?.report_id || turn?.errorReport?.reportId || "").trim();
@@ -7362,6 +7556,7 @@
 		renderRestoreResult();
 		renderReplayView();
 		renderAuthPanel(state);
+		renderFreeLimitNotice(state);
 		renderLocalFileNotice(state);
 		renderFirstAnswerTip(state);
 		renderRatingPrompt(state);
@@ -8573,11 +8768,20 @@
 		if (nextOpen) void refreshAccountMenu();
 	}
 
-	// The menu's Account row: the Onhand account that lets ChatGPT or Claude
-	// read and highlight this browser's pages (the connector). Signing in
-	// starts here or in Options; the rest of Onhand needs no account. Not in
-	// Firefox builds, which leave the connector out.
+	// The menu's Account row: the free Onhand account. It lets ChatGPT or
+	// Claude read and highlight this browser's pages (the connector), and it
+	// raises Onhand Free's daily limit. Signing in starts here, in Options, or
+	// from the notice at Onhand Free's limit; the rest of Onhand needs no
+	// account. Firefox builds leave the connector out, so there the row is
+	// about the limit alone: it shows to someone on Onhand Free, once the
+	// free-tier server has said an account gives more, and to anyone signed in.
 	const ACCOUNT_SIGNED_OUT_TEXT = "Lets ChatGPT or Claude read and highlight your open pages.";
+	function accountSignedOutText() {
+		const raise = currentState?.preferences?.aiProvider === "onhand-free" ? freeLimitRaiseSentence(freeUsage, "Onhand Free's daily limit") : "";
+		const said = raise ? `${raise[0].toUpperCase()}${raise.slice(1)}` : "";
+		if (IS_FIREFOX) return said ? `${said}.` : "";
+		return said ? `${said}, and lets ChatGPT or Claude read and highlight your open pages.` : ACCOUNT_SIGNED_OUT_TEXT;
+	}
 	const ACCOUNT_GUIDE_URL = "https://useonhand.com/use-onhand-with-chatgpt-and-claude.html";
 	const ACCOUNT_NOTE_MS = 8000;
 	const ACCOUNT_SIGN_IN_WAIT_MS = 15 * 60 * 1000;
@@ -8596,22 +8800,24 @@
 	// email: shown as text, never as markup.
 	function renderAccountMenu({ signedIn, email = "", web = true }) {
 		accountSignedIn = signedIn;
-		accountFieldEl.hidden = false;
+		const note = Date.now() < accountNoteUntil ? accountNote : "";
+		const usual = !signedIn ? accountSignedOutText() : `${email || "Signed in"}${web || IS_FIREFOX ? "" : " · chat apps are turned off in Options"}`;
+		// Nothing to offer and nothing to say: no row (Firefox, off Onhand Free).
+		accountFieldEl.hidden = !signedIn && !usual && !note;
 		accountButton.textContent = signedIn ? "Sign out" : "Sign in";
-		accountGuideButton.hidden = !signedIn;
+		accountGuideButton.hidden = !signedIn || IS_FIREFOX;
 		accountManageButton.hidden = !signedIn;
-		const usual = !signedIn ? ACCOUNT_SIGNED_OUT_TEXT : `${email || "Signed in"}${web ? "" : " · chat apps are turned off in Options"}`;
-		accountStatusEl.textContent = Date.now() < accountNoteUntil ? accountNote : usual;
+		accountStatusEl.textContent = note || usual;
 	}
 	async function refreshAccountMenu() {
-		if (IS_FIREFOX) return;
 		const response = await chrome.runtime.sendMessage({ type: "connector:status" }).catch(() => null);
 		if (!response?.ok) return;
 		const signedIn = Boolean(response.account);
 		// The sign-in this menu started has finished: say so where it began.
 		if (signedIn && !accountSignedIn && Date.now() - accountSignInStartedAt < ACCOUNT_SIGN_IN_WAIT_MS) {
 			accountSignInStartedAt = 0;
-			setAccountNote(`Signed in${response.account?.email ? ` as ${response.account.email}` : ""}. Next, add Onhand in ChatGPT or Claude.`);
+			const next = IS_FIREFOX ? "Onhand Free's daily limit is now the higher one." : "Next, add Onhand in ChatGPT or Claude.";
+			setAccountNote(`Signed in${response.account?.email ? ` as ${response.account.email}` : ""}. ${next}`);
 			menuPanel.hidden = false;
 			menuButton.setAttribute("aria-expanded", "true");
 		}
@@ -8625,7 +8831,7 @@
 				// is when this browser is signed out. The answer is not waited
 				// for: it comes only once the relay has been told, and a slow
 				// relay would leave the button dead in the meantime.
-				setAccountNote("Signed out. Chat apps can no longer reach this browser.");
+				setAccountNote(IS_FIREFOX ? "Signed out. Onhand Free is back to its ordinary daily limit." : "Signed out. Chat apps can no longer reach this browser.");
 				chrome.runtime.sendMessage({ type: "connector:account:signout" }).then(
 					(response) => (response?.ok ? null : response?.error || "Could not sign out."),
 					(error) => error?.message || String(error),
@@ -8637,7 +8843,13 @@
 				return;
 			}
 			// The sign-in page opens in a tab; the row is redrawn when the
-			// stored account changes.
+			// stored account changes. Firefox asks the reader first (asked
+			// from this click, before anything is awaited).
+			if (!(await firefoxAccountConsent())) {
+				setAccountNote("Firefox needs your OK before Onhand can sign you in. Choose Sign in again to be asked.");
+				await refreshAccountMenu();
+				return;
+			}
 			const response = await chrome.runtime.sendMessage({ type: "connector:account:signin" });
 			if (response?.ok) {
 				accountSignInStartedAt = Date.now();
@@ -9552,6 +9764,18 @@
 			// Signed in (in the tab the sign-in opened), signed out, or the
 			// chat-websites switch changed in Options.
 			if (changes[CONNECTOR_ACCOUNT_STORAGE_KEY] || changes[CONNECTOR_ENABLED_STORAGE_KEY]) void refreshAccountMenu();
+			if (changes[CONNECTOR_ACCOUNT_STORAGE_KEY]) freeLimitAccountChanged(changes[CONNECTOR_ACCOUNT_STORAGE_KEY].newValue);
+			// Onhand Free said how much of today's limit is used, or that the
+			// limit changed with a sign-in.
+			if (changes[FREE_USAGE_STORAGE_KEY]) {
+				freeUsage = freeUsageFromStored(changes[FREE_USAGE_STORAGE_KEY].newValue);
+				renderFreeLimitNotice(currentState || {});
+				void refreshAccountMenu();
+			}
+			if (changes[FREE_LIMIT_NOTICE_CLOSED_STORAGE_KEY]) {
+				freeLimitNoticeClosedDay = String(changes[FREE_LIMIT_NOTICE_CLOSED_STORAGE_KEY].newValue || "");
+				renderFreeLimitNotice(currentState || {});
+			}
 			const quickOpenRequest = changes[SIDEBAR_QUICK_OPEN_REQUEST_KEY]?.newValue;
 			if (quickOpenRequest) void handleQuickOpenRequest(quickOpenRequest);
 			if (changes[ANSWERED_QUESTIONS_STORAGE_KEY]) {
