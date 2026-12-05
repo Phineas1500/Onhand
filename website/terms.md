@@ -8,7 +8,7 @@ url: https://useonhand.com/terms.html
 
 These terms cover the Onhand browser extension, this website, and the services Onhand runs for it: Onhand Free, the connector's relay and the optional Onhand account. They are an agreement between you and the person who makes Onhand.
 
-Last updated: December 4, 2026
+Last updated: December 5, 2026
 
 [Summary](https://useonhand.com/terms.html#summary) [Who can use Onhand](https://useonhand.com/terms.html#eligibility) [Accounts](https://useonhand.com/terms.html#accounts) [AI providers and answers](https://useonhand.com/terms.html#ai) [Other AI apps](https://useonhand.com/terms.html#connector) [Acceptable use](https://useonhand.com/terms.html#use) [Your content](https://useonhand.com/terms.html#content) [Code and name](https://useonhand.com/terms.html#code) [Cost](https://useonhand.com/terms.html#cost) [Changes and ending](https://useonhand.com/terms.html#changes) [No warranty](https://useonhand.com/terms.html#warranty) [Limits on liability](https://useonhand.com/terms.html#liability) [Governing law](https://useonhand.com/terms.html#law) [Changes to these terms](https://useonhand.com/terms.html#updates) [Contact](https://useonhand.com/terms.html#contact)
 

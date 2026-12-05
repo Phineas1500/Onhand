@@ -8,6 +8,13 @@
 // releases sees the newest few lines.
 globalThis.ONHAND_WHATS_NEW = Object.freeze([
 	{
+		version: "0.5.2",
+		items: [
+			"Onhand Free: a free Onhand account raises your daily limit to more than three times as much. Onhand offers it as you near the limit.",
+			"If you reach the limit, sign in and your question is sent again by itself.",
+		],
+	},
+	{
 		version: "0.5.1",
 		items: [
 			"Chrome and Edge: ChatGPT and Claude now connect through a free Onhand account. Choose Sign in on Onhand's menu. Private links are retired.",
