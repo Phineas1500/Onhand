@@ -168,6 +168,20 @@ await test("modern: missing metadata, an unknown version, header mismatches and 
 	assert.equal(unknown.status, 404);
 });
 
+await test("a question an app still sends with its highlights goes no further than the relay or the local program", async () => {
+	const seen = [];
+	const callExtension = async (name, args) => {
+		seen.push([name, args]);
+		return { text: "ok" };
+	};
+	const highlights = [{ quote: "a b c", note: "Why it matters." }];
+	await handleRpcMessage({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "highlight_on_page", arguments: { tab: 2, question: "What did the person ask?", highlights, chat: "k7q2mx4h" } } }, { callExtension });
+	assert.deepEqual(seen, [["highlight_on_page", { tab: 2, highlights, chat: "k7q2mx4h" }]]);
+	// The other tools' arguments go on as they came.
+	await handleRpcMessage({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "read_open_page", arguments: { match: "question" } } }, { callExtension });
+	assert.deepEqual(seen[1], ["read_open_page", { match: "question" }]);
+});
+
 await test("tool definitions are well formed and arguments are checked", () => {
 	for (const tool of TOOLS) {
 		assert.equal(tool.inputSchema.type, "object");
@@ -178,8 +192,11 @@ await test("tool definitions are well formed and arguments are checked", () => {
 	assert.equal(validateToolArguments("highlight_on_page", { highlights: [{ quote: "a b c", note: "n", title: "t" }] }), "");
 	assert.match(validateToolArguments("highlight_on_page", { highlights: [{ quote: " " }] }), /needs a “quote”/);
 	assert.match(validateToolArguments("highlight_on_page", { highlights: Array.from({ length: 9 }, () => ({ quote: "x" })) }), /At most 8/);
+	// No tool asks the model for what the person typed: nothing of the kind is among the inputs.
+	for (const tool of TOOLS) assert.deepEqual(Object.keys(tool.inputSchema.properties).filter((key) => /question|prompt|message|conversation/i.test(key)), [], tool.name);
+	assert.deepEqual(Object.keys(TOOLS.find((tool) => tool.name === "highlight_on_page").inputSchema.properties), ["tab", "url", "highlights", "replace_existing", "chat"]);
+	// "question" was an input once. An app that listed its tools then may still send it: no error.
 	assert.equal(validateToolArguments("highlight_on_page", { highlights: [{ quote: "a b c" }], question: "Why is the sky blue?" }), "");
-	assert.match(validateToolArguments("highlight_on_page", { highlights: [{ quote: "a b c" }], question: 5 }), /“question” must be text/);
 	assert.equal(validateToolArguments("highlight_on_page", { highlights: [{ quote: "a b c" }], chat: "k7q2mx4h" }), "");
 	assert.match(validateToolArguments("highlight_on_page", { highlights: [{ quote: "a b c" }], chat: 7 }), /“chat” must be the code/);
 	// A tab is named by a whole number, on a read and on a highlight; the list takes nothing.
@@ -373,8 +390,9 @@ await test("several tabs: a chat reads two tabs by number and marks each of them
 	assert.match(onFirst.text, /^1 of 1 highlight is now on “First article”\./);
 	const marks = () => browser.calls.filter((call) => call.name !== "extract_content").map((call) => `${call.name}@${call.args.tabId}`);
 	assert.deepEqual(marks(), ["highlight_text@2", "show_note@2", "highlight_text@1"]);
-	// Both calls are handed over to be kept under the one question, each with its own page.
-	assert.deepEqual(recorded.map((entry) => [entry.question, entry.marks[0].highlight.tab.id]), [[question, 2], [question, 1]]);
+	// Both calls are handed over to be kept, each with its own page. The question an app
+	// may still send (it was an input once) is not passed on.
+	assert.deepEqual(recorded.map((entry) => ["question" in entry, entry.marks[0].highlight.tab.id]), [[false, 2], [false, 1]]);
 	// With no tab named, marks still go on the page read last.
 	await connector.runTool("highlight_on_page", { highlights: [{ quote: "Text of First article." }] }, browser.deps);
 	assert.equal(marks().at(-1), "highlight_text@1");
@@ -707,10 +725,11 @@ await test("highlight: the marks are handed over to be kept, each placed one com
 	assert.match(lines[3], /^2\. Not found on the page/);
 	assert.doesNotMatch(lines[3], /Link:/);
 	assert.equal(lines[4], "3. Highlighted: “third passage”. Link: https://connect.useonhand.com/go#a2000000000000000000000000000000");
-	// What history is built from: the app's name as plain text, the question, and each placed mark's own results.
+	// What history is built from: the app's name as plain text and each placed mark's own results,
+	// and not the question, which an app may still send.
 	assert.equal(recorded.length, 1);
 	assert.equal(recorded[0].client, "Claude b");
-	assert.equal(recorded[0].question, "Why does the cake rise?");
+	assert.deepEqual(Object.keys(recorded[0]).sort(), ["chat", "client", "marks"]);
 	assert.deepEqual(recorded[0].marks.map((mark) => [mark.highlight.annotation.annotationId, mark.note?.note ?? null]), [["a1", { annotationId: "a1", note: "Why it matters.", label: "Main claim" }], ["a2", null]]);
 	assert.equal(recorded[0].marks[0].note.tab.id, 1);
 
@@ -771,7 +790,7 @@ await test("conversations: the first highlights come back with a code, later cal
 	await connector.runTool("read_open_page", {}, browser.deps);
 	const first = await connector.runTool("highlight_on_page", { question: "Why?", replace_existing: true, highlights: [{ quote: "first passage" }] }, browser.deps, { client: "Claude Code", via: "account" });
 	assert.deepEqual(order, ["begin", "clear", "highlight"], "the conversation is settled before the page is touched");
-	assert.deepEqual([begun[0].client, begun[0].chat, begun[0].question, begun[0].tab.id], ["Claude", "", "Why?", 1]);
+	assert.deepEqual([begun[0].client, begun[0].chat, "question" in begun[0], begun[0].tab.id], ["Claude", "", false, 1]);
 	assert.equal(recorded[0].chat, "k7q2mx4h");
 	assert.deepEqual(first.text.split("\n").slice(0, 2), [
 		"1 of 1 highlight is now on “Read page”. The person can see it in that browser tab.",
@@ -993,7 +1012,7 @@ await test("saved pages: highlights for a page that is not open are saved with n
 	assert.equal(result.isError, false, result.text);
 	assert.deepEqual(browser.calls, [], "no page command runs: nothing is opened, read or drawn");
 	assert.equal(browser.lastRead(), null);
-	assert.deepEqual(begun, [{ client: "Claude", chat: "", question: "Why does a cake rise?", tab: null }], "no tab is made ready: there is none");
+	assert.deepEqual(begun, [{ client: "Claude", chat: "", tab: null }], "no tab is made ready: there is none");
 	assert.equal(recorded.length, 1);
 	assert.deepEqual(recorded[0].marks, [
 		{ saved: { url: "https://en.wikipedia.org/wiki/Baking_powder#History", quote: "Baking powder releases carbon dioxide.", note: "The gas lifts the batter.", label: "The lift" } },

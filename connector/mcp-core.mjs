@@ -116,10 +116,6 @@ export const TOOLS = Object.freeze([
 					type: "boolean",
 					description: "Remove the highlights Onhand already put on that page first. Use when starting a new question on the same page.",
 				},
-				question: {
-					type: "string",
-					description: "The person's question in a few words. Onhand keeps these highlights in its history under it, so the person can find them again.",
-				},
 				chat: {
 					type: "string",
 					description: "Onhand's code for this conversation, as an earlier highlight_on_page result in this same conversation gave it. Leave out on the conversation's first call.",
@@ -242,7 +238,6 @@ export function validateToolArguments(name, args) {
 			if (item.note !== undefined && typeof item.note !== "string") return `Highlight ${index + 1}: “note” must be text.`;
 			if (item.title !== undefined && typeof item.title !== "string") return `Highlight ${index + 1}: “title” must be text.`;
 		}
-		if (args.question !== undefined && typeof args.question !== "string") return "“question” must be text.";
 		if (args.chat !== undefined && typeof args.chat !== "string") return "“chat” must be the code an earlier highlight_on_page result gave.";
 		return "";
 	}
@@ -276,6 +271,16 @@ function headerMismatch(headers, method, params, version) {
 	return "";
 }
 
+// highlight_on_page once took "question", the person's question in a few
+// words, to name the saved highlights by. No tool asks a model for what the
+// person typed any more. An app that listed its tools before that may still
+// send it: it is dropped here and goes no further.
+function withoutQuestion(name, args) {
+	if (name !== "highlight_on_page" || !isPlainObject(args) || !("question" in args)) return args;
+	const { question: _dropped, ...rest } = args;
+	return rest;
+}
+
 async function callTool(params, callExtension, meta = {}) {
 	const name = String(params?.name ?? "");
 	if (!TOOL_NAMES.has(name)) return { invalid: `Unknown tool: ${name}` };
@@ -283,7 +288,7 @@ async function callTool(params, callExtension, meta = {}) {
 	const problem = validateToolArguments(name, args);
 	if (problem) return { result: toolResult(problem, true) };
 	try {
-		const outcome = await callExtension(name, args, meta);
+		const outcome = await callExtension(name, withoutQuestion(name, args), meta);
 		return { result: toolResult(outcome?.text || "Onhand returned nothing.", outcome?.isError) };
 	} catch (error) {
 		return { result: toolResult(`Onhand could not be reached: ${error?.message || String(error)}`, true) };

@@ -599,9 +599,9 @@
 		return outcome;
 	}
 
-	// deps.recordMarks({ client, chat, question, marks }) → one link per mark
+	// deps.recordMarks({ client, chat, marks }) → one link per mark
 	// ("" for none), in order. Optional: without it the marks are made and not
-	// kept. deps.beginMarks({ client, chat, question, tab }) → { chat }: the
+	// kept. deps.beginMarks({ client, chat, tab }) → { chat }: the
 	// code of the conversation the call belongs to, after the tab has been
 	// made ready for it. Optional too.
 	async function highlightOnPage(args, deps, meta = {}) {
@@ -640,7 +640,6 @@
 		if (!picked.tab) return { text: picked.reason, isError: true };
 		const tab = picked.tab;
 		const client = clientNameToShow(meta?.client, meta?.via);
-		const question = clip(args.question, 200);
 		// Which conversation in the chat app this call belongs to. Onhand gives
 		// each one a code with its first highlights, and the app's model passes
 		// it back. A call without one is a new conversation, and a tab showing
@@ -649,7 +648,7 @@
 		let chat = "";
 		if (typeof deps.beginMarks === "function") {
 			try {
-				chat = String((await deps.beginMarks({ client, chat: typeof args.chat === "string" ? args.chat : "", question, tab }))?.chat || "");
+				chat = String((await deps.beginMarks({ client, chat: typeof args.chat === "string" ? args.chat : "", tab }))?.chat || "");
 			} catch {}
 		}
 		if (args.replace_existing === true) await deps.runCommand("clear_annotations", { tabId: tab.id }).catch(() => {});
@@ -702,7 +701,7 @@
 		let links = [];
 		if (marked.length && typeof deps.recordMarks === "function") {
 			try {
-				const recorded = await deps.recordMarks({ client, chat, question, marks: marked.map((entry) => entry.mark) });
+				const recorded = await deps.recordMarks({ client, chat, marks: marked.map((entry) => entry.mark) });
 				links = Array.isArray(recorded) ? recorded : [];
 			} catch {}
 		}
@@ -730,11 +729,10 @@
 		const unavailable = { text: `Onhand could not save highlights for ${page.site}. Ask the person to open the page, then mark it by its tab number.`, isError: true };
 		if (typeof deps.recordMarks !== "function") return unavailable;
 		const client = clientNameToShow(meta?.client, meta?.via);
-		const question = clip(args.question, 200);
 		let chat = "";
 		if (typeof deps.beginMarks === "function") {
 			try {
-				chat = String((await deps.beginMarks({ client, chat: typeof args.chat === "string" ? args.chat : "", question, tab: null }))?.chat || "");
+				chat = String((await deps.beginMarks({ client, chat: typeof args.chat === "string" ? args.chat : "", tab: null }))?.chat || "");
 			} catch {}
 		}
 		const entries = highlights.map((item) => {
@@ -748,7 +746,7 @@
 		if (!saved.length) return { text: "“highlights” must list at least one passage with a quote.", isError: true };
 		let links = [];
 		try {
-			const recorded = await deps.recordMarks({ client, chat, question, marks: saved.map((entry) => entry.mark) });
+			const recorded = await deps.recordMarks({ client, chat, marks: saved.map((entry) => entry.mark) });
 			links = Array.isArray(recorded) ? recorded : [];
 		} catch {}
 		let kept = 0;

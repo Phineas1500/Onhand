@@ -18181,11 +18181,11 @@ const connectorToolDeps = {
 	// link the app can cite. Returns one link per mark, in order.
 	// Which conversation in the chat app a call belongs to, with the tab made
 	// ready for it (another conversation's marks are cleared from it).
-	async beginMarks({ client, chat, question, tab }) {
-		return await getOnhandBrowserRuntime().beginConnectorMarks({ client, chat, question, tabId: tab?.id });
+	async beginMarks({ client, chat, tab }) {
+		return await getOnhandBrowserRuntime().beginConnectorMarks({ client, chat, tabId: tab?.id });
 	},
-	async recordMarks({ client, chat, question, marks }) {
-		const saved = await getOnhandBrowserRuntime().recordConnectorMarks({ client, chat, question, marks });
+	async recordMarks({ client, chat, marks }) {
+		const saved = await getOnhandBrowserRuntime().recordConnectorMarks({ client, chat, marks });
 		const sessionId = String(saved?.sessionId || "");
 		const actionKeys = Array.isArray(saved?.actionKeys) ? saved.actionKeys : [];
 		const sites = Array.isArray(saved?.sites) ? saved.sites : [];
