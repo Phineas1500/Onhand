@@ -127,6 +127,10 @@ export async function withTheme(request, response) {
 const hidden = (name, value) => `<input type="hidden" name="${escapeHtml(name)}" value="${escapeHtml(value)}">`;
 const notice = (text) => (text ? `<p class="notice" role="alert">${escapeHtml(text)}</p>` : "");
 // Said wherever someone signs in, since the first sign-in makes the account.
+// Where a person without Onhand gets it. In a new tab, so that the page they
+// are on (allowing an app, say) is still there when they come back.
+const GET_ONHAND_LINK = `<a href="https://useonhand.com" target="_blank" rel="noopener">useonhand.com</a>`;
+
 const AGREEMENT = `<p class="muted" style="margin-top:1.5rem">By signing in you agree to Onhand's <a href="https://useonhand.com/terms.html">Terms of Use</a> and <a href="https://useonhand.com/privacy.html">Privacy Policy</a>.</p>`;
 
 export function messagePage({ title, text, status = 200, link }) {
@@ -241,7 +245,7 @@ ${hidden("handle", handle)}${hidden("form", formToken)}
 ${permissions}
 <p class="muted">It works while the browser with Onhand is open, and only on pages open there. Each page it reads is listed in Onhand's settings.</p>
 </div>
-${user.demo ? `<p class="notice">This is the review account. It has no browser: the app will be answered from two sample pages.</p>` : hasBrowser ? "" : `<p class="notice">No browser is connected to this account yet. After this, open Onhand in your browser, choose Sign in on its menu, and sign in there with the same email.</p>`}
+${user.demo ? `<p class="notice">This is the review account. It has no browser: the app will be answered from two sample pages.</p>` : hasBrowser ? "" : `<p class="notice">No browser is connected to this account yet. Onhand reads your pages through its free extension for Chrome and Edge: if you do not have it, get it at ${GET_ONHAND_LINK}. After this, choose Sign in on Onhand's menu and sign in there with the same email.</p>`}
 <div class="actions">
 <button class="primary" name="decision" value="approve" type="submit">Allow</button>
 <button name="decision" value="deny" type="submit">Cancel</button>
@@ -306,7 +310,7 @@ export function accountPage({ user, browsers, apps, formToken, notice: note = ""
 						`<li><span>${escapeHtml(browser.label)}<br><span class="muted">Connected ${dateText(browser.createdAt)} · last seen ${dateText(browser.lastSeenAt)}</span></span><form method="post" action="/account/browsers/remove">${hidden("form", formToken)}${hidden("id", browser.id)}<button class="quiet" type="submit">Remove</button></form></li>`,
 				)
 				.join("")}</ul>`
-		: `<p class="muted">None yet. Open Onhand in your browser and choose <strong>Sign in</strong> on its menu.</p>`;
+		: `<p class="muted">None yet. Open Onhand in your browser and choose <strong>Sign in</strong> on its menu. Onhand is a free extension for Chrome and Edge: if you do not have it, get it at ${GET_ONHAND_LINK}.</p>`;
 	const appRows = apps.length
 		? `<ul class="plain">${apps
 				.map(

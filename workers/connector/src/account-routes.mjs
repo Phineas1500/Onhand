@@ -98,6 +98,12 @@ const googleSignInOn = (env) => Boolean(env?.GOOGLE_CLIENT_ID && env?.GOOGLE_CLI
 
 // --- The endpoint chat apps call --------------------------------------------
 
+// What a chat app is told when the account has no browser at all. Someone who
+// found Onhand in a chat app's directory signs in before they have the
+// extension, and the model is the only one who can tell them what is missing.
+export const ACCOUNT_NO_BROWSER_TEXT =
+	"No browser is connected to this Onhand account yet. Onhand reads pages through its free browser extension, for Chrome and Microsoft Edge on a computer. Tell the person to install it from https://useonhand.com, open Onhand's menu in that browser, choose Sign in and sign in to this same Onhand account, then ask again.";
+
 const mcpHandler = {
 	async fetch(request, env, ctx) {
 		const started = Date.now();
@@ -121,6 +127,13 @@ const mcpHandler = {
 			// The review account has no browser: its calls are answered from
 			// sample pages (src/review-account.mjs).
 			...(ctx.props?.review === true ? { answerCall: (tool, args) => answerReviewCall(tool, args) } : {}),
+			// No browser answered. One that is closed or asleep gets the
+			// usual answer; an account with none is told how to get Onhand.
+			// A database that cannot say leaves the usual answer.
+			whenNotConnected: async () => {
+				const browsers = await listBrowsers(env.ACCOUNTS_DB, userId).catch(() => null);
+				return browsers && browsers.length === 0 ? { text: ACCOUNT_NO_BROWSER_TEXT, isError: true, outcome: "no_browser" } : null;
+			},
 			// Reading is the base of every permission: a token without it
 			// calls nothing.
 			refuse: (message) => {

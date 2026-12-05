@@ -517,7 +517,11 @@ try {
 		assert.match(html, /gave its own name, which Onhand cannot check/);
 		assert.match(html, /read the ones you ask about/);
 		assert.match(html, /name="scope" value="pages:highlight" checked/);
-		assert.match(html, /No browser is connected to this account yet/);
+		// Someone who met Onhand in the app's directory has no extension yet:
+		// the notice says what Onhand is and where to get it, in a new tab so
+		// this page is still here afterwards.
+		assert.match(html, /No browser is connected to this account yet\. Onhand reads your pages through its free extension for Chrome and Edge/);
+		assert.match(html, /get it at <a href="https:\/\/useonhand\.com" target="_blank" rel="noopener">useonhand\.com<\/a>/);
 		assert.match(html, /Signed in as reader@example\.com/);
 
 		// The form is tied to this browser and this session.
@@ -557,12 +561,17 @@ try {
 		const hello = await mcp(readerTokens.access_token, rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "claude-ai", version: "1" } }));
 		assert.equal((await hello.json()).result.serverInfo.name, "onhand");
 
-		// Signed in, allowed, but no browser yet: the model is told what to ask for.
+		// Signed in, allowed, but no browser yet: the model is told what Onhand
+		// is and where the person gets it, since they may never have installed it.
 		const read = await mcp(readerTokens.access_token, toolCall("read_open_page"));
 		assert.equal(read.status, 200);
 		const answer = await read.json();
 		assert.equal(answer.result.isError, true);
-		assert.match(toolText(answer), /No browser is connected to this Onhand account/);
+		assert.match(toolText(answer), /No browser is connected to this Onhand account yet\. Onhand reads pages through its free browser extension, for Chrome and Microsoft Edge/);
+		assert.match(toolText(answer), /install it from https:\/\/useonhand\.com/);
+		// Their account page says the same where it lists no browser.
+		const emptyAccount = await (await call("/account", { jar: reader.jar })).text();
+		assert.match(emptyAccount, /None yet\. Open Onhand in your browser and choose <strong>Sign in<\/strong> on its menu\. Onhand is a free extension for Chrome and Edge: if you do not have it, get it at <a href="https:\/\/useonhand\.com" target="_blank" rel="noopener">useonhand\.com<\/a>/);
 		// Only POST, and only the endpoint itself.
 		assert.equal((await call("/mcp", { headers: { authorization: `Bearer ${readerTokens.access_token}` } })).status, 405);
 		assert.equal((await call("/mcp/extra/path", { body: rpc("tools/list"), headers: { authorization: `Bearer ${readerTokens.access_token}` } })).status, 404);
@@ -731,6 +740,20 @@ try {
 		await call("/account/browsers/remove", { jar: other.jar, form: { form, id: chrome.browserId } });
 		assert.equal((await call("/account/browser/status", { body: { browserId: chrome.browserId, browserKey: chrome.browserKey }, headers: { origin: EXTENSION_ORIGIN } })).status, 200);
 		assert.equal(chromeSocket.closed, null);
+	});
+
+	await test("an account whose browser is closed is asked to open it, not to install Onhand", async () => {
+		// The browser is signed in to the account and has no connection open.
+		const away = await signIn("away@example.com");
+		const awayBrowser = await connectBrowser(away.jar, "Chrome on Linux");
+		const awayTokens = await connectApp(away.jar, await registerClient({ name: "Away App" }));
+		neverCounted.push(awayTokens.access_token, awayTokens.refresh_token, awayBrowser.browserId, awayBrowser.browserKey);
+		const text = toolText(await (await mcp(awayTokens.access_token, toolCall("read_open_page"))).json());
+		assert.match(text, /No browser is connected to this Onhand account right now\. Ask the person to open the browser where Onhand is installed/);
+		assert.ok(!text.includes("useonhand.com") && !text.includes("install it"));
+		// With a browser on the account, no page tells them to get Onhand.
+		assert.ok(!awayTokens.html.includes("No browser is connected to this account yet"));
+		assert.ok(!(await (await call("/account", { jar: away.jar })).text()).includes("get it at"));
 	});
 
 	let edge;
@@ -1229,7 +1252,7 @@ try {
 		const all = await points();
 		const account = all.filter((point) => point.blobs[6] === "account");
 		const seen = new Set(account.map((point) => `${point.blobs[0]}:${point.blobs[3]}`));
-		for (const expected of ["mcp:unauthorized", "mcp:ok", "mcp:not_connected", "mcp:insufficient_scope", "mcp:bad_request", "socket:connected", "socket:proof_failed", "socket:replaced", "socket:signed_out", "socket:forbidden_origin", "socket:bad_request"]) {
+		for (const expected of ["mcp:unauthorized", "mcp:ok", "mcp:not_connected", "mcp:no_browser", "mcp:insufficient_scope", "mcp:bad_request", "socket:connected", "socket:proof_failed", "socket:replaced", "socket:signed_out", "socket:forbidden_origin", "socket:bad_request"]) {
 			assert.ok(seen.has(expected), `${expected} was counted`);
 		}
 		assert.ok(account.some((point) => point.blobs[4] === "claude" && point.blobs[2] === "read_open_page"));
