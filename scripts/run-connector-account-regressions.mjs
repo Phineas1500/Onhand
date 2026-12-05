@@ -1159,6 +1159,31 @@ try {
 		assert.equal((await call("/signin/review", { form: { email: "review@example.com", password } })).status, 404);
 	});
 
+	await test("OpenAI's domain check is answered with the token alone, as plain text, and only when one is set", async () => {
+		const path = "/.well-known/openai-apps-challenge";
+		assert.equal((await call(path)).status, 404);
+		// Something that is not a token is not served.
+		await setEnv({ OPENAI_APPS_CHALLENGE: "<b>not a token</b>" });
+		assert.equal((await call(path)).status, 404);
+
+		const token = "-abc_DEF-0123456789-xyz";
+		await setEnv({ OPENAI_APPS_CHALLENGE: token });
+		const answer = await call(path);
+		assert.equal(answer.status, 200);
+		assert.match(answer.headers.get("content-type"), /^text\/plain/);
+		assert.equal(await answer.text(), token);
+		const head = await call(path, { method: "HEAD" });
+		assert.equal(head.status, 200);
+		assert.equal(await head.text(), "");
+		assert.equal((await call(path, { body: {} })).status, 405);
+		// Only that address: sign-in and the tools are as they were.
+		assert.equal((await call("/.well-known/openai-apps-challenge/more")).status, 404);
+		assert.equal((await mcp("", rpc("tools/list"))).status, 401);
+
+		await setEnv({});
+		assert.equal((await call(path)).status, 404);
+	});
+
 	// --- What is stored and counted -----------------------------------------------------------------
 
 	await test("the database holds hashes, not secrets: no session cookie, sign-in code, browser key or grant is stored as it was given out", async () => {

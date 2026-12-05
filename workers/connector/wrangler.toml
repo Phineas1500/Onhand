@@ -107,6 +107,10 @@ PASTED_LINKS = "on"
 SIGNIN_FROM = "signin@useonhand.com"
 # A ceiling on sign-in emails in a day, whoever asks for them.
 EMAIL_CODES_PER_DAY = "500"
+# OpenAI's domain check for ChatGPT's plugin directory: the token its portal
+# shows for this address, served alone at /.well-known/openai-apps-challenge.
+# It is public by design (anyone can fetch it), so it is not a secret.
+OPENAI_APPS_CHALLENGE = "-MalAjz7d7NPSOLi_RTNBOw88uCdbPQFNyEjV5EOEeY"
 
 # Secrets (npx wrangler secret put <NAME>), both needed for "Continue with
 # Google"; without them the sign-in page offers the email code alone:
