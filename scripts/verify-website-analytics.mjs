@@ -231,6 +231,46 @@ async function verifyBrowserStores() {
 	assert(squash(phone.window.document.querySelector(".hero-note")?.textContent).endsWith("Also on Firefox and Edge."), "Firefox on a phone should keep the Also on Firefox and Edge note");
 }
 
+// The Firefox guide is about one browser, so its own install buttons and
+// links keep pointing at Firefox Add-ons whatever the visitor is using.
+async function verifyFirefoxGuide() {
+	const fileName = "ai-firefox-extension.html";
+	const firefox = BROWSER_STORES.find((store) => store.browser === "Firefox");
+	const edge = BROWSER_STORES.find((store) => store.browser === "Edge");
+	const visitors = [
+		{ name: "Chrome", userAgent: CHROME_USER_AGENT, navUrl: CHROME_STORE_URL },
+		{ name: "Firefox", userAgent: firefox.userAgent, navUrl: firefox.url },
+		{ name: "Edge", userAgent: edge.userAgent, navUrl: edge.url },
+	];
+	for (const visitor of visitors) {
+		const { window, gaEvents, umamiEvents } = await loadPage(fileName, { userAgent: visitor.userAgent });
+		const { document } = window;
+		const pinned = [...document.querySelectorAll('[data-onhand-fixed-store="firefox"]')];
+		assert(pinned.length >= 3, `${fileName} should pin its hero button, install step and closing link to Firefox Add-ons`);
+		assert(pinned.every((node) => node.href === firefox.url), `${fileName} Firefox links should open Firefox Add-ons in ${visitor.name}`);
+		assert(pinned.every((node) => node.textContent.includes("Firefox") && !node.textContent.includes("Chrome")), `${fileName} Firefox links should keep their Firefox wording in ${visitor.name}`);
+		assert(document.querySelector(".nav-cta").href === visitor.navUrl, `${fileName} nav button should open the visitor's own store in ${visitor.name}`);
+		assert(squash(document.querySelector(".hero-note")?.textContent).endsWith("Also on Chrome and Edge."), `${fileName} hero note should end "Also on Chrome and Edge." in ${visitor.name}`);
+		const [chromeLink, edgeLink] = document.querySelectorAll(".hero-note a");
+		assert(chromeLink.href === CHROME_STORE_URL && edgeLink.href === edge.url, `${fileName} hero note should link Chrome and Edge to their own stores in ${visitor.name}`);
+		// Outside the footer's shared "Also on" list, no link that names Firefox
+		// may be sent to another store.
+		const strays = [...document.querySelectorAll("main a[href]")].filter((node) => /Firefox/.test(node.textContent) && /chromewebstore|microsoftedge/.test(node.href));
+		assert(strays.length === 0, `${fileName} should not send a Firefox link to another store in ${visitor.name}`);
+
+		click(document.querySelector(".hero-ctas .btn-primary"));
+		const event = gaEvents.find((entry) => entry.name === firefox.event);
+		assert(event?.data.event_category === "install" && event.data.link_url === firefox.url, `${fileName} hero button should record ${firefox.event} in ${visitor.name}`);
+		assert(umamiEvents.some((entry) => entry.name === firefox.event), `${fileName} hero button should send ${firefox.event} to Umami in ${visitor.name}`);
+		assert(!gaEvents.some((entry) => entry.name === EXPECTED_EVENTS.chromeStoreEvent), `${fileName} hero button should not count as a Chrome store click in ${visitor.name}`);
+	}
+
+	// Phones can't install it either: the buttons send the site to a computer.
+	const phone = await loadPage(fileName, { userAgent: PHONE_USER_AGENT });
+	assert(phone.window.document.querySelector(".hero-ctas [data-onhand-send-to-computer]"), `${fileName} should get the send-to-computer button on phones`);
+	assert(![...phone.window.document.querySelectorAll("[data-onhand-send-to-computer]")].some((node) => /Add (Onhand )?to Firefox/.test(node.textContent)), `${fileName} phone buttons should not say Add to Firefox`);
+}
+
 async function verifySupportPage() {
 	const { window, gaEvents, umamiEvents } = await loadPage("support.html");
 	const { document } = window;
@@ -304,6 +344,7 @@ async function main() {
 	await verifyIndexPage();
 	await verifyPhonePages();
 	await verifyBrowserStores();
+	await verifyFirefoxGuide();
 	await verifySupportPage();
 	console.log("website analytics verification passed");
 	console.log(`events: ${Object.values(EXPECTED_EVENTS).join(", ")}`);
