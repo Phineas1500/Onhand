@@ -158,7 +158,9 @@ section:first-of-type{border-top:0}
 /* Demo video: YouTube's preview image until someone presses play (site.js swaps in the player) */
 .video-facade,.video-frame iframe{position:relative;display:block;width:100%;aspect-ratio:16/9;border:0;border-radius:3px;overflow:hidden;background:var(--bg-deep)}
 .video-facade img{width:100%;height:100%;object-fit:cover}
-.video-play{position:absolute;left:50%;top:50%;width:clamp(52px,8vw,76px);height:clamp(52px,8vw,76px);transform:translate(-50%,-50%);border-radius:50%;display:flex;align-items:center;justify-content:center;padding-left:0.18em;background:rgba(25,23,36,0.78);color:#eee6dd;font-family:var(--font-symbol);font-size:clamp(20px,2.6vw,28px);box-shadow:0 8px 24px rgba(25,23,36,0.25);transition:transform .15s ease,background .15s ease}
+.video-play{position:absolute;left:50%;top:50%;width:clamp(52px,8vw,76px);height:clamp(52px,8vw,76px);transform:translate(-50%,-50%);border-radius:50%;display:flex;align-items:center;justify-content:center;background:rgba(25,23,36,0.78);color:#eee6dd;box-shadow:0 8px 24px rgba(25,23,36,0.25);transition:transform .15s ease,background .15s ease}
+/* The triangle is drawn, not a text character: a character sits where its font puts it, which was above the middle of the circle. The triangle's weight is on the middle of its 24-unit box. */
+.video-play svg{display:block;width:39%;height:39%;fill:currentColor}
 .video-facade:hover .video-play,.video-facade:focus-visible .video-play{background:#b4637a;transform:translate(-50%,-50%) scale(1.06)}
 .video-facade:focus-visible{outline:2px solid var(--rp-gold);outline-offset:3px}
 .interactive-demo{padding:0;overflow:hidden}
