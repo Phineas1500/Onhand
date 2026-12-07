@@ -25241,6 +25241,29 @@ function normalizeSearchChar(char) {
 function isSearchableChar(char) {
   return /[\p{L}\p{M}\p{N}]/u.test(char);
 }
+var lastReaderInputAt = 0;
+var answerPageMove = null;
+for (const type of ["wheel", "touchstart", "touchmove", "keydown", "pointerdown", "mousedown"]) {
+  window.addEventListener(type, (event) => {
+    if (event.isTrusted) lastReaderInputAt = Date.now();
+  }, { capture: true, passive: true });
+}
+function decidePageMove(options, annotationId = "") {
+  if (options.scrollIntoView === false) return { move: false, held: "", turn: "" };
+  const turn = String(options.pageMove?.turn || "");
+  if (!turn) return { move: true, held: "", turn: "" };
+  if (options.pageMove.still === true) return { move: false, held: "selection", turn };
+  if (lastReaderInputAt && lastReaderInputAt >= Number(options.pageMove.since || 0)) return { move: false, held: "reader", turn };
+  const earlier = answerPageMove?.turn === turn && document.querySelector(`[data-onhand-annotation-id="${CSS.escape(answerPageMove.annotationId)}"]`) ? answerPageMove : null;
+  if (earlier && earlier.annotationId !== annotationId) return { move: false, held: "moved", turn };
+  return { move: true, held: "", turn };
+}
+function recordPageMove(decision, annotationId) {
+  if (decision.move && decision.turn && annotationId) answerPageMove = { turn: decision.turn, annotationId };
+}
+function pageMoveResult(decision) {
+  return { pageMoved: decision.move, ...decision.held ? { pageHeld: decision.held } : {} };
+}
 function nextAnnotationId() {
   annotationSequence += 1;
   return `onhand-pdf-${Date.now().toString(36)}-${annotationSequence.toString(36)}`;
@@ -26058,12 +26081,14 @@ async function pdfHighlightRegion(label, regionRect, options = {}) {
   highlight.setAttribute("data-onhand-pdf-anchor", JSON.stringify(pdfAnchor));
   applyHighlightStyles(highlight, [rect], rect);
   ensureAnnotationLayer(page).append(highlight);
-  if (options.scrollIntoView !== false) {
+  const pageMove = decidePageMove(options);
+  if (pageMove.move) {
     highlight.scrollIntoView({ behavior: "auto", block: "center", inline: "nearest" });
     await waitForNextFrame();
     updatePageFromScroll();
+    recordPageMove(pageMove, annotationId);
   }
-  return buildAnnotationResult(highlight, label, { region: true });
+  return buildAnnotationResult(highlight, label, { region: true, ...pageMoveResult(pageMove) });
 }
 async function pdfHighlightText(query, options = {}) {
   const rawQuery = String(query || "").trim();
@@ -26074,14 +26099,17 @@ async function pdfHighlightText(query, options = {}) {
     const existing = findExistingPdfHighlight(rawQuery, options, occurrence);
     if (existing) {
       const duplicateCount = removeDuplicatePdfHighlights(existing, rawQuery, options, occurrence);
-      if (options.scrollIntoView !== false) {
+      const pageMove = decidePageMove(options, existing.getAttribute("data-onhand-annotation-id") || "");
+      if (pageMove.move) {
         existing.scrollIntoView({ behavior: "auto", block: "center", inline: "nearest" });
         await waitForNextFrame();
         updatePageFromScroll();
+        recordPageMove(pageMove, existing.getAttribute("data-onhand-annotation-id") || "");
       }
       return buildAnnotationResult(existing, rawQuery, {
         reusedExisting: true,
-        ...duplicateCount ? { duplicateCount } : {}
+        ...duplicateCount ? { duplicateCount } : {},
+        ...pageMoveResult(pageMove)
       });
     }
   }
@@ -26120,12 +26148,14 @@ async function pdfHighlightText(query, options = {}) {
     highlight.setAttribute("data-onhand-pdf-anchor", JSON.stringify(pdfAnchor));
     applyHighlightStyles(highlight, rects, union);
     ensureAnnotationLayer(page).append(highlight);
-    if (options.scrollIntoView !== false) {
+    const pageMove = decidePageMove(options);
+    if (pageMove.move) {
       highlight.scrollIntoView({ behavior: "auto", block: "center", inline: "nearest" });
       await waitForNextFrame();
       updatePageFromScroll();
+      recordPageMove(pageMove, annotationId);
     }
-    return buildAnnotationResult(highlight, rawQuery, { approximate: Boolean(match.fallback), fallback: match.fallback });
+    return buildAnnotationResult(highlight, rawQuery, { approximate: Boolean(match.fallback), fallback: match.fallback, ...pageMoveResult(pageMove) });
   }
   const pages = getPdfPages().map((page, index) => {
     const rect = page.getBoundingClientRect();
@@ -26692,13 +26722,16 @@ async function pdfShowNote(annotationId, noteText, options = {}) {
   attachPdfNoteInteractions(note, annotation);
   overlay.append(note);
   refreshPdfNotePositions([page], note);
-  if (options.scrollIntoView !== false) {
+  const pageMove = decidePageMove(options, rawAnnotationId);
+  if (pageMove.move) {
     note.scrollIntoView({ behavior: "auto", block: options.block || "center", inline: "nearest" });
     await waitForNextFrame();
     refreshPdfNotePositions([page], note);
     updatePageFromScroll();
+    recordPageMove(pageMove, rawAnnotationId);
   }
   return {
+    ...pageMoveResult(pageMove),
     noteId,
     annotationId: rawAnnotationId,
     text: rawNoteText.slice(0, 500),
@@ -26718,10 +26751,15 @@ async function pdfScrollToAnnotation(annotationId, options = {}) {
   const note = findNoteForAnnotation(annotationId);
   if (options.target === "note" && note) expandPdfNoteForAnnotation(annotationId);
   const target = options.target === "note" && note ? note : annotation;
-  target.scrollIntoView({ behavior: "auto", block: options.block || "center", inline: "nearest" });
-  await waitForNextFrame();
-  updatePageFromScroll();
+  const pageMove = decidePageMove(options, String(annotationId || "").trim());
+  if (pageMove.move) {
+    target.scrollIntoView({ behavior: "auto", block: options.block || "center", inline: "nearest" });
+    await waitForNextFrame();
+    updatePageFromScroll();
+    recordPageMove(pageMove, String(annotationId || "").trim());
+  }
   return buildAnnotationResult(annotation, "", {
+    ...pageMoveResult(pageMove),
     targetKind: target === note ? "note" : "annotation",
     noteRect: note ? rectToObject(note.getBoundingClientRect()) : null
   });

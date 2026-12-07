@@ -4454,8 +4454,18 @@ async function assertConstitutionPromptContract() {
 	);
 	assert.match(
 		runtimeSourceForHighlightPolicy,
-		/reuseExisting: targetedParams\?\.reuseExisting !== false,[\s\S]{0,400}scrollIntoView: true,/,
-		"model-issued source highlights must always scroll into view — the moving page is the user's live progress signal",
+		/reuseExisting: targetedParams\?\.reuseExisting !== false,[\s\S]{0,900}scrollIntoView: true,\s*pageMove: answerPageMove\(activeRequest\),/,
+		"the model does not choose whether a source highlight moves the page: the runtime asks for the move and sends the page what it needs to decide (once per answer, never against the reader)",
+	);
+	assert.match(
+		runtimeSourceForHighlightPolicy,
+		/scrollIntoView: true,\s*pageMove: answerPageMove\(activeRequest\),\s*\};\s*\}\s*if \(commandName === "extract_content"\)/,
+		"turn notes carry the same page-move details as turn highlights",
+	);
+	assert.match(
+		runtimeSourceForHighlightPolicy,
+		/if \(commandName === "scroll_to_annotation"\) return \{ \.\.\.\(targetedParams \|\| \{\}\), pageMove: answerPageMove\(activeRequest\) \};/,
+		"going back to an earlier mark during an answer follows the answer's page-move rules",
 	);
 	assert.doesNotMatch(
 		runtimeSourceForHighlightPolicy,
@@ -8386,6 +8396,46 @@ async function assertSelectedPdfAnchorIsReusedForPromptHighlight() {
 	const session = store.sessions[store.currentSessionId];
 	const highlightAction = session.pageActions.find((action) => action.type === "annotation");
 	assert.deepEqual(highlightAction?.pdfAnchor, pdfAnchor);
+}
+
+// A reader's report: with a PDF open, the page scrolled by itself to each
+// quoted place while the answer was still being written, also when the
+// question was about text they had selected. The runtime still asks
+// for the move on every mark the model makes, and now sends the page what it
+// needs to decide: which answer the mark belongs to, when the question was
+// asked, and the tab whose selected text the question was about.
+async function assertAnswerMarksCarryPageMoveDetails() {
+	installChromeStorageStub();
+	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+	const ask = async (selection) => {
+		const host = createReplayHost({ tabs: [replaySmokeTab()], ...(selection ? { selection } : {}) });
+		const runtime = createOnhandBrowserRuntime(host);
+		await runtime.updateSettings({ aiProvider: "onhand-smoke", aiModel: "onhand-smoke-1", aiApiKey: "test", authMode: "api-key" });
+		const turns = [];
+		for (const prompt of ["Highlight and explain the main idea.", "And the next one?"]) {
+			const from = host.calls.length;
+			const asked = Date.now();
+			await runtime.submitPrompt({ prompt, displayPrompt: prompt, attachments: [], learningMode: false });
+			const completed = await waitForRuntimeCompletion(runtime);
+			assert.equal(completed?.activeRequestId, null, "the page-move turn did not finish");
+			const marks = host.calls.slice(from).filter((call) => ["highlight_text", "show_note", "scroll_to_annotation"].includes(call.name) && call.args.pageMove);
+			assert.ok(marks.some((call) => call.name === "highlight_text"), "the answer placed a highlight");
+			for (const call of marks) {
+				assert.equal(call.args.scrollIntoView !== false, true, "the runtime still asks for the move; the page decides");
+				assert.equal(typeof call.args.pageMove.turn, "string");
+				assert.ok(call.args.pageMove.turn, "every mark names the answer it belongs to");
+				assert.ok(call.args.pageMove.since >= asked - 5 && call.args.pageMove.since <= Date.now(), "and when its question was asked");
+			}
+			assert.equal(new Set(marks.map((call) => call.args.pageMove.turn)).size, 1, "one answer, one name");
+			turns.push(marks);
+		}
+		assert.notEqual(turns[0][0].args.pageMove.turn, turns[1][0].args.pageMove.turn, "a follow-up is a new answer, with its own one move");
+		return turns;
+	};
+	const selected = await ask({ text: "Alpha smoke content", surface: "page" });
+	assert.equal(selected[0][0].args.pageMove.stillTabId, 7, "a question about selected text keeps the tab the selection is on still");
+	const plain = await ask(null);
+	for (const marks of plain) for (const call of marks) assert.equal("stillTabId" in call.args.pageMove, false, "a question about the whole page may move it once");
 }
 
 async function assertSessionReplayDoesNotTrustStaleTabIds() {
@@ -15373,6 +15423,7 @@ async function main() {
 	await assertFailedToolTraceSummarizesError();
 	await assertHighlightMissOnLongPageReturnsBeforeTimeout();
 	await assertSelectedPdfAnchorIsReusedForPromptHighlight();
+	await assertAnswerMarksCarryPageMoveDetails();
 	await assertSessionReplayDoesNotTrustStaleTabIds();
 	await assertSessionReplayDoesNotReuseSameTitleWrongUrl();
 	await assertReplayRestoreRetriesEllipsisTextAndRefreshesCitationTargets();

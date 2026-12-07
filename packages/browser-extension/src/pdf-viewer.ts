@@ -261,6 +261,51 @@ function isSearchableChar(char: string) {
 	return /[\p{L}\p{M}\p{N}]/u.test(char);
 }
 
+// When a mark placed during an answer may move the page.
+//
+// Every highlight and note used to bring the page to itself, so an answer
+// with four highlights moved a PDF four times and left it on the last one,
+// and a reader who had kept reading lost their place each time. Now one answer
+// moves the page at most once, to its first mark, and not at all when the
+// question was about text the reader had selected or when they have used the
+// page since asking. The marks are still placed, and the answer's links lead
+// to them.
+//
+// "pageMove" comes with a mark the model placed: { turn, since, still }. A
+// call without it (the reader following a link from the side panel, a session
+// being put back) scrolls as it always did.
+let lastReaderInputAt = 0;
+let answerPageMove: { turn: string; annotationId: string } | null = null;
+for (const type of ["wheel", "touchstart", "touchmove", "keydown", "pointerdown", "mousedown"]) {
+	window.addEventListener(type, (event) => {
+		if (event.isTrusted) lastReaderInputAt = Date.now();
+	}, { capture: true, passive: true });
+}
+
+type PageMoveDecision = { move: boolean; held: "" | "selection" | "reader" | "moved"; turn: string };
+
+function decidePageMove(options: Record<string, any>, annotationId = ""): PageMoveDecision {
+	if (options.scrollIntoView === false) return { move: false, held: "", turn: "" };
+	const turn = String(options.pageMove?.turn || "");
+	if (!turn) return { move: true, held: "", turn: "" };
+	if (options.pageMove.still === true) return { move: false, held: "selection", turn };
+	if (lastReaderInputAt && lastReaderInputAt >= Number(options.pageMove.since || 0)) return { move: false, held: "reader", turn };
+	// A mark that was taken off again (a weak match the runtime undid) no
+	// longer holds the answer's one move.
+	const earlier = answerPageMove?.turn === turn && document.querySelector(`[data-onhand-annotation-id="${CSS.escape(answerPageMove.annotationId)}"]`) ? answerPageMove : null;
+	// The page may go again to the mark it went to, or to that mark's note.
+	if (earlier && earlier.annotationId !== annotationId) return { move: false, held: "moved", turn };
+	return { move: true, held: "", turn };
+}
+
+function recordPageMove(decision: PageMoveDecision, annotationId: string) {
+	if (decision.move && decision.turn && annotationId) answerPageMove = { turn: decision.turn, annotationId };
+}
+
+function pageMoveResult(decision: PageMoveDecision) {
+	return { pageMoved: decision.move, ...(decision.held ? { pageHeld: decision.held } : {}) };
+}
+
 function nextAnnotationId() {
 	annotationSequence += 1;
 	return `onhand-pdf-${Date.now().toString(36)}-${annotationSequence.toString(36)}`;
@@ -1245,12 +1290,14 @@ async function pdfHighlightRegion(label: string, regionRect: { left: number; top
 	highlight.setAttribute("data-onhand-pdf-anchor", JSON.stringify(pdfAnchor));
 	applyHighlightStyles(highlight, [rect], rect);
 	ensureAnnotationLayer(page).append(highlight);
-	if (options.scrollIntoView !== false) {
+	const pageMove = decidePageMove(options);
+	if (pageMove.move) {
 		highlight.scrollIntoView({ behavior: "auto", block: "center", inline: "nearest" });
 		await waitForNextFrame();
 		updatePageFromScroll();
+		recordPageMove(pageMove, annotationId);
 	}
-	return buildAnnotationResult(highlight, label, { region: true });
+	return buildAnnotationResult(highlight, label, { region: true, ...pageMoveResult(pageMove) });
 }
 
 async function pdfHighlightText(query: string, options: Record<string, any> = {}) {
@@ -1262,14 +1309,17 @@ async function pdfHighlightText(query: string, options: Record<string, any> = {}
 		const existing = findExistingPdfHighlight(rawQuery, options, occurrence);
 		if (existing) {
 			const duplicateCount = removeDuplicatePdfHighlights(existing, rawQuery, options, occurrence);
-			if (options.scrollIntoView !== false) {
+			const pageMove = decidePageMove(options, existing.getAttribute("data-onhand-annotation-id") || "");
+			if (pageMove.move) {
 				existing.scrollIntoView({ behavior: "auto", block: "center", inline: "nearest" });
 				await waitForNextFrame();
 				updatePageFromScroll();
+				recordPageMove(pageMove, existing.getAttribute("data-onhand-annotation-id") || "");
 			}
 			return buildAnnotationResult(existing, rawQuery, {
 				reusedExisting: true,
 				...(duplicateCount ? { duplicateCount } : {}),
+				...pageMoveResult(pageMove),
 			});
 		}
 	}
@@ -1309,12 +1359,14 @@ async function pdfHighlightText(query: string, options: Record<string, any> = {}
 		highlight.setAttribute("data-onhand-pdf-anchor", JSON.stringify(pdfAnchor));
 		applyHighlightStyles(highlight, rects, union);
 		ensureAnnotationLayer(page).append(highlight);
-		if (options.scrollIntoView !== false) {
+		const pageMove = decidePageMove(options);
+		if (pageMove.move) {
 			highlight.scrollIntoView({ behavior: "auto", block: "center", inline: "nearest" });
 			await waitForNextFrame();
 			updatePageFromScroll();
+			recordPageMove(pageMove, annotationId);
 		}
-		return buildAnnotationResult(highlight, rawQuery, { approximate: Boolean(match.fallback), fallback: match.fallback });
+		return buildAnnotationResult(highlight, rawQuery, { approximate: Boolean(match.fallback), fallback: match.fallback, ...pageMoveResult(pageMove) });
 	}
 
 	const pages = getPdfPages()
@@ -2019,13 +2071,16 @@ async function pdfShowNote(annotationId: string, noteText: string, options: Reco
 	attachPdfNoteInteractions(note, annotation);
 	overlay.append(note);
 	refreshPdfNotePositions([page], note);
-	if (options.scrollIntoView !== false) {
+	const pageMove = decidePageMove(options, rawAnnotationId);
+	if (pageMove.move) {
 		note.scrollIntoView({ behavior: "auto", block: options.block || "center", inline: "nearest" });
 		await waitForNextFrame();
 		refreshPdfNotePositions([page], note);
 		updatePageFromScroll();
+		recordPageMove(pageMove, rawAnnotationId);
 	}
 	return {
+		...pageMoveResult(pageMove),
 		noteId,
 		annotationId: rawAnnotationId,
 		text: rawNoteText.slice(0, 500),
@@ -2046,10 +2101,15 @@ async function pdfScrollToAnnotation(annotationId: string, options: Record<strin
 	const note = findNoteForAnnotation(annotationId);
 	if (options.target === "note" && note) expandPdfNoteForAnnotation(annotationId);
 	const target = options.target === "note" && note ? note : annotation;
-	target.scrollIntoView({ behavior: "auto", block: options.block || "center", inline: "nearest" });
-	await waitForNextFrame();
-	updatePageFromScroll();
+	const pageMove = decidePageMove(options, String(annotationId || "").trim());
+	if (pageMove.move) {
+		target.scrollIntoView({ behavior: "auto", block: options.block || "center", inline: "nearest" });
+		await waitForNextFrame();
+		updatePageFromScroll();
+		recordPageMove(pageMove, String(annotationId || "").trim());
+	}
 	return buildAnnotationResult(annotation, "", {
+		...pageMoveResult(pageMove),
 		targetKind: target === note ? "note" : "annotation",
 		noteRect: note ? rectToObject(note.getBoundingClientRect()) : null,
 	});

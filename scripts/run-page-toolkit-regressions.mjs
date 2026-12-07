@@ -1286,10 +1286,10 @@ async function assertPdfReuseRequiresWholeQuote() {
 
 async function assertPdfViewerCitationNavigationAndRebuild() {
 	const { transform } = await import("esbuild");
-	const declarations = await Promise.all(["pdfScrollToAnnotation", "restorePdfAnnotationSnapshots"].map(
+	const declarations = await Promise.all(["pdfScrollToAnnotation", "restorePdfAnnotationSnapshots", "decidePageMove", "recordPageMove", "pageMoveResult"].map(
 		(name) => loadFunctionFromFile("packages/browser-extension/src/pdf-viewer.ts", name),
 	));
-	const { code } = await transform(declarations.join("\n"), { loader: "ts", target: "es2022" });
+	const { code } = await transform(`let lastReaderInputAt = 0;\nlet answerPageMove = null;\n${declarations.join("\n")}`, { loader: "ts", target: "es2022" });
 	const dom = new JSDOM("<body></body>");
 	const { document } = dom.window;
 	const scrolled = [];
@@ -1310,6 +1310,8 @@ async function assertPdfViewerCitationNavigationAndRebuild() {
 		buildAnnotationResult: (mark, _query, extra) => ({ annotationId: mark.getAttribute("data-onhand-annotation-id"), ...extra }),
 		rectToObject: (rect) => ({ x: rect.x, y: rect.y, width: rect.width, height: rect.height }),
 		renderSequence: 4,
+		document,
+		CSS: { escape: (value) => String(value).replace(/["\\]/g, "\\$&") },
 		async pdfHighlightText(text, options) {
 			const existing = [...document.querySelectorAll("[data-onhand-annotation-id]")].find((node) => node.textContent === text);
 			if (options.reuseExisting && existing) return { annotationId: existing.getAttribute("data-onhand-annotation-id"), reusedExisting: true };
@@ -1331,7 +1333,7 @@ async function assertPdfViewerCitationNavigationAndRebuild() {
 		},
 		setPdfNoteCollapsed: (note, collapsed) => note.setAttribute("data-collapsed", String(collapsed)),
 	};
-	const viewer = new Function(...Object.keys(dependencies), `${code}\nreturn { pdfScrollToAnnotation, restorePdfAnnotationSnapshots };`)(...Object.values(dependencies));
+	const viewer = new Function(...Object.keys(dependencies), `${code}\nreturn { pdfScrollToAnnotation, restorePdfAnnotationSnapshots, readerActed: (at) => { lastReaderInputAt = at; } };`)(...Object.values(dependencies));
 	const snapshots = Array.from({ length: 6 }, (_, i) => ({ annotationId: `saved-${i}`, text: `Passage ${Math.floor(i / 2)}`, note: { text: `Note ${i}`, collapsed: true } }));
 	for (let rebuild = 0; rebuild < 2; rebuild++) {
 		document.body.replaceChildren();
@@ -1355,6 +1357,98 @@ async function assertPdfViewerCitationNavigationAndRebuild() {
 	const missingNoteResult = await viewer.pdfScrollToAnnotation("saved-0", { target: "note" });
 	assert.equal(missingNoteResult.targetKind, "annotation");
 	assert.equal(missingNoteResult.noteRect, null, "a missing note must still allow runtime recovery");
+	assert.equal(missingNoteResult.pageMoved, true, "a jump from the side panel names no answer and always moves the page");
+
+	// During an answer the page moves once, and never against the reader.
+	const during = (turn, extra = {}) => ({ target: "annotation", pageMove: { turn, since: 1000, ...extra } });
+	let before = scrolled.length;
+	const firstOfAnswer = await viewer.pdfScrollToAnnotation("saved-2", during("answer-1"));
+	assert.equal(firstOfAnswer.pageMoved, true);
+	assert.equal(scrolled.length, before + 1, "the first mark of an answer brings the page to it");
+	const laterOfAnswer = await viewer.pdfScrollToAnnotation("saved-4", during("answer-1"));
+	assert.deepEqual([laterOfAnswer.pageMoved, laterOfAnswer.pageHeld, scrolled.length], [false, "moved", before + 1], "later marks of the same answer leave the page where it is");
+	assert.equal(laterOfAnswer.targetKind, "annotation", "a held mark is still found and reported");
+	const noteOfFirst = await viewer.pdfScrollToAnnotation("saved-2", { ...during("answer-1"), target: "note" });
+	assert.equal(noteOfFirst.pageMoved, true, "the note of the mark the page went to may come into view");
+	before = scrolled.length;
+	const nextAnswer = await viewer.pdfScrollToAnnotation("saved-4", during("answer-2"));
+	assert.deepEqual([nextAnswer.pageMoved, scrolled.length], [true, before + 1], "the next answer has its own one move");
+	const onSelection = await viewer.pdfScrollToAnnotation("saved-2", during("answer-3", { still: true }));
+	assert.deepEqual([onSelection.pageMoved, onSelection.pageHeld, scrolled.length], [false, "selection", before + 1], "a question about selected text leaves the page on the selection");
+	viewer.readerActed(999);
+	assert.equal((await viewer.pdfScrollToAnnotation("saved-2", during("answer-4"))).pageMoved, true, "what the reader did before asking does not count");
+	viewer.readerActed(1500);
+	before = scrolled.length;
+	const afterReader = await viewer.pdfScrollToAnnotation("saved-4", during("answer-5"));
+	assert.deepEqual([afterReader.pageMoved, afterReader.pageHeld, scrolled.length], [false, "reader", before], "once the reader has scrolled or clicked since asking, the page is theirs");
+	assert.equal((await viewer.pdfScrollToAnnotation("saved-4", { target: "annotation" })).pageMoved, true, "and their own click on a link in the side panel still takes them there");
+	// A mark that was removed no longer holds the answer's one move.
+	viewer.readerActed(0);
+	assert.equal((await viewer.pdfScrollToAnnotation("saved-2", during("answer-6"))).pageMoved, true);
+	for (const node of [...document.querySelectorAll('[data-onhand-annotation-id="saved-2"]')]) node.remove();
+	assert.equal((await viewer.pdfScrollToAnnotation("saved-4", during("answer-6"))).pageMoved, true, "when the mark the page went to is gone, the next one may take its place");
+	dom.window.close();
+}
+
+// The same rule on a web page, where Chrome evaluates the toolkit again for
+// every command: what the page remembers has to outlive each toolkit.
+async function assertAnswerMovesAWebPageOnceAndNotAgainstTheReader() {
+	const passages = ["Alpha passage one stands here.", "Bravo passage two stands here.", "Charlie passage three stands here.", "Delta passage four stands here."];
+	const dom = new JSDOM(`<main>${passages.map((text) => `<p>${text}</p>`).join("")}</main>`, { url: "https://example.test/article", pretendToBeVisual: true, runScripts: "outside-only" });
+	installLayoutShims(dom.window);
+	const moves = [];
+	dom.window.HTMLElement.prototype.scrollIntoView = function scrollIntoView() { moves.push(this.getAttribute("data-onhand-annotation-id") || this.getAttribute("data-onhand-note-for") || this.tagName); };
+	const factoryExpression = await loadPageToolkitFactory();
+	// A new toolkit for every command, as in the browser.
+	const toolkit = () => dom.window.eval(`(${factoryExpression})`)({ theme: "light" });
+	const during = (turn, extra = {}) => ({ scrollIntoView: true, pageMove: { turn, since: 1000, ...extra } });
+
+	const first = await toolkit().highlightText(passages[3], during("answer-1"));
+	assert.equal(first.pageMoved, true);
+	assert.ok(moves.length >= 1, "the first mark of an answer brings the page to it");
+	let before = moves.length;
+	const second = await toolkit().highlightText(passages[1], during("answer-1"));
+	assert.deepEqual([second.pageMoved, second.pageHeld, moves.length], [false, "moved", before], "later marks of the same answer leave the page where it is");
+	assert.ok(dom.window.document.querySelector(`[data-onhand-annotation-id="${second.annotationId}"]`), "a held mark is still placed");
+	const heldNote = await toolkit().showNote(second.annotationId, "Held with its mark.", during("answer-1"));
+	assert.deepEqual([heldNote.pageMoved, heldNote.pageHeld, moves.length], [false, "moved", before], "and so do their notes");
+	assert.ok(dom.window.document.querySelector(`[data-onhand-note-for="${second.annotationId}"]`), "a held note is still placed");
+	const firstNote = await toolkit().showNote(first.annotationId, "The note of the mark the page went to.", during("answer-1"));
+	assert.equal(firstNote.pageMoved, true, "the note of the mark the page went to may come into view");
+	const back = await toolkit().scrollToAnnotation(second.annotationId, during("answer-1"));
+	assert.deepEqual([back.pageMoved, back.pageHeld], [false, "moved"], "going back to another mark of the same answer does not move it either");
+
+	before = moves.length;
+	const next = await toolkit().highlightText(passages[0], during("answer-2"));
+	assert.equal(next.pageMoved, true, "the next answer has its own one move");
+	assert.ok(moves.length > before);
+
+	before = moves.length;
+	const onSelection = await toolkit().highlightText(passages[2], during("answer-3", { still: true }));
+	assert.deepEqual([onSelection.pageMoved, onSelection.pageHeld, moves.length], [false, "selection", before], "a question about selected text leaves the page on the selection");
+
+	const state = dom.window.__onhandPageMoveState;
+	assert.ok(state, "what the page remembers is kept on the page, not in one toolkit");
+	state.readerInputAt = 1500;
+	before = moves.length;
+	const afterReader = await toolkit().scrollToAnnotation(first.annotationId, during("answer-4"));
+	assert.deepEqual([afterReader.pageMoved, afterReader.pageHeld, moves.length], [false, "reader", before], "once the reader has scrolled or clicked since asking, the page is theirs");
+	const ownClick = await toolkit().scrollToAnnotation(first.annotationId, { scrollIntoView: true });
+	assert.equal(ownClick.pageMoved, true, "their own click on a link in the side panel still takes them there");
+	assert.ok(moves.length > before);
+	state.readerInputAt = 999;
+	assert.equal((await toolkit().scrollToAnnotation(first.annotationId, during("answer-5"))).pageMoved, true, "what the reader did before asking does not count");
+
+	// Only the reader's own input counts: a page's script cannot hold the page.
+	state.readerInputAt = 0;
+	dom.window.document.dispatchEvent(new dom.window.Event("wheel", { bubbles: true }));
+	dom.window.dispatchEvent(new dom.window.Event("keydown"));
+	assert.equal(state.readerInputAt, 0, "events a page makes up are not the reader");
+
+	// A plain call, with no answer named, behaves as it always has.
+	const plain = await toolkit().highlightText(passages[2], { scrollIntoView: false, reuseExisting: true });
+	assert.equal(plain.pageMoved, false);
+	assert.equal("pageHeld" in plain, false, "a call that asked for no move is not reported as held");
 	dom.window.close();
 }
 
@@ -5925,6 +6019,7 @@ async function main() {
 	await assertRemoveAnnotationsTargetsSingleMarks();
 	await assertPdfViewerShowNoteKeepsExpandedLayoutOrder();
 	await assertPdfViewerCitationNavigationAndRebuild();
+	await assertAnswerMovesAWebPageOnceAndNotAgainstTheReader();
 	await assertPdfReuseRequiresWholeQuote();
 	await assertHiddenTabAnnotationCommandsSkipThrottledWaits();
 	await assertMathWaitIgnoresScriptSource();

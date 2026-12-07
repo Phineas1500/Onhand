@@ -89453,6 +89453,13 @@ function getSelectionText(selection) {
   }
   return "";
 }
+function answerPageMove(request2) {
+  const turn = String(request2?.id || "");
+  if (!turn) return void 0;
+  const since = Date.parse(String(request2?.createdAt || "")) || 0;
+  const stillTabId = getSelectionText(request2?.initialSelection) ? Number(request2?.initialActiveTab?.id || 0) : 0;
+  return { turn, since, ...stillTabId ? { stillTabId } : {} };
+}
 function getSelectionPageNumber(selection) {
   if (!selection || typeof selection !== "object") return null;
   const details = selection;
@@ -102017,7 +102024,8 @@ ${notice}` : text;
         annotationId: resolveActiveAnnotationId(activeRequest, targetedParams?.annotationId, noteText),
         // Notes announce themselves the same way highlights do; see the
         // highlight_text prep below.
-        scrollIntoView: true
+        scrollIntoView: true,
+        pageMove: answerPageMove(activeRequest)
       };
     }
     if (commandName === "extract_content") {
@@ -102042,16 +102050,21 @@ ${notice}` : text;
     if (commandName === "navigate") {
       return applyLearningBackgroundFocusDefault(applyNavigateNewTabDefault(targetedParams, activeRequest), commandName, activeRequest);
     }
+    if (commandName === "scroll_to_annotation") return { ...targetedParams || {}, pageMove: answerPageMove(activeRequest) };
     if (commandName !== "highlight_text") return targetedParams;
     const highlightParams = {
       ...targetedParams || {},
       reuseExisting: targetedParams?.reuseExisting !== false,
-      // Model-issued source highlights always scroll into view: the page
-      // moving to the mark is the user's only live signal that Onhand is
-      // working, so model-provided scrollIntoView:false is not honored.
+      // The model does not choose whether a source highlight moves the
+      // page (its scrollIntoView:false is not honored): the page going to
+      // the first mark is the reader's live sign that Onhand is working.
+      // The page then decides, from pageMove, whether this mark may move
+      // it: once per answer, and not at all when the question was about
+      // selected text or the reader has used the page since asking.
       // Session-restore replay paths bypass this prep and stay still on
       // purpose.
-      scrollIntoView: true
+      scrollIntoView: true,
+      pageMove: answerPageMove(activeRequest)
     };
     if (promptRequiresPageSourceMarker(activeRequest?.displayPrompt)) {
       highlightParams.scanPage = true;
@@ -102700,7 +102713,8 @@ ${notice}` : text;
           exactOnly: true,
           allowApproximate: false,
           reuseExisting: true,
-          ...options.anchor ? { anchor: options.anchor } : {}
+          ...options.anchor ? { anchor: options.anchor } : {},
+          ...options.pageMove ? { pageMove: options.pageMove } : {}
         });
         return { result, lastError: null };
       } catch (error2) {
@@ -102940,7 +102954,8 @@ ${notice}` : text;
           exactOnly: true,
           allowApproximate: false,
           reuseExisting: true,
-          pdfAnchor: options.pdfAnchor
+          pdfAnchor: options.pdfAnchor,
+          ...options.pageMove ? { pageMove: options.pageMove } : {}
         });
       } catch (error2) {
         lastError = error2;
@@ -103346,7 +103361,8 @@ ${notice}` : text;
           tabId: tab.id,
           annotationId: staleAnnotationId,
           ...params?.block ? { block: params.block } : {},
-          ...params?.target ? { target: params.target } : {}
+          ...params?.target ? { target: params.target } : {},
+          ...params?.pageMove ? { pageMove: params.pageMove } : {}
         });
         return { ...scrolled2, restoredAnnotation: { previousAnnotationId: staleAnnotationId, annotationId: staleAnnotationId, movedTo } };
       } catch {
@@ -103373,7 +103389,8 @@ ${notice}` : text;
       tabId: tab.id,
       annotationId,
       ...params?.block ? { block: params.block } : {},
-      ...params?.target ? { target: params.target } : {}
+      ...params?.target ? { target: params.target } : {},
+      ...params?.pageMove ? { pageMove: params.pageMove } : {}
     });
     return { ...scrolled, restoredAnnotation: { previousAnnotationId: staleAnnotationId, annotationId, ...movedTo ? { movedTo } : {} } };
   }
