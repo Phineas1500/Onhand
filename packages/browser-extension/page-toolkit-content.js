@@ -10,6 +10,45 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		return theme === "light" || theme === "dark" || theme === "system" ? theme : "light";
 	};
 	const annotationTheme = normalizeAnnotationTheme(toolkitOptions.theme);
+	// When a mark placed during an answer may move the page.
+	//
+	// Every highlight and note used to bring the page to itself, so one answer
+	// moved the page several times and left it on its last mark, and a reader
+	// who had kept reading lost their place each time. Now one answer moves a
+	// page at most once, to its first mark, and not at all when the question
+	// was about text the reader had selected or when they have used the page
+	// since asking. The marks are still placed; the answer's links lead to them.
+	//
+	// "pageMove" comes with a mark the model placed: { turn, since, still }. A
+	// call without it (the reader following a link from the side panel, a
+	// session being put back) scrolls as it always did. The toolkit is made
+	// anew for every command, so what it remembers lives on this world's global.
+	const pageMoveState = globalThis.__onhandPageMoveState || (globalThis.__onhandPageMoveState = { readerInputAt: 0, answer: null, listening: false });
+	if (!pageMoveState.listening && typeof window !== "undefined" && typeof window.addEventListener === "function") {
+		pageMoveState.listening = true;
+		for (const type of ["wheel", "touchstart", "touchmove", "keydown", "pointerdown", "mousedown"]) {
+			window.addEventListener(type, (event) => {
+				if (event.isTrusted) pageMoveState.readerInputAt = Date.now();
+			}, { capture: true, passive: true });
+		}
+	}
+	const decidePageMove = (moveOptions = {}, annotationId = "") => {
+		if (moveOptions.scrollIntoView === false) return { move: false, held: "", turn: "" };
+		const turn = String(moveOptions.pageMove?.turn || "");
+		if (!turn) return { move: true, held: "", turn: "" };
+		if (moveOptions.pageMove.still === true) return { move: false, held: "selection", turn };
+		if (pageMoveState.readerInputAt && pageMoveState.readerInputAt >= Number(moveOptions.pageMove.since || 0)) return { move: false, held: "reader", turn };
+		// A mark that was taken off again (a weak match the runtime undid) no
+		// longer holds the answer's one move.
+		const earlier = pageMoveState.answer?.turn === turn && findAnnotationElementOrNull(pageMoveState.answer.annotationId) ? pageMoveState.answer : null;
+		// The page may go again to the mark it went to, or to that mark's note.
+		if (earlier && earlier.annotationId !== String(annotationId || "")) return { move: false, held: "moved", turn };
+		return { move: true, held: "", turn };
+	};
+	const recordPageMove = (decision, annotationId) => {
+		if (decision.move && decision.turn && annotationId) pageMoveState.answer = { turn: decision.turn, annotationId: String(annotationId) };
+	};
+	const pageMoveResult = (decision) => ({ pageMoved: decision.move, ...(decision.held ? { pageHeld: decision.held } : {}) });
 	const normalizeText = (value) => String(value ?? "").replace(/\s+/g, " ").trim();
 	const lowerText = (value) => normalizeText(value).toLowerCase();
 	const escapeHtml = (value) =>
@@ -5498,6 +5537,16 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		};
 	};
 
+	// The highlight the model asked for, moving the page only if the reader's
+	// place allows it (see decidePageMove).
+	const highlightTextForReader = async (query, options = {}) => {
+		const pageMove = decidePageMove(options);
+		const result = await highlightText(query, { ...options, scrollIntoView: pageMove.move });
+		if (!result || typeof result !== "object") return result;
+		recordPageMove(pageMove, result.annotationId);
+		return { ...result, ...pageMoveResult(pageMove) };
+	};
+
 	const findAnnotationElementOrNull = (annotationId) => {
 		const element = document.querySelector(annotationSelector(annotationId));
 		return element instanceof Element ? element : null;
@@ -5667,10 +5716,27 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		const rawAnnotationId = String(annotationId ?? "").trim();
 		if (!rawAnnotationId) throw new Error("scrollToAnnotation requires a non-empty annotationId");
 		syncPdfOverlayPositions();
+		const pageMove = decidePageMove(options, rawAnnotationId);
 		let annotationElement = findAnnotationElementOrNull(rawAnnotationId);
 		let pdfScrollResult = null;
 		if (!annotationElement) {
 			const record = getPdfAnnotationRecord(rawAnnotationId);
+			// A mark on a PDF page that is not drawn right now can only be shown
+			// by going there. With the page held, it is left where it is.
+			if (record && !pageMove.move) {
+				return {
+					annotationId: rawAnnotationId,
+					targetKind: "annotation",
+					container: null,
+					anchorRect: null,
+					noteRect: null,
+					targetRect: null,
+					viewport: { width: window.innerWidth, height: window.innerHeight },
+					scrollY: window.scrollY,
+					virtualized: true,
+					...pageMoveResult(pageMove),
+				};
+			}
 			pdfScrollResult = record ? await scrollToPdfAnnotationRecord(record, options) : null;
 			if (pdfScrollResult?.annotationElement) {
 				annotationElement = pdfScrollResult.annotationElement;
@@ -5698,8 +5764,13 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 			if (page instanceof HTMLElement) positionPdfNoteElement(note, annotationElement, page);
 		}
 		const target = preferredTarget === "note" && note ? note : container;
-		target.scrollIntoView({ behavior: "auto", block, inline: "nearest" });
-		await ensureElementInViewport(target, block);
+		if (pageMove.move) {
+			target.scrollIntoView({ behavior: "auto", block, inline: "nearest" });
+			await ensureElementInViewport(target, block);
+			recordPageMove(pageMove, rawAnnotationId);
+		} else {
+			await waitForLayout();
+		}
 		const flashTarget = preferredTarget === "note" && note ? note : annotationElement;
 		try {
 			flashTarget.animate(
@@ -5732,6 +5803,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 			},
 			scrollY: window.scrollY,
 			...(pdfScrollResult?.requestedPageRender ? { requestedPageRender: pdfScrollResult.requestedPageRender } : {}),
+			...pageMoveResult(pageMove),
 		};
 	};
 
@@ -5768,9 +5840,12 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		if (frameLoaded) positionPdfNoteElement(note, annotationElement, page);
 		if (frame) watchNoteFrameWidth(note);
 
-		const scrolled = options.scrollIntoView === false ? null : await scrollToAnnotation(annotationId, { block: options.block, target: "note" });
-		if (!scrolled) await waitForLayout();
+		const pageMove = decidePageMove(options, annotationId);
+		const scrolled = pageMove.move ? await scrollToAnnotation(annotationId, { block: options.block, target: "note" }) : null;
+		if (scrolled) recordPageMove(pageMove, annotationId);
+		else await waitForLayout();
 		return {
+			...pageMoveResult(pageMove),
 			noteId,
 			annotationId,
 			text: noteText.slice(0, 500),
@@ -5831,11 +5906,12 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 			insertNoteAtPlacement(note, insertionPlacement);
 			note.style.boxSizing = "border-box";
 		}
-		const scrolled = options.scrollIntoView === false ? null : await scrollToAnnotation(rawAnnotationId, { block: options.block, target: "note" });
-		if (!scrolled) {
-			await waitForLayout();
-		}
+		const pageMove = decidePageMove(options, rawAnnotationId);
+		const scrolled = pageMove.move ? await scrollToAnnotation(rawAnnotationId, { block: options.block, target: "note" }) : null;
+		if (scrolled) recordPageMove(pageMove, rawAnnotationId);
+		else await waitForLayout();
 		return {
+			...pageMoveResult(pageMove),
 			noteId,
 			annotationId: rawAnnotationId,
 			text: rawNoteText.slice(0, 500),
@@ -6118,7 +6194,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		clickByText,
 		typeByLabel,
 		getAnnotationSurfaceInfo,
-		highlightText,
+		highlightText: highlightTextForReader,
 		getVisibleText,
 		getSearchResultLinks,
 		getSelectionInfo,
