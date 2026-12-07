@@ -30,11 +30,11 @@ That turns the connector on for this browser. The same **Sign in** is in Onhand'
 
 The first sign-in makes your Onhand account. It is free, has no password, and holds your email address and which browsers and apps you connected, never your pages. A chat app finds your browser through it, which is why the connector needs one. The rest of Onhand works without an account.
 
-The address your chat app needs in the next step is `https://connect.useonhand.com/mcp`. It is the same for everyone and is no secret: signing in is what makes it reach your browser and no one else's.
+The address Claude asks for in the next step is `https://connect.useonhand.com/mcp`. It is the same for everyone and is no secret: signing in is what makes it reach your browser and no one else's.
 
 ## 2\. Add Onhand to your chat app
 
-Both apps call this a custom connector. Their menus change from time to time; each app's own instructions are linked.
+In ChatGPT, Onhand is a plugin you install from ChatGPT's directory. In Claude you add it as a custom connector. Their menus change from time to time.
 
 ### Claude
 
@@ -49,14 +49,11 @@ Steps checked in Claude on December 4, 2026. Available on Claude's free and paid
 
 ### ChatGPT
 
-1.  In ChatGPT's settings, turn on **Developer mode**.
-2.  Open **Plugins**, choose the plus button, then **Add custom MCP server**.
-3.  Name it Onhand and give `https://connect.useonhand.com/mcp` as the server address.
-4.  For authentication choose **OAuth**.
-5.  Confirm ChatGPT's notice about custom servers and save.
-6.  ChatGPT sends you to Onhand. Sign in to the same account and choose **Allow**.
+1.  Open [Onhand Page Highlights](https://chatgpt.com/plugins/plugin_asdk_app_6b14622338c08191ad9574e856367e9b) in ChatGPT's plugin directory.
+2.  Choose **Install plugin**.
+3.  ChatGPT opens Onhand in a new tab. Sign in to the same account and choose **Allow**.
 
-Developer mode is offered on ChatGPT's paid plans on the web. [OpenAI's instructions](https://developers.openai.com/api/docs/guides/custom-mcp-server)
+In ChatGPT's plugin directory since December 7, 2026. If you search the directory instead of following the link, look for the full name, Onhand Page Highlights, by Onhand: a plugin named only "Onhand" is a different product.
 
 The page where you choose Allow names the app and lets you leave highlighting out, so the app can read your pages but not mark them. You can change that later for each app on your [account page](https://connect.useonhand.com/account), which **Manage account** on Onhand's menu opens.
 
@@ -96,7 +93,7 @@ Onhand 0.5.0 connected a chat app with a private link you pasted into it. Newer 
 
 ### Can ChatGPT or Claude read the page I have open?
 
-Yes, with Onhand connected. Choose Sign in on Onhand's menu to make a free Onhand account, then add Onhand to ChatGPT or Claude as a custom connector and sign in to the same account there. The chat can then read the page or PDF open in your browser and highlight the passages its answer relies on.
+Yes, with Onhand connected. Choose Sign in on Onhand's menu to make a free Onhand account, then install the Onhand Page Highlights plugin in ChatGPT, or add Onhand to Claude as a custom connector, and sign in to the same account there. The chat can then read the page or PDF open in your browser and highlight the passages its answer relies on.
 
 ### Does this cost anything or use Onhand Free's daily limit?
 
