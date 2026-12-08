@@ -74,7 +74,7 @@ Verify locally with `npm run website:verify-analytics`.
 
 Three things keep a page from flashing a stand-in font before its own fonts arrive:
 
-- **Font files are cached for a year.** `vercel.json` sends `Cache-Control: public, max-age=31536000, immutable` for `/fonts/`. Without it a browser asks the server about every font on each refresh and paints the stand-in font while it waits. The price: never change a font file in place. Give the new file a new name and update `style.css` and the preloads.
+- **Font files are cached for a year.** `vercel.json` sends `Cache-Control: public, max-age=31536000, immutable` for `/fonts/`. Without it a browser asks the server about every font on each refresh and paints the stand-in font while it waits. The price: never change a font file in place. Give the new file a new name and update `style.css` and the preloads. The host sends the same header with the 404 for a missing file in `/fonts/`, so a browser that asked for a name before the file existed may keep that answer for a year: one more reason not to reuse a name.
 - **Each page preloads the fonts of its first screen** with `<link rel="preload" as="font" type="font/woff2" crossorigin>` before the stylesheet. Every page uses New York and Ioskeley Mono regular and bold up there; the homepage and `404.html` also set italic New York in the heading. Leave out `crossorigin` and the browser fetches the font twice.
 - **Ioskeley Mono comes in two files per face.** The `-latin` file (about 65 KB) holds Latin and the symbol blocks the site uses; the whole font (about 480 KB) is fetched only for a character outside those, through `unicode-range` in `style.css`. To make a `-latin` file again (needs `fonttools` and `brotli` from pip):
 
