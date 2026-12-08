@@ -55,6 +55,9 @@ jobs:
       - name: Check website Markdown copies
         run: npm run website:check-markdown
 
+      - name: Check website fonts
+        run: npm run website:check-fonts
+
       - name: Run browser runtime smoke
         run: npm run smoke:browser-runtime -- --ports --json
 
