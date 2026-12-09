@@ -238,116 +238,333 @@
 
 <section class="shot" aria-label="Interactive Onhand demo">
   <div class="container">
-    <div class="shot-frame interactive-demo" data-onhand-demo>
-      <div class="demo-browser-bar">
-        <span class="demo-browser-dot"></span>
-        <span class="demo-browser-dot"></span>
-        <span class="demo-browser-dot"></span>
-        <span class="demo-address">nlp.seas.harvard.edu/annotated-transformer/</span>
-        <button type="button" class="demo-replay" data-demo-replay aria-label="Replay the demo">&#8635;&nbsp;Replay</button>
+    <div class="shot-frame interactive-demo" data-onhand-demo data-demo-tab="web">
+      <div class="demo-chrome">
+        <div class="demo-tabstrip">
+          <span class="demo-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+          <div class="demo-tabs" role="tablist" aria-label="Tabs in the demo browser">
+            <button type="button" class="demo-tab is-active" role="tab" id="demo-tab-web" aria-selected="true" aria-controls="demo-view-web" data-demo-tab-button="web">
+              <span class="demo-tab-icon demo-tab-icon-web" aria-hidden="true">A</span>
+              <span class="demo-tab-title">The Annotated Transformer</span>
+              <span class="demo-tab-badge" aria-hidden="true"></span>
+            </button>
+            <button type="button" class="demo-tab" role="tab" id="demo-tab-pdf" aria-selected="false" aria-controls="demo-view-pdf" data-demo-tab-button="pdf">
+              <span class="demo-tab-icon demo-tab-icon-pdf" aria-hidden="true"></span>
+              <span class="demo-tab-title">lecture-07-attention.pdf</span>
+              <span class="demo-tab-badge" aria-hidden="true"></span>
+            </button>
+          </div>
+        </div>
+        <div class="demo-toolbar">
+          <span class="demo-nav" aria-hidden="true">
+            <svg viewBox="0 0 16 16"><path d="M10 3 5 8l5 5"/></svg>
+            <svg viewBox="0 0 16 16"><path d="m6 3 5 5-5 5"/></svg>
+            <svg viewBox="0 0 16 16"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 3v2.6h-2.6"/></svg>
+          </span>
+          <span class="demo-address"><span data-demo-address>nlp.seas.harvard.edu/annotated-transformer/</span></span>
+          <span class="demo-ext" aria-hidden="true"><span class="mc">&#9758;</span></span>
+        </div>
       </div>
       <div class="demo-workspace">
-        <article class="demo-page" aria-label="Annotated Transformer excerpt" data-demo-page>
-          <div class="demo-page-inner">
-            <div class="demo-page-kicker">The Annotated Transformer</div>
-            <h3>Attention</h3>
-            <p>
-              Attention maps a query and key-value pairs to an output. The model
-              compares the query with each key, then uses the resulting weights
-              to average the values.
-            </p>
-            <p id="demo-source-definition" data-demo-source>
-              <mark class="demo-highlight" data-demo-hl="def">We call our particular attention</mark>
-              <span>Scaled Dot-Product Attention. Queries and keys have dimension
-              <em>d<sub>k</sub></em>; values have dimension <em>d<sub>v</sub></em>.</span>
-            </p>
-            <aside class="demo-note" id="demo-source-note" data-demo-source data-demo-reveal="note">
-              <div class="demo-note-label">Onhand</div>
-              <p>This paragraph names the Q/K/V setup: compare queries to keys, then average values with the resulting weights.</p>
-            </aside>
-            <div class="demo-figure" aria-label="Scaled dot-product attention flow">
-              <span>MatMul</span><span>Scale</span><span>Mask</span><span>SoftMax</span><span>MatMul</span>
-              <b>Q</b><b>K</b><b>V</b>
+        <div class="demo-stage">
+          <article class="demo-view demo-page" id="demo-view-web" role="tabpanel" aria-labelledby="demo-tab-web" data-demo-view="web" data-demo-scroll data-demo-address-text="nlp.seas.harvard.edu/annotated-transformer/" tabindex="0">
+            <div class="demo-site-bar" aria-hidden="true">
+              <strong>The Annotated Transformer</strong>
+              <span>Background</span><span class="is-current">Model</span><span>Training</span><span>Results</span>
             </div>
-            <p>
-              In implementation, the attention scores are produced by multiplying
-              the query matrix by the transposed key matrix, scaling by
-              <em>sqrt(d<sub>k</sub>)</em>, and normalizing with softmax.
-            </p>
-            <pre class="demo-code" id="demo-source-code" data-demo-source aria-label="Scaled dot-product attention code"><code><mark class="demo-highlight" data-demo-hl="code">scores = torch.matmul(query, key.transpose(-2, -1))</mark>
-scores = scores / math.sqrt(query.size(-1))
-p_attn = scores.softmax(dim=-1)
-return torch.matmul(p_attn, value)</code></pre>
-            <p id="demo-source-softmax" data-demo-source>
-              Softmax turns the scaled scores into attention weights, so the final
-              output is a <mark class="demo-highlight demo-hl-followup" data-demo-hl="soft">weighted mixture of the value vectors</mark>.
-            </p>
-          </div>
-        </article>
-        <aside class="demo-sidebar" aria-label="Onhand side panel demo">
-          <div class="demo-sidebar-head">
-            <span class="mc">&#9758;</span>
-            <strong>Explain scaled dot-product attention...</strong>
-            <span>&middot;&middot;&middot;</span>
-          </div>
-          <div class="demo-sources">
-            <div class="demo-sources-label" data-demo-sources-label>On this page &middot; 2 highlights, 1 note</div>
-            <button type="button" data-demo-cite="demo-source-definition" data-demo-reveal="src">1&nbsp;&nbsp;We call our particular attention</button>
-            <button type="button" data-demo-cite="demo-source-code" data-demo-reveal="src">2&nbsp;&nbsp;scores = torch.matmul(...)</button>
-            <button type="button" class="demo-source-followup" data-demo-cite="demo-source-softmax" data-demo-reveal="src2" hidden>3&nbsp;&nbsp;weighted mixture of the value vectors</button>
-          </div>
-          <div class="demo-scroller" data-demo-scroller>
-            <div class="demo-turn" data-demo-turn="1">
-              <div class="demo-turn-meta">10:55 PM &middot; Onhand &middot; Page-grounded</div>
-              <p class="demo-question">Explain scaled dot-product attention and why the scaling is needed; point me to the key code and equation.</p>
-              <div class="demo-reading">Reading the page</div>
-              <div class="demo-answer" data-demo-answer>
-                <p data-demo-reveal="a">
-                  Scaled dot-product attention compares every query with every key,
-                  divides the scores by <em>sqrt(d<sub>k</sub>)</em>, applies softmax,
-                  then uses those weights to mix the values.
-                  <button type="button" class="demo-cite" data-demo-cite="demo-source-definition" aria-label="Jump to definition source">1</button>
+            <div class="demo-doc">
+              <div class="demo-crumb">Model Architecture</div>
+              <h3>Attention</h3>
+              <p>
+                Attention maps a query and a set of key-value pairs to an output. The model
+                compares the query with each key, then uses the resulting weights
+                to average the values.
+              </p>
+              <p>
+                <mark class="demo-hl is-on" data-demo-mark="1">We call our particular attention Scaled Dot-Product Attention.</mark>
+                Queries and keys have dimension <em>d<sub>k</sub></em>; values have
+                dimension <em>d<sub>v</sub></em>.
+              </p>
+              <aside class="demo-note is-on" data-demo-note="1">
+                <div class="demo-note-label">Names the mechanism</div>
+                <p>Queries are scored against keys, and the scores decide how the values are mixed.</p>
+              </aside>
+              <figure class="demo-figure" aria-label="Diagram of scaled dot-product attention: Q and K go through MatMul, Scale, an optional Mask and SoftMax, then a second MatMul with V">
+                <svg viewBox="0 0 190 232" role="img" aria-hidden="true">
+                  <g fill="none" stroke="#57606a" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M52 206v-16M52 190l-3 5M52 190l3 5M92 206v-16M92 190l-3 5M92 190l3 5"/>
+                    <path d="M72 164v-12M72 152l-3 5M72 152l3 5M72 126v-12M72 114l-3 5M72 114l3 5M72 88V76M72 76l-3 5M72 76l3 5M72 50V38M72 38l-3 5M72 38l3 5"/>
+                    <path d="M150 206V25h-28M122 25l5-3M122 25l5 3M92 12V3M92 3l-3 5M92 3l3 5"/>
+                  </g>
+                  <g stroke="#57606a" stroke-width="1.1">
+                    <rect x="26" y="164" width="92" height="26" rx="4" fill="#e6e0f8"/>
+                    <rect x="34" y="126" width="76" height="26" rx="4" fill="#fdf3c4"/>
+                    <rect x="22" y="88" width="100" height="26" rx="4" fill="#fbdde8"/>
+                    <rect x="30" y="50" width="84" height="26" rx="4" fill="#d9f0dc"/>
+                    <rect x="62" y="12" width="60" height="26" rx="4" fill="#e6e0f8"/>
+                  </g>
+                  <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11.5" fill="#24292f" text-anchor="middle">
+                    <text x="72" y="181">MatMul</text><text x="72" y="143">Scale</text><text x="72" y="105">Mask (opt.)</text><text x="72" y="67">SoftMax</text><text x="92" y="29">MatMul</text>
+                    <text x="52" y="222">Q</text><text x="92" y="222">K</text><text x="150" y="222">V</text>
+                  </g>
+                </svg>
+              </figure>
+              <p>
+                In practice the scores for a whole batch of queries are computed at
+                once: multiply the query matrix by the transposed key matrix, divide
+                by <em>sqrt(d<sub>k</sub>)</em>, and normalize each row with a softmax.
+              </p>
+              <pre class="demo-code" aria-label="The attention function in PyTorch"><code><span class="k">def</span> <span class="f">attention</span>(query, key, value, mask=<span class="k">None</span>, dropout=<span class="k">None</span>):
+    <span class="s">"Compute 'Scaled Dot Product Attention'"</span>
+    d_k = query.size(<span class="n">-1</span>)
+    <mark class="demo-hl is-on" data-demo-mark="2">scores = torch.matmul(query, key.transpose(<span class="n">-2</span>, <span class="n">-1</span>)) / math.sqrt(d_k)</mark>
+    <span class="k">if</span> mask <span class="k">is not None</span>:
+        scores = scores.masked_fill(mask == <span class="n">0</span>, <span class="n">-1e9</span>)
+    p_attn = scores.softmax(dim=<span class="n">-1</span>)
+    <span class="k">if</span> dropout <span class="k">is not None</span>:
+        p_attn = dropout(p_attn)
+    <span class="k">return</span> torch.matmul(p_attn, value), p_attn</code></pre>
+              <p>
+                <mark class="demo-hl" data-demo-mark="5">Softmax turns the scaled scores into attention weights, so the final output is a weighted mixture of the value vectors.</mark>
+              </p>
+              <p>
+                The division matters more as the vectors get longer. With a large
+                <em>d<sub>k</sub></em> the raw dot products can become very large,
+                <mark class="demo-hl" data-demo-mark="4">the softmax saturates, and almost no gradient flows back</mark>.
+                Scaling by <em>sqrt(d<sub>k</sub>)</em> counteracts this.
+              </p>
+              <h4>Multi-Head Attention</h4>
+              <p>
+                Multi-head attention runs several attention functions in parallel,
+                each on its own learned projection of the queries, keys and values,
+                and concatenates the results. Each head is free to attend to a
+                different kind of relationship.
+              </p>
+              <p>
+                With eight heads and a model width of 512, each head works in 64
+                dimensions, so the total cost stays close to that of a single
+                full-width head.
+              </p>
+            </div>
+          </article>
+          <article class="demo-view demo-pdf" id="demo-view-pdf" role="tabpanel" aria-labelledby="demo-tab-pdf" data-demo-view="pdf" data-demo-address-text="courses.example.edu/dl/lecture-07-attention.pdf" hidden>
+            <div class="demo-pdf-bar" aria-hidden="true">
+              <strong>lecture-07-attention.pdf</strong>
+              <span class="demo-pdf-status">Ready</span>
+              <span class="demo-pdf-btn">&minus;</span><span class="demo-pdf-btn">100%</span><span class="demo-pdf-btn">+</span>
+              <i></i>
+              <span class="demo-pdf-btn demo-pdf-pageno">1</span><span class="demo-pdf-status">/ 1</span>
+            </div>
+            <div class="demo-pdf-scroll" data-demo-scroll tabindex="0">
+              <div class="demo-sheet">
+                <h3>Lecture 7: Attention</h3>
+                <div class="demo-sheet-sub">Deep Learning &middot; Lecture notes &middot; Week 4</div>
+                <h4>7.1 From a bottleneck to attention</h4>
+                <p>
+                  A sequence model that reads its whole input into one fixed-size
+                  vector has to squeeze everything through that vector. Attention
+                  removes the bottleneck. At every step the model looks back over all
+                  positions and takes a weighted average of what it finds there, with
+                  weights it computes on the spot.
                 </p>
-                <div class="demo-equation" data-demo-reveal="a">Attention(Q,K,V) = softmax(QK<sup>T</sup> / &radic;d<sub>k</sub>)V</div>
+                <h4>7.2 Scaled dot-product attention</h4>
+                <p>
+                  Each position holds a query, a key and a value. A query is scored
+                  against every key with a dot product, the scores are turned into
+                  weights with a softmax, and the weights average the values:
+                </p>
+                <div class="demo-sheet-eq">Attention(Q, K, V) = softmax(QK<sup>T</sup> / &radic;d<sub>k</sub>) V</div>
+                <p>
+                  Each row of QK<sup>T</sup> holds one query's scores against every
+                  key, so the whole computation is two matrix products with a softmax
+                  in between.
+                </p>
+                <h4>7.3 Why divide by &radic;d<sub>k</sub>?</h4>
+                <p>
+                  Suppose the components of q and k are independent, with mean 0 and
+                  variance 1. Their dot product is a sum of d<sub>k</sub> such terms,
+                  so it has mean 0 and variance d<sub>k</sub>. With d<sub>k</sub> = 512,
+                  a typical score is about 23 in size.
+                </p>
+                <div class="demo-sheet-anchor">
+                  <p>
+                    <mark class="demo-hl" data-demo-mark="3">A softmax over numbers that far apart is nearly one-hot: one weight close to 1 and the rest close to 0.</mark>
+                    The gradient through a saturated softmax is close to zero, so
+                    learning stalls. Dividing the scores by &radic;d<sub>k</sub> brings
+                    their variance back to 1, whatever the dimension.
+                  </p>
+                  <aside class="demo-note demo-pdf-note" data-demo-note="3">
+                    <div class="demo-note-label">Why big scores hurt</div>
+                    <span class="demo-note-x" aria-hidden="true">x</span>
+                    <p>Big scores saturate the softmax, and a saturated softmax passes almost no gradient.</p>
+                  </aside>
+                </div>
+                <h4>7.4 Check yourself</h4>
                 <ol>
-                  <li data-demo-reveal="a"><strong>Queries</strong> ask what each token is looking for.</li>
-                  <li data-demo-reveal="a"><strong>Keys</strong> describe what each token can match.</li>
-                  <li data-demo-reveal="a">The dot product gives the compatibility score.
-                    <button type="button" class="demo-cite" data-demo-cite="demo-source-code" aria-label="Jump to code source">2</button>
-                  </li>
-                  <li data-demo-reveal="a">Scaling keeps large dimensions from making softmax too sharp.</li>
-                  <li data-demo-reveal="a"><code>softmax</code> converts scores into weights.
-                    <button type="button" class="demo-cite" data-demo-cite="demo-source-softmax" aria-label="Jump to softmax source">3</button>
-                  </li>
+                  <li>You double d<sub>k</sub> and forget the scaling. What happens to the attention weights?</li>
+                  <li>Why is the scale &radic;d<sub>k</sub> and not d<sub>k</sub>?</li>
                 </ol>
               </div>
             </div>
-            <div class="demo-turn" data-demo-turn="2" hidden>
-              <div class="demo-turn-meta">10:56 PM &middot; Onhand &middot; Page-grounded</div>
-              <p class="demo-question">What does the softmax step actually produce?</p>
-              <div class="demo-answer" data-demo-answer>
-                <p data-demo-reveal="b">
-                  Softmax turns the scaled scores into a probability distribution over
-                  positions, so the output is a weighted average of the value vectors &mdash;
-                  more weight on the values whose keys matched.
-                  <button type="button" class="demo-cite" data-demo-cite="demo-source-softmax" aria-label="Jump to softmax source">3</button>
-                </p>
+          </article>
+        </div>
+        <aside class="demo-panel" aria-label="Onhand side panel, demo">
+          <header class="onhand-head">
+            <span class="onhand-logo-mark mc" aria-hidden="true">&#9758;</span>
+            <span class="onhand-title" data-demo-title>Explain scaled dot-product attention. Where is the code for it</span>
+            <button type="button" class="onhand-head-button" data-demo-replay aria-label="New entry: start the demo again" title="New entry">+</button>
+            <span class="onhand-head-button" aria-hidden="true">&#8943;</span>
+          </header>
+          <div class="onhand-scroll" data-demo-scroller tabindex="0" role="region" aria-label="Demo conversation">
+            <div class="onhand-empty" data-demo-empty hidden>
+              <strong>Ask about this page.</strong>
+              <p>Onhand answers by highlighting the exact passages it used, right on the page &mdash; with notes in the margins and citations you can click. Select text first to ask about a specific part.</p>
+            </div>
+            <section class="onhand-index" data-demo-index>
+              <div class="onhand-index-head">
+                <span class="onhand-label">On this page</span>
+                <span class="onhand-count" data-demo-index-count>&middot; 2 highlights, 1 note</span>
               </div>
+              <div class="onhand-index-list">
+                <div class="onhand-index-row" data-demo-index-row="1">
+                  <button type="button" class="onhand-index-item" data-demo-cite="1"><span class="onhand-index-num">1</span><span class="onhand-index-text">We call our particular attention Scaled Dot-Product Attention.</span><span class="onhand-index-kind">highlight</span></button>
+                  <button type="button" class="onhand-index-note-preview" data-demo-cite="1"><span class="onhand-index-note-label">Note</span><span class="onhand-index-note-text">Queries are scored against keys, and the scores decide how the values are mixed.</span></button>
+                </div>
+                <div class="onhand-index-row" data-demo-index-row="2">
+                  <button type="button" class="onhand-index-item" data-demo-cite="2"><span class="onhand-index-num">2</span><span class="onhand-index-text">scores = torch.matmul(query, key.transpose(-2, -1)) / math.sqrt(d_k)</span><span class="onhand-index-kind">highlight</span></button>
+                </div>
+                <div class="onhand-index-row" data-demo-index-row="3" hidden>
+                  <button type="button" class="onhand-index-item" data-demo-cite="3"><span class="onhand-index-num">3</span><span class="onhand-index-text">A softmax over numbers that far apart is nearly one-hot: one weight close to 1 and the rest close to 0.</span><span class="onhand-index-kind">highlight</span></button>
+                  <button type="button" class="onhand-index-note-preview" data-demo-cite="3"><span class="onhand-index-note-label">Note</span><span class="onhand-index-note-text">Big scores saturate the softmax, and a saturated softmax passes almost no gradient.</span></button>
+                </div>
+                <div class="onhand-index-row" data-demo-index-row="4" hidden>
+                  <button type="button" class="onhand-index-item" data-demo-cite="4"><span class="onhand-index-num">4</span><span class="onhand-index-text">the softmax saturates, and almost no gradient flows back</span><span class="onhand-index-kind">highlight</span></button>
+                </div>
+                <div class="onhand-index-row" data-demo-index-row="5" hidden>
+                  <button type="button" class="onhand-index-item" data-demo-cite="5"><span class="onhand-index-num">5</span><span class="onhand-index-text">Softmax turns the scaled scores into attention weights, so the final output is a weighted mixture of the value vectors.</span><span class="onhand-index-kind">highlight</span></button>
+                </div>
+              </div>
+            </section>
+            <div class="message-list">
+              <article class="onhand-entry" data-demo-turn="1">
+                <div class="onhand-eyebrow"><time data-demo-time>10:55 PM</time><span class="dot"></span><span>Onhand</span><span class="dot"></span><span>Page-grounded</span></div>
+                <p class="onhand-q">Explain scaled dot-product attention. Where is the code for it?</p>
+                <details class="onhand-progress" data-demo-progress>
+                  <summary data-demo-done="Done &middot; 4 steps &middot; highlighted 2 passages &middot; added 1 note">Done &middot; 4 steps &middot; highlighted 2 passages &middot; added 1 note</summary>
+                  <div class="onhand-progress-body">
+                    <div class="onhand-progress-line" data-demo-step><span class="onhand-progress-status">Done</span><span>Extracting readable page content</span></div>
+                    <div class="onhand-progress-line" data-demo-step data-demo-place="1"><span class="onhand-progress-status">Done</span><span>Highlighting the relevant passage</span></div>
+                    <div class="onhand-progress-line" data-demo-step data-demo-annotate="1"><span class="onhand-progress-status">Done</span><span>Adding a note on the page</span></div>
+                    <div class="onhand-progress-line" data-demo-step data-demo-place="2"><span class="onhand-progress-status">Done</span><span>Highlighting the relevant passage</span></div>
+                  </div>
+                </details>
+                <div class="onhand-response" data-demo-response>
+                  <p><strong>Scaled dot-product attention</strong> scores every query against every key, scales the scores, and uses them as weights to mix the values. <span class="reply-citations"><button type="button" class="onhand-cite" data-demo-cite="1" aria-label="Go to highlight 1 on the page">[1]</button></span></p>
+                  <math display="block" class="demo-math"><mrow><mi mathvariant="normal">Attention</mi><mo stretchy="false">(</mo><mi>Q</mi><mo>,</mo><mi>K</mi><mo>,</mo><mi>V</mi><mo stretchy="false">)</mo><mo>=</mo><mi mathvariant="normal">softmax</mi><mrow><mo fence="true">(</mo><mfrac><mrow><mi>Q</mi><msup><mi>K</mi><mi>T</mi></msup></mrow><msqrt><msub><mi>d</mi><mi>k</mi></msub></msqrt></mfrac><mo fence="true">)</mo></mrow><mi>V</mi></mrow></math>
+                  <p>In the code that is one line:</p>
+                  <ol>
+                    <li><code class="reply-inline-code">torch.matmul(query, key.transpose(-2, -1))</code> is <math><mi>Q</mi><msup><mi>K</mi><mi>T</mi></msup></math>, one score per query-key pair. <span class="reply-citations"><button type="button" class="onhand-cite" data-demo-cite="2" aria-label="Go to highlight 2 on the page">[2]</button></span></li>
+                    <li>Dividing by <code class="reply-inline-code">math.sqrt(d_k)</code> is the scaling. <span class="reply-citations"><button type="button" class="onhand-cite" data-demo-cite="2" aria-label="Go to highlight 2 on the page">[2]</button></span></li>
+                    <li><code class="reply-inline-code">softmax</code> then turns each row of scores into weights that sum to 1.</li>
+                  </ol>
+                </div>
+                <div class="onhand-after" data-demo-after>
+                  <details class="onhand-source-disclosure">
+                    <summary><span class="onhand-label">Sources</span><span class="onhand-count">3</span></summary>
+                    <div class="onhand-actions">
+                      <button type="button" class="onhand-action" data-demo-cite="1">Added note: Queries are scored against keys, and the scores decide...</button>
+                      <button type="button" class="onhand-action" data-demo-cite="1">Highlighted text: We call our particular attention Scaled Dot-Product Attention.</button>
+                      <button type="button" class="onhand-action" data-demo-cite="2">Highlighted text: scores = torch.matmul(query, key.transpose(-2, -1)) / math.sqrt(d_k)</button>
+                    </div>
+                  </details>
+                  <div class="onhand-copy-row"><button type="button" class="onhand-copy-button" data-demo-copy>Copy</button></div>
+                </div>
+              </article>
+              <article class="onhand-entry" data-demo-turn="2" hidden>
+                <div class="onhand-eyebrow"><time data-demo-time>10:56 PM</time><span class="dot"></span><span>Onhand</span><span class="dot"></span><span>Page-grounded</span></div>
+                <p class="onhand-q">Why divide by sqrt(d_k)? Check my lecture notes too.</p>
+                <details class="onhand-progress" data-demo-progress>
+                  <summary data-demo-done="Done &middot; 5 steps &middot; highlighted 2 passages &middot; added 1 note">Done &middot; 5 steps &middot; highlighted 2 passages &middot; added 1 note</summary>
+                  <div class="onhand-progress-body">
+                    <div class="onhand-progress-line" data-demo-step><span class="onhand-progress-status">Done</span><span>Opening PDF in Onhand viewer</span></div>
+                    <div class="onhand-progress-line" data-demo-step><span class="onhand-progress-status">Done</span><span>Reading PDF pages</span></div>
+                    <div class="onhand-progress-line" data-demo-step data-demo-place="3"><span class="onhand-progress-status">Done</span><span>Highlighting the relevant passage</span></div>
+                    <div class="onhand-progress-line" data-demo-step data-demo-annotate="3"><span class="onhand-progress-status">Done</span><span>Adding a note on the page</span></div>
+                    <div class="onhand-progress-line" data-demo-step data-demo-place="4"><span class="onhand-progress-status">Done</span><span>Highlighting the relevant passage</span></div>
+                  </div>
+                </details>
+                <div class="onhand-response" data-demo-response>
+                  <p>Because unscaled scores grow with the dimension, and big scores break the softmax.</p>
+                  <ul>
+                    <li><strong>Lecture 7 notes:</strong> a softmax over scores that far apart is <em>nearly one-hot</em>, one weight close to 1 and the rest close to 0, so learning stalls. <span class="reply-citations"><button type="button" class="onhand-cite" data-demo-cite="3" aria-label="Go to highlight 3, in the lecture PDF">[3]</button></span></li>
+                    <li><strong>The Annotated Transformer</strong> says the same in passing: the softmax saturates, and almost no gradient flows back. <span class="reply-citations"><button type="button" class="onhand-cite" data-demo-cite="4" aria-label="Go to highlight 4 on the page">[4]</button></span></li>
+                  </ul>
+                  <p>Dividing by <math><msqrt><msub><mi>d</mi><mi>k</mi></msub></msqrt></math> brings the variance of the scores back to 1, whatever the dimension.</p>
+                </div>
+                <div class="onhand-after" data-demo-after>
+                  <details class="onhand-source-disclosure">
+                    <summary><span class="onhand-label">Sources</span><span class="onhand-count">3</span></summary>
+                    <div class="onhand-actions">
+                      <button type="button" class="onhand-action" data-demo-cite="3">Added note: Big scores saturate the softmax, and a saturated softmax...</button>
+                      <button type="button" class="onhand-action" data-demo-cite="3">Highlighted text: A softmax over numbers that far apart is nearly one-hot...</button>
+                      <button type="button" class="onhand-action" data-demo-cite="4">Highlighted text: the softmax saturates, and almost no gradient flows back</button>
+                    </div>
+                  </details>
+                  <div class="onhand-copy-row"><button type="button" class="onhand-copy-button" data-demo-copy>Copy</button></div>
+                </div>
+              </article>
+              <article class="onhand-entry" data-demo-turn="3" hidden>
+                <div class="onhand-eyebrow"><time data-demo-time>10:57 PM</time><span class="dot"></span><span>Onhand</span><span class="dot"></span><span>Page-grounded</span></div>
+                <p class="onhand-q">What does the softmax step actually produce?</p>
+                <details class="onhand-progress" data-demo-progress>
+                  <summary data-demo-done="Done &middot; 1 step &middot; highlighted 1 passage">Done &middot; 1 step &middot; highlighted 1 passage</summary>
+                  <div class="onhand-progress-body">
+                    <div class="onhand-progress-line" data-demo-step data-demo-place="5"><span class="onhand-progress-status">Done</span><span>Highlighting the relevant passage</span></div>
+                  </div>
+                </details>
+                <div class="onhand-response" data-demo-response>
+                  <p><strong>Attention weights:</strong> one row per query, every weight between 0 and 1, each row summing to 1. In the code that is <code class="reply-inline-code">p_attn</code>.</p>
+                  <p>The output is then a weighted mixture of the value vectors, with the most weight on the values whose keys matched the query. <span class="reply-citations"><button type="button" class="onhand-cite" data-demo-cite="5" aria-label="Go to highlight 5 on the page">[5]</button></span></p>
+                </div>
+                <div class="onhand-after" data-demo-after>
+                  <details class="onhand-source-disclosure">
+                    <summary><span class="onhand-label">Sources</span><span class="onhand-count">1</span></summary>
+                    <div class="onhand-actions">
+                      <button type="button" class="onhand-action" data-demo-cite="5">Highlighted text: Softmax turns the scaled scores into attention weights...</button>
+                    </div>
+                  </details>
+                  <div class="onhand-copy-row"><button type="button" class="onhand-copy-button" data-demo-copy>Copy</button></div>
+                </div>
+              </article>
             </div>
           </div>
-          <div class="demo-composer">
-            <button type="button" class="demo-suggest" data-demo-ask aria-label="Ask: What does the softmax step actually produce?">
-              <span class="demo-suggest-hint">Ask a follow-up</span>
-              <span class="demo-suggest-text">What does the softmax step actually produce?</span>
-            </button>
-            <button type="button" class="demo-ask-btn" data-demo-ask aria-label="Ask the suggested follow-up">Ask</button>
-          </div>
+          <section class="onhand-notice" data-demo-notice aria-live="polite" hidden>
+            <div class="onhand-notice-title" data-demo-notice-title></div>
+            <p class="onhand-notice-text" data-demo-notice-text></p>
+            <div class="onhand-notice-actions">
+              <a class="onhand-notice-primary demo-cta" href="https://chromewebstore.google.com/detail/ogjmncmkpgdkkcibdiacmagaehjohljb" target="_blank" rel="noopener" data-onhand-store-link data-demo-notice-cta>Add to Chrome</a>
+              <button type="button" class="onhand-notice-primary" data-demo-notice-go hidden>Show me</button>
+              <button type="button" class="onhand-notice-secondary" data-demo-notice-close>Close</button>
+            </div>
+          </section>
+          <form class="onhand-compose" data-demo-composer>
+            <textarea class="onhand-input" data-demo-input rows="2" placeholder="Ask about this page or your selection..." aria-label="Ask Onhand about the page (demo)"></textarea>
+            <div class="onhand-row">
+              <span class="ctl" aria-hidden="true"><svg viewBox="0 0 13 18" fill="none"><path d="M4.6 5.2v7.3a1.9 1.9 0 1 0 3.8 0V4.6a2.9 2.9 0 0 0-5.8 0v8a4.2 4.2 0 1 0 8.4 0V5.7" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+              <span class="ctl" aria-hidden="true"><svg class="voice" viewBox="0 0 24 24" fill="none"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Z"/><path d="M5 10v2a7 7 0 0 0 14 0v-2"/><path d="M12 19v3"/><path d="M8 22h8"/></svg><svg class="pick" viewBox="0 0 16 16" fill="none"><path d="m4 6 4 4 4-4"/></svg></span>
+              <span class="onhand-voice-status" aria-hidden="true">Voice off</span>
+              <button type="submit" class="onhand-send" data-demo-send>Ask</button>
+              <span class="learn" aria-hidden="true"><span class="sw"></span>Learning</span>
+            </div>
+            <div class="onhand-hint" data-demo-hint>esc dismiss &middot; enter ask &middot; shift+enter newline</div>
+          </form>
         </aside>
       </div>
     </div>
     <div class="shot-cap">
       <span class="mc">&#9758;</span>
-      <span>Click a citation to jump to its source on the page.</span>
+      <span data-demo-caption>A scripted demo of the real side panel. Click a citation to jump to its source on the page.</span>
+      <button type="button" class="demo-replay" data-demo-replay>&#8635;&nbsp;Replay</button>
     </div>
   </div>
 </section>

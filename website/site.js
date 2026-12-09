@@ -15,6 +15,14 @@ const ONHAND_ANALYTICS = {
   sponsorEvent: 'sponsor_click',
   demoVideoEvent: 'demo_video_play',
   phoneShareEvent: 'phone_share_click',
+  // The interactive demo. Each carries fixed words and numbers only, never
+  // anything a visitor typed into its question box.
+  demoAskEvent: 'demo_ask',
+  demoCitationEvent: 'demo_cite_click',
+  demoTabEvent: 'demo_tab_click',
+  demoOwnQuestionEvent: 'demo_own_question',
+  demoReplayEvent: 'demo_replay',
+  demoInstallEvent: 'demo_install_click',
 };
 
 const ONHAND_STORE = {
@@ -94,6 +102,7 @@ function storeBrowser(){
     ['.nav-cta', '.nav-cta-label', 'Send link'],
     ['.btn-primary, .release-download', 'span:not(.mc)', 'Send to my computer'],
     ['.inline-action', null, 'Send Onhand to my computer ↗'],
+    ['.demo-cta', null, 'Send to my computer'],
   ];
 
   async function send(node){
@@ -226,7 +235,7 @@ function storeBrowser(){
     // A guide about one browser (the Firefox guide) names that browser's
     // store on its own buttons and links, whatever the visitor is using.
     const fixedStore = ONHAND_BROWSER_STORES[node.getAttribute('data-onhand-fixed-store')] || null;
-    const store = fixedStore || (browserStore && node.matches('.nav-cta, .btn-primary, .release-download, .inline-action') ? browserStore : null);
+    const store = fixedStore || (browserStore && node.matches('.nav-cta, .btn-primary, .release-download, .inline-action, .demo-cta') ? browserStore : null);
     if (store && !fixedStore) {
       const labelNode = node.querySelector('.nav-cta-label, span:not(.mc)') || node;
       labelNode.textContent = labelNode.textContent.replace('Chrome', store.browser);
@@ -295,170 +304,473 @@ function storeBrowser(){
   });
 })();
 
-// 1) Interactive product demo: Onhand scripts itself working the page —
-//    highlights bloom, the answer streams, citations light up — then the
-//    settled state stays clickable (jump to evidence) and hoverable (link
-//    chip <-> source). A suggested follow-up plays a second grounded turn.
+// 1) Interactive product demo: a scripted copy of the real side panel beside a
+//    small browser. It asks a question, goes through the steps Onhand reports,
+//    places highlights and notes on the page, and writes its answer word by
+//    word; then the visitor sends the next question, switches tabs, and follows
+//    citations to their passages. No model runs and nothing is sent anywhere:
+//    the three answers are in the page's own markup, which is also what shows
+//    without JavaScript. What a visitor types into the box is never recorded.
 (function(){
   const demo = document.querySelector('[data-onhand-demo]');
   if (!demo) return;
-
-  const page = demo.querySelector('[data-demo-page]');
-  const scroller = demo.querySelector('[data-demo-scroller]');
+  const one = (selector, root = demo) => root.querySelector(selector);
+  const all = (selector, root = demo) => Array.from(root.querySelectorAll(selector));
   const reduceMotion = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-  const citationButtons = Array.from(demo.querySelectorAll('[data-demo-cite]'));
-  const reveals = Array.from(demo.querySelectorAll('[data-demo-reveal]'));
-  const highlights = {};
-  demo.querySelectorAll('[data-demo-hl]').forEach((el) => { highlights[el.getAttribute('data-demo-hl')] = el; });
-  const turn1Chips = Array.from(demo.querySelectorAll('[data-demo-turn="1"] .demo-cite'));
-  const answerReveals = Array.from(demo.querySelectorAll('[data-demo-turn="1"] [data-demo-reveal="a"]'));
-  const srcDef = demo.querySelector('[data-demo-cite="demo-source-definition"][data-demo-reveal="src"]');
-  const srcCode = demo.querySelector('[data-demo-cite="demo-source-code"][data-demo-reveal="src"]');
-  const turn2 = demo.querySelector('[data-demo-turn="2"]');
-  const source3 = demo.querySelector('[data-demo-reveal="src2"]');
-  const sourcesLabel = demo.querySelector('[data-demo-sources-label]');
-  const askButtons = Array.from(demo.querySelectorAll('[data-demo-ask]'));
-  const composer = demo.querySelector('.demo-composer');
-  const replayBtn = demo.querySelector('[data-demo-replay]');
-
-  let timers = [];
-  let activeTarget = null;
-  let played = false;
-  let followupPlayed = false;
-
-  const at = (ms, fn) => timers.push(window.setTimeout(fn, ms));
-  const clearTimers = () => { timers.forEach(window.clearTimeout); timers = []; };
-  const show = (el) => { if (el) el.classList.add('is-shown'); };
-  const hide = (el) => { if (el) el.classList.remove('is-shown'); };
-
-  // --- settled interactions: click-to-jump + hover-link (chip <-> source) ---
-  function setActiveButton(targetId){
-    citationButtons.forEach((b) => b.classList.toggle('is-active', b.getAttribute('data-demo-cite') === targetId));
-  }
-  function focusSource(targetId){
-    const target = targetId && demo.querySelector('#' + CSS.escape(targetId));
-    if (!target || !page) return;
-    if (activeTarget) activeTarget.classList.remove('is-targeted');
-    activeTarget = target;
-    target.classList.add('is-targeted');
-    setActiveButton(targetId);
-    const top = target.offsetTop - (page.clientHeight - target.clientHeight) / 2;
-    page.scrollTo({ top: Math.max(0, top), behavior: reduceMotion ? 'auto' : 'smooth' });
-  }
-  function linkSource(targetId, on){
-    const target = targetId && demo.querySelector('#' + CSS.escape(targetId));
-    if (target) target.classList.toggle('is-linked', on);
-    citationButtons.forEach((b) => { if (b.getAttribute('data-demo-cite') === targetId) b.classList.toggle('is-linked', on); });
-  }
-  citationButtons.forEach((b) => {
-    const id = b.getAttribute('data-demo-cite') || '';
-    b.addEventListener('click', () => focusSource(id));
-    b.addEventListener('mouseenter', () => linkSource(id, true));
-    b.addEventListener('mouseleave', () => linkSource(id, false));
-    b.addEventListener('focus', () => linkSource(id, true));
-    b.addEventListener('blur', () => linkSource(id, false));
+  const panel = one('.demo-panel');
+  const scroller = one('[data-demo-scroller]');
+  const composer = one('[data-demo-composer]');
+  const input = one('[data-demo-input]');
+  const sendButton = one('[data-demo-send]');
+  const hint = one('[data-demo-hint]');
+  const titleEl = one('[data-demo-title]');
+  const emptyEl = one('[data-demo-empty]');
+  const indexEl = one('[data-demo-index]');
+  const indexCount = one('[data-demo-index-count]');
+  const indexRows = all('[data-demo-index-row]');
+  const addressEl = one('[data-demo-address]');
+  const notice = one('[data-demo-notice]');
+  const noticeTitle = one('[data-demo-notice-title]');
+  const noticeText = one('[data-demo-notice-text]');
+  const noticeCta = one('[data-demo-notice-cta]');
+  const noticeGo = one('[data-demo-notice-go]');
+  const noticeClose = one('[data-demo-notice-close]');
+  const tabButtons = all('[data-demo-tab-button]');
+  const citeButtons = all('[data-demo-cite]');
+  const views = {};
+  all('[data-demo-view]').forEach((view) => { views[view.dataset.demoView] = view; });
+  const marks = {};
+  all('[data-demo-mark]').forEach((el) => {
+    marks[el.dataset.demoMark] = { el, note: null, view: el.closest('[data-demo-view]').dataset.demoView, on: false, noteOn: false };
   });
+  all('[data-demo-note]').forEach((el) => { if (marks[el.dataset.demoNote]) marks[el.dataset.demoNote].note = el; });
+  const turns = all('[data-demo-turn]').map((el) => ({
+    el,
+    question: one('.onhand-q', el).textContent.trim(),
+    progress: one('[data-demo-progress]', el),
+    summary: one('[data-demo-progress] summary', el),
+    steps: all('[data-demo-step]', el),
+    response: one('[data-demo-response]', el),
+    after: one('[data-demo-after]', el),
+    units: [],
+    blocks: [],
+  }));
 
-  // --- arm: blank the annotations so the build can play them in ---
-  function arm(){
-    clearTimers();
-    demo.classList.remove('is-settled', 'is-reading');
-    demo.classList.add('is-armed', 'is-resetting');
-    reveals.forEach(hide);
-    turn1Chips.forEach(hide);
-    Object.keys(highlights).forEach((k) => hide(highlights[k]));
-    if (activeTarget){ activeTarget.classList.remove('is-targeted'); activeTarget = null; }
-    setActiveButton('');
-    if (scroller) scroller.scrollTop = 0;
-    if (page) page.scrollTop = 0;
+  const PLACEHOLDER = input.getAttribute('placeholder');
+  const HINTS = {
+    idle: hint.textContent,
+    suggestion: 'tab use suggestion · enter ask · shift+enter newline',
+    busy: 'Onhand is responding · press Stop to cancel',
+  };
+  const NOTICES = {
+    tabs: { title: 'Two tabs, one answer', text: 'Highlight [3] is in the lecture PDF, in the other tab. Onhand marked it there without leaving this page.', go: 3, close: 'Close' },
+    tabsFromPdf: { title: 'Two tabs, one answer', text: 'Highlight [4] is in the article, in the other tab. Onhand marked it there without leaving this page.', go: 4, close: 'Close' },
+    end: { title: 'That was the demo', text: 'Onhand does this on any page or PDF you have open, with your own questions.', cta: true, close: 'Start again', restart: true },
+    own: { title: 'This demo plays prepared questions', text: 'In Onhand you can ask anything about the page you have open.', cta: true, close: 'Close' },
+  };
+
+  let run = 0;          // changes when the demo starts over: steps of an older run stop
+  let fast = false;     // Stop was pressed: the rest of the answer arrives at once
+  let busy = false;
+  let asked = 0;        // how many of the prepared questions have been asked
+  let activeTab = 'web';
+  let suggestion = '';
+  let pinned = true;    // the conversation follows the answer until the reader scrolls away
+  let waiting = [];
+  let begun = false;
+
+  // A wait that ends early when Stop is pressed, and reports whether its run is still the current one.
+  const pause = (ms, id) => new Promise((resolve) => {
+    if (fast || reduceMotion) return resolve(id === run);
+    const entry = { done: () => resolve(id === run) };
+    entry.timer = window.setTimeout(() => { waiting = waiting.filter((other) => other !== entry); entry.done(); }, ms);
+    waiting.push(entry);
+  });
+  const flush = () => { const list = waiting; waiting = []; list.forEach((entry) => { window.clearTimeout(entry.timer); entry.done(); }); };
+  const flash = (el, name, ms) => {
+    if (!el || reduceMotion) return;
+    el.classList.remove(name);
+    void el.offsetWidth;
+    el.classList.add(name);
+    window.setTimeout(() => el.classList.remove(name), ms);
+  };
+  const track = (name, data) => { if (typeof trackConversion === 'function') trackConversion(name, 'demo', name, data || {}); };
+  const trackedOnce = new Set();
+  const trackOnce = (name, data) => { if (trackedOnce.has(name)) return; trackedOnce.add(name); track(name, data); };
+
+  // --- an answer is split into the pieces it is written in: words, and whole citations, code and formulas ---
+  function splitForWriting(turn){
+    const walk = (node) => {
+      Array.from(node.childNodes).forEach((child) => {
+        if (child.nodeType === 3) {
+          const words = child.textContent.match(/\s*\S+\s*/g);
+          if (!words) return;
+          const pieces = document.createDocumentFragment();
+          words.forEach((word) => {
+            const span = document.createElement('span');
+            span.className = 'w';
+            span.textContent = word;
+            pieces.append(span);
+            turn.units.push(span);
+          });
+          child.replaceWith(pieces);
+        } else if (child.nodeType === 1) {
+          if (child.matches('.reply-citations, code, math')) { child.classList.add('w'); turn.units.push(child); }
+          else { if (child.matches('p, li, ol, ul')) turn.blocks.push(child); walk(child); }
+        }
+      });
+    };
+    walk(turn.response);
+    turn.thinking = document.createElement('p');
+    turn.thinking.className = 'onhand-thinking';
+    turn.thinking.textContent = 'Thinking…';
+    turn.thinking.hidden = true;
+    turn.response.before(turn.thinking);
+  }
+  const cursor = document.createElement('span');
+  cursor.className = 'onhand-cursor';
+  cursor.setAttribute('aria-hidden', 'true');
+  function writeUnit(unit){
+    unit.classList.add('is-in');
+    for (let el = unit.parentElement; el && el !== unit.closest('[data-demo-response]'); el = el.parentElement) el.classList.add('is-started');
   }
 
-  // --- the scripted build of the first turn ---
-  function play(){
-    arm();
-    void demo.offsetWidth; // commit the blanked state, then re-enable transitions
-    demo.classList.remove('is-resetting');
-    demo.classList.add('is-reading');
-    at(720, () => show(highlights.def));
-    at(1050, () => show(srcDef));
-    at(1380, () => show(demo.querySelector('[data-demo-reveal="note"]')));
-    at(2000, () => show(highlights.code));
-    at(2340, () => show(srcCode));
-    at(2500, () => demo.classList.remove('is-reading'));
-    const base = 2800, stepGap = 360;
-    answerReveals.forEach((el, i) => {
-      at(base + i * stepGap, () => show(el));
-      const chip = el.querySelector('.demo-cite');
-      if (chip) at(base + i * stepGap + 250, () => chip.classList.add('is-shown'));
+  // --- the page: tabs, marks, and going to a mark ---
+  const tabButton = (name) => tabButtons.find((button) => button.dataset.demoTabButton === name);
+  const scrollBoxOf = (view) => (view.matches('[data-demo-scroll]') ? view : one('[data-demo-scroll]', view));
+  function setTab(name){
+    if (!views[name]) return;
+    activeTab = name;
+    demo.dataset.demoTab = name;
+    Object.keys(views).forEach((key) => { views[key].hidden = key !== name; });
+    tabButtons.forEach((button) => {
+      const on = button.dataset.demoTabButton === name;
+      button.classList.toggle('is-active', on);
+      button.setAttribute('aria-selected', String(on));
+      button.tabIndex = on ? 0 : -1;
+      if (on) button.classList.remove('has-new');
     });
-    const settleAt = base + answerReveals.length * stepGap + 450;
-    at(settleAt, () => { demo.classList.add('is-settled'); focusSource('demo-source-definition'); played = true; });
+    addressEl.textContent = views[name].dataset.demoAddressText || '';
+    renderIndex();
+  }
+  function renderIndex(){
+    let highlights = 0;
+    let notes = 0;
+    indexRows.forEach((row) => {
+      const mark = marks[row.dataset.demoIndexRow];
+      const shown = Boolean(mark && mark.on && mark.view === activeTab);
+      row.hidden = !shown;
+      const noteRow = one('.onhand-index-note-preview', row);
+      if (noteRow) noteRow.hidden = !(shown && mark.noteOn);
+      if (shown) { highlights += 1; if (mark.noteOn) notes += 1; }
+    });
+    indexEl.hidden = !highlights;
+    indexCount.textContent = `· ${highlights} highlight${highlights === 1 ? '' : 's'}${notes ? `, ${notes} note${notes === 1 ? '' : 's'}` : ''}`;
+  }
+  function scrollToMark(id){
+    const mark = marks[id];
+    const box = scrollBoxOf(views[mark.view]);
+    const top = mark.el.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop - box.clientHeight * 0.3;
+    if (typeof box.scrollTo === 'function') box.scrollTo({ top: Math.max(0, top), behavior: reduceMotion ? 'auto' : 'smooth' });
+    else box.scrollTop = Math.max(0, top);
+  }
+  function placeMark(id, movePage){
+    const mark = marks[id];
+    if (!mark) return;
+    mark.on = true;
+    mark.el.classList.add('is-on');
+    if (mark.view === activeTab) { flash(mark.el, 'is-new', 800); if (movePage) scrollToMark(id); }
+    else tabButton(mark.view).classList.add('has-new');
+    renderIndex();
+  }
+  function placeNote(id){
+    const mark = marks[id];
+    if (!mark || !mark.note) return;
+    mark.noteOn = true;
+    mark.note.classList.add('is-on');
+    if (mark.view === activeTab) flash(mark.note, 'is-new', 500);
+    renderIndex();
+  }
+  function setActiveMark(id){
+    citeButtons.forEach((button) => button.classList.toggle('is-active', button.dataset.demoCite === String(id)));
+    indexRows.forEach((row) => row.classList.toggle('is-active', row.dataset.demoIndexRow === String(id)));
+  }
+  // A citation, a row of "On this page" or a source: its tab comes to the front and the page goes to the passage.
+  function goToMark(id){
+    const mark = marks[id];
+    if (!mark || !mark.on) return;
+    if (mark.view !== activeTab) setTab(mark.view);
+    scrollToMark(id);
+    flash(mark.el, 'is-pulsing', 1250);
+    setActiveMark(id);
+  }
+  function linkMark(id, on){
+    const mark = marks[id];
+    if (!mark) return;
+    mark.el.classList.toggle('is-linked', on);
+    if (mark.note) mark.note.classList.toggle('is-linked', on);
+    citeButtons.forEach((button) => { if (button.dataset.demoCite === String(id) && button.classList.contains('onhand-cite')) button.classList.toggle('is-linked', on); });
+    indexRows.forEach((row) => { if (row.dataset.demoIndexRow === String(id)) row.classList.toggle('is-linked', on); });
   }
 
-  // --- the follow-up turn, driven by the composer suggestion ---
-  function playFollowup(){
-    if (followupPlayed) return;
-    // Asking before the first answer finishes skips straight to it.
-    if (!demo.classList.contains('is-settled')) settleInstant();
-    followupPlayed = true;
-    if (composer) composer.classList.add('is-used');
-    askButtons.forEach((b) => b.setAttribute('aria-disabled', 'true'));
-    if (turn2) turn2.hidden = false;
-    demo.classList.add('is-reading');
-    at(520, () => { show(highlights.soft); demo.classList.remove('is-reading'); });
-    at(760, () => {
-      if (source3){ source3.hidden = false; show(source3); }
-      if (sourcesLabel) sourcesLabel.textContent = 'On this page · 3 highlights, 1 note';
+  // --- the panel ---
+  const pin = () => { if (pinned) scroller.scrollTop = scroller.scrollHeight; };
+  scroller.addEventListener('scroll', () => { pinned = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 48; }, { passive: true });
+  function setBusy(on){
+    busy = on;
+    panel.classList.toggle('is-busy', on);
+    sendButton.textContent = on ? 'Stop' : 'Ask';
+    sendButton.classList.toggle('is-stop', on);
+    sendButton.setAttribute('aria-label', on ? 'Stop: show the whole answer now' : 'Ask');
+    showHint();
+  }
+  function setSuggestion(text){
+    suggestion = text || '';
+    input.placeholder = suggestion || PLACEHOLDER;
+    panel.classList.toggle('has-suggestion', Boolean(suggestion) && !busy);
+    showHint();
+  }
+  function showHint(){
+    hint.textContent = busy ? HINTS.busy : suggestion && !input.value ? HINTS.suggestion : HINTS.idle;
+    panel.classList.toggle('has-suggestion', Boolean(suggestion) && !busy);
+  }
+  function showNotice(kind){
+    const spec = NOTICES[kind];
+    notice.dataset.demoNoticeKind = kind;
+    noticeTitle.textContent = spec.title;
+    noticeText.textContent = spec.text;
+    noticeCta.hidden = !spec.cta;
+    noticeGo.hidden = !spec.go;
+    noticeClose.textContent = spec.close;
+    notice.hidden = false;
+    pin();
+  }
+  const hideNotice = () => { notice.hidden = true; };
+  const clock = (offsetMinutes) => {
+    try { return new Date(Date.now() + offsetMinutes * 60000).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }); }
+    catch { return ''; }
+  };
+
+  // The state a turn is in before anything of it has been written.
+  function blankTurn(turn){
+    turn.el.hidden = true;
+    turn.progress.open = false;
+    turn.steps.forEach((step) => { step.classList.remove('is-in', 'is-running'); one('.onhand-progress-status', step).textContent = 'Done'; });
+    turn.units.forEach((unit) => unit.classList.remove('is-in'));
+    turn.blocks.forEach((block) => block.classList.remove('is-started'));
+    turn.after.classList.remove('is-in');
+    turn.thinking.hidden = true;
+    all('details', turn.after).forEach((details) => { details.open = false; });
+  }
+  // The state a turn ends in: every step done, the whole answer, its sources.
+  function completeTurn(turn){
+    turn.el.hidden = false;
+    turn.steps.forEach((step) => {
+      step.classList.add('is-in');
+      step.classList.remove('is-running');
+      one('.onhand-progress-status', step).textContent = 'Done';
+      if (step.dataset.demoPlace) placeMark(step.dataset.demoPlace, false);
+      if (step.dataset.demoAnnotate) placeNote(step.dataset.demoAnnotate);
     });
-    const p2 = turn2 && turn2.querySelector('[data-demo-reveal="b"]');
-    at(980, () => show(p2));
-    const chip2 = turn2 && turn2.querySelector('.demo-cite');
-    at(1240, () => { if (chip2) chip2.classList.add('is-shown'); });
-    at(1320, () => {
-      if (scroller && turn2){
-        const delta = turn2.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
-        scroller.scrollTo({ top: scroller.scrollTop + delta - 10, behavior: reduceMotion ? 'auto' : 'smooth' });
+    turn.units.forEach(writeUnit);
+    turn.thinking.hidden = true;
+    cursor.remove();
+    turn.progress.open = false;
+    turn.summary.textContent = turn.summary.dataset.demoDone;
+    turn.after.classList.add('is-in');
+  }
+
+  function reset(){
+    run += 1;
+    fast = false;
+    flush();
+    asked = 0;
+    pinned = true;
+    Object.keys(marks).forEach((id) => {
+      const mark = marks[id];
+      mark.on = false;
+      mark.noteOn = false;
+      mark.el.classList.remove('is-on', 'is-new', 'is-pulsing', 'is-linked');
+      if (mark.note) mark.note.classList.remove('is-on', 'is-new', 'is-linked');
+    });
+    turns.forEach(blankTurn);
+    cursor.remove();
+    tabButtons.forEach((button) => button.classList.remove('has-new'));
+    setActiveMark('');
+    setTab('web');
+    Object.keys(views).forEach((key) => { scrollBoxOf(views[key]).scrollTop = 0; });
+    scroller.scrollTop = 0;
+    titleEl.textContent = 'Current session';
+    emptyEl.hidden = false;
+    input.value = '';
+    hideNotice();
+    setBusy(false);
+    setSuggestion(turns[0].question);
+  }
+
+  async function typeQuestion(text, id){
+    input.value = '';
+    showHint();
+    for (let i = 1; i <= text.length; i += 1) {
+      input.value = text.slice(0, i);
+      input.scrollTop = input.scrollHeight;
+      if (!(await pause(text[i - 1] === ' ' ? 30 : 16 + Math.random() * 20, id))) return false;
+    }
+    return pause(360, id);
+  }
+
+  // One prepared question, from the question box to the finished answer.
+  async function playTurn(index, typed){
+    const turn = turns[index];
+    if (!turn || busy) return;
+    const id = run;
+    asked = index + 1;
+    fast = false;
+    hideNotice();
+    setBusy(true);
+    if (typed && !(await typeQuestion(turn.question, id))) return;
+    input.value = '';
+    suggestion = '';
+    input.placeholder = PLACEHOLDER;
+    showHint();
+    emptyEl.hidden = true;
+    blankTurn(turn);
+    turn.el.hidden = false;
+    all('[data-demo-time]', turn.el).forEach((time) => { time.textContent = clock(0) || time.textContent; });
+    if (index === 0) titleEl.textContent = turn.question.replace(/[?.!]+$/, '');
+    turn.progress.open = true;
+    turn.summary.textContent = 'Working';
+    pinned = true;
+    pin();
+    if (!(await pause(380, id))) return;
+
+    let moved = false;   // the page goes to the first mark of an answer, once
+    for (const step of turn.steps) {
+      const label = step.lastElementChild.textContent;
+      step.classList.add('is-in', 'is-running');
+      one('.onhand-progress-status', step).textContent = 'Running';
+      turn.summary.textContent = `Working · ${label}`;
+      pin();
+      if (!(await pause(step.dataset.demoPlace ? 620 : 520, id))) return;
+      step.classList.remove('is-running');
+      one('.onhand-progress-status', step).textContent = 'Done';
+      if (step.dataset.demoPlace) {
+        const here = marks[step.dataset.demoPlace].view === activeTab;
+        placeMark(step.dataset.demoPlace, here && !moved && !fast);
+        if (here) moved = true;
       }
-    });
-    at(1720, () => focusSource('demo-source-softmax'));
+      if (step.dataset.demoAnnotate) placeNote(step.dataset.demoAnnotate);
+      pin();
+    }
+    turn.summary.textContent = 'Working · Writing answer';
+    turn.thinking.hidden = false;
+    turn.thinking.append(cursor);
+    pin();
+    if (!(await pause(560, id))) return;
+    turn.thinking.hidden = true;
+    for (const unit of turn.units) {
+      writeUnit(unit);
+      unit.after(cursor);
+      pin();
+      if (!(await pause(unit.matches('math') ? 220 : unit.matches('code, .reply-citations') ? 70 : 26, id))) return;
+    }
+    if (!(await pause(160, id))) return;
+    completeTurn(turn);
+    fast = false;
+    setBusy(false);
+    setSuggestion(turns[index + 1] ? turns[index + 1].question : '');
+    if (index === 1) showNotice(activeTab === 'pdf' ? 'tabsFromPdf' : 'tabs');
+    if (!turns[index + 1]) showNotice('end');
+    pin();
   }
-  askButtons.forEach((b) => b.addEventListener('click', playFollowup));
 
-  // --- reduced motion / no build: jump straight to the settled state ---
-  function settleInstant(){
-    clearTimers();
-    demo.classList.remove('is-armed', 'is-reading', 'is-resetting');
-    demo.classList.add('is-settled');
-    played = true;
-  }
-
-  // --- replay ---
-  function resetFollowup(){
-    followupPlayed = false;
-    if (turn2) turn2.hidden = true;
-    if (source3){ source3.hidden = true; hide(source3); }
-    if (composer) composer.classList.remove('is-used');
-    askButtons.forEach((b) => b.removeAttribute('aria-disabled'));
-    if (sourcesLabel) sourcesLabel.textContent = 'On this page · 2 highlights, 1 note';
-  }
-  if (replayBtn) replayBtn.addEventListener('click', () => {
-    resetFollowup();
-    if (reduceMotion) settleInstant(); else play();
+  // --- what the visitor does ---
+  citeButtons.forEach((button) => {
+    const id = button.dataset.demoCite;
+    button.addEventListener('click', () => { goToMark(id); trackOnce(ONHAND_ANALYTICS.demoCitationEvent, { mark: id }); });
+    button.addEventListener('mouseenter', () => linkMark(id, true));
+    button.addEventListener('mouseleave', () => linkMark(id, false));
+    button.addEventListener('focus', () => linkMark(id, true));
+    button.addEventListener('blur', () => linkMark(id, false));
   });
+  tabButtons.forEach((button, at) => {
+    button.addEventListener('click', () => { setTab(button.dataset.demoTabButton); trackOnce(ONHAND_ANALYTICS.demoTabEvent, { tab: button.dataset.demoTabButton }); });
+    button.addEventListener('keydown', (event) => {
+      if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return;
+      event.preventDefault();
+      const next = tabButtons[(at + (event.key === 'ArrowRight' ? 1 : tabButtons.length - 1)) % tabButtons.length];
+      setTab(next.dataset.demoTabButton);
+      next.focus();
+    });
+  });
+  composer.addEventListener('submit', (event) => {
+    event.preventDefault();
+    // While an answer is being written the button reads Stop: here it brings the rest at once.
+    if (busy) { fast = true; flush(); return; }
+    const typed = input.value.trim();
+    if (typed && typed !== suggestion) {
+      input.value = '';
+      showHint();
+      showNotice('own');
+      track(ONHAND_ANALYTICS.demoOwnQuestionEvent);
+      return;
+    }
+    if (!turns[asked]) { input.value = ''; showNotice('end'); return; }
+    track(ONHAND_ANALYTICS.demoAskEvent, { turn: asked + 1 });
+    playTurn(asked, false);
+  });
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); composer.requestSubmit(); }
+    else if (event.key === 'Tab' && !event.shiftKey && suggestion && !input.value && !busy) { event.preventDefault(); input.value = suggestion; showHint(); }
+    else if (event.key === 'Escape') input.blur();
+  });
+  input.addEventListener('input', showHint);
+  noticeGo.addEventListener('click', () => { const spec = NOTICES[notice.dataset.demoNoticeKind]; hideNotice(); if (spec && spec.go) goToMark(spec.go); });
+  noticeClose.addEventListener('click', () => { const spec = NOTICES[notice.dataset.demoNoticeKind]; hideNotice(); if (spec && spec.restart) start(); });
+  noticeCta.addEventListener('click', () => track(ONHAND_ANALYTICS.demoInstallEvent, { after_turn: asked }));
+  all('[data-demo-copy]').forEach((button) => {
+    button.addEventListener('click', async () => {
+      const text = one('[data-demo-response]', button.closest('[data-demo-turn]')).innerText.replace(/\n{3,}/g, '\n\n').trim();
+      try { await navigator.clipboard.writeText(text); button.textContent = 'Copied'; }
+      catch { button.textContent = 'Copy failed'; }
+      window.setTimeout(() => { button.textContent = 'Copy'; }, 1400);
+    });
+  });
+  document.querySelectorAll('[data-demo-replay]').forEach((button) => button.addEventListener('click', () => { track(ONHAND_ANALYTICS.demoReplayEvent); start(); }));
 
-  // --- kick off when scrolled into view (blank until then, no first-paint flash) ---
-  if (reduceMotion){
-    settleInstant();
-  } else if ('IntersectionObserver' in window){
-    arm();
-    const io = new IntersectionObserver((entries) => {
-      entries.forEach((e) => { if (e.isIntersecting && !played){ play(); io.disconnect(); } });
-    }, { threshold: 0.3 });
-    io.observe(demo);
-  } else {
-    play();
+  // --- start: the page's markup is the finished first answer; from here the script plays it in ---
+  function start(){
+    reset();
+    if (reduceMotion) {
+      // No typing and no streaming: the first answer is simply there, and Ask brings the next one whole.
+      asked = 1;
+      emptyEl.hidden = true;
+      titleEl.textContent = turns[0].question.replace(/[?.!]+$/, '');
+      completeTurn(turns[0]);
+      setSuggestion(turns[1].question);
+      return;
+    }
+    playTurn(0, true);
   }
+  turns.forEach(splitForWriting);
+  demo.classList.add('is-armed');
+  reset();
+  if (reduceMotion) { start(); begun = true; }
+  else if ('IntersectionObserver' in window) {
+    // It starts once nearly all of it is in view, question box included, or once it
+    // fills most of the window: on a phone it is taller than the screen.
+    const seen = new IntersectionObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      if (begun || !entry.isIntersecting) return;
+      const windowHeight = entry.rootBounds ? entry.rootBounds.height : window.innerHeight;
+      if (entry.intersectionRatio < 0.85 && entry.intersectionRect.height < windowHeight * 0.75) return;
+      begun = true;
+      seen.disconnect();
+      start();
+    }, { threshold: Array.from({ length: 21 }, (unused, step) => step / 20) });
+    seen.observe(demo);
+  } else { begun = true; start(); }
 })();
 
 // 2) Theme toggle: cycles light → dark → auto. Light is the default; "auto"
