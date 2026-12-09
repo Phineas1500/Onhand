@@ -385,15 +385,22 @@ Removing a store install opens `useonhand.com/uninstalled.html`
 it). The extension puts its version, browser, setup (`free`, `signin`,
 `key` or `none`) and a bucket of answered questions (`0`, `1`, `2-5`,
 `6+`) in the URL fragment, which no server sees. If the person picks a
-reason and presses Send, the page posts those with the reason and an
-optional comment (1,000 characters at most) to
-`POST /v1/uninstall-feedback`, capped at
+reason and presses Send, the page posts those with the reason, an
+optional comment (1,000 characters at most) and an optional email address
+to `POST /v1/uninstall-feedback`, capped at
 `UNINSTALL_FEEDBACK_PER_IP_PER_DAY` (10). The Worker keeps each answer in
 `FREE_TIER_KV` under `uninstall-feedback:<received ISO time>:<id>` for a
 year, with the country but no IP, device or install id, and writes an
 `uninstall_feedback` event (reason in `blob3`, setup in `blob11`, browser
 in `blob12`, question bucket in `blob15`). The weekly digest lists the
 week's answers.
+
+The email address is for writing back to someone, for example when what
+made them leave is fixed. It is kept only in that KV record (`email`, left
+out when none was given or it does not look like an address), never in the
+event or a log, and is shown in the weekly digest and on the usage page
+beside the answer. Nothing sends mail to it automatically. To delete one on
+request, remove its `uninstall-feedback:` key from `FREE_TIER_KV`.
 
 Analytics Engine columns are positional. The event name is stored as the
 index and `blob1`; source is `blob2`; result is `blob3`; model/provider

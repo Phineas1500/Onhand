@@ -158,6 +158,8 @@ function feedbackLines(feedback) {
 	for (const answer of feedback) {
 		const details = [answer.browser, answer.setup, QUESTION_BUCKET_LABELS[answer.questions], answer.extension_version, answer.country].filter(Boolean).join(", ");
 		lines.push(`- ${String(answer.received_at || "").slice(0, 10)}  ${UNINSTALL_REASON_LABELS[answer.reason] || answer.reason}${details ? ` (${details})` : ""}${answer.comment ? `: "${answer.comment}"` : ""}`);
+		// They left an address to be written back to.
+		if (answer.email) lines.push(`  Write back to: ${answer.email}`);
 	}
 	lines.push("");
 	return lines;

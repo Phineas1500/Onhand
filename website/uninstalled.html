@@ -76,10 +76,16 @@
           <span>Anything else we should know? (optional)</span>
           <textarea name="comment" rows="4" maxlength="1000" placeholder="What were you trying to do?"></textarea>
         </label>
+        <label class="uninstall-comment uninstall-email">
+          <span>Want to hear back? Leave your email. (optional)</span>
+          <input type="email" name="email" maxlength="254" autocomplete="email" inputmode="email" autocapitalize="off" spellcheck="false" placeholder="you@example.com" aria-describedby="uninstall-email-note" />
+          <small id="uninstall-email-note">We'll use it only to write to you about what you told us, for example when it's fixed. No newsletter.</small>
+        </label>
         <p class="uninstall-fine">
-          Please leave out personal details. With your answer we get Onhand's
-          version, your browser, how you set Onhand up and roughly how many
-          questions you asked. Nothing else.
+          Please leave personal details out of your comment. With your answer
+          we get Onhand's version, your browser, how you set Onhand up and
+          roughly how many questions you asked, and your email address if you
+          gave one. Nothing else.
         </p>
         <div class="uninstall-actions">
           <button type="submit" class="btn-primary" data-uninstall-submit disabled>Send</button>
@@ -133,6 +139,17 @@
       event.preventDefault();
       var reason = form.querySelector('input[name="reason"]:checked');
       if (!reason || form.classList.contains('is-sent')) return;
+      // The email is optional, but a mistyped one could never be answered.
+      var emailField = form.elements.email;
+      var email = emailField.value.trim();
+      // The same test the survey's Worker applies, so an address it would drop is caught here.
+      if (email && !/^[^\s@<>"',;:()]+@[^\s@<>"',;:()]+\.[^\s@<>"',;:().]{2,}$/.test(email)) {
+        status.textContent = "That email address doesn't look right. Fix it, or clear it to send without one.";
+        emailField.setAttribute('aria-invalid', 'true');
+        emailField.focus();
+        return;
+      }
+      emailField.removeAttribute('aria-invalid');
       submit.disabled = true;
       status.textContent = 'Sending…';
       fetch(FEEDBACK_URL, {
@@ -141,6 +158,7 @@
         body: JSON.stringify({
           reason: reason.value,
           comment: form.elements.comment.value.trim(),
+          email: email,
           extension_version: details.v || '',
           browser: details.b || '',
           setup: details.m || '',
@@ -152,7 +170,7 @@
           if (!result || !result.accepted) throw new Error('not accepted');
           form.classList.add('is-sent');
           form.querySelectorAll('input, textarea').forEach(function (field) { field.disabled = true; });
-          status.textContent = 'Thanks. That helps a lot.';
+          status.textContent = email ? "Thanks. That helps a lot. We'll write to you if we have news on this." : 'Thanks. That helps a lot.';
         })
         .catch(function () {
           submit.disabled = false;
