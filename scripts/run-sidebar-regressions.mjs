@@ -3489,6 +3489,238 @@ async function assertRatingPromptAsksOnceAfterThirdAnswer() {
 	edge.window.close();
 }
 
+// Onhand works inside ChatGPT through its plugin there, and the panel says so
+// once to a reader who has had a few questions answered: between questions,
+// ahead of the rating prompt and never beside it, and not to someone ChatGPT
+// already reads pages for. What "Add to ChatGPT" does is the service
+// worker's to decide; a browser that is not signed in is sent to sign in first.
+async function assertChatgptNoticeOffersThePluginOnce() {
+	const shadowOf = (dom) => dom.window.document.querySelector("#onhand-extension-sidebar-host").shadowRoot;
+	const notice = (dom) => shadowOf(dom).getElementById("chatgptNotice");
+	const said = (dom) => notice(dom).querySelector(".onhand-rating-text")?.textContent || "";
+	const buttons = (dom) => [...notice(dom).querySelectorAll("button")].map((button) => button.textContent);
+	// Stored values and messages are objects from the page's realm; compare them as plain data.
+	const stored = (dom) => JSON.parse(JSON.stringify(dom.getStorageValue("onhandChatgptNotice") ?? null));
+	const featureEvents = (messages) => messages.filter((message) => message?.type === "browser-runtime:track-event" && message.eventName === "feature_used").map((message) => message.data.result);
+	const adds = (messages) => messages.filter((message) => message?.type === "connector:chatgpt:add").length;
+	const settle = async (dom) => {
+		for (let index = 0; index < 8; index += 1) await waitForSidebarTick(dom);
+	};
+	const answer = async (dom, count) => {
+		await dom.window.chrome.storage.local.set({ onhandAnsweredQuestions: count });
+		await settle(dom);
+	};
+	// How the browser stands, as the service worker reports it, and its answer to the click.
+	const browser = ({ account = null, web = false, add = { ok: true, step: "opened" } } = {}) => (message) => {
+		if (message?.type === "connector:status") return { ok: true, web, links: [], account };
+		if (message?.type === "connector:chatgpt:add") return typeof add === "function" ? add() : add;
+		return undefined;
+	};
+	const open = async (state, messages, options) => {
+		const dom = await renderSidebar(state, messages, { setupWindow: ratingSetup("normal"), ...options });
+		await dom.window.__onhandSidebarTestHooks.requestState();
+		await settle(dom);
+		return dom;
+	};
+	const TEXT = "Ask ChatGPT about a page you have open, and it highlights the passages its answer rests on, right on the page.";
+
+	// --- Not signed in: told after the fourth answer, and sent to sign in ------
+	const state = createState();
+	const messages = [];
+	const dom = await open(state, messages, { storage: { onhandAnsweredQuestions: 3, onhandRatingPrompt: "rated" }, respond: browser({ add: { ok: true, step: "sign-in" } }) });
+	assert.equal(notice(dom).hidden, true, "three answers are too few");
+	const before = Date.now();
+	await answer(dom, 4);
+	assert.equal(notice(dom).hidden, false, "the fourth answer brings the notice");
+	assert.equal(notice(dom).querySelector(".onhand-chatgpt-title").textContent, "Onhand now works in ChatGPT");
+	assert.equal(said(dom), `Onhand now works in ChatGPT${TEXT} It uses a free Onhand account, which you make on the way.`);
+	assert.deepEqual(buttons(dom), ["Add to ChatGPT", "Not now"]);
+	assert.equal(stored(dom).state, "");
+	assert.equal(stored(dom).shows, 1, "showing it is counted");
+	assert.ok(stored(dom).shownAt >= before && stored(dom).shownAt <= Date.now());
+	assert.deepEqual(featureEvents(messages), ["chatgpt_notice_shown"]);
+
+	// Counted once, however often the panel is redrawn.
+	for (let index = 0; index < 3; index += 1) await dom.window.__onhandSidebarTestHooks.requestState();
+	await settle(dom);
+	assert.equal(notice(dom).hidden, false);
+	assert.equal(stored(dom).shows, 1);
+	assert.deepEqual(featureEvents(messages), ["chatgpt_notice_shown"]);
+
+	// The click: the sign-in page opens, and the notice says what comes next.
+	notice(dom).querySelector("[data-chatgpt-notice-add]").click();
+	await settle(dom);
+	assert.equal(adds(messages), 1);
+	assert.equal(said(dom), "Onhand now works in ChatGPTSign in on the page that just opened. Onhand's page in ChatGPT comes up next.");
+	assert.deepEqual(buttons(dom), ["Close"]);
+	assert.equal(stored(dom).state, "clicked", "a click ends the notice for good");
+	assert.deepEqual(featureEvents(messages), ["chatgpt_notice_shown", "chatgpt_notice_clicked"]);
+	// The sign-in is done (its tab has gone on to ChatGPT): the notice goes.
+	await dom.window.chrome.storage.local.set({ onhandConnectorAccount: { browserId: "a".repeat(32), browserKey: "k".repeat(43), email: "reader@example.com" } });
+	await settle(dom);
+	assert.equal(notice(dom).hidden, true, "gone once the browser is signed in");
+	await answer(dom, 9);
+	assert.equal(notice(dom).hidden, true, "and it does not come back");
+	dom.window.close();
+
+	// --- Signed in, chat apps on: one click opens ChatGPT ----------------------
+	const readyMessages = [];
+	const ready = await open(createState(), readyMessages, { storage: { onhandAnsweredQuestions: 6 }, respond: browser({ account: { email: "reader@example.com" }, web: true }) });
+	assert.equal(notice(ready).hidden, false, "an open panel tells a reader with enough answers");
+	assert.equal(said(ready), `Onhand now works in ChatGPT${TEXT}`, "nothing to set up, nothing more to say");
+	// It goes ahead of the rating prompt, which waits for another opening of the panel.
+	assert.equal(shadowOf(ready).getElementById("ratingPrompt").hidden, true, "never beside the rating prompt");
+	assert.equal(ready.getStorageValue("onhandRatingPrompt"), undefined, "the rating prompt was not used up");
+	notice(ready).querySelector("[data-chatgpt-notice-add]").click();
+	await settle(ready);
+	assert.equal(adds(readyMessages), 1);
+	assert.equal(notice(ready).hidden, true, "ChatGPT is open: the notice goes");
+	assert.equal(stored(ready).state, "clicked");
+	await answer(ready, 7);
+	assert.equal(shadowOf(ready).getElementById("ratingPrompt").hidden, true, "one request per opening of the panel");
+	ready.window.close();
+
+	// --- Signed in for Onhand Free's limit, chat apps off: it says what adding turns on
+	const off = await open(createState(), [], { storage: { onhandAnsweredQuestions: 4 }, respond: browser({ account: { email: "reader@example.com" }, web: false }) });
+	assert.equal(said(off), `Onhand now works in ChatGPT${TEXT} Adding it lets the chat apps on your Onhand account read pages in this browser when you ask them to. Options turns that off.`);
+	off.window.close();
+
+	// --- Looked at and left: the next question puts it away for this opening ----
+	const askingState = createState();
+	const askingMessages = [];
+	const asking = await open(askingState, askingMessages, { storage: { onhandAnsweredQuestions: 5 }, respond: browser() });
+	assert.equal(notice(asking).hidden, false);
+	askingState.activeRequestId = "request-running";
+	await asking.window.__onhandSidebarTestHooks.requestState();
+	await settle(asking);
+	assert.equal(notice(asking).hidden, true, "out of the way while Onhand answers");
+	askingState.activeRequestId = null;
+	await asking.window.__onhandSidebarTestHooks.requestState();
+	await settle(asking);
+	await answer(asking, 6);
+	assert.equal(notice(asking).hidden, true, "and it does not come back after the answer");
+	assert.equal(shadowOf(asking).getElementById("ratingPrompt").hidden, true, "nor does the rating prompt take its place");
+	assert.deepEqual([stored(asking).state, stored(asking).shows], ["", 1], "nothing is settled: it may come back another day");
+	assert.deepEqual(featureEvents(askingMessages), ["chatgpt_notice_shown"]);
+	asking.window.close();
+	// While the sign-in it started is open, a question does not take the next step's line away.
+	const midState = createState();
+	const mid = await open(midState, [], { storage: { onhandAnsweredQuestions: 5 }, respond: browser({ add: { ok: true, step: "sign-in" } }) });
+	notice(mid).querySelector("[data-chatgpt-notice-add]").click();
+	await settle(mid);
+	midState.activeRequestId = "request-running";
+	await mid.window.__onhandSidebarTestHooks.requestState();
+	await settle(mid);
+	midState.activeRequestId = null;
+	await mid.window.__onhandSidebarTestHooks.requestState();
+	await settle(mid);
+	assert.deepEqual(buttons(mid), ["Close"], "the sign-in's line is back after the answer");
+	notice(mid).querySelector("[data-chatgpt-notice-close]").click();
+	await settle(mid);
+	assert.equal(notice(mid).hidden, true);
+	mid.window.close();
+
+	// --- "Not now" ends it, and the rating prompt has the next opening ---------
+	const laterMessages = [];
+	const later = await open(createState(), laterMessages, { storage: { onhandAnsweredQuestions: 5 }, respond: browser() });
+	notice(later).querySelector("[data-chatgpt-notice-dismiss]").click();
+	await settle(later);
+	assert.equal(notice(later).hidden, true);
+	assert.equal(stored(later).state, "declined");
+	assert.equal(adds(laterMessages), 0);
+	assert.deepEqual(featureEvents(laterMessages), ["chatgpt_notice_shown", "chatgpt_notice_dismissed"]);
+	const next = await open(createState(), [], { storage: { onhandAnsweredQuestions: 5, onhandChatgptNotice: stored(later) }, respond: browser() });
+	assert.equal(notice(next).hidden, true, "declined: not shown again");
+	assert.equal(shadowOf(next).getElementById("ratingPrompt").hidden, false, "the rating prompt has its turn");
+	later.window.close();
+	next.window.close();
+
+	// --- A click that could not go through says why and can be tried again ------
+	let answers = [{ ok: false, error: "Onhand's sign-in cannot be reached right now. Check your connection and try again." }, { ok: true, step: "opened" }];
+	const failedMessages = [];
+	const failed = await open(createState(), failedMessages, { storage: { onhandAnsweredQuestions: 5 }, respond: browser({ add: () => answers.shift() }) });
+	notice(failed).querySelector("[data-chatgpt-notice-add]").click();
+	await settle(failed);
+	assert.equal(said(failed), "Onhand now works in ChatGPTOnhand's sign-in cannot be reached right now. Check your connection and try again.");
+	assert.deepEqual(buttons(failed), ["Try again", "Not now"]);
+	assert.equal(stored(failed).state, "", "nothing is settled by a click that failed");
+	notice(failed).querySelector("[data-chatgpt-notice-add]").click();
+	await settle(failed);
+	assert.equal(notice(failed).hidden, true);
+	assert.equal(stored(failed).state, "clicked");
+	assert.deepEqual(featureEvents(failedMessages), ["chatgpt_notice_shown", "chatgpt_notice_clicked"]);
+	failed.window.close();
+
+	// --- When it shows and when it keeps away -----------------------------------
+	const day = 24 * 60 * 60 * 1000;
+	const firefox = (window) => {
+		ratingSetup("normal")(window);
+		window.browser = { runtime: { getBrowserInfo: async () => ({ name: "Firefox" }) } };
+	};
+	const cases = [
+		["an unpacked build", { onhandAnsweredQuestions: 4 }, {}, false],
+		["it was looked at once, days ago", { onhandAnsweredQuestions: 9, onhandChatgptNotice: { state: "", shows: 1, shownAt: Date.now() - 4 * day } }, {}, false],
+		["it was looked at yesterday", { onhandAnsweredQuestions: 9, onhandChatgptNotice: { state: "", shows: 1, shownAt: Date.now() - day } }, {}, true],
+		["it was looked at twice", { onhandAnsweredQuestions: 9, onhandChatgptNotice: { state: "", shows: 2, shownAt: Date.now() - 30 * day } }, {}, true],
+		["the reader chose Add to ChatGPT before", { onhandAnsweredQuestions: 9, onhandChatgptNotice: { state: "clicked", shows: 1, shownAt: 1 } }, {}, true],
+		["ChatGPT already reads pages here", { onhandAnsweredQuestions: 9, onhandConnectorReads: [{ at: 1, client: "Claude", kind: "page" }, { at: 2, client: "ChatGPT", kind: "page" }] }, {}, true],
+		["its plugin read pages here under its earlier name", { onhandAnsweredQuestions: 9, onhandConnectorReads: [{ at: 2, client: "Codex", kind: "pdf" }] }, {}, true],
+		["only Claude reads pages here", { onhandAnsweredQuestions: 9, onhandConnectorReads: [{ at: 1, client: "Claude", kind: "page" }] }, {}, false],
+		["the browser is Firefox", { onhandAnsweredQuestions: 9 }, { setupWindow: firefox }, true],
+		["the service worker has not said how the browser stands", { onhandAnsweredQuestions: 9 }, { respond: () => undefined }, true],
+	];
+	for (const [label, storage, options, hidden] of cases) {
+		const quiet = await open(createState(), [], { storage, respond: browser(), ...(label === "an unpacked build" ? { setupWindow: ratingSetup("development") } : {}), ...options });
+		assert.equal(notice(quiet).hidden, hidden, `ChatGPT notice ${hidden ? "stays away" : "shows"} when ${label}`);
+		quiet.window.close();
+	}
+
+	// The note about an update has the panel first; the notice follows once it is put away.
+	const updated = await open(createState(), [], { storage: { onhandAnsweredQuestions: 9, onhandWhatsNewSince: "0.5.0" }, respond: browser(), setupWindow: (window) => {
+		ratingSetup("normal")(window);
+		whatsNewSetup("0.5.1")(window);
+	} });
+	assert.equal(shadowOf(updated).getElementById("whatsNew").hidden, false);
+	assert.equal(notice(updated).hidden, true, "not while the update's note shows");
+	assert.equal(stored(updated), null, "and not counted as shown");
+	shadowOf(updated).querySelector("[data-whats-new-dismiss]").click();
+	await settle(updated);
+	assert.equal(notice(updated).hidden, false, "after it, the notice, without waiting for anything else to redraw the panel");
+	assert.equal(stored(updated).shows, 1);
+	updated.window.close();
+
+	// A panel left open for days: the second showing is counted like the first, so there is no third.
+	const longState = createState();
+	const longMessages = [];
+	const long = await open(longState, longMessages, { storage: { onhandAnsweredQuestions: 5 }, respond: browser() });
+	const askAgain = async (count) => {
+		longState.activeRequestId = "request-running";
+		await long.window.__onhandSidebarTestHooks.requestState();
+		await settle(long);
+		longState.activeRequestId = null;
+		await long.window.__onhandSidebarTestHooks.requestState();
+		await settle(long);
+		// Days go by before the answer is counted.
+		await long.window.chrome.storage.local.set({ onhandChatgptNotice: { ...stored(long), shownAt: Date.now() - 4 * day } });
+		await answer(long, count);
+	};
+	assert.equal(stored(long).shows, 1);
+	await askAgain(6);
+	assert.equal(notice(long).hidden, false, "days later, in the same panel, it shows once more");
+	assert.equal(stored(long).shows, 2);
+	await askAgain(7);
+	assert.equal(notice(long).hidden, true, "and never a third time");
+	assert.deepEqual(featureEvents(longMessages), ["chatgpt_notice_shown", "chatgpt_notice_shown"]);
+	long.window.close();
+
+	// A reader who is already typing the next question isn't interrupted.
+	const typing = await open(createState(), [], { storage: { onhandAnsweredQuestions: 3 }, respond: browser() });
+	shadowOf(typing).getElementById("input").value = "And what about";
+	await answer(typing, 4);
+	assert.equal(notice(typing).hidden, true, "no notice while the reader types");
+	typing.window.close();
+}
+
 // A suggestion sent as it was offered is counted as a follow-up; one the
 // reader rewrites first counts as typed.
 async function assertFollowUpSuggestionIsCountedOnlyWhenSentUnchanged() {
@@ -3775,6 +4007,7 @@ await assertWhatsNewCoversManifestVersion();
 await assertFollowUpSuggestionFillsComposerOnTab();
 await assertFollowUpSuggestionIsCountedOnlyWhenSentUnchanged();
 await assertRatingPromptAsksOnceAfterThirdAnswer();
+await assertChatgptNoticeOffersThePluginOnce();
 await assertFreeLimitNoticeOffersAnAccount();
 await assertContextMenuRequestAsksAboutTheSelection();
 await assertStarterQuestionsFitThePageAndAsk();

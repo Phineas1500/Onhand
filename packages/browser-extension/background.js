@@ -17306,6 +17306,17 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 			return;
 		}
 
+		// The side panel's notice about Onhand in ChatGPT: the reader chose
+		// "Add to ChatGPT".
+		if (message?.type === "connector:chatgpt:add") {
+			if (!String(_sender?.url || "").startsWith(chrome.runtime.getURL(""))) {
+				sendResponse({ ok: false, error: "Only Onhand pages can add Onhand to ChatGPT." });
+				return;
+			}
+			sendResponse(await addOnhandToChatgpt(_sender?.tab));
+			return;
+		}
+
 		// The side panel, when it opens: how much of today's Onhand Free limit
 		// is used, for its notice that the limit is near.
 		if (message?.type === "free-tier:refresh-usage") {
@@ -18491,7 +18502,11 @@ async function postToConnectorRelay(path, body) {
 // are already on here: apps on the account would then reach this browser,
 // so the usual page, which says they will, is the honest one. In Firefox,
 // which has no connector, a sign-in is never for anything but the limit.
-async function startConnectorAccountSignIn(openerTab, { forUsage = false } = {}) {
+//
+// next: "chatgpt" for a sign-in started from the side panel's notice about
+// Onhand in ChatGPT. Onhand's page in ChatGPT opens in the sign-in's place
+// once it is done (finishConnectorAccountSignIn).
+async function startConnectorAccountSignIn(openerTab, { forUsage = false, next = "" } = {}) {
 	const connector = globalThis.OnhandConnector;
 	// Asked only now that the reader has chosen to sign in: does this relay
 	// have accounts at all?
@@ -18507,12 +18522,39 @@ async function startConnectorAccountSignIn(openerTab, { forUsage = false } = {})
 	const state = Array.from(crypto.getRandomValues(new Uint8Array(16)), (value) => value.toString(16).padStart(2, "0")).join("");
 	const switches = connector.switchesFromStored(await chrome.storage.local.get({ [connector.ENABLED_STORAGE_KEY]: false, [connector.LOCAL_ENABLED_STORAGE_KEY]: null }));
 	const usageOnly = IS_FIREFOX || (forUsage === true && !switches.web);
-	await connectorSessionStorage().set({ [connector.ACCOUNT_PENDING_STORAGE_KEY]: { state, verifier, at: Date.now(), usageOnly } });
+	await connectorSessionStorage().set({ [connector.ACCOUNT_PENDING_STORAGE_KEY]: { state, verifier, at: Date.now(), usageOnly, ...(next === "chatgpt" && !usageOnly ? { next } : {}) } });
 	const theme = (await chrome.storage.local.get({ [ONHAND_THEME_STORAGE_KEY]: "light" }))[ONHAND_THEME_STORAGE_KEY];
 	const url = connector.accountConnectAddress(await connectorRelayUrl(), { challenge: await connector.s256(verifier), state, name: connectorBrowserName(), theme, usageOnly });
 	const beside = typeof openerTab?.id === "number" ? { openerTabId: openerTab.id, index: openerTab.index + 1, windowId: openerTab.windowId } : {};
 	await chrome.tabs.create({ url, ...beside });
 	return { ok: true };
+}
+
+// "Add to ChatGPT" in the side panel's notice. ChatGPT reaches this browser
+// through the reader's Onhand account, so a browser that is not signed in
+// signs in first, and Onhand's page in ChatGPT then opens in the sign-in's
+// place. A browser that is signed in goes straight there. One signed in
+// with chat apps turned off (a sign-in made for Onhand Free's limit, or the
+// switch in Options) has them turned on: the notice said it would.
+async function addOnhandToChatgpt(openerTab) {
+	const connector = globalThis.OnhandConnector;
+	if (IS_FIREFOX) return { ok: false, error: "Onhand for Firefox does not work with chat apps yet." };
+	const account = await connectorAccount();
+	if (!account) {
+		const started = await startConnectorAccountSignIn(openerTab, { next: "chatgpt" });
+		return started.ok ? { ok: true, step: "sign-in" } : started;
+	}
+	const stored = await chrome.storage.local.get({ [connector.ENABLED_STORAGE_KEY]: false, [connector.LOCAL_ENABLED_STORAGE_KEY]: null });
+	const switches = connector.switchesFromStored(stored);
+	// The other switch is written as it stands (see signedInUpdate).
+	if (!switches.web) await chrome.storage.local.set({ [connector.ENABLED_STORAGE_KEY]: true, [connector.LOCAL_ENABLED_STORAGE_KEY]: switches.local });
+	const beside = typeof openerTab?.id === "number" ? { openerTabId: openerTab.id, index: openerTab.index + 1, windowId: openerTab.windowId } : {};
+	try {
+		await chrome.tabs.create({ url: connector.CHATGPT_PLUGIN_URL, ...beside });
+		return { ok: true, step: "opened" };
+	} catch (error) {
+		return { ok: false, error: error?.message || "Could not open ChatGPT." };
+	}
 }
 
 // The account's page on the relay, in a new tab and in Onhand's theme. The
@@ -18553,6 +18595,15 @@ async function finishConnectorAccountSignIn(tabId, address) {
 	// stores the account and turns nothing on, as its page said.
 	const switches = await chrome.storage.local.get({ [connector.ENABLED_STORAGE_KEY]: false, [connector.LOCAL_ENABLED_STORAGE_KEY]: null });
 	await chrome.storage.local.set(connector.signedInUpdate(switches, account, { usageOnly: pending.usageOnly }));
+	// A sign-in the reader started with "Add to ChatGPT" goes on to Onhand's
+	// page there: a new tab where the sign-in's tab was, so that Back on
+	// ChatGPT's page does not lead to the sign-in's last page. Any other
+	// sign-in ends where it began.
+	if (pending.next === "chatgpt") {
+		const signInTab = await chrome.tabs.get(tabId).catch(() => null);
+		const place = signInTab ? { index: signInTab.index, windowId: signInTab.windowId, ...(typeof signInTab.openerTabId === "number" ? { openerTabId: signInTab.openerTabId } : {}) } : {};
+		await chrome.tabs.create({ url: connector.CHATGPT_PLUGIN_URL, ...place }).catch(() => {});
+	}
 	await chrome.tabs.remove(tabId).catch(() => {});
 	// The limit is the higher one from now on: the side panel is told.
 	void getOnhandBrowserRuntime().refreshFreeTierUsage().catch(() => {});

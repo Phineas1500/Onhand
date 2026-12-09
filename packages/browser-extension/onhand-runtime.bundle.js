@@ -88055,6 +88055,10 @@ var ONHAND_FEATURE_NAMES = /* @__PURE__ */ new Set([
   "rating_snoozed",
   "feedback_opened",
   "feedback_sent",
+  // The side panel's notice about Onhand in ChatGPT (sidebar.js).
+  "chatgpt_notice_shown",
+  "chatgpt_notice_clicked",
+  "chatgpt_notice_dismissed",
   // Another AI app used Onhand through the connector: which tool, and which
   // app (connector.js, usageFeatureName).
   ...["read", "highlight", "tabs"].flatMap((tool) => ["claude", "chatgpt", "claude_code", "codex", "other"].map((app) => `connector_${tool}_${app}`))

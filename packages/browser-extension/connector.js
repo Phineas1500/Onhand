@@ -39,6 +39,9 @@
 	const ACCOUNT_PENDING_MAX_MS = 15 * 60 * 1000;
 	const BROWSER_ID_PATTERN = /^[a-f0-9]{32}$/;
 	const DEFAULT_RELAY_WEB_BASE = "https://connect.useonhand.com";
+	// Onhand's page in ChatGPT's plugin directory ("Onhand Page Highlights"),
+	// where a reader adds Onhand to ChatGPT.
+	const CHATGPT_PLUGIN_URL = "https://chatgpt.com/plugins/plugin_asdk_app_6b14622338c08191ad9574e856367e9b";
 	const EXTENSION_PROOF_PREFIX = "onhand-extension:";
 	const HOST_PROOF_PREFIX = "onhand-host:";
 	const PAIRING_CODE_PATTERN = /^[A-Za-z0-9_-]{43}$/;
@@ -281,7 +284,9 @@
 		const verifier = String(value.verifier || "");
 		if (!BROWSER_ID_PATTERN.test(state) || !PAIRING_CODE_PATTERN.test(verifier)) return null;
 		if (!(now - Number(value.at) < ACCOUNT_PENDING_MAX_MS)) return null;
-		return { state, verifier, usageOnly: value.usageOnly === true };
+		// next: what opens once the sign-in is done ("chatgpt": Onhand's page
+		// in ChatGPT, for a sign-in started from the side panel's notice).
+		return { state, verifier, usageOnly: value.usageOnly === true, next: value.next === "chatgpt" ? "chatgpt" : "" };
 	}
 
 	// The link page lives on the relay in use, so a relay on this computer
@@ -391,10 +396,12 @@
 	// link) is taken at its word. Over the relay the caller is a chat site's
 	// servers, and Claude's give "claude-code" for its website and apps as
 	// well (its documentation: the name varies by surface and request path),
-	// so there the family name is shown.
+	// so there the family name is shown. ChatGPT's plugin likewise came over
+	// the relay as "Codex" (one run from ChatGPT's website, 2026-12-07).
+	const RELAY_FAMILY_NAMES = { "Claude Code": "Claude", Codex: "ChatGPT" };
 	const clientNameToShow = (value, via) => {
 		const name = cleanClientName(value);
-		return via === "account" && name === "Claude Code" ? "Claude" : name;
+		return via === "account" && Object.hasOwn(RELAY_FAMILY_NAMES, name) ? RELAY_FAMILY_NAMES[name] : name;
 	};
 
 	// The name a call is counted under (ONHAND_FEATURE_NAMES in
@@ -1013,6 +1020,7 @@
 	globalThis.OnhandConnector = Object.freeze({
 		DEFAULT_LOCAL_URL,
 		DEFAULT_RELAY_URL,
+		CHATGPT_PLUGIN_URL,
 		ENABLED_STORAGE_KEY,
 		LOCAL_ENABLED_STORAGE_KEY,
 		TOKEN_STORAGE_KEY,

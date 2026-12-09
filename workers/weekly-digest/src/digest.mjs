@@ -38,6 +38,9 @@ export const FEATURE_LABELS = {
 	rating_snoozed: "clicked Not now on the rating prompt",
 	feedback_opened: "opened Not helpful on an answer",
 	feedback_sent: "sent Not helpful feedback",
+	chatgpt_notice_shown: "saw the notice about Onhand in ChatGPT",
+	chatgpt_notice_clicked: "clicked Add to ChatGPT",
+	chatgpt_notice_dismissed: "clicked Not now on the ChatGPT notice",
 	// Another AI app used Onhand through the connector (connector.js, usageFeatureName).
 	...Object.fromEntries(
 		[
