@@ -26,7 +26,7 @@ You never hand the file to a website, and there is no library of documents to ma
 
 ## What is sent, and what stays in your browser
 
--   **Not uploaded:** the PDF file. Onhand doesn't add it to a document library or keep a copy on a server, and Onhand has no user accounts of its own.
+-   **Not uploaded:** the PDF file. Onhand doesn't add it to a document library or keep a copy on a server. Using Onhand needs no account, and the optional Onhand account doesn't store your documents.
 -   **Stays in your browser:** your saved sessions, highlights and notes, and any API key you add.
 -   **Sent to the AI:** your question and the text Onhand needs to answer it. For a figure, an equation or a scanned page, that can include a picture of that part of the page.
 -   **With Onhand Free:** the request passes through Onhand's server on its way to OpenAI. The server forwards it and counts it against the daily limit; it doesn't store your questions, the page text or the answers. In Hong Kong and Macau, where OpenAI isn't offered, the request goes to another model provider, named in the privacy policy. Onhand Free also sends anonymous diagnostics, such as which features were used and whether something failed, and never your questions or page content.
