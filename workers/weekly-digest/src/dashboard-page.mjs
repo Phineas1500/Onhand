@@ -203,6 +203,7 @@ function askerNotes(install, model) {
 	}
 	if (install.countries.length > 2) chips.push(chip("Several countries", { title: "Requests came from more than two countries, as with a VPN" }));
 	if (install.features.some((feature) => feature.label === "rating_clicked")) chips.push(chip("Clicked Rate Onhand"));
+	if (install.features.some((feature) => feature.label === "chatgpt_notice_clicked")) chips.push(chip("Clicked Add to ChatGPT"));
 	if (install.voice) chips.push(chip("Voice"));
 	if (install.usageDataOff) chips.push(chip("Usage data off", { title: "Only the Free service's own counts are known for this install" }));
 	return chips.join(" ");

@@ -40,6 +40,18 @@
 	const RATING_PROMPT_SNOOZE_ANSWERS = 10;
 	const RATING_PROMPT_MAX_SHOWS = 3;
 	const RATING_PROMPT_QUIET_MS = Number(globalThis.__onhandRatingPromptQuietMs ?? 20 * 1000);
+	// Onhand also works inside ChatGPT, through its plugin there. A reader who
+	// has had a few questions answered is told once, between questions like
+	// the rating prompt: "Add to ChatGPT" or "Not now" ends it. A notice that
+	// was only looked at goes when the next question is asked and comes back
+	// one more time, days later. Stored as { state, shows, shownAt }. Not in
+	// Firefox, which leaves the connector out.
+	const CHATGPT_NOTICE_STORAGE_KEY = "onhandChatgptNotice";
+	const CHATGPT_NOTICE_AFTER_ANSWERS = 4;
+	const CHATGPT_NOTICE_MAX_SHOWS = 2;
+	const CHATGPT_NOTICE_AGAIN_AFTER_MS = 3 * 24 * 60 * 60 * 1000;
+	// The pages chat apps have read through Onhand (connector.js keeps them).
+	const CONNECTOR_READS_STORAGE_KEY = "onhandConnectorReads";
 	// The first answered question on this install brings one tip about what
 	// else Onhand does. The stored value keeps it from showing again.
 	const FIRST_ANSWER_TIP_STORAGE_KEY = "onhandFirstAnswerTip";
@@ -186,6 +198,10 @@
 	// The first-run diagnostics box, ticked or not, while its save is in flight.
 	let authDiagnosticsChoice = null;
 	let ratingPromptVisible = false;
+	// Which of the two requests made between questions (the ChatGPT notice,
+	// the rating prompt) this opening of the panel has made: "" for neither.
+	// The other one waits for another opening.
+	let betweenQuestionsPrompt = "";
 	let firstAnswerTipVisible = false;
 	// Whether the browser lets Onhand read file:// pages (null until known).
 	// Changing it restarts Onhand and this panel, so it is read once.
@@ -2496,6 +2512,19 @@
 			.onhand-first-answer-tip {
 				background: color-mix(in srgb, var(--rm-pine) 8%, transparent);
 			}
+			.onhand-chatgpt-notice {
+				background: color-mix(in srgb, var(--rm-pine) 10%, transparent);
+				padding: 11px 14px;
+			}
+			.onhand-chatgpt-notice .onhand-rating-text {
+				flex-basis: 100%;
+			}
+			.onhand-chatgpt-title {
+				display: block;
+				margin-bottom: 3px;
+				font: 700 11px/1.3 var(--rm-font-mono);
+				letter-spacing: 0.04em;
+			}
 			.onhand-review-nudge[hidden] {
 				display: none;
 			}
@@ -4014,6 +4043,7 @@
 			<section id="freeLimitNotice" class="onhand-rating-prompt onhand-free-limit-notice" aria-label="Onhand Free's daily limit" hidden></section>
 			<section id="localFileNotice" class="onhand-rating-prompt onhand-local-file-notice" aria-label="File on your computer" hidden></section>
 			<section id="firstAnswerTip" class="onhand-rating-prompt onhand-first-answer-tip" aria-label="Tip" hidden></section>
+			<section id="chatgptNotice" class="onhand-rating-prompt onhand-chatgpt-notice" aria-label="Onhand in ChatGPT" hidden></section>
 			<section id="ratingPrompt" class="onhand-rating-prompt" aria-label="Rate Onhand" hidden></section>
 			<section id="reviewNudge" class="onhand-review-nudge" hidden></section>
 			<section id="learnerPanel" class="onhand-learner-panel" hidden></section>
@@ -4115,6 +4145,7 @@
 	const learnerPanelEl = shadow.getElementById("learnerPanel");
 	const reviewNudgeEl = shadow.getElementById("reviewNudge");
 	const ratingPromptEl = shadow.getElementById("ratingPrompt");
+	const chatgptNoticeEl = shadow.getElementById("chatgptNotice");
 	const freeLimitNoticeEl = shadow.getElementById("freeLimitNotice");
 	const localFileNoticeEl = shadow.getElementById("localFileNotice");
 	const firstAnswerTipEl = shadow.getElementById("firstAnswerTip");
@@ -4545,7 +4576,7 @@
 			}
 			await Promise.all([requestState({ afterSessionChange: true }), requestSessions()]);
 			// Between conversations is a fair moment to ask for a rating.
-			void maybeShowRatingPrompt().catch(() => {});
+			void maybeShowBetweenQuestionsPrompt().catch(() => {});
 		} finally {
 			creatingSession = false;
 			renderState(currentState || {});
@@ -5330,6 +5361,8 @@
 	function hideWhatsNew() {
 		whatsNewEl.hidden = true;
 		whatsNewEl.replaceChildren();
+		// The ChatGPT notice waited for this note to go.
+		renderChatgptNotice(currentState || {});
 	}
 
 	async function showWhatsNewAfterUpdate() {
@@ -5397,7 +5430,7 @@
 	}
 
 	async function maybeShowRatingPrompt() {
-		if (ratingPromptVisible) return;
+		if (ratingPromptVisible || betweenQuestionsPrompt === "chatgpt") return;
 		const { answered, rating } = await readRatingPromptState();
 		if (rating.state === "rated" || rating.state === "declined" || rating.shows >= RATING_PROMPT_MAX_SHOWS) return;
 		if (rating.state === "snoozed") {
@@ -5410,11 +5443,20 @@
 		if (answered < RATING_PROMPT_AFTER_ANSWERS) return;
 		// Unpacked builds, including every test profile, have no listing to rate.
 		const self = await chrome.management?.getSelf?.();
-		if (!self || self.installType === "development" || ratingPromptVisible) return;
+		if (!self || self.installType === "development" || ratingPromptVisible || betweenQuestionsPrompt === "chatgpt") return;
 		ratingPromptVisible = true;
+		betweenQuestionsPrompt = "rating";
 		await chrome.storage.local.set({ [RATING_PROMPT_STORAGE_KEY]: { ...rating, shows: rating.shows + 1 } });
 		trackFeature("rating_shown");
 		renderRatingPrompt(currentState || {});
+	}
+
+	// The moments between questions: the panel opening, a new conversation, an
+	// answer that has sat a while. The ChatGPT notice is looked at first, so
+	// that it goes ahead of the rating prompt when both are due.
+	async function maybeShowBetweenQuestionsPrompt() {
+		await maybeShowChatgptNotice().catch(() => {});
+		await maybeShowRatingPrompt();
 	}
 
 	// A newly answered question starts the wait: the prompt appears only if the
@@ -5425,7 +5467,7 @@
 		ratingPromptQuietTimer = setTimeout(() => {
 			ratingPromptQuietTimer = null;
 			if (currentState?.activeRequestId || sending || liveVoice || realtimeConnected || input.value.trim()) return;
-			void maybeShowRatingPrompt().catch(() => {});
+			void maybeShowBetweenQuestionsPrompt().catch(() => {});
 		}, RATING_PROMPT_QUIET_MS);
 	}
 
@@ -5441,6 +5483,169 @@
 					? { ...rating, state: "declined" }
 					: { ...rating, state: "snoozed", askAgainAt: answered + RATING_PROMPT_SNOOZE_ANSWERS };
 		await chrome.storage.local.set({ [RATING_PROMPT_STORAGE_KEY]: next });
+	}
+
+	// --- Onhand in ChatGPT -------------------------------------------------------
+	//
+	// The notice says what the plugin does and offers "Add to ChatGPT". What the
+	// click does depends on how this browser stands (the service worker's
+	// addOnhandToChatgpt): ChatGPT finds the browser through the reader's Onhand
+	// account, so a browser that is not signed in signs in first, and Onhand's
+	// page in ChatGPT then opens in the sign-in's place.
+	const CHATGPT_NOTICE_TEXT = "Ask ChatGPT about a page you have open, and it highlights the passages its answer rests on, right on the page.";
+	// What the click involves beyond opening ChatGPT, by how the browser stands.
+	const CHATGPT_NOTICE_SETUP_TEXT = {
+		account: " It uses a free Onhand account, which you make on the way.",
+		switch: " Adding it lets the chat apps on your Onhand account read pages in this browser when you ask them to. Options turns that off.",
+		ready: "",
+	};
+	// The names ChatGPT's plugin has gone by in the list of pages apps have read.
+	const CHATGPT_READ_NAMES = new Set(["ChatGPT", "Codex"]);
+	// Decided for this opening of the panel: the notice has something to show.
+	let chatgptNoticeDue = false;
+	// How the browser stood when that was decided: "account" (not signed in),
+	// "switch" (signed in, chat apps off) or "ready".
+	let chatgptNoticeSetup = "ready";
+	// "offer", or "sign-in" once the click has opened the sign-in page.
+	let chatgptNoticeStep = "offer";
+	let chatgptNoticeError = "";
+	// Counted as shown once the reader could see it, not when it was decided.
+	let chatgptNoticeCounted = false;
+
+	function normalizeChatgptNoticeState(value) {
+		const stored = value && typeof value === "object" ? value : {};
+		return { state: String(stored.state || ""), shows: Number(stored.shows) || 0, shownAt: Number(stored.shownAt) || 0 };
+	}
+
+	async function updateChatgptNoticeState(change) {
+		const stored = await chrome.storage.local.get({ [CHATGPT_NOTICE_STORAGE_KEY]: null });
+		await chrome.storage.local.set({ [CHATGPT_NOTICE_STORAGE_KEY]: change(normalizeChatgptNoticeState(stored[CHATGPT_NOTICE_STORAGE_KEY])) });
+	}
+
+	async function maybeShowChatgptNotice() {
+		if (IS_FIREFOX || chatgptNoticeDue || betweenQuestionsPrompt === "rating") return;
+		const stored = await chrome.storage.local.get({ [ANSWERED_QUESTIONS_STORAGE_KEY]: 0, [CHATGPT_NOTICE_STORAGE_KEY]: null, [CONNECTOR_READS_STORAGE_KEY]: [] });
+		const notice = normalizeChatgptNoticeState(stored[CHATGPT_NOTICE_STORAGE_KEY]);
+		if (notice.state || notice.shows >= CHATGPT_NOTICE_MAX_SHOWS) return;
+		if (notice.shows && Date.now() - notice.shownAt < CHATGPT_NOTICE_AGAIN_AFTER_MS) return;
+		if ((Number(stored[ANSWERED_QUESTIONS_STORAGE_KEY]) || 0) < CHATGPT_NOTICE_AFTER_ANSWERS) return;
+		// Someone ChatGPT already reads pages for has the plugin.
+		const reads = Array.isArray(stored[CONNECTOR_READS_STORAGE_KEY]) ? stored[CONNECTOR_READS_STORAGE_KEY] : [];
+		if (reads.some((read) => CHATGPT_READ_NAMES.has(read?.client))) return;
+		// How the browser stands decides what the notice says, so it shows only
+		// once the service worker has said.
+		const status = await chrome.runtime.sendMessage({ type: "connector:status" }).catch(() => null);
+		if (!status?.ok || typeof status.web !== "boolean") return;
+		if (chatgptNoticeDue || betweenQuestionsPrompt === "rating") return;
+		chatgptNoticeSetup = !status.account ? "account" : status.web ? "ready" : "switch";
+		chatgptNoticeStep = "offer";
+		chatgptNoticeError = "";
+		// Each time it is due is one showing, in a panel left open for days too.
+		chatgptNoticeCounted = false;
+		chatgptNoticeDue = true;
+		betweenQuestionsPrompt = "chatgpt";
+		renderChatgptNotice(currentState || {});
+	}
+
+	// choice: "clicked" or "declined" ends the notice for good; "" only puts
+	// it away for this opening of the panel.
+	async function closeChatgptNotice(choice = "") {
+		chatgptNoticeDue = false;
+		chatgptNoticeStep = "offer";
+		chatgptNoticeError = "";
+		renderChatgptNotice(currentState || {});
+		if (choice) await updateChatgptNoticeState((notice) => ({ ...notice, state: choice }));
+	}
+
+	async function addOnhandToChatgpt() {
+		chatgptNoticeError = "";
+		const response = await chrome.runtime.sendMessage({ type: "connector:chatgpt:add" }).catch((error) => ({ ok: false, error: error?.message || String(error) }));
+		if (!response?.ok) {
+			chatgptNoticeError = response?.error || "Could not open ChatGPT.";
+			renderChatgptNotice(currentState || {});
+			return;
+		}
+		trackFeature("chatgpt_notice_clicked");
+		// The sign-in page is open: the notice says what comes next until the
+		// sign-in is done (chatgptNoticeAccountChanged) or the reader closes it.
+		if (response.step === "sign-in") {
+			chatgptNoticeStep = "sign-in";
+			renderChatgptNotice(currentState || {});
+			await updateChatgptNoticeState((notice) => ({ ...notice, state: "clicked" }));
+			return;
+		}
+		await closeChatgptNotice("clicked");
+	}
+
+	// The stored account changed: the sign-in the notice started is done, and
+	// ChatGPT is opening in its place.
+	function chatgptNoticeAccountChanged(account) {
+		if (account && chatgptNoticeDue && chatgptNoticeStep === "sign-in") void closeChatgptNotice().catch(() => {});
+	}
+
+	function renderChatgptNotice(state) {
+		if (!(chatgptNoticeEl instanceof HTMLElement)) return;
+		// Off the first-run and replay views, and never on top of another notice.
+		const busy = Boolean(state?.activeRequestId) || sending;
+		const crowded = [whatsNewEl, freeLimitNoticeEl, localFileNoticeEl, firstAnswerTipEl].some((element) => element instanceof HTMLElement && !element.hidden);
+		// A reader who asks the next question has seen the offer and gone on:
+		// it is put away for this opening of the panel, and does not come back
+		// after every answer.
+		if (busy && chatgptNoticeDue && chatgptNoticeCounted && chatgptNoticeStep === "offer") chatgptNoticeDue = false;
+		if (!chatgptNoticeDue || busy || crowded || replayState.open || !hasUsableOnhandAuth(state)) {
+			chatgptNoticeEl.hidden = true;
+			chatgptNoticeEl.replaceChildren();
+			delete chatgptNoticeEl.dataset.key;
+			return;
+		}
+		// State polls re-render often; rebuilding the buttons mid-click would drop the click.
+		const key = `${chatgptNoticeStep}|${chatgptNoticeSetup}|${chatgptNoticeError}`;
+		if (!chatgptNoticeEl.hidden && chatgptNoticeEl.dataset.key === key) return;
+		chatgptNoticeEl.dataset.key = key;
+		const title = document.createElement("strong");
+		title.className = "onhand-chatgpt-title";
+		title.textContent = "Onhand now works in ChatGPT";
+		const text = document.createElement("span");
+		text.className = "onhand-rating-text";
+		const actions = document.createElement("span");
+		actions.className = "onhand-rating-actions";
+		const button = (label, attribute, onClick, primary = false) => {
+			const element = document.createElement("button");
+			element.type = "button";
+			element.textContent = label;
+			if (primary) element.className = "primary";
+			element.setAttribute(attribute, "");
+			element.addEventListener("click", () => onClick(element));
+			actions.append(element);
+		};
+		if (chatgptNoticeStep === "sign-in") {
+			text.append(title, document.createTextNode("Sign in on the page that just opened. Onhand's page in ChatGPT comes up next."));
+			button("Close", "data-chatgpt-notice-close", () => void closeChatgptNotice().catch(() => {}));
+		} else {
+			text.append(title, document.createTextNode(chatgptNoticeError || `${CHATGPT_NOTICE_TEXT}${CHATGPT_NOTICE_SETUP_TEXT[chatgptNoticeSetup] || ""}`));
+			button(
+				chatgptNoticeError ? "Try again" : "Add to ChatGPT",
+				"data-chatgpt-notice-add",
+				(element) => {
+					element.disabled = true;
+					void addOnhandToChatgpt().finally(() => {
+						element.disabled = false;
+					});
+				},
+				true,
+			);
+			button("Not now", "data-chatgpt-notice-dismiss", () => {
+				trackFeature("chatgpt_notice_dismissed");
+				void closeChatgptNotice("declined").catch(() => {});
+			});
+		}
+		chatgptNoticeEl.replaceChildren(text, actions);
+		chatgptNoticeEl.hidden = false;
+		if (!chatgptNoticeCounted) {
+			chatgptNoticeCounted = true;
+			trackFeature("chatgpt_notice_shown");
+			void updateChatgptNoticeState((notice) => ({ ...notice, shows: notice.shows + 1, shownAt: Date.now() })).catch(() => {});
+		}
 	}
 
 	// The latest finished answer can carry the question the reader would likely
@@ -7559,6 +7764,7 @@
 		renderFreeLimitNotice(state);
 		renderLocalFileNotice(state);
 		renderFirstAnswerTip(state);
+		renderChatgptNotice(state);
 		renderRatingPrompt(state);
 		renderReviewNudge(state);
 		renderLearnerPanel(state, false);
@@ -9764,7 +9970,10 @@
 			// Signed in (in the tab the sign-in opened), signed out, or the
 			// chat-websites switch changed in Options.
 			if (changes[CONNECTOR_ACCOUNT_STORAGE_KEY] || changes[CONNECTOR_ENABLED_STORAGE_KEY]) void refreshAccountMenu();
-			if (changes[CONNECTOR_ACCOUNT_STORAGE_KEY]) freeLimitAccountChanged(changes[CONNECTOR_ACCOUNT_STORAGE_KEY].newValue);
+			if (changes[CONNECTOR_ACCOUNT_STORAGE_KEY]) {
+				freeLimitAccountChanged(changes[CONNECTOR_ACCOUNT_STORAGE_KEY].newValue);
+				chatgptNoticeAccountChanged(changes[CONNECTOR_ACCOUNT_STORAGE_KEY].newValue);
+			}
 			// Onhand Free said how much of today's limit is used, or that the
 			// limit changed with a sign-in.
 			if (changes[FREE_USAGE_STORAGE_KEY]) {
@@ -9785,8 +9994,11 @@
 		});
 	}
 
-	void showWhatsNewAfterUpdate().catch(() => {});
-	void maybeShowRatingPrompt().catch(() => {});
+	// The note about an update goes first: the ChatGPT notice waits while it shows.
+	void showWhatsNewAfterUpdate()
+		.catch(() => {})
+		.then(maybeShowBetweenQuestionsPrompt)
+		.catch(() => {});
 	void readLocalFileAccess()
 		.catch(() => false)
 		.then((allowed) => {

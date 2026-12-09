@@ -629,6 +629,7 @@ await test("use is counted by tool and app from fixed names only, whatever an ap
 	assert.equal(connector.usageFeatureName("read_open_page", { client: "Claude Code", via: "local" }), "connector_read_claude_code");
 	assert.equal(connector.usageFeatureName("highlight_on_page", { client: "ChatGPT", via: "account" }), "connector_highlight_chatgpt");
 	assert.equal(connector.usageFeatureName("list_open_tabs", { client: "Codex", via: "local" }), "connector_tabs_codex");
+	assert.equal(connector.usageFeatureName("read_open_page", { client: "Codex", via: "account" }), "connector_read_chatgpt");
 	// A name Onhand does not know, including one made to look like a field, is "other".
 	for (const client of ["Some Agent 9000", "constructor", "claude_code; DROP", "", undefined]) {
 		assert.equal(connector.usageFeatureName("read_open_page", { client, via: "account" }), "connector_read_other");
@@ -753,8 +754,11 @@ await test("highlight: the marks are handed over to be kept, each placed one com
 		await connector.runTool("highlight_on_page", { highlights: [{ quote: "another passage" }] }, browser.deps, { client: "Claude Code", via });
 		assert.equal(recorded.at(-1).client, shown, `via ${via}`);
 	}
-	await connector.runTool("highlight_on_page", { highlights: [{ quote: "another passage" }] }, browser.deps, { client: "Codex", via: "account" });
-	assert.equal(recorded.at(-1).client, "Codex");
+	// ChatGPT's plugin came over the relay as "Codex" (2026-12-07): there it is shown as ChatGPT, and the program on this computer keeps its name.
+	for (const [via, shown] of [["account", "ChatGPT"], ["local", "Codex"], [undefined, "Codex"]]) {
+		await connector.runTool("highlight_on_page", { highlights: [{ quote: "another passage" }] }, browser.deps, { client: "Codex", via });
+		assert.equal(recorded.at(-1).client, shown, `Codex via ${via}`);
+	}
 	recorded.length = 1;
 
 	// Nothing placed: nothing to keep. A failure to keep the marks does not fail the call: they are on the page.
@@ -1368,7 +1372,11 @@ await test("account sign-in: the page is given only a hash of the browser's secr
 
 	// A started sign-in is good for a quarter of an hour.
 	const now = Date.now();
-	assert.deepEqual(connector.pendingAccountSignIn({ state, verifier, at: now - 60_000 }, now), { state, verifier, usageOnly: false });
+	assert.deepEqual(connector.pendingAccountSignIn({ state, verifier, at: now - 60_000 }, now), { state, verifier, usageOnly: false, next: "" });
+	// A sign-in started with "Add to ChatGPT" goes on to Onhand's page there, and to nowhere else a stored value might name.
+	assert.equal(connector.pendingAccountSignIn({ state, verifier, at: now, next: "chatgpt" }, now).next, "chatgpt");
+	assert.equal(connector.pendingAccountSignIn({ state, verifier, at: now, next: "https://example.com/" }, now).next, "");
+	assert.match(connector.CHATGPT_PLUGIN_URL, /^https:\/\/chatgpt\.com\/plugins\/plugin_asdk_app_[0-9a-f]{32}$/);
 	// What the sign-in was started for is kept with it, and only a plain yes counts.
 	assert.equal(connector.pendingAccountSignIn({ state, verifier, at: now, usageOnly: true }, now).usageOnly, true);
 	assert.equal(connector.pendingAccountSignIn({ state, verifier, at: now, usageOnly: "true" }, now).usageOnly, false);
@@ -1476,6 +1484,132 @@ await test("Onhand Free's higher limit: a signed-in browser signs its id and the
 	assert.ok(sidebar.includes('globalThis.browser.permissions.request({ data_collection: ["authenticationInfo", "personallyIdentifyingInfo"] })'));
 	const packaging = readFileSync(new URL("./package-extension.mjs", import.meta.url), "utf8");
 	assert.ok(packaging.includes('optional: ["technicalAndInteraction", "authenticationInfo", "personallyIdentifyingInfo"]'), "the Firefox build declares what an account sends as optional");
+});
+
+// The service worker's own functions, taken from its source and run against
+// stand-ins for the browser, the relay and what is stored.
+function workerFunctions(names) {
+	const source = readFileSync(new URL("../packages/browser-extension/background.js", import.meta.url), "utf8");
+	return names.map((name) => {
+		const start = source.indexOf(`async function ${name}(`);
+		assert.notEqual(start, -1, `${name} not found in the service worker`);
+		const bodyStart = source.indexOf("{\n", source.indexOf(") {\n", start));
+		let depth = 0;
+		for (let index = bodyStart; index < source.length; index += 1) {
+			if (source[index] === "{") depth += 1;
+			if (source[index] === "}" && --depth === 0) return source.slice(start, index + 1);
+		}
+		return assert.fail(`${name} has no end`);
+	}).join("\n");
+}
+
+await test("Add to ChatGPT: a signed-in browser goes straight to Onhand's page in ChatGPT, one that is not signs in first and the page opens in the sign-in's place, and chat apps that were off are turned on", async () => {
+	const WEB = connector.ENABLED_STORAGE_KEY;
+	const LOCAL = connector.LOCAL_ENABLED_STORAGE_KEY;
+	const PENDING = connector.ACCOUNT_PENDING_STORAGE_KEY;
+	const account = { browserId: "ab".repeat(16), browserKey: connector.generatePairingCode(), email: "reader@example.com" };
+	// open: the tabs the browser has, by id.
+	const worker = ({ stored = {}, firefox = false, relayUp = true, open = {} } = {}) => {
+		const local = { ...stored };
+		const session = {};
+		const tabs = { created: [], removed: [] };
+		const read = (from) => async (defaults) => Object.fromEntries(Object.entries(defaults).map(([key, value]) => [key, key in from ? from[key] : value]));
+		const chrome = {
+			storage: { local: { get: read(local), set: async (items) => void Object.assign(local, items) } },
+			tabs: {
+				create: async (tab) => void tabs.created.push(tab),
+				get: async (id) => (id in open ? { id, ...open[id] } : Promise.reject(new Error("No tab with that id."))),
+				remove: async (id) => void tabs.removed.push(id),
+			},
+		};
+		const run = new Function(
+			"chrome", "globalThis", "IS_FIREFOX", "ONHAND_THEME_STORAGE_KEY", "fetch", "connectorAccount", "connectorRelayUrl", "connectorSessionStorage", "connectorBrowserName", "postToConnectorRelay", "getOnhandBrowserRuntime",
+			`${workerFunctions(["startConnectorAccountSignIn", "addOnhandToChatgpt", "finishConnectorAccountSignIn"])}\nreturn { addOnhandToChatgpt, startConnectorAccountSignIn, finishConnectorAccountSignIn };`,
+		)(
+			chrome,
+			{ OnhandConnector: connector },
+			firefox,
+			"onhandTheme",
+			async () => ({ ok: relayUp }),
+			async () => connector.accountFromStored(local[connector.ACCOUNT_STORAGE_KEY]),
+			async () => "",
+			() => ({ get: read(session), set: async (items) => void Object.assign(session, items), remove: async (key) => void delete session[key] }),
+			() => "Chrome on macOS",
+			async () => ({ ok: true, json: async () => account }),
+			() => ({ refreshFreeTierUsage: async () => {} }),
+		);
+		return { ...run, local, session, tabs };
+	};
+	const opener = { id: 7, index: 2, windowId: 1 };
+	const landing = (state) => `https://connect.useonhand.com/account/browser-connected#state=${state}&grant=${connector.generatePairingCode()}`;
+
+	// Signed in, chat apps on: Onhand's page in ChatGPT, beside the tab the reader is on.
+	const ready = worker({ stored: { [connector.ACCOUNT_STORAGE_KEY]: account, [WEB]: true, [LOCAL]: false } });
+	assert.deepEqual(await ready.addOnhandToChatgpt(opener), { ok: true, step: "opened" });
+	assert.deepEqual(ready.tabs.created, [{ url: connector.CHATGPT_PLUGIN_URL, openerTabId: 7, index: 3, windowId: 1 }]);
+	assert.deepEqual([ready.local[WEB], ready.local[LOCAL]], [true, false], "nothing to turn on");
+	// From the side panel there is no tab to open beside.
+	const panel = worker({ stored: { [connector.ACCOUNT_STORAGE_KEY]: account, [WEB]: true } });
+	await panel.addOnhandToChatgpt(undefined);
+	assert.deepEqual(panel.tabs.created, [{ url: connector.CHATGPT_PLUGIN_URL }]);
+
+	// Signed in for Onhand Free's limit, chat apps off: turned on, as the notice said, and the other switch left as it stood.
+	for (const [before, after] of [[{}, false], [{ [WEB]: false, [LOCAL]: null }, false], [{ [WEB]: false, [LOCAL]: true }, true]]) {
+		const off = worker({ stored: { [connector.ACCOUNT_STORAGE_KEY]: account, ...before } });
+		assert.deepEqual(await off.addOnhandToChatgpt(opener), { ok: true, step: "opened" });
+		assert.deepEqual([off.local[WEB], off.local[LOCAL]], [true, after]);
+		assert.equal(off.tabs.created.length, 1);
+	}
+
+	// Not signed in: the usual sign-in page (never the one for the limit alone), and nothing turned on by the click.
+	const fresh = worker({ open: { 31: { index: 3, windowId: 1, openerTabId: 7 } } });
+	assert.deepEqual(await fresh.addOnhandToChatgpt(opener), { ok: true, step: "sign-in" });
+	assert.equal(fresh.tabs.created.length, 1);
+	const signIn = new URL(fresh.tabs.created[0].url);
+	assert.equal(`${signIn.origin}${signIn.pathname}`, "https://connect.useonhand.com/account/connect-browser");
+	assert.equal(signIn.searchParams.has("for"), false);
+	assert.equal(fresh.session[PENDING].next, "chatgpt");
+	assert.equal(WEB in fresh.local, false);
+	// The sign-in done: the browser is signed in with chat apps on, and Onhand's page in ChatGPT opens where the
+	// sign-in's tab was. A new tab, so that Back there does not lead to the sign-in's last page.
+	fresh.tabs.created.length = 0;
+	assert.deepEqual(await fresh.finishConnectorAccountSignIn(31, landing(fresh.session[PENDING].state)), { finished: true });
+	assert.deepEqual(fresh.local[connector.ACCOUNT_STORAGE_KEY], account);
+	assert.equal(fresh.local[WEB], true);
+	assert.deepEqual(fresh.tabs.created, [{ url: connector.CHATGPT_PLUGIN_URL, index: 3, windowId: 1, openerTabId: 7 }]);
+	assert.deepEqual(fresh.tabs.removed, [31]);
+	// A sign-in tab the browser no longer has: the page still opens.
+	const closed = worker();
+	await closed.addOnhandToChatgpt(opener);
+	closed.tabs.created.length = 0;
+	assert.deepEqual(await closed.finishConnectorAccountSignIn(31, landing(closed.session[PENDING].state)), { finished: true });
+	assert.deepEqual(closed.tabs.created, [{ url: connector.CHATGPT_PLUGIN_URL }]);
+
+	// Any other sign-in ends as before: its tab closes.
+	for (const options of [{}, { forUsage: true }]) {
+		const usual = worker();
+		assert.deepEqual(await usual.startConnectorAccountSignIn(opener, options), { ok: true });
+		assert.equal("next" in usual.session[PENDING], false);
+		usual.tabs.created.length = 0;
+		assert.deepEqual(await usual.finishConnectorAccountSignIn(32, landing(usual.session[PENDING].state)), { finished: true });
+		assert.deepEqual([usual.tabs.created, usual.tabs.removed], [[], [32]]);
+	}
+	// A sign-in for the limit alone never leads on to ChatGPT, whatever asked for it.
+	const limitOnly = worker();
+	await limitOnly.startConnectorAccountSignIn(opener, { forUsage: true, next: "chatgpt" });
+	assert.equal("next" in limitOnly.session[PENDING], false);
+
+	// A relay that cannot be reached, and Firefox: said, with nothing opened or changed.
+	const down = worker({ relayUp: false });
+	assert.deepEqual(await down.addOnhandToChatgpt(opener), { ok: false, error: "Onhand's sign-in cannot be reached right now. Check your connection and try again." });
+	const gecko = worker({ firefox: true, stored: { [connector.ACCOUNT_STORAGE_KEY]: account } });
+	assert.equal((await gecko.addOnhandToChatgpt(opener)).ok, false);
+	for (const none of [down, gecko]) assert.deepEqual([none.tabs.created, WEB in none.local], [[], false]);
+
+	// Only Onhand's own pages can ask for any of it.
+	const source = readFileSync(new URL("../packages/browser-extension/background.js", import.meta.url), "utf8");
+	const handler = source.slice(source.indexOf('if (message?.type === "connector:chatgpt:add") {'), source.indexOf("sendResponse(await addOnhandToChatgpt(_sender?.tab));"));
+	assert.ok(handler.includes('if (!String(_sender?.url || "").startsWith(chrome.runtime.getURL(""))) {'));
 });
 
 await test("account link: a signed-in browser is routed by its id, sends its key only inside the connection, runs calls only for a relay that proves it holds the key, and says why a connection ended", async () => {
