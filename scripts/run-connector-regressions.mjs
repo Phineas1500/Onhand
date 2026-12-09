@@ -701,6 +701,14 @@ await test("no private link: the extension builds no address that carries the pa
 	// something unseen read like the private link it replaced.
 	assert.match(page, /<code id="connectorAccountAddress">https:\/\/connect\.useonhand\.com\/mcp<\/code>\s*<button id="copyConnectorAccountAddress" type="button" class="small" aria-label="Copy the address">Copy<\/button>/);
 	assert.equal(page.includes("Copy connector address"), false);
+	// ChatGPT is added from Onhand's page in its plugin directory and by no other route: its line is a link there,
+	// the same address the side panel's notice opens, and the pasted address is Claude's alone.
+	assert.ok(page.includes(`<a id="connectorChatgptPlugin" class="button" href="${connector.CHATGPT_PLUGIN_URL}" target="_blank" rel="noopener">Open it in ChatGPT</a>`));
+	assert.match(script, /document\.getElementById\("connectorChatgptPlugin"\)\.href = connector\.CHATGPT_PLUGIN_URL;/);
+	const signedIn = page.slice(page.indexOf('id="connectorAccountSignedIn"'), page.indexOf('id="connectorAccountSignOut"'));
+	assert.ok(signedIn.indexOf("<strong>ChatGPT:</strong> install Onhand's plugin") < signedIn.indexOf("<strong>Claude:</strong> add a custom connector with this address"));
+	for (const gone of ["Address for ChatGPT", "ChatGPT or Claude asks for a custom connector"]) assert.equal(page.includes(gone), false, gone);
+	assert.equal(/ChatGPT[^<]{0,80}custom connector/.test(page), false, "nothing sends a ChatGPT user to the custom connector route");
 	assert.match(script, /connectorAccountAddressEl\.textContent = connector\.accountEndpoint\(settings\.relayUrl\);/);
 	assert.doesNotMatch(script, /connectorLink\(/);
 	// The pairing code is made for the local program's switch alone.
