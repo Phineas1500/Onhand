@@ -126,7 +126,9 @@ The extension uses powerful browser APIs, including debugging and scripting APIs
 
 ## Contact
 
-For privacy questions or support requests, open an issue in the [Onhand GitHub repository](https://github.com/Phineas1500/Onhand/issues).
+For privacy questions, or to have something deleted (for example an email address you left in the removal survey), write to [support@useonhand.com](mailto:support@useonhand.com).
+
+For bugs and other support requests you can also open an issue in the [Onhand GitHub repository](https://github.com/Phineas1500/Onhand/issues). GitHub issues are public, so leave private details out of them.
 
 Onhand
 
