@@ -594,7 +594,7 @@ async function assertPdfQuotesMatchDespitePunctuationAndMissingWords() {
 	const names = [
 		"normalizeText", "isSearchableChar", "normalizeSearchChar", "pdfTextNodeBoundaryNeedsSpace", "rangeTextWithPdfBoundarySpaces", "buildNormalizedTextMap",
 		"buildSearchText", "normalizeSearchText", "compactSearchText", "collectMatchIndices", "commonSuffixLength", "commonPrefixLength", "scoreContextAt",
-		"pickMatchIndex", "extractNormalizedContext", "rangeFromMapPositions", "findFuzzyTokenRange", "findMappedTextRange", "findNearPdfTextMatch",
+		"pickMatchIndex", "extractNormalizedContext", "extendRangeOverQuoteMarks", "rangeFromMapPositions", "findFuzzyTokenRange", "findMappedTextRange", "findNearPdfTextMatch",
 	];
 	const viewer = loadFunctions(names, {
 		document: window.document, Node: window.Node, NodeFilter: window.NodeFilter, window,
@@ -611,6 +611,12 @@ async function assertPdfQuotesMatchDespitePunctuationAndMissingWords() {
 	assert.equal(plainQuotes?.fallback, undefined, "plain quotes for curly ones is an exact match");
 	assert.match(plainQuotes.matchedText, /^He said “invest in wonderful businesses” and never looked back$/);
 	assert.ok(viewer.findMappedTextRange(first, "Charlie Munger - The Architect of Berkshire Hathaway"), "a hyphen for an en dash matches");
+
+	// A quote is matched on its letters and digits, so its highlight stopped
+	// short of the full stop or bracket it ends or begins with.
+	assert.match(viewer.findMappedTextRange(first, "never looked back at the earlier mistakes.").matchedText, /^never looked back at the earlier mistakes\.$/, "a quoted sentence keeps its full stop");
+	assert.match(viewer.findMappedTextRange(second, "[12] typically factor computation").matchedText, /^\[12\] typically factor computation$/, "a quote keeps the bracket it opens with");
+	assert.match(viewer.findMappedTextRange(first, "and never looked back.").matchedText, /^and never looked back$/, "a mark the page does not have there is not taken from its neighbour");
 
 	const withoutCitation = "Recurrent models typically factor computation along the symbol positions of the input and output sequences.";
 	assert.equal(viewer.findMappedTextRange(second, withoutCitation), null, "the exact passes don't skip the citation number");
@@ -757,6 +763,20 @@ async function assertPdfSearchFindsWordsWhenThePhraseIsAbsent() {
 	await assert.rejects(viewer.pdfSearch({ query: "  ", queries: [] }), /non-empty query/);
 }
 
+// A line whose words are separate text runs (justified text, a heading a
+// browser printed) was highlighted one box per word, with the spaces bare.
+function assertHighlightBoxesJoinAlongALine() {
+	const viewer = loadFunctions(["joinRectsAlongLines"], {});
+	const word = (left, top, width = 40) => ({ left, top, width, height: 12 });
+	assert.deepEqual(viewer.joinRectsAlongLines([word(10, 100), word(57, 100), word(105, 101)]), [{ left: 10, top: 100, width: 135, height: 13 }],
+		"words a space apart on one line are one box");
+	assert.equal(viewer.joinRectsAlongLines([word(10, 100), word(57, 100), word(10, 116)]).length, 2, "the next line is its own box");
+	assert.equal(viewer.joinRectsAlongLines([word(10, 100), word(80, 100)]).length, 2, "a column gutter is not bridged");
+	assert.deepEqual(viewer.joinRectsAlongLines([word(105, 100), word(57, 100), word(10, 100)]), [{ left: 10, top: 100, width: 135, height: 12 }],
+		"runs that follow one another leftward join too");
+	assert.deepEqual(viewer.joinRectsAlongLines([word(10, 100)]), [word(10, 100)]);
+}
+
 function assertFirstAnnotationCreatedDuringTransientZoom() {
 	const dom = new JSDOM('<section class="page"></section>');
 	try {
@@ -765,7 +785,7 @@ function assertFirstAnnotationCreatedDuringTransientZoom() {
 		let width = 100, height = 150;
 		Object.defineProperties(page, { clientWidth: { get: () => width }, clientHeight: { get: () => height } });
 		page.getBoundingClientRect = () => ({ left: 0, top: 0, width: 200, height: 300 });
-		const viewer = loadFunctions(["getPageLayoutSize", "clampPdfRectToPageSize", "rangeRectsForPage", "unionRects", "ensureAnnotationLayer", "refreshPdfAnnotationLayers"], {
+		const viewer = loadFunctions(["getPageLayoutSize", "clampPdfRectToPageSize", "joinRectsAlongLines", "rangeRectsForPage", "unionRects", "ensureAnnotationLayer", "refreshPdfAnnotationLayers"], {
 			document, currentScale: 2, committedScale: 1, getPdfPages: () => [page],
 			textSegmentRectsForPage: () => [],
 			parsePdfAnchor: (mark) => JSON.parse(mark.getAttribute("data-onhand-pdf-anchor")),
@@ -1181,6 +1201,7 @@ await assertCitationAndHighlightSearchSurvivePageFailures();
 await assertPdfQuotesMatchDespitePunctuationAndMissingWords();
 await assertPdfSearchFindsWordsWhenThePhraseIsAbsent();
 assertFirstAnnotationCreatedDuringTransientZoom();
+assertHighlightBoxesJoinAlongALine();
 await assertPdfScrollRestoresInsideViewerWithPausedFrames();
 await assertViewerAnswersAreNotSentAgain();
 await assertGenericScrollSettlesWithPausedFrames();

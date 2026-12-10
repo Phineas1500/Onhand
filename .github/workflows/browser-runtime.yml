@@ -72,7 +72,7 @@ jobs:
 
   browser-workflows:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -99,6 +99,13 @@ jobs:
           # flag; normal/local browser launches retain their default sandbox.
           ONHAND_TEST_BROWSER_FLAGS: --disable-dev-shm-usage --no-sandbox
           ONHAND_TEST_ARTIFACT_DIR: tmp/browser-workflows
+
+      # Headless, so no Xvfb. The pictures land with the evidence saved below.
+      - name: Measure PDF highlight alignment
+        run: npm run test:pdf-highlight-alignment -- --out tmp/browser-workflows/pdf-highlight-alignment
+        env:
+          ONHAND_TEST_BROWSER: ${{ steps.chrome.outputs.chrome-path }}
+          ONHAND_TEST_BROWSER_FLAGS: --disable-dev-shm-usage --no-sandbox
 
       - name: Save browser validation evidence
         if: always()
