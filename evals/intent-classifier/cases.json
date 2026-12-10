@@ -16,7 +16,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -35,7 +37,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -54,7 +58,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -73,7 +79,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -92,7 +100,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -111,7 +121,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -130,7 +142,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -149,7 +163,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -168,7 +184,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -187,7 +205,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -206,7 +226,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -221,7 +243,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -236,7 +260,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -255,7 +281,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -274,7 +302,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -293,7 +323,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -312,7 +344,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -331,7 +365,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -350,7 +386,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -369,7 +407,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -388,7 +428,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -407,7 +449,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -426,7 +470,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -445,7 +491,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -464,7 +512,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -483,7 +533,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -502,7 +554,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -521,7 +575,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -540,7 +596,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -559,7 +617,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -578,7 +638,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": null,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": null,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -597,7 +659,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -616,7 +680,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -635,7 +701,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -654,7 +722,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -673,7 +743,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-07 sessions and PR #52 review"
   },
@@ -697,7 +769,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -721,7 +795,9 @@
     "asksForQuiz": true,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -745,7 +821,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -769,7 +847,9 @@
     "asksForQuiz": null,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -793,7 +873,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -817,7 +899,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -841,7 +925,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -865,7 +951,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -889,7 +977,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -913,7 +1003,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": true,
-    "asksForOutsideSources": null
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -937,7 +1029,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -961,7 +1055,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -985,7 +1081,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1009,7 +1107,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1033,7 +1133,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1057,7 +1159,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1081,7 +1185,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1105,7 +1211,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1129,7 +1237,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1153,7 +1263,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1177,7 +1289,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1201,7 +1315,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1225,7 +1341,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1249,7 +1367,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1273,7 +1393,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1297,7 +1419,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1321,7 +1445,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1345,7 +1471,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1369,7 +1497,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1393,7 +1523,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1417,7 +1549,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1441,7 +1575,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1465,7 +1601,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1489,7 +1627,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1513,7 +1653,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1537,7 +1679,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1561,7 +1705,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1585,7 +1731,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1609,7 +1757,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1633,7 +1783,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1657,7 +1809,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1681,7 +1835,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1705,7 +1861,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1729,7 +1887,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1753,7 +1913,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1777,7 +1939,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1801,7 +1965,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1825,7 +1991,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1849,7 +2017,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1873,7 +2043,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1897,7 +2069,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1921,7 +2095,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1945,7 +2121,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1969,7 +2147,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -1993,7 +2173,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": true
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2017,7 +2199,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": null
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": null,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2041,7 +2225,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2065,7 +2251,9 @@
     "asksForQuiz": false,
     "asksForHint": null,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2089,7 +2277,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2113,7 +2303,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2137,7 +2329,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2161,7 +2355,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2185,7 +2381,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2209,7 +2407,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2233,7 +2433,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2257,7 +2459,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2281,7 +2485,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2305,7 +2511,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2329,7 +2537,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2353,7 +2563,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2377,7 +2589,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2401,7 +2615,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2422,7 +2638,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2446,7 +2664,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2470,7 +2690,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2494,7 +2716,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2518,7 +2742,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2542,7 +2768,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2566,7 +2794,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2590,7 +2820,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2614,7 +2846,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2638,7 +2872,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2662,7 +2898,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2686,7 +2924,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2710,7 +2950,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2734,7 +2976,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2758,7 +3002,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2782,7 +3028,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": null
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": true,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2806,7 +3054,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2830,7 +3080,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2854,7 +3106,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2878,7 +3132,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2902,7 +3158,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2926,7 +3184,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2950,7 +3210,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2974,7 +3236,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -2998,7 +3262,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "eval suites and 2026-10 edge cases"
   },
@@ -3022,7 +3288,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3046,7 +3314,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3070,7 +3340,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3094,7 +3366,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3118,7 +3392,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3142,7 +3418,9 @@
     "asksForQuiz": false,
     "asksForHint": null,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3166,7 +3444,9 @@
     "asksForQuiz": false,
     "asksForHint": true,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3189,7 +3469,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3213,7 +3495,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3237,7 +3521,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3261,7 +3547,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3285,7 +3573,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3309,7 +3599,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3333,7 +3625,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3357,7 +3651,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3381,7 +3677,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3405,7 +3703,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3428,7 +3728,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3452,7 +3754,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3476,7 +3780,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3500,7 +3806,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3522,7 +3830,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3546,7 +3856,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3570,7 +3882,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3594,7 +3908,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3618,7 +3934,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3642,7 +3960,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3666,7 +3986,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3690,7 +4012,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3714,7 +4038,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3738,7 +4064,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3761,7 +4089,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3785,7 +4115,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3809,7 +4141,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": null
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3833,7 +4167,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3857,7 +4193,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3881,7 +4219,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3905,7 +4245,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3929,7 +4271,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3953,7 +4297,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 held out from Decisions wording tuning"
   },
@@ -3970,7 +4316,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests"
   },
@@ -3987,7 +4335,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests"
   },
@@ -4004,7 +4354,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests"
   },
@@ -4021,7 +4373,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests"
   },
@@ -4038,7 +4392,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests"
   },
@@ -4055,7 +4411,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests"
   },
@@ -4072,7 +4430,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests"
   },
@@ -4089,7 +4449,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests"
   },
@@ -4106,7 +4468,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests"
   },
@@ -4123,7 +4487,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests"
   },
@@ -4140,7 +4506,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests"
   },
@@ -4157,7 +4525,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests"
   },
@@ -4174,7 +4544,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests"
   },
@@ -4191,7 +4563,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests"
   },
@@ -4208,7 +4582,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests"
   },
@@ -4225,7 +4601,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests"
   },
@@ -4242,7 +4620,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests"
   },
@@ -4259,7 +4639,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests"
   },
@@ -4276,7 +4658,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests"
   },
@@ -4293,7 +4677,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests"
   },
@@ -4310,7 +4696,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests"
   },
@@ -4327,7 +4715,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests"
   },
@@ -4344,7 +4734,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests"
   },
@@ -4361,7 +4753,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": null
    },
    "source": "2026-10-07 page-mark requests"
   },
@@ -4378,7 +4772,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests"
   },
@@ -4395,7 +4791,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests"
   },
@@ -4412,7 +4810,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests"
   },
@@ -4429,7 +4829,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests"
   },
@@ -4446,7 +4848,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests"
   },
@@ -4463,7 +4867,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests"
   },
@@ -4480,7 +4886,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests"
   },
@@ -4497,7 +4905,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests"
   },
@@ -4514,7 +4924,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests, held out from wording tuning"
   },
@@ -4531,7 +4943,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests, held out from wording tuning"
   },
@@ -4548,7 +4962,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests, held out from wording tuning"
   },
@@ -4565,7 +4981,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests, held out from wording tuning"
   },
@@ -4582,7 +5000,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests, held out from wording tuning"
   },
@@ -4599,7 +5019,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": null
    },
    "source": "2026-10-07 page-mark requests, held out from wording tuning"
   },
@@ -4616,7 +5038,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests, held out from wording tuning"
   },
@@ -4633,7 +5057,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests, held out from wording tuning"
   },
@@ -4650,7 +5076,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests, held out from wording tuning"
   },
@@ -4667,7 +5095,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 page-mark requests, held out from wording tuning"
   },
@@ -4684,7 +5114,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 highlight- and note-only requests"
   },
@@ -4701,7 +5133,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 highlight- and note-only requests"
   },
@@ -4718,7 +5152,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 highlight- and note-only requests"
   },
@@ -4735,7 +5171,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 highlight- and note-only requests"
   },
@@ -4752,7 +5190,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 highlight- and note-only requests"
   },
@@ -4769,7 +5209,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 highlight- and note-only requests"
   },
@@ -4786,7 +5228,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 highlight- and note-only requests"
   },
@@ -4803,7 +5247,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 highlight- and note-only requests"
   },
@@ -4820,7 +5266,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 highlight- and note-only requests"
   },
@@ -4837,7 +5285,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 highlight- and note-only requests"
   },
@@ -4854,7 +5304,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 highlight- and note-only requests, held out from wording tuning"
   },
@@ -4871,7 +5323,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 highlight- and note-only requests, held out from wording tuning"
   },
@@ -4888,7 +5342,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 highlight- and note-only requests, held out from wording tuning"
   },
@@ -4905,7 +5361,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 highlight- and note-only requests, held out from wording tuning"
   },
@@ -4922,7 +5380,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 highlight- and note-only requests, held out from wording tuning"
   },
@@ -4939,7 +5399,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 highlight- and note-only requests, held out from wording tuning"
   },
@@ -4956,7 +5418,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 highlight- and note-only requests, held out from wording tuning"
   },
@@ -4973,7 +5437,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 highlight- and note-only requests, held out from wording tuning"
   },
@@ -4987,7 +5453,9 @@
     "asksForQuiz": true,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5001,7 +5469,9 @@
     "asksForQuiz": true,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5015,7 +5485,9 @@
     "asksForQuiz": true,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5029,7 +5501,9 @@
     "asksForQuiz": true,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5043,7 +5517,9 @@
     "asksForQuiz": true,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5057,7 +5533,9 @@
     "asksForQuiz": true,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5071,7 +5549,9 @@
     "asksForQuiz": true,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5085,7 +5565,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5099,7 +5581,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5113,7 +5597,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5127,7 +5613,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5141,7 +5629,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5155,7 +5645,9 @@
     "asksForQuiz": false,
     "asksForHint": true,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5169,7 +5661,9 @@
     "asksForQuiz": false,
     "asksForHint": true,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5183,7 +5677,9 @@
     "asksForQuiz": false,
     "asksForHint": true,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5197,7 +5693,9 @@
     "asksForQuiz": false,
     "asksForHint": true,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5211,7 +5709,9 @@
     "asksForQuiz": false,
     "asksForHint": true,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5225,7 +5725,9 @@
     "asksForQuiz": false,
     "asksForHint": true,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5239,7 +5741,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5253,7 +5757,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5267,7 +5773,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5281,7 +5789,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5295,7 +5805,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5309,7 +5821,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": true,
-    "asksForOutsideSources": null
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5323,7 +5837,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": true,
-    "asksForOutsideSources": true
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5337,7 +5853,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": true,
-    "asksForOutsideSources": null
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5351,7 +5869,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": true,
-    "asksForOutsideSources": null
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5365,7 +5885,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": true,
-    "asksForOutsideSources": null
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5379,7 +5901,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": true,
-    "asksForOutsideSources": null
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5393,7 +5917,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5407,7 +5933,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5421,7 +5949,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5435,7 +5965,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": null
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": true,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5449,7 +5981,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": true
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5463,7 +5997,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5477,7 +6013,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": null,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5491,7 +6029,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests"
   },
@@ -5505,7 +6045,9 @@
     "asksForQuiz": true,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests, held out from wording tuning"
   },
@@ -5519,7 +6061,9 @@
     "asksForQuiz": true,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests, held out from wording tuning"
   },
@@ -5533,7 +6077,9 @@
     "asksForQuiz": true,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests, held out from wording tuning"
   },
@@ -5547,7 +6093,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests, held out from wording tuning"
   },
@@ -5561,7 +6109,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests, held out from wording tuning"
   },
@@ -5575,7 +6125,9 @@
     "asksForQuiz": false,
     "asksForHint": true,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests, held out from wording tuning"
   },
@@ -5589,7 +6141,9 @@
     "asksForQuiz": false,
     "asksForHint": true,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests, held out from wording tuning"
   },
@@ -5603,7 +6157,9 @@
     "asksForQuiz": false,
     "asksForHint": true,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests, held out from wording tuning"
   },
@@ -5617,7 +6173,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests, held out from wording tuning"
   },
@@ -5631,7 +6189,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests, held out from wording tuning"
   },
@@ -5645,7 +6205,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": true,
-    "asksForOutsideSources": null
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests, held out from wording tuning"
   },
@@ -5659,7 +6221,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": true,
-    "asksForOutsideSources": null
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests, held out from wording tuning"
   },
@@ -5673,7 +6237,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": true,
-    "asksForOutsideSources": null
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests, held out from wording tuning"
   },
@@ -5687,7 +6253,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": null
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests, held out from wording tuning"
   },
@@ -5701,7 +6269,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-07 quiz, hint and cited-source requests, held out from wording tuning"
   },
@@ -5716,7 +6286,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-14 student-pages eval: read as a cited-source question, so a retry chased a reference and replaced the answer"
   },
@@ -5731,7 +6303,9 @@
     "asksForQuiz": false,
     "asksForHint": false,
     "asksAboutCitedSource": true,
-    "asksForOutsideSources": null
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-10-14 counterpart: a numbered reference is a cited source"
   },
@@ -5747,7 +6321,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": true
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -5763,7 +6339,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": true
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -5779,7 +6357,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": true
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -5795,7 +6375,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": true
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -5811,7 +6393,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": true
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": true,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -5827,7 +6411,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": true
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -5843,7 +6429,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": true
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": null
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -5859,7 +6447,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": true
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -5875,7 +6465,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": true
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": true,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -5891,7 +6483,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": true
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -5907,7 +6501,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": true
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -5923,7 +6519,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": true
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -5939,7 +6537,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": true
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -5955,7 +6555,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": true
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -5971,7 +6573,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": true
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -5987,7 +6591,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": true
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -6003,7 +6609,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": true
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -6019,7 +6627,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": true
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -6035,7 +6645,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": true
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -6051,7 +6663,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": true
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": true,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -6067,7 +6681,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -6083,7 +6699,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -6099,7 +6717,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -6115,7 +6735,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -6131,7 +6753,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -6147,7 +6771,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -6163,7 +6789,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -6179,7 +6807,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -6195,7 +6825,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -6211,7 +6843,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -6227,7 +6861,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -6243,7 +6879,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -6259,7 +6897,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -6275,7 +6915,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -6291,7 +6933,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page"
   },
@@ -6307,7 +6951,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": true
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": null,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page, held out from wording tuning"
   },
@@ -6323,7 +6969,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": true
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page, held out from wording tuning"
   },
@@ -6339,7 +6987,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": true
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page, held out from wording tuning"
   },
@@ -6355,7 +7005,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": true
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page, held out from wording tuning"
   },
@@ -6371,7 +7023,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": true
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page, held out from wording tuning"
   },
@@ -6387,7 +7041,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": true
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page, held out from wording tuning"
   },
@@ -6403,7 +7059,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": true
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page, held out from wording tuning"
   },
@@ -6419,7 +7077,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": true
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page, held out from wording tuning"
   },
@@ -6435,7 +7095,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page, held out from wording tuning"
   },
@@ -6451,7 +7113,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page, held out from wording tuning"
   },
@@ -6467,7 +7131,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
    },
    "source": "2026-12-10 requests to go beyond the open page, held out from wording tuning"
   },
@@ -6483,7 +7149,9 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
    },
    "source": "2026-12-10 requests to go beyond the open page, held out from wording tuning"
   },
@@ -6499,9 +7167,1379 @@
     "forbidsNotes": false,
     "asksForQuiz": false,
     "asksForHint": false,
-    "asksForOutsideSources": false
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
    },
    "source": "2026-12-10 requests to go beyond the open page, held out from wording tuning"
+  },
+  {
+   "prompt": "is this information true?",
+   "page": {
+    "title": "Photosynthesis - Wikipedia",
+    "url": "https://en.wikipedia.org/wiki/Photosynthesis"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": true,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "Is that actually right?",
+   "page": {
+    "title": "City council approves new bike lanes | Example Daily",
+    "url": "https://news.example.com/local/bike-lanes"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": true,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "Can I trust what this article says?",
+   "page": {
+    "title": "How much water should you drink a day? | Example Health",
+    "url": "https://health.example.com/hydration"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": true,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "is this still accurate in 2026?",
+   "page": {
+    "title": "How much water should you drink a day? | Example Health",
+    "url": "https://health.example.com/hydration"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": true,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "Verify this claim for me.",
+   "page": {
+    "title": "City council approves new bike lanes | Example Daily",
+    "url": "https://news.example.com/local/bike-lanes"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": true,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "Double-check that, I think the page is wrong.",
+   "page": {
+    "title": "Photosynthesis - Wikipedia",
+    "url": "https://en.wikipedia.org/wiki/Photosynthesis"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": true,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "¿Es verdad lo que dice esta página?",
+   "page": {
+    "title": "How much water should you drink a day? | Example Health",
+    "url": "https://health.example.com/hydration"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": true,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "これは本当ですか？",
+   "page": {
+    "title": "City council approves new bike lanes | Example Daily",
+    "url": "https://news.example.com/local/bike-lanes"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": true,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "Est-ce que c'est vrai ?",
+   "page": {
+    "title": "Photosynthesis - Wikipedia",
+    "url": "https://en.wikipedia.org/wiki/Photosynthesis"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": true,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "is this legit or is it made up",
+   "page": {
+    "title": "City council approves new bike lanes | Example Daily",
+    "url": "https://news.example.com/local/bike-lanes"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": true,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "How accurate is this article?",
+   "page": {
+    "title": "How much water should you drink a day? | Example Health",
+    "url": "https://health.example.com/hydration"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": true,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "Are these numbers correct?",
+   "page": {
+    "title": "City council approves new bike lanes | Example Daily",
+    "url": "https://news.example.com/local/bike-lanes"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": true,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "Is it true that the page mentions a 2019 study?",
+   "page": {
+    "title": "A study of sleep and memory in adults",
+    "url": "https://journal.example.com/articles/sleep-memory"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "What does the true/false section at the end ask?",
+   "page": {
+    "title": "Week 4 problem set - Intro to Statistics",
+    "url": "https://courses.example.com/stats101/week4"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "Did I get this right? I wrote that the median is 14.",
+   "page": {
+    "title": "Week 4 problem set - Intro to Statistics",
+    "url": "https://courses.example.com/stats101/week4"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "Is my summary of this section correct?",
+   "page": {
+    "title": "Photosynthesis - Wikipedia",
+    "url": "https://en.wikipedia.org/wiki/Photosynthesis"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "Does the author say the results are reliable?",
+   "page": {
+    "title": "A study of sleep and memory in adults",
+    "url": "https://journal.example.com/articles/sleep-memory"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "Explain why this is true.",
+   "page": {
+    "title": "Photosynthesis - Wikipedia",
+    "url": "https://en.wikipedia.org/wiki/Photosynthesis"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "What does 'ground truth' mean here?",
+   "page": {
+    "title": "A study of sleep and memory in adults",
+    "url": "https://journal.example.com/articles/sleep-memory"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "Is this the right page for learning about map and filter?",
+   "page": {
+    "title": "Array.prototype.map() - JavaScript | MDN",
+    "url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/map"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "Does the source in footnote 3 back this up?",
+   "page": {
+    "title": "Photosynthesis - Wikipedia",
+    "url": "https://en.wikipedia.org/wiki/Photosynthesis"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": true,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "Which of these claims does the author think is false?",
+   "page": {
+    "title": "A study of sleep and memory in adults",
+    "url": "https://journal.example.com/articles/sleep-memory"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "Summarize the fact-checking process this newsroom describes.",
+   "page": {
+    "title": "City council approves new bike lanes | Example Daily",
+    "url": "https://news.example.com/local/bike-lanes"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "tell me more",
+   "page": {
+    "title": "Photosynthesis - Wikipedia",
+    "url": "https://en.wikipedia.org/wiki/Photosynthesis"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "go deeper",
+   "page": {
+    "title": "A study of sleep and memory in adults",
+    "url": "https://journal.example.com/articles/sleep-memory"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "can you elaborate?",
+   "page": {
+    "title": "Array.prototype.map() - JavaScript | MDN",
+    "url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/map"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "what else should I know about this?",
+   "page": {
+    "title": "How much water should you drink a day? | Example Health",
+    "url": "https://health.example.com/hydration"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "That's it? There has to be more to it.",
+   "page": {
+    "title": "Photosynthesis - Wikipedia",
+    "url": "https://en.wikipedia.org/wiki/Photosynthesis"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "expand on the second point",
+   "page": {
+    "title": "City council approves new bike lanes | Example Daily",
+    "url": "https://news.example.com/local/bike-lanes"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "Explain that in more depth.",
+   "page": {
+    "title": "Photosynthesis - Wikipedia",
+    "url": "https://en.wikipedia.org/wiki/Photosynthesis"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "más detalles, por favor",
+   "page": {
+    "title": "How much water should you drink a day? | Example Health",
+    "url": "https://health.example.com/hydration"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "もっと詳しく教えて",
+   "page": {
+    "title": "Photosynthesis - Wikipedia",
+    "url": "https://en.wikipedia.org/wiki/Photosynthesis"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "Erzähl mir mehr darüber.",
+   "page": {
+    "title": "City council approves new bike lanes | Example Daily",
+    "url": "https://news.example.com/local/bike-lanes"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "any other examples?",
+   "page": {
+    "title": "Array.prototype.map() - JavaScript | MDN",
+    "url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/map"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "and what else?",
+   "page": {
+    "title": "How much water should you drink a day? | Example Health",
+    "url": "https://health.example.com/hydration"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "Explain this page in detail.",
+   "page": {
+    "title": "Photosynthesis - Wikipedia",
+    "url": "https://en.wikipedia.org/wiki/Photosynthesis"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "Why do more people cycle to work now, according to this article?",
+   "page": {
+    "title": "City council approves new bike lanes | Example Daily",
+    "url": "https://news.example.com/local/bike-lanes"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "Make it shorter.",
+   "page": {
+    "title": "Photosynthesis - Wikipedia",
+    "url": "https://en.wikipedia.org/wiki/Photosynthesis"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "Say that in simpler words.",
+   "page": {
+    "title": "A study of sleep and memory in adults",
+    "url": "https://journal.example.com/articles/sleep-memory"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "Translate that into Spanish.",
+   "page": {
+    "title": "How much water should you drink a day? | Example Health",
+    "url": "https://health.example.com/hydration"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "What does 'more or less' mean in this sentence?",
+   "page": {
+    "title": "City council approves new bike lanes | Example Daily",
+    "url": "https://news.example.com/local/bike-lanes"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "Find more sources on this.",
+   "page": {
+    "title": "Photosynthesis - Wikipedia",
+    "url": "https://en.wikipedia.org/wiki/Photosynthesis"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "thanks, that helps",
+   "page": {
+    "title": "Photosynthesis - Wikipedia",
+    "url": "https://en.wikipedia.org/wiki/Photosynthesis"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "What year was it published?",
+   "page": {
+    "title": "A study of sleep and memory in adults",
+    "url": "https://journal.example.com/articles/sleep-memory"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "Give me a thorough walkthrough of this chapter.",
+   "page": {
+    "title": "Week 4 problem set - Intro to Statistics",
+    "url": "https://courses.example.com/stats101/week4"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "How many more steps are there after step 3?",
+   "page": {
+    "title": "Array.prototype.map() - JavaScript | MDN",
+    "url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/map"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth"
+  },
+  {
+   "prompt": "is that really the case?",
+   "page": {
+    "title": "City council approves new bike lanes | Example Daily",
+    "url": "https://news.example.com/local/bike-lanes"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": true,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth, held out from wording tuning"
+  },
+  {
+   "prompt": "Fact check: did this really happen the way the page says?",
+   "page": {
+    "title": "City council approves new bike lanes | Example Daily",
+    "url": "https://news.example.com/local/bike-lanes"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": true,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth, held out from wording tuning"
+  },
+  {
+   "prompt": "Stimmt diese Zahl noch?",
+   "page": {
+    "title": "How much water should you drink a day? | Example Health",
+    "url": "https://health.example.com/hydration"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": true,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth, held out from wording tuning"
+  },
+  {
+   "prompt": "can you confirm this is correct",
+   "page": {
+    "title": "Photosynthesis - Wikipedia",
+    "url": "https://en.wikipedia.org/wiki/Photosynthesis"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": true,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth, held out from wording tuning"
+  },
+  {
+   "prompt": "هل هذه المعلومات صحيحة؟",
+   "page": {
+    "title": "How much water should you drink a day? | Example Health",
+    "url": "https://health.example.com/hydration"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": true,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth, held out from wording tuning"
+  },
+  {
+   "prompt": "I'm not sure I believe this. Is it right?",
+   "page": {
+    "title": "City council approves new bike lanes | Example Daily",
+    "url": "https://news.example.com/local/bike-lanes"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": true,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth, held out from wording tuning"
+  },
+  {
+   "prompt": "is this outdated?",
+   "page": {
+    "title": "Array.prototype.map() - JavaScript | MDN",
+    "url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/map"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": true,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth, held out from wording tuning"
+  },
+  {
+   "prompt": "Is my answer to question 5 correct?",
+   "page": {
+    "title": "Week 4 problem set - Intro to Statistics",
+    "url": "https://courses.example.com/stats101/week4"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth, held out from wording tuning"
+  },
+  {
+   "prompt": "Does the article claim the bike lanes will cut traffic by 10%?",
+   "page": {
+    "title": "City council approves new bike lanes | Example Daily",
+    "url": "https://news.example.com/local/bike-lanes"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth, held out from wording tuning"
+  },
+  {
+   "prompt": "Why is this statement true?",
+   "page": {
+    "title": "Photosynthesis - Wikipedia",
+    "url": "https://en.wikipedia.org/wiki/Photosynthesis"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth, held out from wording tuning"
+  },
+  {
+   "prompt": "What evidence does the page give for this?",
+   "page": {
+    "title": "How much water should you drink a day? | Example Health",
+    "url": "https://health.example.com/hydration"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth, held out from wording tuning"
+  },
+  {
+   "prompt": "Is this the right formula to use for part c?",
+   "page": {
+    "title": "Week 4 problem set - Intro to Statistics",
+    "url": "https://courses.example.com/stats101/week4"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth, held out from wording tuning"
+  },
+  {
+   "prompt": "What does the paper cited here actually find?",
+   "page": {
+    "title": "How much water should you drink a day? | Example Health",
+    "url": "https://health.example.com/hydration"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": true,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth, held out from wording tuning"
+  },
+  {
+   "prompt": "dig into that a bit more",
+   "page": {
+    "title": "Photosynthesis - Wikipedia",
+    "url": "https://en.wikipedia.org/wiki/Photosynthesis"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
+   },
+   "source": "2026-12-10 truth checks and requests for more depth, held out from wording tuning"
+  },
+  {
+   "prompt": "can you unpack that further?",
+   "page": {
+    "title": "A study of sleep and memory in adults",
+    "url": "https://journal.example.com/articles/sleep-memory"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
+   },
+   "source": "2026-12-10 truth checks and requests for more depth, held out from wording tuning"
+  },
+  {
+   "prompt": "I want the long version",
+   "page": {
+    "title": "City council approves new bike lanes | Example Daily",
+    "url": "https://news.example.com/local/bike-lanes"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
+   },
+   "source": "2026-12-10 truth checks and requests for more depth, held out from wording tuning"
+  },
+  {
+   "prompt": "is there more to it than that?",
+   "page": {
+    "title": "How much water should you drink a day? | Example Health",
+    "url": "https://health.example.com/hydration"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
+   },
+   "source": "2026-12-10 truth checks and requests for more depth, held out from wording tuning"
+  },
+  {
+   "prompt": "dime más sobre eso",
+   "page": {
+    "title": "Photosynthesis - Wikipedia",
+    "url": "https://en.wikipedia.org/wiki/Photosynthesis"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
+   },
+   "source": "2026-12-10 truth checks and requests for more depth, held out from wording tuning"
+  },
+  {
+   "prompt": "Peux-tu développer ?",
+   "page": {
+    "title": "A study of sleep and memory in adults",
+    "url": "https://journal.example.com/articles/sleep-memory"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
+   },
+   "source": "2026-12-10 truth checks and requests for more depth, held out from wording tuning"
+  },
+  {
+   "prompt": "more on the second one please",
+   "page": {
+    "title": "Array.prototype.map() - JavaScript | MDN",
+    "url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/map"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
+   },
+   "source": "2026-12-10 truth checks and requests for more depth, held out from wording tuning"
+  },
+  {
+   "prompt": "Explain the abstract.",
+   "page": {
+    "title": "A study of sleep and memory in adults",
+    "url": "https://journal.example.com/articles/sleep-memory"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth, held out from wording tuning"
+  },
+  {
+   "prompt": "Can you rephrase that?",
+   "page": {
+    "title": "Photosynthesis - Wikipedia",
+    "url": "https://en.wikipedia.org/wiki/Photosynthesis"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth, held out from wording tuning"
+  },
+  {
+   "prompt": "Summarize it in one sentence.",
+   "page": {
+    "title": "City council approves new bike lanes | Example Daily",
+    "url": "https://news.example.com/local/bike-lanes"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth, held out from wording tuning"
+  },
+  {
+   "prompt": "What's the more common spelling?",
+   "page": {
+    "title": "Photosynthesis - Wikipedia",
+    "url": "https://en.wikipedia.org/wiki/Photosynthesis"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth, held out from wording tuning"
+  },
+  {
+   "prompt": "Look for more articles like this one.",
+   "page": {
+    "title": "City council approves new bike lanes | Example Daily",
+    "url": "https://news.example.com/local/bike-lanes"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth, held out from wording tuning"
+  },
+  {
+   "prompt": "What does the next section cover?",
+   "page": {
+    "title": "Array.prototype.map() - JavaScript | MDN",
+    "url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/map"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 truth checks and requests for more depth, held out from wording tuning"
   }
  ]
 }

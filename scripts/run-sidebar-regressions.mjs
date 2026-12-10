@@ -2,6 +2,7 @@ import { runSidebarIncrementalRegressions } from "./lib/sidebar-incremental-regr
 import { runSidebarScrollRegressions } from "./lib/sidebar-scroll-regressions.mjs";
 import { runSidebarHistoryRegressions } from "./lib/sidebar-history-regressions.mjs";
 import { runSidebarAnswerFeedbackRegressions } from "./lib/sidebar-answer-feedback-regressions.mjs";
+import { runSidebarWebSearchRegressions } from "./lib/sidebar-web-search-regressions.mjs";
 import { runSidebarReviewRegressions } from "./lib/onhand-review-regressions.mjs";
 import { runLiveSidebarRegressions } from "./lib/sidebar-live-regressions.mjs";
 import assert from "node:assert/strict";
@@ -3037,6 +3038,7 @@ await runSidebarIncrementalRegressions({ renderSidebar, createState });
 await runSidebarScrollRegressions({ renderSidebar, createState });
 await runSidebarHistoryRegressions({ renderSidebar, createState });
 await runSidebarAnswerFeedbackRegressions({ renderSidebar, createState });
+await runSidebarWebSearchRegressions({ renderSidebar, createState });
 await assertNativePanelAnnouncesOpened();
 await assertProgressDistinguishesNewAndReusedSources();
 await assertFinishedStepLogCollapses();

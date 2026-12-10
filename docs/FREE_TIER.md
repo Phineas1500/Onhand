@@ -447,7 +447,8 @@ highlight or note budget for that kind of answer was reached), `guard_fails`
 (refused after calls of the same kind kept failing), `guard_tab` (a tab id the
 turn had not seen), `guard_weak` (words too thin to be a source, such as a
 heading), `guard_held` (marks are held this turn), `guard_repeat` (the same
-open, navigation or read again), and plain `guard` for the rest. They never contain page text or error messages; the Worker
+open, navigation or read again), `guard_search` (one more web search after
+several in a row that opened no result), and plain `guard` for the rest. They never contain page text or error messages; the Worker
 drops any entry that is not in that shape. Numeric fields are timestamp, status, duration, body bytes,
 quota current, quota cap, prompt tokens, completion tokens, total tokens,
 cost, action count, artifact count, tool step count, tool failure count,

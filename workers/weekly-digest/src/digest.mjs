@@ -21,6 +21,7 @@ export const FEATURE_LABELS = {
 	ask_starter: "asked a starter question",
 	ask_followup: "sent the suggested follow-up",
 	ask_context_menu: "used right-click Explain",
+	ask_web_search: "tapped Search the web under an answer",
 	ask_learning: "asked in Learning Mode",
 	ask_attachment: "asked with a file attached",
 	ask_selection: "asked about selected text",
