@@ -79,7 +79,10 @@ After building and reloading the extension, run:
 npm run test:pdf-viewer-review
 ONHAND_TEST_BROWSER_FLAGS=--headless=new npm run test:real-runtime-review
 ONHAND_TEST_BROWSER_FLAGS=--headless=new npm run test:real-pdf-zoom
+npm run test:pdf-highlight-alignment
 ```
+
+The last one measures where PDF highlights land against the words they quote and saves a picture of every case; see [`PDF_HIGHLIGHT_ALIGNMENT.md`](PDF_HIGHLIGHT_ALIGNMENT.md).
 
 The runtime browser suite uses a disposable extension profile and the bundled smoke model. It checks real IndexedDB commit/abort behavior, deletion of session-owned snapshots while preserving shared ones, limited snapshot listing, Stop during preparation, and simultaneous submissions. The PDF browser suite pauses an actual rendering frame while annotations and notes change, then checks their identities and geometry after zoom. These suites do not make hosted model calls or use personal sessions.
 

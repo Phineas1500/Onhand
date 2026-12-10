@@ -25639,6 +25639,30 @@ function extractNormalizedContext(haystack, startIndex, matchLength) {
   if (suffix) context.suffix = suffix;
   return Object.keys(context).length ? context : void 0;
 }
+function extendRangeOverQuoteMarks(range, query) {
+  const quote = String(query || "").trim();
+  const closing = /[^\p{L}\p{M}\p{N}\s]+$/u.exec(quote)?.[0] || "";
+  const opening = /^[^\p{L}\p{M}\p{N}\s]+/u.exec(quote)?.[0] || "";
+  if (closing && range.endContainer.nodeType === Node.TEXT_NODE) {
+    const text = range.endContainer.nodeValue || "";
+    let offset = range.endOffset;
+    for (const mark of closing) {
+      if (!text.startsWith(mark, offset)) break;
+      offset += mark.length;
+    }
+    if (offset > range.endOffset) range.setEnd(range.endContainer, offset);
+  }
+  if (opening && range.startContainer.nodeType === Node.TEXT_NODE) {
+    const text = range.startContainer.nodeValue || "";
+    let offset = range.startOffset;
+    for (const mark of [...opening].reverse()) {
+      if (offset < mark.length || text.slice(offset - mark.length, offset) !== mark) break;
+      offset -= mark.length;
+    }
+    if (offset < range.startOffset) range.setStart(range.startContainer, offset);
+  }
+  return range;
+}
 function rangeFromMapPositions(positions, startIndex, endIndexInclusive) {
   const start = positions[startIndex];
   const end = positions[endIndexInclusive];
@@ -25719,6 +25743,7 @@ function findMappedTextRange(root, query, occurrence = 1, context, options = {})
   if (exactIndex !== -1) {
     const range = rangeFromMapPositions(map.searchPositions, exactIndex, exactIndex + queryText.length - 1);
     if (range) {
+      extendRangeOverQuoteMarks(range, query);
       return {
         range,
         matchedText: normalizeText(rangeTextWithPdfBoundarySpaces(range)) || normalizeText(query),
@@ -25744,6 +25769,7 @@ function findMappedTextRange(root, query, occurrence = 1, context, options = {})
       const endMapIndex = compactPositions[compactIndex + compactQuery.length - 1];
       const range = rangeFromMapPositions(map.positions, startMapIndex, endMapIndex);
       if (range) {
+        extendRangeOverQuoteMarks(range, query);
         return {
           range,
           matchedText: normalizeText(rangeTextWithPdfBoundarySpaces(range)) || normalizeText(query),
@@ -25877,19 +25903,44 @@ function clampPdfRectToPageSize(rect, size) {
   if (width <= 0.5 || height <= 0.5) return null;
   return { left, top, width, height };
 }
+function joinRectsAlongLines(rects) {
+  const joined = [];
+  for (const rect of rects) {
+    const previous = joined[joined.length - 1];
+    if (previous) {
+      const previousRight = previous.left + previous.width;
+      const previousBottom = previous.top + previous.height;
+      const lineHeight = Math.min(previous.height, rect.height);
+      const overlap = Math.min(previousBottom, rect.top + rect.height) - Math.max(previous.top, rect.top);
+      const apart = Math.max(rect.left - previousRight, previous.left - (rect.left + rect.width));
+      if (overlap > lineHeight * 0.6 && apart <= lineHeight * 0.9) {
+        const left = Math.min(previous.left, rect.left);
+        const top = Math.min(previous.top, rect.top);
+        previous.width = Math.max(previousRight, rect.left + rect.width) - left;
+        previous.height = Math.max(previousBottom, rect.top + rect.height) - top;
+        previous.left = left;
+        previous.top = top;
+        continue;
+      }
+    }
+    joined.push({ ...rect });
+  }
+  return joined;
+}
 function rangeRectsForPage(range, page) {
   const textSegmentRects = textSegmentRectsForPage(range, page);
-  if (textSegmentRects.length) return textSegmentRects;
+  if (textSegmentRects.length) return joinRectsAlongLines(textSegmentRects);
   const pageRect = page.getBoundingClientRect();
   const size = getPageLayoutSize(page, pageRect);
   const scaleX = pageRect.width ? size.width / pageRect.width : 1;
   const scaleY = pageRect.height ? size.height / pageRect.height : 1;
-  return Array.from(range.getClientRects()).filter((rect) => rect.width > 0 && rect.height > 0).map((rect) => ({
+  const fallbackRects = Array.from(range.getClientRects()).filter((rect) => rect.width > 0 && rect.height > 0).map((rect) => ({
     left: (rect.left - pageRect.left) * scaleX,
     top: (rect.top - pageRect.top) * scaleY,
     width: rect.width * scaleX,
     height: rect.height * scaleY
   })).map((rect) => clampPdfRectToPageSize(rect, size)).filter((rect) => Boolean(rect));
+  return joinRectsAlongLines(fallbackRects);
 }
 function unionRects(rects) {
   const left = Math.min(...rects.map((rect) => rect.left));
