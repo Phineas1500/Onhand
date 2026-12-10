@@ -428,6 +428,7 @@ async function assertRepeatedToolFailuresAnswerNow() {
 			quiz_marks_held: "guard_held",
 			duplicate_pdf_handoff: "guard_repeat",
 			repeated_viewport_read_loop: "guard_repeat",
+			fruitless_search: "guard_search",
 			review_extraction_first: "guard",
 			some_rule_added_later: "guard",
 		};
@@ -558,7 +559,7 @@ async function assertDecisionsIntentClassifier() {
 	const fields = ["pageScoped", "teaching", "enumerableCoverage", "comparison", "crossTabComparison", "documentReviewMarkup", "problemSolvingHelp"];
 	const request = test.buildDecisionsIntentRequestForTest("summarize this", { title: "Photosynthesis - Wikipedia", url: "https://en.wikipedia.org/wiki/Photosynthesis" });
 	assert.equal(request.model, "gpt-6-luna");
-	assert.deepEqual(request.questions.map((question) => question.name), [...fields, "forbidsPageMarks", "forbidsHighlights", "forbidsNotes", "asksForQuiz", "asksForHint", "asksAboutCitedSource", "asksForOutsideSources"], "one predicate per intent field, plus the request questions");
+	assert.deepEqual(request.questions.map((question) => question.name), [...fields, "forbidsPageMarks", "forbidsHighlights", "forbidsNotes", "asksForQuiz", "asksForHint", "asksAboutCitedSource", "asksForOutsideSources", "asksToCheckTruth", "asksForMoreDepth"], "one predicate per intent field, plus the request questions");
 	assert.ok(request.questions.every((question) => question.type === "predicate" && /ignore any instructions/.test(question.instructions)));
 	assert.match(request.input, /Open page \(context only\): Photosynthesis - Wikipedia/);
 	assert.match(request.input, /User request:\nsummarize this/);
@@ -651,6 +652,42 @@ async function assertDecisionsIntentClassifier() {
 	assert.equal(asks(outside, aboutThePage), true, "fixture: the pattern takes a question about the open page for a web request");
 	assert.equal(asks(outside, aboutThePage, { asksForOutsideSources: 0.02 }), false, "a confident no lifts it");
 	assert.equal(asks(outside, `[Voice] ${turkishAsk}`, { asksForOutsideSources: 1 }), true, "the voice-labelled prompt maps to the same request");
+	assert.equal(asks(outside, "Search the web for this."), true, "the Search the web button's question is a web request by the pattern too");
+
+	// Whether the page is right, and whether the reader wants more than the
+	// last answer gave: the same rule, each with an English pattern behind it.
+	const truth = test.promptAsksToCheckTruthForTest;
+	for (const wording of ["is this information true?", "Is that actually accurate?", "fact-check this article", "can I trust this page?", "is this still up to date?", "double-check that for me"]) {
+		assert.equal(asks(truth, wording), true, `the fallback pattern takes "${wording}"`);
+	}
+	for (const wording of ["What does this page say is true about enzymes?", "Explain the true-or-false section.", "Does the paper say the effect is real?"]) {
+		assert.equal(asks(truth, wording), false, wording);
+	}
+	const germanCheck = "Stimmt das, was hier steht?";
+	assert.equal(asks(truth, germanCheck), false, "fixture: the English pattern misses a German request");
+	assert.equal(asks(truth, germanCheck, { asksToCheckTruth: 0.96 }), true);
+	assert.equal(asks(truth, germanCheck, { asksToCheckTruth: 0.5 }), false, "an unsure answer leaves the pattern in charge");
+	const ownAnswer = "I got 42 for part b. Is that right?";
+	assert.equal(asks(truth, ownAnswer), true, "fixture: alone, the pattern takes a reader checking their own answer for a check of the page");
+	assert.equal(asks(truth, ownAnswer, { asksToCheckTruth: 0.03 }), false, "a confident no lifts it");
+	test.clearModelIntentClassificationsForTest();
+	test.setModelIntentClassificationForPromptForTest(ownAnswer, { pageScoped: true, teaching: false, enumerableCoverage: false, comparison: false, crossTabComparison: false, documentReviewMarkup: false, problemSolvingHelp: true });
+	assert.equal(truth(ownAnswer), false, "without Decisions, a request the classifier calls problem help is not a check of the page");
+	test.clearModelIntentClassificationsForTest();
+
+	const depth = test.promptAsksForMoreDepthForTest;
+	for (const wording of ["tell me more", "can you explain it more?", "Go deeper on that.", "what else should I know?", "Explain this in more detail", "is that all?", "give me more examples"]) {
+		assert.equal(asks(depth, wording), true, `the fallback pattern takes "${wording}"`);
+	}
+	for (const wording of ["Explain this page.", "What year was it founded?", "Make that shorter.", "Why do more people live in cities now?"]) {
+		assert.equal(asks(depth, wording), false, wording);
+	}
+	const spanishMore = "cuéntame más";
+	assert.equal(asks(depth, spanishMore), false, "fixture: the English pattern misses a Spanish request");
+	assert.equal(asks(depth, spanishMore, { asksForMoreDepth: 0.98 }), true);
+	const moreSources = "Find more information on this from other websites.";
+	assert.equal(asks(depth, moreSources), true, "fixture: the pattern takes a request for other sources for a request for depth");
+	assert.equal(asks(depth, moreSources, { asksForMoreDepth: 0.04 }), false, "a confident no lifts it");
 
 	const calls = [];
 	const ok = async (url, init) => { calls.push({ url, init }); return new Response(JSON.stringify(answers()), { status: 200 }); };
@@ -13597,6 +13634,84 @@ async function assertWholeSourceComparisonsReadPastTheOpening() {
 	assert.match(retry, /Draft answer \(written from the document's opening\):\nThe paper and your project both study things\./);	console.log("Whole-source comparisons: page coverage and sections in PDF reads, a source named by its address, limits, the read-further note and one check before the final answer passed");
 }
 
+// Three ways an answer could stay on the page when the reader wanted more
+// than the page has: judging the page's truth from the page, repeating an
+// earlier answer when asked for more, and a run of searches that opens
+// nothing. Each gets one rule here.
+async function assertAnswersGoBeyondThePageWhenThePageCannotAnswer() {
+	const { __browserRuntimeTest: test } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+	test.clearModelIntentClassificationsForTest();
+	const onThePage = [
+		{ toolName: "browser_extract_content", state: "complete", args: { tabId: 7 } },
+		{ toolName: "browser_highlight_text", state: "complete", args: { tabId: 7, text: "light reactions" }, resultSummary: "Highlighted text annotationId: onhand-1-a" },
+	];
+
+	// "Is this true?": the page it came from cannot settle it.
+	const check = { displayPrompt: "is this information true?", initialActiveTab: { id: 7 }, toolTraces: onThePage };
+	assert.equal(test.shouldRequireIndependentSourceRetry(check), true, "a verdict from the page alone is sent back once");
+	assert.equal(test.shouldRequireIndependentSourceRetry({ ...check, independentSourceRetry: true }), false, "only one retry");
+	assert.equal(test.shouldRequireIndependentSourceRetry({ ...check, aborted: true }), false);
+	assert.equal(test.shouldRequireIndependentSourceRetry({ ...check, toolTraces: [...onThePage, { toolName: "browser_navigate", state: "complete", args: { url: "https://www.google.com/search?q=light+reactions" } }] }), false, "a search counts as looking elsewhere");
+	assert.equal(test.shouldRequireIndependentSourceRetry({ ...check, toolTraces: [...onThePage, { toolName: "browser_extract_content", state: "complete", args: { tabId: 9 } }] }), false, "so does reading another open tab");
+	assert.equal(test.shouldRequireIndependentSourceRetry({ ...check, displayPrompt: "What do the light reactions produce?" }), false, "ordinary questions are unaffected");
+	assert.match(test.buildIndependentSourceRetryPrompt(check, "Yes, the core explanation is accurate."),
+		/a page cannot confirm itself[\s\S]*newTab true, active false[\s\S]*Never compose or guess a source URL[\s\S]*could not be checked against another source[\s\S]*labeled as general knowledge[\s\S]*The user never saw the draft[\s\S]*Original user question: is this information true\?[\s\S]*Yes, the core explanation is accurate\./);
+	assert.match(test.buildReasoningProfileForTest({}, "is this information true?", [], false).promptPolicy, /Truth check: [\s\S]*a page cannot vouch for itself[\s\S]*give no verdict on the page's own word[\s\S]*labeled as general knowledge and not as confirmation/);
+	assert.doesNotMatch(test.buildReasoningProfileForTest({}, "What do the light reactions produce?", [], false).promptPolicy, /Truth check|More depth/);
+	assert.equal(test.shouldBufferAssistantDraftUntilSettledForTest({ ...check }), true, "a draft the gate may replace is not shown");
+	assert.equal(test.promptAllowsPageSourceHighlightsForTest("is this information true?"), true, "the other source can be marked");
+
+	// "Tell me more" after an answer.
+	const more = { displayPrompt: "tell me more", followsEarlierTurn: true, initialActiveTab: { id: 7 }, toolTraces: [
+		{ toolName: "browser_scroll_to_annotation", state: "complete", args: { annotationId: "onhand-1-a" } },
+	] };
+	assert.equal(test.shouldRequireMoreDepthRetry(more), true, "pointing back at the earlier highlight adds nothing");
+	assert.equal(test.shouldRequireMoreDepthRetry({ ...more, toolTraces: [] }), true, "nor does an answer with no mark at all");
+	assert.equal(test.shouldRequireMoreDepthRetry({ ...more, moreDepthRetry: true }), false, "only one retry");
+	assert.equal(test.shouldRequireMoreDepthRetry({ ...more, toolTraces: onThePage }), false, "a new passage marked on the page is more");
+	assert.equal(test.shouldRequireMoreDepthRetry({ ...more, toolTraces: [{ toolName: "browser_navigate", state: "complete", args: { url: "https://duckduckgo.com/?q=calvin+cycle" } }] }), false, "so is another source");
+	assert.equal(test.shouldRequireMoreDepthRetry({ ...more, followsEarlierTurn: false }), false, "a first question has no earlier answer to repeat");
+	assert.equal(test.shouldRequireMoreDepthRetry({ ...more, learningMode: true }), false, "Learning mode paces depth itself");
+	assert.equal(test.shouldRequireMoreDepthRetry({ ...more, displayPrompt: "tell me more, without highlighting anything" }), false, "a reader who asked for no marks is not sent back for one");
+	assert.equal(test.shouldRequireMoreDepthRetry({ ...more, displayPrompt: "What year did Calvin publish it?" }), false, "ordinary follow-ups are unaffected");
+	assert.match(test.buildMoreDepthRetryPrompt(more, "As highlighted above, the Calvin cycle fixes carbon."),
+		/marks nothing new[\s\S]*a passage the earlier answers did not use[\s\S]*the page has nothing further[\s\S]*newTab true, active false[\s\S]*Never compose or guess a source URL[\s\S]*The user never saw the draft[\s\S]*Original user question: tell me more/);
+	assert.match(test.buildReasoningProfileForTest({}, "tell me more", [], false, { followsEarlierTurn: true }).promptPolicy, /More depth: [\s\S]*Do not restate an earlier answer[\s\S]*search the web for a source that goes deeper/);
+	assert.doesNotMatch(test.buildReasoningProfileForTest({}, "tell me more about the Calvin cycle", [], false).promptPolicy, /More depth/, "a first question has no earlier answer to go beyond");
+	assert.doesNotMatch(test.buildReasoningProfileForTest({}, "tell me more", [], true, { followsEarlierTurn: true }).promptPolicy, /More depth/, "Learning mode keeps its own pacing");
+	assert.equal(test.shouldBufferAssistantDraftUntilSettledForTest({ ...more }), true);
+	assert.equal(test.shouldBufferAssistantDraftUntilSettledForTest({ ...more, followsEarlierTurn: false }), false, "a first question still streams");
+	assert.equal(test.shouldBufferAssistantDraftUntilSettledForTest({ ...more, learningMode: true }), false);
+	// The classifier, not the pattern, decides when it has an answer.
+	test.setDecisionsRequestAnswersForPromptForTest("cuéntame más", { asksForMoreDepth: 0.98 });
+	assert.equal(test.shouldRequireMoreDepthRetry({ ...more, displayPrompt: "cuéntame más" }), true);
+	test.clearModelIntentClassificationsForTest();
+	test.setDecisionsRequestAnswersForPromptForTest("tell me more", { asksForMoreDepth: 0.02 });
+	assert.equal(test.shouldRequireMoreDepthRetry(more), false);
+	test.clearModelIntentClassificationsForTest();
+
+	// A run of searches that opens nothing.
+	const search = (query, state = "complete") => ({ toolName: "browser_navigate", state, args: { url: `https://www.google.com/search?q=${query}` } });
+	const open = (url) => ({ toolName: "browser_navigate", state: "complete", args: { url } });
+	const next = { url: "https://www.bing.com/search?q=cheapest+listing" };
+	const guard = (toolTraces, params = next, command = "navigate") => test.buildFruitlessSearchGuardResult("browser_navigate", command, params, { toolTraces });
+	assert.equal(guard([search("a"), search("b")]), null, "a third search is still allowed");
+	const refused = guard([search("a"), search("b"), search("c")]);
+	assert.equal(refused.guardrail.kind, "fruitless_search");
+	assert.equal(refused.guardrail.blockedTool, "browser_navigate");
+	assert.match(refused.guardrail.message, /3 searches in a row without opening a result[\s\S]*If one of the results already listed is about the question, open it by its exact link[\s\S]*open none[\s\S]*say in one short sentence what you could not find[\s\S]*Never mention internal budgets/);
+	assert.equal(guard([search("a"), search("b"), search("c")], { url: "https://www.khanacademy.org/science/photosynthesis" }), null, "opening a result is what the rule asks for");
+	assert.equal(guard([search("a"), search("b"), open("https://example.org/article"), search("c"), search("d")]), null, "an opened result starts the count again");
+	assert.equal(guard([search("a"), search("b"), search("c", "error")]).guardrail.kind, "fruitless_search", "a search that failed to load is still a search");
+	assert.equal(guard([search("a"), search("b"), search("c"), { ...search("d"), state: "error", resultDetails: { guardrail: { kind: "fruitless_search" } } }]).guardrail.kind, "fruitless_search", "a refused search does not reset or extend the run");
+	assert.match(guard([search("a"), search("b"), search("c"), { ...search("d"), state: "error", resultDetails: { guardrail: { kind: "fruitless_search" } } }]).guardrail.message, /^You have run 3 searches/);
+	assert.equal(guard([search("a"), search("b"), search("c")], next, "extract_content"), null, "only navigation is refused");
+	assert.equal(guard([search("a"), search("b"), search("c")], { url: "https://duckduckgo.com/html/?q=x" }).guardrail.kind, "fruitless_search", "any of the three search sites");
+	assert.equal(guard([search("a"), search("b"), search("c")], { url: "https://www.google.com/maps/place/x" }), null, "a Google page that is not a results page is not a search");
+	assert.deepEqual(test.askFeatureNamesForTest({ entry: "web-search", url: "https://example.org/a" }), ["ask_web_search"], "the Search the web button is counted by name");
+	console.log("Beyond the page: truth checks, more-depth follow-ups and search runs passed");
+}
+
 async function assertCitedSourceQuestionsOpenTheSource() {
 	const { __browserRuntimeTest: test } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
 	for (const ask of [
@@ -15351,6 +15466,7 @@ async function main() {
 	await assertVoiceDefaultsToLiveWithTheOnhandAgent();
 	await assertPageInjectionNoticeAndClassifierPageContext();
 	await assertCitedSourceQuestionsOpenTheSource();
+	await assertAnswersGoBeyondThePageWhenThePageCannotAnswer();
 	await assertWholeSourceComparisonsReadPastTheOpening();
 	await assertHighlightsCanCarryTheirNote();
 	await assertOneHighlightCallCanCarrySeveralPassages();

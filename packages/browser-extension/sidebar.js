@@ -70,6 +70,10 @@
 	// selection goes into the question, and how much of it the conversation shows.
 	const CONTEXT_MENU_ASK_MAX_CHARS = 1500;
 	const CONTEXT_MENU_ASK_DISPLAY_CHARS = 90;
+	// What the Search the web button under an answer asks. It reads as the
+	// reader's own follow-up in the conversation, and the runtime treats it as
+	// one (it is counted by where it came from, as a starter is).
+	const WEB_SEARCH_FOLLOW_UP = "Search the web for this.";
 	const REALTIME_MIC_DEVICE_STORAGE_KEY = "onhandRealtimeMicDeviceId";
 	const REALTIME_IDLE_TIMEOUT_MS = 3 * 60 * 1000;
 	const REALTIME_API_KEY_SETUP_MESSAGE =
@@ -3067,6 +3071,7 @@
 				}
 				.onhand-copy-button,
 				.onhand-feedback-button,
+				.onhand-web-search-button,
 				.onhand-feedback-reason,
 				.onhand-feedback-actions button,
 				.onhand-error-report-button {
@@ -3087,6 +3092,7 @@
 				}
 				.onhand-copy-button:hover,
 				.onhand-copy-button.copied,
+				.onhand-web-search-button:hover,
 				.onhand-feedback-button:hover,
 				.onhand-feedback-button[aria-expanded="true"],
 				.onhand-feedback-reason:hover,
@@ -3097,6 +3103,9 @@
 					border-color: var(--rm-pine);
 					color: var(--rm-pine);
 					background: color-mix(in srgb, var(--rm-pine) 8%, transparent);
+				}
+				.onhand-entry:not(:last-of-type) .onhand-web-search-button {
+					display: none;
 				}
 				.onhand-copy-button.failed,
 				.onhand-error-report-button.failed {
@@ -6931,8 +6940,42 @@
 				<div class="onhand-copy-row">
 					<button class="onhand-copy-button" data-copy-turn-id="${escapeAttribute(turnId)}" type="button" aria-label="Copy Onhand response">Copy</button>
 					${renderAnswerFeedbackControl(turn, turnId)}
+					${renderWebSearchButton(turn, turnId)}
 				</div>
 			`;
+		}
+
+		// "Search the web" under an answer that stayed on the reader's pages: one
+		// tap asks for the same thing from the web, for a reader who does not
+		// know that typing "look it up" works. An answer that already opened or
+		// searched for a page has no need of it, and a chat app's marks, a failed
+		// turn and a voice answer are not asked again this way. Every such answer
+		// carries the button; the style sheet shows it on the latest one only,
+		// so an earlier answer is not redrawn when a new one arrives.
+		function renderWebSearchButton(turn, turnId) {
+			if (turn?.error || turn?.interrupted || typeof turn?.connectorOrigin === "string" || turn?.voiceOrigin === "live") return "";
+			if (/^\[Voice\]/i.test(String(turn?.userPrompt || ""))) return "";
+			const traces = Array.isArray(turn?.toolTraces) ? turn.toolTraces : [];
+			if (traces.some((trace) => trace?.toolName === "browser_navigate")) return "";
+			return `<button class="onhand-web-search-button" data-web-search-turn-id="${escapeAttribute(turnId)}" type="button" aria-label="Search the web for this">Search the web</button>`;
+		}
+
+		function bindWebSearchButton(root) {
+			if (!(root instanceof Element) || root.dataset.onhandWebSearchDelegationBound === "true") return;
+			root.dataset.onhandWebSearchDelegationBound = "true";
+			root.addEventListener(
+				"click",
+				(event) => {
+					const target = event.target instanceof Element ? event.target : null;
+					const button = target?.closest("[data-web-search-turn-id]");
+					if (!(button instanceof HTMLElement) || !root.contains(button)) return;
+					consumeCopyButtonPointer(event);
+					void submitPrompt(WEB_SEARCH_FOLLOW_UP, { entry: "web-search" }).catch((error) => {
+						renderState({ ...(currentState || {}), status: error?.message || String(error) });
+					});
+				},
+				true,
+			);
 		}
 
 		// "Not helpful" opens a card (openAnswerFeedbackCard) where the reader says
@@ -7380,6 +7423,7 @@
 			bindCopyButtons(messagesEl);
 			bindErrorReportButtons(messagesEl);
 			bindAnswerFeedback(messagesEl);
+			bindWebSearchButton(messagesEl);
 		}
 		// A re-rendered answer lost its open feedback card; put it back.
 		if (answerFeedbackDraft) syncAnswerFeedbackCard();
@@ -7707,7 +7751,7 @@
 			"#headerNewSessionButton", "#newSessionButton", "#deleteSessionButton", "#restoreSessionButton",
 			"#openPdfViewerButton", "#learningModeToggle", "#realtimeVoiceButton", "[data-action-key]",
 			"[data-annotation-id]", "[data-learner-annotation-id]", "[data-error-report-turn-id]",
-			"[data-feedback-turn-id]", "[data-feedback-send]",
+			"[data-feedback-turn-id]", "[data-feedback-send]", "[data-web-search-turn-id]",
 			"[data-review-start]", "[data-review-snooze]", "[data-replay-restore]",
 		].join(","))) {
 			if (!("disabled" in control)) continue;
@@ -7884,24 +7928,33 @@
 		}
 	}
 
-	async function submitPrompt(prompt) {
+	// options.entry: the question comes from a button under an answer (Search
+	// the web), not from the composer. What the reader was typing or attaching
+	// there is not sent with it and stays for their next question.
+	async function submitPrompt(prompt, options = {}) {
 		if (sidebarConnectionError) return;
 		if (sending || creatingSession || sessionSwitching || deletingSession || restoringSession || (currentState?.activeRequestId && !liveVoice)) return;
 		const trimmedPrompt = String(prompt || "").trim();
-		if (!trimmedPrompt && !attachmentDrafts.length) return;
-		const attachments = attachmentDrafts.map((attachment) => ({ ...attachment }));
+		const fromButton = Boolean(options?.entry);
+		if (!trimmedPrompt && (fromButton || !attachmentDrafts.length)) return;
+		const attachments = fromButton ? [] : attachmentDrafts.map((attachment) => ({ ...attachment }));
 		// Text a starter, the follow-up suggestion or the right-click menu put in
 		// the composer keeps its origin (and the menu's shorter display wording)
 		// only while the reader leaves it as it was.
-		const entry = composerEntry && composerEntry.text === trimmedPrompt ? composerEntry : null;
+		const entry = fromButton ? { kind: String(options.entry) } : composerEntry && composerEntry.text === trimmedPrompt ? composerEntry : null;
 		const displayPrompt = buildDisplayPrompt(entry?.displayPrompt || trimmedPrompt, attachments);
 		if (liveVoice && realtimeConnected) {
 			liveVoice.text(trimmedPrompt || "Explain the attached material.", attachments);
+			if (fromButton) return;
 			input.value = ""; composerEntry = null; attachmentDrafts = []; renderAttachmentDrafts(); return;
 		}
 		// Without a first-run choice the turn would fail with a sign-in error.
 		// Keep the question and send it once the user picks how Onhand runs.
 		if (currentState?.preferences && !hasUsableOnhandAuth(currentState)) {
+			if (fromButton) {
+				authPanelEl.scrollIntoView?.({ block: "nearest" });
+				return;
+			}
 			pendingAuthPrompt = true;
 			renderState(currentState);
 			authPanelEl.scrollIntoView?.({ block: "nearest" });
@@ -7930,9 +7983,11 @@
 			if (!response?.ok) {
 				throw new Error(response?.error || "Could not submit prompt.");
 			}
-			input.value = "";
-			composerEntry = null;
-			attachmentDrafts = [];
+			if (!fromButton) {
+				input.value = "";
+				composerEntry = null;
+				attachmentDrafts = [];
+			}
 			await Promise.all([requestState(), requestSessions()]);
 		} finally {
 			sending = false;

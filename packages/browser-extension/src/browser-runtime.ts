@@ -677,6 +677,7 @@ const ONHAND_FEATURE_NAMES = new Set([
 	"ask_starter",
 	"ask_followup",
 	"ask_context_menu",
+	"ask_web_search",
 	"ask_learning",
 	"ask_attachment",
 	"ask_selection",
@@ -939,7 +940,7 @@ Default answer mode:
 - For every question you answer from page material, create a durable source highlight on the exact visible/readable text that supports each point the answer states — one for a one-point answer, one per distinct point otherwise — then answer in chat referencing those highlights. This applies to ordinary factual questions too: do not answer chat-only when the page supports the claim. Exceptions: if the user explicitly asks for no page changes, answer in prose only; for a quick visual figure/diagram question, answer sidebar-only after capturing the image; and if the page genuinely does not support the claim, say so rather than forcing a generic highlight. Add a short note when the highlight is interpretive (name the passage's role or explain a hard step); a plain confirmatory highlight may stand without a note. Requests to teach, review, walk through, or summarize what a page says, requests for highlighting/notes, evidence location, learning/review source markers, or source/navigation work all create highlights as well, following the multi-point rules below.
 - If captured context already contains the needed text, answer from it and avoid extra inspection. If it does not, do one focused read of the current page before answering. Do not call the same read tool repeatedly unless the first result is unusable.
 - If the user asks about a named section, heading, phrase, table, row, value, tensor, or item and the visible snapshot does not contain it, call browser_extract_content once before saying it is missing, not visible, or asking the user to scroll. A visible-text-only read is not enough to rule out offscreen page content.
-- For follow-up questions that refer to an already-highlighted idea, reuse the existing session source when it supports the answer: call browser_scroll_to_annotation on that anchor once before answering — the scroll shows which mark backs the answer and counts as the turn's source marker. Do not try to highlight a paraphrase of your own explanation; browser_highlight_text text must be copied from visible/readable page text.
+- For follow-up questions that refer to an already-highlighted idea, reuse the existing session source when it supports the answer: call browser_scroll_to_annotation on that anchor once before answering — the scroll shows which mark backs the answer and counts as the turn's source marker. A follow-up that asks for more than the earlier answer gave is different: the earlier highlight alone is not an answer to it, so mark a passage the earlier answers did not use or open another source. Do not try to highlight a paraphrase of your own explanation; browser_highlight_text text must be copied from visible/readable page text.
 - Grounding budget: marks follow the points your answer states, not the shape of the question. A one-point answer anchors on one strong highlight plus a short answer; if the answer goes on to explain with further page points (a cause, a mechanism, a consequence, a qualification), each of those gets its own highlight — or leave it out of the answer. If the user asks for annotations, evidence location, learning/review source markers, source-navigation work, or a page-level teaching/review summary, use one strong highlight and at most one short note for a simple claim. Do not annotate examples, side effects, or reuse details unless the user asked about those distinct points. For broad page teaching/review, highlight the central concepts — ${MARK_POLICY.teachBudgetPhrase}. ${MARK_POLICY.noHeadingMarkers} Prefer definitions, mechanisms, or conclusions over motivation-only contrasts unless a contrast is the whole answer. ${MARK_POLICY.perMarkNotes} If you do not have successful highlights for later sections, keep the chat answer scoped to the highlighted source instead of writing a detached whole-page lecture. Roadmap/list/navigation questions are not simple if the answer names multiple steps or items, but notes should still be sparse.
 - Quick visual questions such as "what does this figure show?", "what is this diagram?", or "try here" should usually be sidebar-only after capturing the visible region or PDF page image. Do not automatically add a note for a quick visual explanation. If a durable source marker is useful, prefer a caption/supporting-text highlight; add a note only when it adds future replay value beyond a label. This does not limit notes for learning, review, evidence-location, source-navigation, comparison, or deeper conceptual workflows.
 - Add a short interpretive note (${MARK_POLICY.noteShapePhrase}) only on highlights that carry explanatory weight: name the role of the passage or explain a hard step. Do not add notes that merely paraphrase the highlight; most confirmatory source highlights should stand without a note. ${MARK_POLICY.noteTitles}
@@ -2450,6 +2451,8 @@ const GUARD_FAILURE_REASONS: Array<[RegExp, string]> = [
 	[/^no_page_changes_requested$|^quiz_marks_held$/, "guard_held"],
 	// The same open, navigation or read again.
 	[/^duplicate_|^repeated_viewport_read_loop$/, "guard_repeat"],
+	// One more web search after several in a row that opened no result.
+	[/^fruitless_search$/, "guard_search"],
 ];
 
 function guardFailureReason(trace: any) {
@@ -5356,6 +5359,156 @@ function buildCitedSourceRetryPrompt(request: any, assistantText: string) {
 	].filter(Boolean).join("\n\n");
 }
 
+// "Is this true?" asked of a page cannot be settled by that page. GPT-6 Luna
+// answered "Yes, the core explanation is accurate" with the page itself as
+// its source (2026-12-10). Decisions answers the question for any wording
+// and language; the English pattern is the fallback, and it stands down for
+// a reader checking their own answer to a problem ("is that right?").
+const TRUTH_CHECK_PATTERN = new RegExp([
+	// "is this (information) true?", "are these numbers correct?", "is that still accurate in 2026?": the
+	// verdict word ends the clause, so "is this the right page for..." and "why is this true?" do not match.
+	String.raw`(?<!\b(?:why|how|what|when|where|which|whether|if)\s)\b(?:is|are|was|were)\s+(?:this|that|it|these|those|the)(?:\s+[a-z]+){0,2}?\s+(?:actually\s+|really\s+|still\s+|even\s+)?(?:true|accurate|correct|right|reliable|legit|trustworthy|up[- ]to[- ]date|outdated|out of date|the case)(?!\s+that\s+(?:the\s+|this\s+)?(?:page|article|author|paper|text|site)\b)(?=\s*(?:[?.!,]|$|or\b|in\b|as of\b|today\b|now\b|anymore\b|that\b))`,
+	String.raw`\bhow\s+(?:accurate|reliable|trustworthy)\s+is\s+(?:this|that|the)\b`,
+	String.raw`\bfact[- ]?check(?:\s*[:.?!]|\s*$|\s+(?:this|that|it|the|these|those)\b)`,
+	String.raw`\b(?:verify|double[- ]check)\s+(?:this|that|it|the|these|those)\b`,
+	String.raw`\b(?:confirm|verify|check)\s+(?:that\s+|whether\s+|if\s+)?(?:this|that|it)\s+is\s+(?:actually\s+|really\s+|still\s+)?(?:true|accurate|correct|right)\b`,
+	String.raw`\bcan\s+i\s+trust\s+(?:this|that|it|the|what)\b`,
+	String.raw`\b(?:don'?t|do not|can'?t|cannot)\s+trust\s+(?:this|that|the|it)\b`,
+	String.raw`\b(?:whether|if)\s+(?:this|that|it)\s+is\s+(?:actually\s+|really\s+|still\s+)?(?:true|accurate|correct|right)\b`,
+	String.raw`\bis\s+(?:this|that|the)\s+(?:page|article|site|source|website)\s+(?:a\s+)?(?:reliable|trustworthy|credible)\b`,
+].join("|"));
+
+function promptAsksToCheckTruth(prompt: unknown) {
+	const text = ownWordsPromptText(prompt);
+	if (!text) return false;
+	return decisionsRequestVerdict(prompt, "asksToCheckTruth", TRUTH_CHECK_PATTERN.test(text) && getModelIntentClassificationForPrompt(prompt)?.problemSolvingHelp !== true);
+}
+
+const TRUTH_CHECK_POLICY =
+	"Truth check: the user asks whether this is true, and a page cannot vouch for itself. Do not judge it from the page it comes from. Check it against an independent source: another open tab the user points to, otherwise search the web, open one or two credible results in background tabs by their exact result links, and mark in each the passage that confirms or contradicts the claim. Then say plainly what the other source confirms, what it contradicts, and what it does not cover. If no independent source could be opened, say first that you could not check it against another source, and give no verdict on the page's own word (not \"accurate\", not \"basically right\"). You may then add what you know of the subject, labeled as general knowledge and not as confirmation.";
+
+function shouldRequireIndependentSourceRetry(request: any) {
+	if (!request || request.aborted || request.independentSourceRetry) return false;
+	if (!promptAsksToCheckTruth(request.displayPrompt)) return false;
+	return !hasConsultedAnotherSource(request);
+}
+
+function buildIndependentSourceRetryPrompt(request: any, assistantText: string) {
+	return [
+		"You judged whether the page is right from the page itself, and a page cannot confirm itself. Check it against an independent source now: open a web search for the claim with browser_navigate (newTab true, active false), open one credible result by its exact link, read it, and mark the passage there that confirms or contradicts the claim.",
+		"Then answer: what the other source confirms, what it contradicts, and what it does not cover. Never compose or guess a source URL from memory. If no independent source can be opened, say first that the claim could not be checked against another source and give no verdict on the page's own word; what you know of the subject may follow, labeled as general knowledge.",
+		"The user never saw the draft below. Write the complete answer to their question on its own, without referring to an earlier answer.",
+		`Original user question: ${stripVoicePromptPrefix(request?.displayPrompt || "")}`,
+		assistantText ? `Draft answer (its verdict rests on the page alone; keep a claim only if the other source confirms it):\n${truncateStructuredText(assistantText, 2000)}` : "",
+	].filter(Boolean).join("\n\n");
+}
+
+// "Tell me more" after an answer wants something the answer did not give.
+// The follow-up rule sent such a request back to the earlier highlight, and a
+// short restatement with no new mark is not more. When the open material has
+// more, the answer marks it; when it has none, the answer goes to the web
+// (G13, G14).
+const MORE_DEPTH_PATTERN = new RegExp([
+	String.raw`\b(?:tell\s+me\s+more|say\s+more|go\s+(?:deeper|further)|dig\s+deeper|elaborate|expand\s+on|what\s+else|is\s+that\s+(?:all|it)|more\s+to\s+(?:it|this|that))\b`,
+	String.raw`\bmore\s+(?:detail|details|depth|examples?|info|information)\b`,
+	String.raw`\b(?:any|some)\s+(?:other|more)\s+examples?\b`,
+	String.raw`\bmore\s+(?:on|about)\s+(?:this|that|it|the)\b`,
+	String.raw`\bin\s+more\s+(?:detail|depth)\b`,
+	String.raw`\b(?:deeper|fuller|longer|more\s+(?:detailed|in[- ]depth|thorough))\s+(?:explanation|answer|dive|version)\b`,
+	String.raw`\b(?:long|full|detailed)\s+version\b`,
+	String.raw`\bexplain\s+(?:(?:it|this|that)\s+)?(?:more|further)\b`,
+	// "dig into that a bit more", "can you unpack that further?": the request ends on the word.
+	String.raw`\b(?:more|further)(?:\s+please)?\s*[?.!]*$`,
+].join("|"));
+
+function promptAsksForMoreDepth(prompt: unknown) {
+	const text = ownWordsPromptText(prompt);
+	if (!text) return false;
+	return decisionsRequestVerdict(prompt, "asksForMoreDepth", MORE_DEPTH_PATTERN.test(text));
+}
+
+// The Search the web button under an answer (sidebar.js) sends fixed English
+// words on the reader's behalf, whatever language they have been writing in.
+const WEB_SEARCH_BUTTON_POLICY =
+	"This request came from the Search the web button under the last answer: its wording is fixed and is not the user's own. Search the web for what the user's last question asked, answer from a source you open and mark, and write in the language the user has been writing in.";
+
+const MORE_DEPTH_POLICY =
+	"More depth: the user wants more than was already given. Do not restate an earlier answer or point back at the same highlight. First look in the open material for a passage the earlier answers did not use that adds depth, and mark it. If the open material has nothing further on this, say so in one short line, then search the web for a source that goes deeper, open one credible result in a background tab by its exact result link, and mark the passage there.";
+
+// The answer added nothing new when it placed no highlight of its own and
+// consulted no other source. Learning mode paces depth itself, and a reader
+// who asked for no marks has given the answer no way to show a new passage.
+function shouldRequireMoreDepthRetry(request: any) {
+	if (!request || request.aborted || request.moreDepthRetry) return false;
+	if (!request.followsEarlierTurn || request.learningMode) return false;
+	if (!promptAsksForMoreDepth(request.displayPrompt)) return false;
+	const pageChanges = promptPageChangePolicy(request.displayPrompt);
+	if (pageChanges.forbidsAllPageChanges || pageChanges.forbidsHighlights) return false;
+	const traces = Array.isArray(request.toolTraces) ? request.toolTraces : [];
+	return !traces.some(isCompletedSourceHighlightTrace) && !hasConsultedAnotherSource(request);
+}
+
+function buildMoreDepthRetryPrompt(request: any, assistantText: string) {
+	return [
+		"The user asked for more than the earlier answer gave, and this answer marks nothing new. Do one of two things.",
+		"If the open material has a passage the earlier answers did not use that adds depth, mark it with browser_highlight_text and answer from it.",
+		"Otherwise say in one short line that the page has nothing further on this, open a web search with browser_navigate (newTab true, active false), open one credible result by its exact link, read it, and mark the passage there that goes deeper. Never compose or guess a source URL from memory.",
+		"The user never saw the draft below. Write the complete answer on its own, and do not restate what the earlier answers already said.",
+		`Original user question: ${stripVoicePromptPrefix(request?.displayPrompt || "")}`,
+		assistantText ? `Draft answer (it repeats what was already shown):\n${truncateStructuredText(assistantText, 2000)}` : "",
+	].filter(Boolean).join("\n\n");
+}
+
+// A run of searches that opens nothing answers nothing. One turn ran eleven
+// searches, read each results page, opened no result and ended with "I
+// couldn't get a reliable listing" after 23 model calls and 41 s
+// (2026-12-10). After three in a row the next search is refused: open a
+// result already listed, or answer and say what could not be found.
+const FRUITLESS_SEARCH_LIMIT = 3;
+
+// The same test as background.js isSearchResultsPageUrl.
+function isSearchResultsPageUrl(value: unknown) {
+	try {
+		const url = new URL(String(value || ""));
+		if (/(^|\.)google\.[a-z.]+$/i.test(url.hostname)) return url.pathname === "/search" && url.searchParams.has("q");
+		if (/(^|\.)bing\.com$/i.test(url.hostname)) return url.pathname === "/search" && url.searchParams.has("q");
+		if (/(^|\.)duckduckgo\.com$/i.test(url.hostname)) return url.searchParams.has("q") || url.pathname.startsWith("/html");
+		return false;
+	} catch {
+		return false;
+	}
+}
+
+// Searches since the turn last opened a page that is not a search page.
+function searchesSinceLastOpenedResult(request: any) {
+	let run = 0;
+	for (const trace of Array.isArray(request?.toolTraces) ? request.toolTraces : []) {
+		if (trace?.toolName !== "browser_navigate" || !["complete", "error"].includes(String(trace?.state || ""))) continue;
+		if (trace?.resultDetails?.guardrail || trace?.details?.guardrail) continue;
+		run = isSearchResultsPageUrl(trace?.effectiveArgs?.url ?? trace?.args?.url) ? run + 1 : 0;
+	}
+	return run;
+}
+
+function buildFruitlessSearchGuardResult(toolName: string, commandName: string, params: any, request: any) {
+	if (commandName !== "navigate" || !request || request.aborted) return null;
+	if (!isSearchResultsPageUrl(params?.url)) return null;
+	const searches = searchesSinceLastOpenedResult(request);
+	if (searches < FRUITLESS_SEARCH_LIMIT) return null;
+	return {
+		guardrail: {
+			kind: "fruitless_search",
+			blockedTool: toolName,
+			blockedCommand: commandName,
+			message: [
+				`You have run ${searches} searches in a row without opening a result, and the user is still waiting.`,
+				"Do not run another search in this turn. If one of the results already listed is about the question, open it by its exact link and answer from that page with a highlight there.",
+				"If none of them is about the question (an advertisement, a shop, an unrelated site), open none: answer now from what you have read and say in one short sentence what you could not find. Never mention internal budgets, guardrails, or tool limits.",
+			].join(" "),
+		},
+	};
+}
+
 function buildContentFilterRetryPrompt(request: any) {
 	const marks = (Array.isArray(request?.toolTraces) ? request.toolTraces : []).filter(isCompletedSourceHighlightTrace).length;
 	return [
@@ -5376,12 +5529,24 @@ function buildContentFilterFallbackReply(request: any) {
 	return `I marked ${ids.length} passage${ids.length === 1 ? "" : "s"} on the page${notes ? ` with ${notes} note${notes === 1 ? "" : "s"}` : ""}; they carry the answer. The model provider's content filter stopped the written summary, so it isn't shown here. ${ids.map((id) => `[[cite:${id}]]`).join("")}`;
 }
 
+// Turns the independent-source gate or the more-depth gate may send back.
+function mayRequireOutsideSourceRetry(request: any) {
+	if (!request) return false;
+	if (promptAsksToCheckTruth(request.displayPrompt)) return true;
+	return Boolean(request.followsEarlierTurn) && !request.learningMode && promptAsksForMoreDepth(request.displayPrompt);
+}
+
 function shouldBufferAssistantDraftUntilSettled(request: any) {
 	if (!request) return false;
 	if (typeof request.finalizeGateEligible !== "boolean") {
 		request.finalizeGateEligible = isFinalizeGateEligibleRequest(request);
 	}
 	if (request.finalizeGateEligible) return true;
+	// The independent-source and more-depth gates can replace a draft too.
+	if (typeof request.outsideSourceGateEligible !== "boolean") {
+		request.outsideSourceGateEligible = mayRequireOutsideSourceRetry(request);
+	}
+	if (request.outsideSourceGateEligible) return true;
 	return hasCompletedToolTrace(request, "browser_pdf_read_pages") && !promptForbidsPageChanges(request.displayPrompt);
 }
 
@@ -8528,7 +8693,8 @@ const DECISIONS_INTENT_WORDING: Partial<Record<keyof ModelIntentClassification, 
 
 // Asked with the intent fields: whether the user wants the page left
 // unmarked, wants no highlights, or wants no notes; and whether they want a
-// quiz, a hint, what a cited source says, or sources beyond the open pages
+// quiz, a hint, what a cited source says, sources beyond the open pages, a
+// check of whether the page is right, or more depth than the last answer gave
 // (see decisionsRequestVerdict). promptPageChangePolicy's
 // English patterns both missed requests (1 of 8 "leave the page alone" in a
 // probe, every non-English one) and over-blocked ("Don't highlight the whole
@@ -8553,6 +8719,10 @@ const DECISIONS_REQUEST_WORDING = {
 		"True when the user asks what a source cited or linked by the open page actually says: the study, paper, report, or reference behind a claim, a numbered citation or footnote, or whether that source supports the claim, in any language. False when the user asks what the open page or document itself says or claims, even when it is a paper, study, or report (\"does this paper say...\", \"what does the study find?\"); asks Onhand to cite sources for its own answer; asks which sources the page lists; asks whether the page itself is reliable; or wants other sources found.",
 	asksForOutsideSources:
 		"True when the user asks Onhand to go beyond the pages they have open for this answer: to search the web or the internet, look something up online, google it, find or show other, more, or outside sources, references, papers, or articles, check what other sites say, or open or go to another page, site, link, or search result, in any language. A short follow-up such as \"look it up\", \"search for it\", or \"check the internet\" is true. False when the user asks about the open page itself, even when the page is a web page or a list of search results, or when the internet, the web, Google, or searching is the topic of the question; asks to find or search for something inside the open page or document (\"search this page for\", \"find where it says\"); asks which sources or links the page lists or cites; asks for more explanation, detail, or examples without asking for another source; or asks about tabs they already have open.",
+	asksToCheckTruth:
+		"True when the user asks whether what the open page says, or what was just answered from it, is true, accurate, correct, reliable, or still up to date, or asks to fact-check, verify, or double-check it, in any language (\"is this true?\", \"is that actually right?\", \"fact-check this article\", \"can I trust this?\"). False when the user asks what the page says or whether the page says something (\"does this paper say...\"); asks whether their own answer, solution, or work is right; asks what a source cited by the page says or whether that cited source supports a claim; asks whether another tab they have open agrees; or asks for an explanation, a summary, or more detail.",
+	asksForMoreDepth:
+		"True when the user asks for more than was already given on the same subject: more detail, more depth, a fuller or deeper explanation, more examples, or what else there is to know (\"tell me more\", \"go deeper\", \"can you explain it more?\", \"what else should I know?\", \"is that all?\"), in any language. False for a question about a different point or a specific fact; a first request to explain, teach, or summarize the page or a part of it, however thorough; a request to reword, shorten, simplify, or translate what was said; a request for more sources or to search the web; and thanks or other remarks.",
 };
 type DecisionsRequestAnswers = Partial<Record<keyof typeof DECISIONS_REQUEST_WORDING, number>>;
 const decisionsRequestAnswersByKey = new Map<string, DecisionsRequestAnswers>();
@@ -8870,11 +9040,14 @@ function promptHoldsPageMarksForQuiz(prompt: unknown) {
 // outweighed the Learning append: literal models (GPT-6 Luna) asked a token
 // question and then walked through everything. The lane, budgets, and guards
 // stay the same; only the policy text changes for conceptual Learning asks.
-function buildReasoningProfile(settings: RuntimeSettings, prompt: string, attachments: any[] = [], learningMode = false): ReasoningProfile {
+function buildReasoningProfile(settings: RuntimeSettings, prompt: string, attachments: any[] = [], learningMode = false, turn: { followsEarlierTurn?: boolean } = {}): ReasoningProfile {
 	let profile = buildLaneReasoningProfile(settings, prompt, attachments);
 	if (promptAsksForQuiz(prompt)) profile = { ...profile, promptPolicy: [profile.promptPolicy, QUIZ_POLICY, promptHoldsPageMarksForQuiz(prompt) ? QUIZ_HOLD_MARKS_POLICY : ""].filter(Boolean).join(" ") };
 	if (promptAsksForHint(prompt)) profile = { ...profile, promptPolicy: `${profile.promptPolicy} ${HINT_POLICY}` };
 	if (promptAsksForMoreSources(prompt)) profile = { ...profile, promptPolicy: `${profile.promptPolicy} ${MORE_SOURCES_POLICY}` };
+	if (promptAsksToCheckTruth(prompt)) profile = { ...profile, promptPolicy: `${profile.promptPolicy} ${TRUTH_CHECK_POLICY}` };
+	// Only a follow-up has an earlier answer to go beyond, and Learning mode paces depth itself.
+	if (turn.followsEarlierTurn && !learningMode && promptAsksForMoreDepth(prompt)) profile = { ...profile, promptPolicy: `${profile.promptPolicy} ${MORE_DEPTH_POLICY}` };
 	// Room to state several points: at "low" the answer was three short paragraphs.
 	if (promptAsksForCrossTabComparison(prompt)) profile = { ...profile, textVerbosity: "medium", promptPolicy: `${profile.promptPolicy} ${SOURCE_COMPARISON_POLICY}` };
 	if (!learningMode || profile.mode === "document-review" || profile.mode === "page-notes" || !learningModeShouldAskFirst(prompt)) return profile;
@@ -9507,6 +9680,7 @@ function askFeatureNames(input: { entry?: unknown; learningMode?: boolean; attac
 	if (entry === "starter") names.push("ask_starter");
 	if (entry === "followup") names.push("ask_followup");
 	if (entry === "context-menu") names.push("ask_context_menu");
+	if (entry === "web-search") names.push("ask_web_search");
 	if (input.learningMode) names.push("ask_learning");
 	if (Number(input.attachmentCount) > 0) names.push("ask_attachment");
 	if (String(input.selectionText || "").trim()) names.push("ask_selection");
@@ -10529,7 +10703,10 @@ function promptAllowsPageSourceHighlights(prompt: unknown) {
 		promptAsksForMarkupPass(prompt) ||
 		promptAsksForCrossTabComparison(prompt) ||
 		promptAsksForExternalBrowsing(text) ||
-		promptAsksForLinkedPageNavigation(text)
+		promptAsksForLinkedPageNavigation(text) ||
+		// A check against another source, or a deeper one, is shown by a mark there.
+		promptAsksToCheckTruth(prompt) ||
+		promptAsksForMoreDepth(prompt)
 	);
 }
 
@@ -13331,6 +13508,13 @@ export const __browserRuntimeTest = {
 	promptAsksForHintForTest: promptAsksForHint,
 	promptAsksForCitedSourceForTest: promptAsksForCitedSource,
 	promptAsksForExternalBrowsingForTest: promptAsksForExternalBrowsing,
+	promptAsksToCheckTruthForTest: promptAsksToCheckTruth,
+	promptAsksForMoreDepthForTest: promptAsksForMoreDepth,
+	shouldRequireIndependentSourceRetry,
+	buildIndependentSourceRetryPrompt,
+	shouldRequireMoreDepthRetry,
+	buildMoreDepthRetryPrompt,
+	buildFruitlessSearchGuardResult,
 	buildVoiceCommandRequestForTest: buildVoiceCommandRequest,
 	readVoiceCommandChoiceForTest: readVoiceCommandChoice,
 	setDecisionsFetchForTest(fetcher: typeof fetch | null) {
@@ -15432,6 +15616,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 						crossTabComparison: promptAsksForCrossTabComparison(prompt),
 						documentReviewMarkup: promptAsksForDocumentReviewMarkup(prompt),
 						externalBrowsing: promptAsksForExternalBrowsing(normalizePageSourcePromptText(prompt)),
+						truthCheck: promptAsksToCheckTruth(prompt),
+						moreDepth: promptAsksForMoreDepth(prompt),
 						linkedPageNavigation: promptAsksForLinkedPageNavigation(normalizePageSourcePromptText(prompt)),
 					},
 					gateEligible: isFinalizeGateEligibleRequest(request),
@@ -18132,6 +18318,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					buildTextbookContextReadyGuardResult(toolName, commandName, effectiveParams, activeRequest?.toolTraces || []) ||
 					buildEmptyHighlightTextGuardResult(toolName, commandName, effectiveParams) ||
 					buildDuplicateTabNavigationGuardResult(toolName, commandName, effectiveParams, activeRequest) ||
+					buildFruitlessSearchGuardResult(toolName, commandName, effectiveParams, activeRequest) ||
 					buildReviewExtractionFirstGuardResult(toolName, commandName, prompt, activeRequest) ||
 					buildWeakStructuredHighlightTextGuardResult(toolName, commandName, effectiveParams, prompt) ||
 					buildWeakCompactTeachingHighlightGuardResult(toolName, commandName, effectiveParams, prompt, activeRequest) ||
@@ -18380,6 +18567,26 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					blankSupersededAssistantDraft(requestId);
 					await publishState({ status: "Opening the cited source..." });
 					queueBlankReplyRetry(activeAgent, buildCitedSourceRetryPrompt(activeRequest, assistantText), (retryError) => {
+						void finalizeRequest(session, requestId, retryError);
+					}, activeRequest.abortController?.signal);
+					return;
+				}
+				if (!finalError && !activeRequest.aborted && !toolsAreOff && shouldRequireIndependentSourceRetry(activeRequest) && activeAgent) {
+					activeRequest.independentSourceRetry = true;
+					resetAssistantDraftText(activeRequest);
+					blankSupersededAssistantDraft(requestId);
+					await publishState({ status: "Checking another source..." });
+					queueBlankReplyRetry(activeAgent, buildIndependentSourceRetryPrompt(activeRequest, assistantText), (retryError) => {
+						void finalizeRequest(session, requestId, retryError);
+					}, activeRequest.abortController?.signal);
+					return;
+				}
+				if (!finalError && !activeRequest.aborted && !toolsAreOff && shouldRequireMoreDepthRetry(activeRequest) && activeAgent) {
+					activeRequest.moreDepthRetry = true;
+					resetAssistantDraftText(activeRequest);
+					blankSupersededAssistantDraft(requestId);
+					await publishState({ status: "Looking for more..." });
+					queueBlankReplyRetry(activeAgent, buildMoreDepthRetryPrompt(activeRequest, assistantText), (retryError) => {
 						void finalizeRequest(session, requestId, retryError);
 					}, activeRequest.abortController?.signal);
 					return;
@@ -21357,9 +21564,11 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 				if (!session.name && session.messages.length === 0) {
 					session.name = buildSessionTitleFromPrompt(displayPrompt);
 				}
+				const followsEarlierTurn = (Array.isArray(session.turns) ? session.turns : []).some((turn) => !turn.pending && !turn.error && turn.id !== requestId);
 				beginRequest(session, requestSettings, requestId, displayPrompt);
 				activeRequest = {
 					id: requestId,
+					followsEarlierTurn,
 					prompt,
 					displayPrompt,
 					attachments,
@@ -21543,7 +21752,8 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 						activeRequest.suppressAssistantDraftUntilResearchComplete = Boolean(learningResearchPlan?.requiresWorkspaceResearch);
 					}
 					requestContext.abortController.signal.throwIfAborted();
-					const reasoningProfile = buildReasoningProfile(requestSettings, prompt, attachments, learningMode);
+					const reasoningProfile = buildReasoningProfile(requestSettings, prompt, attachments, learningMode, { followsEarlierTurn });
+					if (request?.entry === "web-search") reasoningProfile.promptPolicy = `${reasoningProfile.promptPolicy} ${WEB_SEARCH_BUTTON_POLICY}`;
 					// The tab did not load, so the reads below would each wait on it and fail.
 					const unloadedPdfTabContext = pdfHandoff ? "" : buildUnloadedPdfTabContext(activeRequest.pdfHandoffFailure);
 					const pdfVisualCapture = unloadedPdfTabContext ? null : await runPdfVisualCapturePreflight(prompt, browserContextDetails, targetWindowId, pdfHandoff, preparationHost);
@@ -21616,6 +21826,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 								buildTextbookContextReadyGuardResult(toolName, commandName, effectiveParams, activeRequest?.toolTraces || []) ||
 								buildEmptyHighlightTextGuardResult(toolName, commandName, effectiveParams) ||
 								buildDuplicateTabNavigationGuardResult(toolName, commandName, effectiveParams, activeRequest) ||
+								buildFruitlessSearchGuardResult(toolName, commandName, effectiveParams, activeRequest) ||
 								buildReviewExtractionFirstGuardResult(toolName, commandName, prompt, activeRequest) ||
 								buildWeakStructuredHighlightTextGuardResult(toolName, commandName, effectiveParams, prompt) ||
 								buildWeakCompactTeachingHighlightGuardResult(toolName, commandName, effectiveParams, prompt, activeRequest) ||

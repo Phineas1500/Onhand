@@ -22,8 +22,10 @@
 //              OPENAI_API_KEY (required), OPENAI_BASE_URL, OPENAI_MODEL.
 //   --source <text>  score only the cases whose source contains that text
 //              (one set of requests, when the endpoint's daily limit is short).
-//   --show <field>  with --decisions: list every labeled case's probability
-//              for that field, lowest first.
+//   --requests-file <path>  score only the cases whose request is a line of
+//              that file (a small sample, for the same reason).
+//   --show <field>[,<field>]  with --decisions: list every labeled case's
+//              probability for each of those fields, lowest first.
 //
 // Expected labels use null for genuinely ambiguous fields (not scored).
 import assert from "node:assert/strict";
@@ -55,17 +57,21 @@ function installChromeStub() {
 const CORPUS_FILE = new URL("../evals/intent-classifier/cases.json", import.meta.url);
 const flagValue = (name) => (process.argv.includes(name) ? String(process.argv[process.argv.indexOf(name) + 1] || "") : "");
 const SOURCE_FILTER = flagValue("--source");
+const SHOWN_FIELDS = flagValue("--show").split(",").map((field) => field.trim()).filter(Boolean);
+const REQUEST_FILTER = flagValue("--requests-file") ? new Set(readFileSync(flagValue("--requests-file"), "utf8").split("\n").map((line) => line.trim()).filter(Boolean)) : null;
 const CORPUS = JSON.parse(readFileSync(CORPUS_FILE, "utf8")).cases
 	.filter((entry) => !SOURCE_FILTER || String(entry.source || "").includes(SOURCE_FILTER))
+	.filter((entry) => !REQUEST_FILTER || REQUEST_FILTER.has(entry.prompt))
 	.map((entry) => [entry.prompt, entry.expect, entry.page || null]);
 
 // forbidsPageMarks / forbidsHighlights / forbidsNotes: the user asked for the
 // page to be left unmarked, or for no highlights or no notes. Only the regex
 // router and Decisions answer them; the model classifier does not.
 const PAGE_MARK_FIELDS = ["forbidsPageMarks", "forbidsHighlights", "forbidsNotes"];
-// asksForQuiz / asksForHint / asksAboutCitedSource / asksForOutsideSources:
+// asksForQuiz / asksForHint / asksAboutCitedSource / asksForOutsideSources /
+// asksToCheckTruth / asksForMoreDepth:
 // likewise regex and Decisions only.
-const REQUEST_FIELDS = ["asksForQuiz", "asksForHint", "asksAboutCitedSource", "asksForOutsideSources"];
+const REQUEST_FIELDS = ["asksForQuiz", "asksForHint", "asksAboutCitedSource", "asksForOutsideSources", "asksToCheckTruth", "asksForMoreDepth"];
 const FIELDS = ["pageScoped", "teaching", "enumerableCoverage", "comparison", "crossTabComparison", "documentReviewMarkup", "problemSolvingHelp", ...PAGE_MARK_FIELDS, ...REQUEST_FIELDS];
 
 // The page-change policy for a prompt: the English patterns alone, or combined
@@ -78,6 +84,8 @@ function pageMarkVerdicts(test, prompt, decided = null) {
 		forbidsPageMarks: policy.forbidsAllPageChanges, forbidsHighlights: policy.forbidsHighlights, forbidsNotes: policy.forbidsNotes,
 		asksForQuiz: test.promptAsksForQuizForTest(prompt), asksForHint: test.promptAsksForHintForTest(prompt), asksAboutCitedSource: test.promptAsksForCitedSourceForTest(prompt),
 		asksForOutsideSources: test.promptAsksForExternalBrowsingForTest(prompt),
+		asksToCheckTruth: test.promptAsksToCheckTruthForTest(prompt),
+		asksForMoreDepth: test.promptAsksForMoreDepthForTest(prompt),
 	};
 	test.clearModelIntentClassificationsForTest();
 	return verdicts;
@@ -253,7 +261,7 @@ if (process.argv.includes("--decisions")) {
 		const best = [0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9].map((t) => [t, rows.filter((row) => (row.probability >= t) === row.want).length]).sort((a, b) => b[1] - a[1])[0];
 		console.log(`  ${field.padEnd(21)} cutoffs >=${trueAt}/<${falseBelow}: confident ${sure.length}/${rows.length}, wrong when confident ${wrong.length}; best single threshold ${best[0]} -> ${best[1]}/${rows.length}`);
 		for (const row of wrong) console.log(`    WRONG p=${row.probability.toFixed(2)} want ${row.want}: ${CORPUS[row.index][0].slice(0, 80).replace(/\n/g, " ")}`);
-		if (field === flagValue("--show")) for (const row of [...rows].sort((x, y) => x.probability - y.probability)) console.log(`    p=${row.probability.toFixed(2)} want ${row.want}: ${CORPUS[row.index][0].slice(0, 80).replace(/\n/g, " ")}`);
+		if (SHOWN_FIELDS.includes(field)) for (const row of [...rows].sort((x, y) => x.probability - y.probability)) console.log(`    p=${row.probability.toFixed(2)} want ${row.want}: ${CORPUS[row.index][0].slice(0, 80).replace(/\n/g, " ")}`);
 	}
 	// In production Decisions' page-mark answers combine with the patterns.
 	const withPageMarks = (index, verdicts) => ({ ...verdicts, ...pageMarkVerdicts(test, CORPUS[index][0], payloads.get(index)?.requestAnswers || null) });
