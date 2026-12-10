@@ -35,7 +35,7 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import { createServer } from "node:net";
@@ -384,6 +384,20 @@ function inkMask(inkImage, bareImage) {
 
 const isInk = (image, x, y) => image.mask[y * image.width + x] === 1;
 
+// The strongest colour cast on a page of black text, inside `area`. Grey
+// smoothing gives none; smoothing by colour channel gives a great deal.
+function colourCast(image, area) {
+	let cast = 0;
+	const right = Math.min(image.width, Math.ceil(area.right));
+	const bottom = Math.min(image.height, Math.ceil(area.bottom));
+	for (let y = Math.max(0, Math.floor(area.top)); y < bottom; y += 1) {
+		for (let x = Math.max(0, Math.floor(area.left)); x < right; x += 1) {
+			cast = Math.max(cast, Math.abs(redness(image, (y * image.width + x) * image.channels)));
+		}
+	}
+	return cast;
+}
+
 // The ink of the quoted words inside `area`, as one box per line of text.
 function inkLines(image, area, lineGap) {
 	const left = Math.max(0, Math.floor(area.left));
@@ -517,6 +531,24 @@ function pickAvailablePort() {
 
 const HEADLESS = !process.env.ONHAND_TEST_HEADFUL;
 
+// On Linux text is smoothed one colour channel at a time, which gives black
+// letters coloured fringes. The quoted words are found by their colour, so the
+// browser is asked for plain grey smoothing there, through the system's font
+// settings: the browser takes its text smoothing from them, not from a switch.
+function greySmoothing(profile) {
+	if (process.platform !== "linux") return {};
+	const file = join(profile, "alignment-matrix-fonts.conf");
+	writeFileSync(file, `<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<fontconfig>
+	<include ignore_missing="yes">/etc/fonts/fonts.conf</include>
+	<match target="pattern"><edit name="rgba" mode="assign"><const>none</const></edit></match>
+	<match target="font"><edit name="rgba" mode="assign"><const>none</const></edit><edit name="lcdfilter" mode="assign"><const>lcdnone</const></edit></match>
+</fontconfig>
+`);
+	return { FONTCONFIG_FILE: file };
+}
+
 function launchBrowser(profile, port, density) {
 	return spawn(findBrowser(), [
 		...(HEADLESS ? ["--headless=new"] : []),
@@ -540,7 +572,7 @@ function launchBrowser(profile, port, density) {
 		"--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
 		...String(process.env.ONHAND_TEST_BROWSER_FLAGS || "").split(/\s+/).filter(Boolean),
 		"about:blank",
-	], { stdio: "ignore", detached: false });
+	], { stdio: "ignore", detached: false, env: { ...process.env, ...greySmoothing(profile) } });
 }
 
 class Cdp {
@@ -847,6 +879,7 @@ async function measureCell(plainViewer, inkViewer, bareViewer, entry, sizePt, de
 	const inkPage = { left: inkPageBox.left * scale, top: inkPageBox.top * scale, right: inkPageBox.right * scale, bottom: inkPageBox.bottom * scale };
 	const em = sizePt * ((inkPage.right - inkPage.left) / PAGE_WIDTH_PT);
 	const inkPixels = inkMask(inkImage, bareImage);
+	const cast = colourCast(bareImage, inkPage);
 	// Rows of ink belong to one line unless empty rows part them. Small type
 	// leaves a single empty row between two lines, so there one is enough;
 	// larger type may have one inside a line, between a dot and its letter.
@@ -886,7 +919,7 @@ async function measureCell(plainViewer, inkViewer, bareViewer, entry, sizePt, de
 		})()`).then(JSON.parse).catch(() => null);
 		seen = { inkCrop: cropPng(inkImage, area), bareCrop: cropPng(bareImage, area), drawing: { plain: await drawing(plainViewer), ink: await drawing(inkViewer), bare: await drawing(bareViewer) } };
 	}
-	return { ...verdict, coverage, em, scale, density, ink, marks, crop, seen, pageNumber: marked.state.pageNumber, runLength: marked.state.runLength,
+	return { ...verdict, coverage, em, scale, density, ink, marks, crop, seen, cast, pageNumber: marked.state.pageNumber, runLength: marked.state.runLength,
 		approximate: Boolean(marked.mark.approximate || marked.mark.fallback === "approximate"), matchedText: String(marked.mark.matchedText || marked.mark.text || "") };
 }
 
@@ -1062,6 +1095,10 @@ async function main() {
 	await writeFile(join(options.out, "cells.json"), JSON.stringify(cells.map(({ ink, marks, ...cell }) => ({ ...cell, ink, marks })), null, "\t"));
 	console.log(`\nPictures and table: ${join(options.out, "index.html")}`);
 	if (skippedPrinted) console.log(`The printed document was skipped: ${skippedPrinted}`);
+	// 0 to 255. Grey smoothing leaves black text without colour; a high figure
+	// means coloured fringes, which this test can mistake for the red words.
+	const cast = Math.max(0, ...cells.map((cell) => cell.cast || 0));
+	console.log(`Strongest colour cast on black text: ${Math.round(cast)}${cast > 40 ? " (text is smoothed by colour channel here; the quoted words may be misread)" : ""}`);
 	if (failed.length) {
 		console.error(`PDF highlight alignment: FAIL — ${failed.length} of ${cells.length} cells`);
 		process.exitCode = 1;
