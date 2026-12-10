@@ -7,14 +7,15 @@
 // zoom levels and two screen densities, it asks the viewer to highlight the
 // quote and compares the highlight's box with the ink of the quoted words.
 //
-// Each document comes in two copies that are set identically. In one the
-// quoted words are printed in red, one quote to a page. The other is all
-// black, as a real document is. Pictured at the same place on screen, the
-// two differ only where the quoted words are, which finds their ink without
-// asking the text layer where it is. The black copy is the one the highlight
-// is measured and pictured on: a browser prints a coloured phrase as a text
-// run of its own, which would spare the viewer the harder job of placing a
-// highlight inside a longer run.
+// Each document comes in three copies that are set identically, one quote to
+// a page. "plain" is all black, as a real document is, and is the copy the
+// highlight is measured and pictured on. "ink" has the quoted words in red,
+// and "bare" is the ink copy with those words black. Pictured at the same
+// place on screen, ink and bare differ only where the quoted words are, which
+// finds their ink without asking the text layer where it is. The highlight is
+// not measured on the ink copy because a browser prints a coloured phrase as
+// a text run of its own, which would spare the viewer the harder job of
+// placing a highlight inside a longer run.
 //
 // Documents:
 //   standard  built here by hand; Helvetica, Times and Courier named but not
@@ -111,6 +112,8 @@ const CASES = [
 	{ id: "edge-bottom", label: "At the bottom edge", quote: "along the bottom edge" },
 	{ id: "edge-top", label: "At the top corner", quote: "up in the top corner" },
 ];
+
+const COPIES = ["plain", "ink", "bare"];
 
 const ZOOMS = [
 	{ id: "fit", label: "Fit (default)", steps: 0 },
@@ -218,13 +221,14 @@ function buildStandardPdf(cases, { ink }) {
 
 const PRINTED_SIZES = { short: 11, phrase: 11, line: 11, wrap: 12, serif: 12, mono: 10, small: 7, large: 26, justified: 11, ligature: 12, "edge-right": 11, "edge-bottom": 11, "edge-top": 11 };
 
-function printedHtml(cases, { ink }) {
+function printedHtml(cases, { copy }) {
 	// The plain copy has no element around the quoted words, so the browser
-	// sets and prints them as part of the line. Colour does not change how
-	// text is set, so the two copies agree letter for letter.
+	// sets and prints them as part of the line. The ink and bare copies have
+	// one, red in the first and black in the second: a browser prints such a
+	// phrase as a text run of its own, and those two then differ in colour only.
 	const mark = (line) => withTarget(line).map((part) => {
 		const text = part.text.replace(/\|/g, "<br>");
-		return part.target && ink ? `<span class="q">${text}</span>` : text;
+		return part.target && copy !== "plain" ? `<span class="q">${text}</span>` : text;
 	}).join("");
 	const paragraph = (text, style = "") => `<p style="${style}">${mark(text)}</p>`;
 	const filler = (from, count) => BODY.slice(from, from + count).join(" ");
@@ -255,7 +259,7 @@ function printedHtml(cases, { ink }) {
 html, body { margin: 0; padding: 0; background: #fff; color: #000; }
 .pg { position: relative; box-sizing: border-box; width: 8.5in; height: 11in; padding: 1in; overflow: hidden; page-break-after: always; break-after: page; }
 p { margin: 0 0 9pt; line-height: 1.45; }
-.q { color: rgb(209, 0, 0); }
+.q { color: ${copy === "ink" ? "rgb(209, 0, 0)" : "#000"}; }
 </style></head><body>
 ${sections}
 </body></html>`;
@@ -359,19 +363,19 @@ function cropPng(image, box) {
 // ---------------------------------------------------------------------------
 
 // Where the quoted words are painted: the pixels that are redder in the copy
-// with red words than in the all-black copy, both pictured at the same place.
+// with red words than in its all-black twin, both pictured at the same place.
 // Colour alone does not say it. On Linux black text is smoothed one colour
 // channel at a time and has reddish fringes, which read as red ink; those
 // fringes are the same in both copies, so they cancel here.
 const redness = (image, at) => image.pixels[at] - (image.pixels[at + 1] + image.pixels[at + 2]) / 2;
 
-function inkMask(inkImage, plainImage) {
-	const width = Math.min(inkImage.width, plainImage.width);
-	const height = Math.min(inkImage.height, plainImage.height);
+function inkMask(inkImage, bareImage) {
+	const width = Math.min(inkImage.width, bareImage.width);
+	const height = Math.min(inkImage.height, bareImage.height);
 	const mask = new Uint8Array(width * height);
 	for (let y = 0; y < height; y += 1) {
 		for (let x = 0; x < width; x += 1) {
-			const redder = redness(inkImage, (y * inkImage.width + x) * inkImage.channels) - redness(plainImage, (y * plainImage.width + x) * plainImage.channels);
+			const redder = redness(inkImage, (y * inkImage.width + x) * inkImage.channels) - redness(bareImage, (y * bareImage.width + x) * bareImage.channels);
 			if (redder >= 55) mask[y * width + x] = 1;
 		}
 	}
@@ -795,17 +799,24 @@ async function lineUp(viewer, pageNumber, target) {
 		const r = page.getBoundingClientRect();
 		return JSON.stringify({ left: r.left, top: r.top, right: r.right, bottom: r.bottom });
 	})()`);
+	const drawn = () => until(() => viewer.evaluate(`(document.querySelector('.page[data-page-number="${pageNumber}"] canvas')?.width || 0) > 0 && ${VIEWER_SETTLED}`), "the page was not drawn after scrolling to it", { tries: 400 });
 	let box = JSON.parse((await read(null)) || "null");
-	for (let attempt = 0; box && attempt < 3; attempt += 1) {
+	for (let attempt = 0; box && attempt < 4; attempt += 1) {
 		const off = { left: box.left - target.left, top: box.top - target.top };
-		if (Math.abs(off.left) < 0.02 && Math.abs(off.top) < 0.02) return Math.abs(box.right - target.right) < 0.05 && Math.abs(box.bottom - target.bottom) < 0.05 ? box : null;
+		if (Math.abs(off.left) < 0.02 && Math.abs(off.top) < 0.02) {
+			await drawn();
+			return Math.abs(box.right - target.right) < 0.05 && Math.abs(box.bottom - target.bottom) < 0.05 ? box : null;
+		}
 		box = JSON.parse((await read(off)) || "null");
-		await settle(viewer);
+		await drawn();
+		await viewer.evaluate(NEXT_FRAME);
+		// Drawing a page that had only a placeholder can move the ones after it.
+		box = JSON.parse((await read(null)) || "null");
 	}
 	return null;
 }
 
-async function measureCell(plainViewer, inkViewer, entry, sizePt, density) {
+async function measureCell(plainViewer, inkViewer, bareViewer, entry, sizePt, density) {
 	// 1. Where the quoted words are painted. The copy with red words is asked
 	// for the same highlight only to bring them into view; the highlights are
 	// hidden before the two pictures are taken.
@@ -820,15 +831,17 @@ async function measureCell(plainViewer, inkViewer, entry, sizePt, density) {
 	if (marked.state.pageNumber !== inked.state.pageNumber) {
 		return { pass: false, problems: [`highlighted on page ${marked.state.pageNumber}; the quoted words are on page ${inked.state.pageNumber}`] };
 	}
-	// The two copies are pictured with their page at the same place on screen,
-	// so that one picture can be taken from the other.
+	// The ink and bare copies are pictured with their page where the plain
+	// copy has it, so that one picture can be taken from the other and the
+	// result compared with the highlight.
 	const inkPageBox = await lineUp(inkViewer, marked.state.pageNumber, marked.state.page);
-	if (!inkPageBox) return { pass: false, problems: ["the two copies of the page could not be brought to the same place on screen"] };
-	await Promise.all([inkViewer, plainViewer].map((viewer) => viewer.evaluate(HIDE_HIGHLIGHTS)));
-	await Promise.all([inkViewer.evaluate(NEXT_FRAME), plainViewer.evaluate(NEXT_FRAME)]);
+	const barePageBox = await lineUp(bareViewer, marked.state.pageNumber, marked.state.page);
+	if (!inkPageBox || !barePageBox) return { pass: false, problems: ["the copies of the page could not be brought to the same place on screen"] };
+	await inkViewer.evaluate(HIDE_HIGHLIGHTS);
+	await Promise.all([inkViewer.evaluate(NEXT_FRAME), bareViewer.evaluate(NEXT_FRAME)]);
 	const inkImage = await screenshot(inkViewer);
-	const bareImage = await screenshot(plainViewer);
-	await Promise.all([inkViewer, plainViewer].map((viewer) => viewer.evaluate(`document.querySelector('#alignment-matrix-hide')?.remove()`)));
+	const bareImage = await screenshot(bareViewer);
+	await inkViewer.evaluate(`document.querySelector('#alignment-matrix-hide')?.remove()`);
 	// The screenshot's own scale, in case the browser ignored the density asked for.
 	const scale = inkImage.width / inked.state.width;
 	const inkPage = { left: inkPageBox.left * scale, top: inkPageBox.top * scale, right: inkPageBox.right * scale, bottom: inkPageBox.bottom * scale };
@@ -845,7 +858,9 @@ async function measureCell(plainViewer, inkViewer, entry, sizePt, density) {
 	const markedImage = await screenshot(plainViewer);
 	const segments = marked.state.segments.map((segment) => onPage(segment, marked.state.page, scale));
 	const marks = highlightLines(segments);
-	const coverage = inkCoverage(inkPixels, inkOnScreen, segments.map((segment) => shifted(segment, inkPage.left, inkPage.top)));
+	// Ink within the pixel floor of the highlight counts as covered, as it does for the edges.
+	const reach = LIMITS.floorPx * scale;
+	const coverage = inkCoverage(inkPixels, inkOnScreen, segments.map((segment) => shifted({ left: segment.left - reach, top: segment.top - reach, right: segment.right + reach, bottom: segment.bottom + reach }, inkPage.left, inkPage.top)));
 	const verdict = judge({ ink, marks, coverage, em, scale });
 
 	// 3. The picture: the highlight as a reader sees it, on black text.
@@ -944,10 +959,13 @@ async function main() {
 	].filter((item) => item.cases.length && (!options.documents || options.documents.includes(item.id)));
 
 	const files = new Map();
-	// Each document twice: all black, and with the quoted words in red.
-	for (const [name, ink] of [["plain", false], ["ink", true]]) {
-		files.set(`/standard-${name}.pdf`, { type: "application/pdf", body: buildStandardPdf(documents.find((item) => item.id === "standard")?.cases || [], { ink }) });
-		files.set(`/printed-${name}.html`, { type: "text/html; charset=utf-8", body: Buffer.from(printedHtml(documents.find((item) => item.id === "printed")?.cases || [], { ink })) });
+	// Each document three times. "plain" is all black and gets the highlight.
+	// "ink" has the quoted words in red, and "bare" is the ink copy with those
+	// words black: the same text runs, so the two differ in colour and nothing
+	// else. The hand-built document has the same runs in every copy.
+	for (const copy of COPIES) {
+		files.set(`/standard-${copy}.pdf`, { type: "application/pdf", body: buildStandardPdf(documents.find((item) => item.id === "standard")?.cases || [], { ink: copy === "ink" }) });
+		files.set(`/printed-${copy}.html`, { type: "text/html; charset=utf-8", body: Buffer.from(printedHtml(documents.find((item) => item.id === "printed")?.cases || [], { copy })) });
 	}
 	const server = http.createServer((request, response) => {
 		const file = files.get(String(request.url || "").split("?")[0]);
@@ -971,24 +989,23 @@ async function main() {
 			try {
 				cdp = await connectBrowser(port);
 				const extensionId = await discoverExtensionId(cdp);
-				if (documents.some((item) => item.id === "printed") && !files.has("/printed-ink.pdf") && !skippedPrinted) {
+				if (documents.some((item) => item.id === "printed") && !files.has("/printed-bare.pdf") && !skippedPrinted) {
 					try {
-						const plain = await printToPdf(cdp, `${origin}/printed-plain.html`);
-						files.set("/printed-plain.pdf", { type: "application/pdf", body: plain });
-						files.set("/printed-ink.pdf", { type: "application/pdf", body: await printToPdf(cdp, `${origin}/printed-ink.html`) });
+						for (const copy of COPIES) files.set(`/printed-${copy}.pdf`, { type: "application/pdf", body: await printToPdf(cdp, `${origin}/printed-${copy}.html`) });
 					} catch (error) {
 						skippedPrinted = String(error?.message || error);
 					}
 				}
 				for (const item of documents) {
-					if (item.id === "printed" && !files.has("/printed-ink.pdf")) continue;
+					if (item.id === "printed" && !files.has("/printed-bare.pdf")) continue;
 					const viewer = await openViewer(cdp, extensionId, `${origin}/${item.id}-plain.pdf`, item.cases.length);
 					const inkViewer = await openViewer(cdp, extensionId, `${origin}/${item.id}-ink.pdf`, item.cases.length);
+					const bareViewer = await openViewer(cdp, extensionId, `${origin}/${item.id}-bare.pdf`, item.cases.length);
 					for (const zoom of zooms) {
 						const zoomText = await setZoom(viewer, zoom);
-						assert.equal(await setZoom(inkViewer, zoom), zoomText, "the two copies should be at the same zoom");
+						for (const other of [inkViewer, bareViewer]) assert.equal(await setZoom(other, zoom), zoomText, "the copies should be at the same zoom");
 						for (const entry of item.cases) {
-							const result = await measureCell(viewer, inkViewer, entry, item.sizes[entry.id], density);
+							const result = await measureCell(viewer, inkViewer, bareViewer, entry, item.sizes[entry.id], density);
 							const cell = { document: item.label, documentId: item.id, density, zoomId: zoom.id, zoomLabel: zoom.label, zoomText, caseId: entry.id, caseLabel: entry.label, quote: entry.quote, ...result };
 							if (result.crop) {
 								cell.file = `${item.id}-x${density}-${zoom.id}-${entry.id}.png`;
@@ -1003,6 +1020,7 @@ async function main() {
 					}
 					await viewer.close();
 					await inkViewer.close();
+					await bareViewer.close();
 				}
 			} finally {
 				cdp?.close();

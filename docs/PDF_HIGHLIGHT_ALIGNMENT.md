@@ -14,14 +14,15 @@ It needs a Chromium-family browser that loads unpacked extensions (`ONHAND_TEST_
 
 A highlight is drawn from the page's text layer. The words a reader sees are painted on a canvas. The two can disagree, so the test compares them without asking the text layer where the words are.
 
-Each test document comes in two copies that are set identically:
+Each test document comes in three copies that are set identically, one quote to a page:
 
-- **Ink copy.** The quoted words are printed in red, one quote to a page.
 - **Plain copy.** All black, as a real document is. The viewer is asked to highlight the quote here, the way Onhand does for an answer, and the highlight's boxes are read from the page.
+- **Ink copy.** The quoted words are printed in red.
+- **Bare copy.** The ink copy with the quoted words black.
 
-The two copies are brought to the same place on screen and pictured without highlights. The quoted words are the pixels that are redder in the ink copy than in the plain copy. Colour alone does not say it: on Linux black text is smoothed one colour channel at a time and has reddish fringes of its own, which are the same in both copies and so cancel.
+The ink and bare copies are brought to where the plain copy has its page and pictured without highlights. The quoted words are the pixels that are redder in the ink copy than in the bare copy. Colour alone does not say it: on Linux black text is smoothed one colour channel at a time and has reddish fringes of its own. Those are the same in both pictures and cancel.
 
-The plain copy matters for a second reason: a browser prints a coloured phrase as a text run of its own, which would spare the viewer the harder job of placing a highlight inside a longer run.
+The highlight is not measured on the ink copy because a browser prints a coloured phrase as a text run of its own, which would spare the viewer the harder job of placing a highlight inside a longer run. The bare copy exists for the same reason: it has the ink copy's text runs, so the two differ in colour and nothing else.
 
 ## The matrix
 
@@ -38,7 +39,7 @@ That is 150 cells. Each gets these figures, in ems of the quoted text so they me
 - **past**: how far it runs onto the neighbouring words. Limit 0.45 em.
 - **up/down**: how far it cuts into the letters (limit 0.25 em, so the tips of descenders may show) or reaches towards the next line (limit 0.55 em).
 - **pieces**: a break in the highlight between two quoted words on one line. Limit 0.15 em.
-- **covers**: the share of the quoted words' ink under the highlight. At least 80%.
+- **covers**: the share of the quoted words' ink under the highlight, or within the pixel floor of it. At least 80%.
 
 No limit is tighter than 2.5 CSS pixels. Where the canvas and the text layer round differently, a box can sit a pixel or two off its words whatever the zoom, and zoomed out that is a large part of an em. A fault in placement grows with the zoom, so the larger zooms still catch it.
 
