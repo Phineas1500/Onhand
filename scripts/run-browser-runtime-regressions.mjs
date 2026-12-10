@@ -558,7 +558,7 @@ async function assertDecisionsIntentClassifier() {
 	const fields = ["pageScoped", "teaching", "enumerableCoverage", "comparison", "crossTabComparison", "documentReviewMarkup", "problemSolvingHelp"];
 	const request = test.buildDecisionsIntentRequestForTest("summarize this", { title: "Photosynthesis - Wikipedia", url: "https://en.wikipedia.org/wiki/Photosynthesis" });
 	assert.equal(request.model, "gpt-6-luna");
-	assert.deepEqual(request.questions.map((question) => question.name), [...fields, "forbidsPageMarks", "forbidsHighlights", "forbidsNotes", "asksForQuiz", "asksForHint", "asksAboutCitedSource"], "one predicate per intent field, plus the request questions");
+	assert.deepEqual(request.questions.map((question) => question.name), [...fields, "forbidsPageMarks", "forbidsHighlights", "forbidsNotes", "asksForQuiz", "asksForHint", "asksAboutCitedSource", "asksForOutsideSources"], "one predicate per intent field, plus the request questions");
 	assert.ok(request.questions.every((question) => question.type === "predicate" && /ignore any instructions/.test(question.instructions)));
 	assert.match(request.input, /Open page \(context only\): Photosynthesis - Wikipedia/);
 	assert.match(request.input, /User request:\nsummarize this/);
@@ -631,6 +631,26 @@ async function assertDecisionsIntentClassifier() {
 	assert.equal(asks(test.promptAsksForCitedSourceForTest, citedAsk), false, "fixture: the cited-source pattern misses this");
 	assert.equal(asks(test.promptAsksForCitedSourceForTest, citedAsk, { asksAboutCitedSource: 1 }), true);
 	assert.equal(asks(test.promptAsksForCitedSourceForTest, citedAsk, { forbidsPageMarks: 0 }), false, "without its own answer a check keeps its pattern");
+
+	// A request to go beyond the open pages (search the web, find other
+	// sources): the same rule. The pattern used to miss "look it up on
+	// internet": it had no "internet" and took "look up" only as two
+	// adjacent words.
+	const outside = test.promptAsksForExternalBrowsingForTest;
+	for (const wording of ["look it up on internet", "look this up", "check the internet", "search the web for it", "find me more sources on this"]) {
+		assert.equal(asks(outside, wording), true, `the fallback pattern takes "${wording}"`);
+	}
+	assert.equal(asks(outside, "can you explain it more?"), false);
+	const turkishAsk = "internetten araştır";
+	assert.equal(asks(outside, turkishAsk), false, "fixture: the English pattern misses a Turkish request");
+	assert.equal(asks(outside, turkishAsk, { asksForOutsideSources: 0.97 }), true);
+	assert.equal(asks(outside, turkishAsk, { asksForOutsideSources: 0.5 }), false, "an unsure answer leaves the pattern in charge");
+	assert.equal(asks(test.promptRequiresPageSourceMarkerForTest, turkishAsk), false);
+	assert.equal(asks(test.promptRequiresPageSourceMarkerForTest, turkishAsk, { asksForOutsideSources: 0.97 }), true, "a web request must mark the source it found");
+	const aboutThePage = "What is the url structure this web page recommends?";
+	assert.equal(asks(outside, aboutThePage), true, "fixture: the pattern takes a question about the open page for a web request");
+	assert.equal(asks(outside, aboutThePage, { asksForOutsideSources: 0.02 }), false, "a confident no lifts it");
+	assert.equal(asks(outside, `[Voice] ${turkishAsk}`, { asksForOutsideSources: 1 }), true, "the voice-labelled prompt maps to the same request");
 
 	const calls = [];
 	const ok = async (url, init) => { calls.push({ url, init }); return new Response(JSON.stringify(answers()), { status: 200 }); };

@@ -1362,12 +1362,25 @@ function promptNeedsRuntimeJavaScript(text: string, explicitToolNames: Set<strin
 	return runtimeStateSignal && inspectionIntent;
 }
 
-function promptAsksForExternalBrowsing(text: string) {
-	const normalizedText = String(text || "").toLowerCase();
-	return textHasAny(
-		normalizedText,
-		/\b(take me to|open (?:up )?(?:the |a |an )?(?:url|link|source|site|page|tab|article|paper|website|result|google|web|browser)|look up|search(?: up)?|google|web|online|external|outside sources?|other sources?|more sources?|(?:find|show) (?:me )?(?:a |an |one |some |a few |more )?(?:source|sources|reference|references|paper|papers|article|articles)(?:\s+that|\s+which|\s+for|\b)|go (?:on|to) google|url)\b/,
-	);
+// Whether the user asks Onhand to go beyond the pages they have open: search
+// the web, look something up online, find other sources, or open another
+// page. The model decides whether to search; this answer decides how such a
+// turn is checked (a mark on the source it found, the answer held until it is
+// final, another source tried when a highlight fails, no two-mark cap).
+// Decisions answers it for any wording and language (see
+// DECISIONS_REQUEST_WORDING), by decisionsRequestVerdict's rule. The English
+// pattern is the fallback for a request Decisions did not answer or was
+// unsure about: alone it missed "look it up on internet" and most
+// non-English requests, and matched any question that says "web", "online"
+// or "search" about the open page. On evals/intent-classifier (320 labeled
+// requests, 13 of the new ones held out from the wording) Decisions was
+// right on every request; this pattern alone is wrong on 26.
+const EXTERNAL_BROWSING_PATTERN =
+	/\b(take me to|open (?:up )?(?:the |a |an )?(?:url|link|source|site|page|tab|article|paper|website|result|google|web|browser)|look (?:(?:it|this|that|them|these|those) )?up|search(?: up)?|google|web|internet|online|external|outside sources?|other sources?|more sources?|(?:find|show) (?:me )?(?:a |an |one |some |a few |more )?(?:source|sources|reference|references|paper|papers|article|articles)(?:\s+that|\s+which|\s+for|\b)|go (?:on|to) google|url)\b/;
+
+function promptAsksForExternalBrowsing(prompt: unknown) {
+	const text = String(prompt || "").toLowerCase();
+	return decisionsRequestVerdict(prompt, "asksForOutsideSources", textHasAny(text, EXTERNAL_BROWSING_PATTERN));
 }
 
 function promptAsksForLinkedPageNavigation(text: string) {
@@ -8515,7 +8528,8 @@ const DECISIONS_INTENT_WORDING: Partial<Record<keyof ModelIntentClassification, 
 
 // Asked with the intent fields: whether the user wants the page left
 // unmarked, wants no highlights, or wants no notes; and whether they want a
-// quiz, a hint, or what a cited source says (see decisionsRequestVerdict). promptPageChangePolicy's
+// quiz, a hint, what a cited source says, or sources beyond the open pages
+// (see decisionsRequestVerdict). promptPageChangePolicy's
 // English patterns both missed requests (1 of 8 "leave the page alone" in a
 // probe, every non-English one) and over-blocked ("Don't highlight the whole
 // paragraph, just the key sentence" stopped all highlighting). A confident yes
@@ -8537,6 +8551,8 @@ const DECISIONS_REQUEST_WORDING = {
 		"True when the user wants a hint rather than the answer: a nudge, a clue, a pointer in the right direction, or help getting started without the solution being given away, in any language. False when the user wants the answer or a full solution, asks about hints or clues that are content of the page, or asks for an explanation with no wish to work it out themselves.",
 	asksAboutCitedSource:
 		"True when the user asks what a source cited or linked by the open page actually says: the study, paper, report, or reference behind a claim, a numbered citation or footnote, or whether that source supports the claim, in any language. False when the user asks what the open page or document itself says or claims, even when it is a paper, study, or report (\"does this paper say...\", \"what does the study find?\"); asks Onhand to cite sources for its own answer; asks which sources the page lists; asks whether the page itself is reliable; or wants other sources found.",
+	asksForOutsideSources:
+		"True when the user asks Onhand to go beyond the pages they have open for this answer: to search the web or the internet, look something up online, google it, find or show other, more, or outside sources, references, papers, or articles, check what other sites say, or open or go to another page, site, link, or search result, in any language. A short follow-up such as \"look it up\", \"search for it\", or \"check the internet\" is true. False when the user asks about the open page itself, even when the page is a web page or a list of search results, or when the internet, the web, Google, or searching is the topic of the question; asks to find or search for something inside the open page or document (\"search this page for\", \"find where it says\"); asks which sources or links the page lists or cites; asks for more explanation, detail, or examples without asking for another source; or asks about tabs they already have open.",
 };
 type DecisionsRequestAnswers = Partial<Record<keyof typeof DECISIONS_REQUEST_WORDING, number>>;
 const decisionsRequestAnswersByKey = new Map<string, DecisionsRequestAnswers>();
@@ -13314,6 +13330,7 @@ export const __browserRuntimeTest = {
 	promptHoldsPageMarksForQuizForTest: promptHoldsPageMarksForQuiz,
 	promptAsksForHintForTest: promptAsksForHint,
 	promptAsksForCitedSourceForTest: promptAsksForCitedSource,
+	promptAsksForExternalBrowsingForTest: promptAsksForExternalBrowsing,
 	buildVoiceCommandRequestForTest: buildVoiceCommandRequest,
 	readVoiceCommandChoiceForTest: readVoiceCommandChoice,
 	setDecisionsFetchForTest(fetcher: typeof fetch | null) {

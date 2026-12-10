@@ -88631,12 +88631,10 @@ function promptNeedsRuntimeJavaScript(text, explicitToolNames) {
   const inspectionIntent = textHasAny(text, /\b(?:inspect|check|verify|confirm|debug|read|extract|find|why|what value|what state)\b/);
   return runtimeStateSignal && inspectionIntent;
 }
-function promptAsksForExternalBrowsing(text) {
-  const normalizedText = String(text || "").toLowerCase();
-  return textHasAny(
-    normalizedText,
-    /\b(take me to|open (?:up )?(?:the |a |an )?(?:url|link|source|site|page|tab|article|paper|website|result|google|web|browser)|look up|search(?: up)?|google|web|online|external|outside sources?|other sources?|more sources?|(?:find|show) (?:me )?(?:a |an |one |some |a few |more )?(?:source|sources|reference|references|paper|papers|article|articles)(?:\s+that|\s+which|\s+for|\b)|go (?:on|to) google|url)\b/
-  );
+var EXTERNAL_BROWSING_PATTERN = /\b(take me to|open (?:up )?(?:the |a |an )?(?:url|link|source|site|page|tab|article|paper|website|result|google|web|browser)|look (?:(?:it|this|that|them|these|those) )?up|search(?: up)?|google|web|internet|online|external|outside sources?|other sources?|more sources?|(?:find|show) (?:me )?(?:a |an |one |some |a few |more )?(?:source|sources|reference|references|paper|papers|article|articles)(?:\s+that|\s+which|\s+for|\b)|go (?:on|to) google|url)\b/;
+function promptAsksForExternalBrowsing(prompt) {
+  const text = String(prompt || "").toLowerCase();
+  return decisionsRequestVerdict(prompt, "asksForOutsideSources", textHasAny(text, EXTERNAL_BROWSING_PATTERN));
 }
 function promptAsksForLinkedPageNavigation(text) {
   const explicitNavigationVerb = /\b(open(?: up)?|follow|click|visit|navigate(?: to)?|go to|load|pull up|bring up)\b/;
@@ -93563,7 +93561,8 @@ var DECISIONS_REQUEST_WORDING = {
   forbidsNotes: 'True only when the user explicitly asks Onhand not to add any notes to the open page (for example "no notes", "skip the notes", "just highlight, no margin notes", or a request to leave the page unmarked), in any language. False when the user wants notes or limits which notes to add, asks to remove existing notes, or mentions such phrases as content of the page or asks what they mean; and false for an ordinary question that says nothing about notes.',
   asksForQuiz: 'True when the user asks Onhand to quiz or test them on the open material: to ask them questions, practice questions, or a quick test and check their answers, in any language. A request for a hint is not a quiz. False when the user asks about a quiz or test that is part of the page, asks Onhand to answer or grade a question, asks for a summary or study notes, or uses "test" in another sense.',
   asksForHint: "True when the user wants a hint rather than the answer: a nudge, a clue, a pointer in the right direction, or help getting started without the solution being given away, in any language. False when the user wants the answer or a full solution, asks about hints or clues that are content of the page, or asks for an explanation with no wish to work it out themselves.",
-  asksAboutCitedSource: 'True when the user asks what a source cited or linked by the open page actually says: the study, paper, report, or reference behind a claim, a numbered citation or footnote, or whether that source supports the claim, in any language. False when the user asks what the open page or document itself says or claims, even when it is a paper, study, or report ("does this paper say...", "what does the study find?"); asks Onhand to cite sources for its own answer; asks which sources the page lists; asks whether the page itself is reliable; or wants other sources found.'
+  asksAboutCitedSource: 'True when the user asks what a source cited or linked by the open page actually says: the study, paper, report, or reference behind a claim, a numbered citation or footnote, or whether that source supports the claim, in any language. False when the user asks what the open page or document itself says or claims, even when it is a paper, study, or report ("does this paper say...", "what does the study find?"); asks Onhand to cite sources for its own answer; asks which sources the page lists; asks whether the page itself is reliable; or wants other sources found.',
+  asksForOutsideSources: 'True when the user asks Onhand to go beyond the pages they have open for this answer: to search the web or the internet, look something up online, google it, find or show other, more, or outside sources, references, papers, or articles, check what other sites say, or open or go to another page, site, link, or search result, in any language. A short follow-up such as "look it up", "search for it", or "check the internet" is true. False when the user asks about the open page itself, even when the page is a web page or a list of search results, or when the internet, the web, Google, or searching is the topic of the question; asks to find or search for something inside the open page or document ("search this page for", "find where it says"); asks which sources or links the page lists or cites; asks for more explanation, detail, or examples without asking for another source; or asks about tabs they already have open.'
 };
 var decisionsRequestAnswersByKey = /* @__PURE__ */ new Map();
 function setDecisionsRequestAnswersForPrompt(prompt, pageMarks) {
@@ -97217,6 +97216,7 @@ var __browserRuntimeTest = {
   promptHoldsPageMarksForQuizForTest: promptHoldsPageMarksForQuiz,
   promptAsksForHintForTest: promptAsksForHint,
   promptAsksForCitedSourceForTest: promptAsksForCitedSource,
+  promptAsksForExternalBrowsingForTest: promptAsksForExternalBrowsing,
   buildVoiceCommandRequestForTest: buildVoiceCommandRequest,
   readVoiceCommandChoiceForTest: readVoiceCommandChoice,
   setDecisionsFetchForTest(fetcher) {
