@@ -8,11 +8,12 @@
 // quote and compares the highlight's box with the ink of the quoted words.
 //
 // Each document comes in two copies that are set identically. In one the
-// quoted words are printed in red, one quote to a page, so their ink can be
-// found in a screenshot without asking the text layer where it is. The other
-// is all black, as a real document is, and that is the copy the highlight is
-// measured and pictured on: a browser prints a coloured phrase as a text run
-// of its own, which would spare the viewer the harder job of placing a
+// quoted words are printed in red, one quote to a page. The other is all
+// black, as a real document is. Pictured at the same place on screen, the
+// two differ only where the quoted words are, which finds their ink without
+// asking the text layer where it is. The black copy is the one the highlight
+// is measured and pictured on: a browser prints a coloured phrase as a text
+// run of its own, which would spare the viewer the harder job of placing a
 // highlight inside a longer run.
 //
 // Documents:
@@ -357,16 +358,27 @@ function cropPng(image, box) {
 // Measuring.
 // ---------------------------------------------------------------------------
 
-// The red of the quoted words, as opposed to black text, the white page and
-// the grey of smoothed edges. Red ink thinned towards white keeps green and
-// blue equal, which a colour fringe does not.
-function isInk(image, x, y) {
-	const at = (y * image.width + x) * image.channels;
-	const red = image.pixels[at];
-	const green = image.pixels[at + 1];
-	const blue = image.pixels[at + 2];
-	return red >= 110 && red - green >= 55 && red - blue >= 55 && Math.abs(green - blue) <= 40;
+// Where the quoted words are painted: the pixels that are redder in the copy
+// with red words than in the all-black copy, both pictured at the same place.
+// Colour alone does not say it. On Linux black text is smoothed one colour
+// channel at a time and has reddish fringes, which read as red ink; those
+// fringes are the same in both copies, so they cancel here.
+const redness = (image, at) => image.pixels[at] - (image.pixels[at + 1] + image.pixels[at + 2]) / 2;
+
+function inkMask(inkImage, plainImage) {
+	const width = Math.min(inkImage.width, plainImage.width);
+	const height = Math.min(inkImage.height, plainImage.height);
+	const mask = new Uint8Array(width * height);
+	for (let y = 0; y < height; y += 1) {
+		for (let x = 0; x < width; x += 1) {
+			const redder = redness(inkImage, (y * inkImage.width + x) * inkImage.channels) - redness(plainImage, (y * plainImage.width + x) * plainImage.channels);
+			if (redder >= 55) mask[y * width + x] = 1;
+		}
+	}
+	return { width, height, mask };
 }
+
+const isInk = (image, x, y) => image.mask[y * image.width + x] === 1;
 
 // The ink of the quoted words inside `area`, as one box per line of text.
 function inkLines(image, area, lineGap) {
@@ -516,7 +528,8 @@ function launchBrowser(profile, port, density) {
 		// A tab that is not the one in front still draws and keeps its timers.
 		"--disable-renderer-backgrounding",
 		"--disable-backgrounding-occluded-windows",
-		// Text smoothed in grey only: colour fringes on black letters would read as red ink.
+		// The same colours and letter shapes wherever this runs.
+		"--force-color-profile=srgb",
 		"--disable-lcd-text",
 		"--font-render-hinting=none",
 		// Nothing here needs the network, and a new profile must not reach Onhand's servers.
@@ -760,10 +773,42 @@ async function highlightQuote(viewer, quote) {
 const onPage = (box, page, scale) => ({ left: (box.left - page.left) * scale, top: (box.top - page.top) * scale, right: (box.right - page.left) * scale, bottom: (box.bottom - page.top) * scale });
 const shifted = (box, dx, dy) => ({ ...box, left: box.left + dx, right: box.right + dx, top: box.top + dy, bottom: box.bottom + dy });
 
+const HIDE_HIGHLIGHTS = `(() => {
+	const style = document.createElement('style');
+	style.id = 'alignment-matrix-hide';
+	style.textContent = '[data-onhand-pdf-highlight-container], [data-onhand-note-for] { visibility: hidden !important; }';
+	document.head.append(style);
+})()`;
+
+// Scrolls a viewer until its page is where `target` is in the other viewer.
+// Returns the page's box, or null when it cannot be put there.
+async function lineUp(viewer, pageNumber, target) {
+	const read = (move) => viewer.evaluate(`(() => {
+		const page = document.querySelector('.page[data-page-number="${pageNumber}"]');
+		if (!page) return '';
+		const move = ${JSON.stringify(move)};
+		if (move) {
+			let scroller = page.parentElement;
+			while (scroller && scroller !== document.documentElement && !(/(auto|scroll)/.test(getComputedStyle(scroller).overflowY) && scroller.scrollHeight > scroller.clientHeight + 1)) scroller = scroller.parentElement;
+			(scroller && scroller !== document.documentElement ? scroller : document.scrollingElement).scrollBy({ left: move.left, top: move.top, behavior: 'instant' });
+		}
+		const r = page.getBoundingClientRect();
+		return JSON.stringify({ left: r.left, top: r.top, right: r.right, bottom: r.bottom });
+	})()`);
+	let box = JSON.parse((await read(null)) || "null");
+	for (let attempt = 0; box && attempt < 3; attempt += 1) {
+		const off = { left: box.left - target.left, top: box.top - target.top };
+		if (Math.abs(off.left) < 0.02 && Math.abs(off.top) < 0.02) return Math.abs(box.right - target.right) < 0.05 && Math.abs(box.bottom - target.bottom) < 0.05 ? box : null;
+		box = JSON.parse((await read(off)) || "null");
+		await settle(viewer);
+	}
+	return null;
+}
+
 async function measureCell(plainViewer, inkViewer, entry, sizePt, density) {
 	// 1. Where the quoted words are painted. The copy with red words is asked
-	// for the same highlight only to bring them into view; the highlight is
-	// hidden before the picture is taken.
+	// for the same highlight only to bring them into view; the highlights are
+	// hidden before the two pictures are taken.
 	let inked;
 	let marked;
 	try {
@@ -772,29 +817,35 @@ async function measureCell(plainViewer, inkViewer, entry, sizePt, density) {
 	} catch (error) {
 		return { pass: false, problems: [`the viewer could not highlight it: ${String(error?.message || error).slice(0, 140)}`] };
 	}
-	await inkViewer.evaluate(`(() => { const style = document.createElement('style'); style.id = 'alignment-matrix-hide'; style.textContent = '[data-onhand-pdf-highlight-container], [data-onhand-note-for] { visibility: hidden !important; }'; document.head.append(style); })()`);
-	await inkViewer.evaluate(NEXT_FRAME);
-	const inkImage = await screenshot(inkViewer);
-	await inkViewer.evaluate(`document.querySelector('#alignment-matrix-hide')?.remove()`);
-	// The screenshot's own scale, in case the browser ignored the density asked for.
-	const scale = inkImage.width / inked.state.width;
-	const inkPage = { left: inked.state.page.left * scale, top: inked.state.page.top * scale, right: inked.state.page.right * scale, bottom: inked.state.page.bottom * scale };
-	const em = sizePt * ((inkPage.right - inkPage.left) / PAGE_WIDTH_PT);
-	// Rows of ink belong to one line unless empty rows part them. Small type
-	// leaves a single empty row between two lines, so there one is enough;
-	// larger type may have one inside a line, between a dot and its letter.
-	const inkOnScreen = inkLines(inkImage, inkPage, em < 8 ? 0 : Math.max(1, Math.round(em * 0.12)));
-	const ink = inkOnScreen.map((line) => shifted(line, -inkPage.left, -inkPage.top));
-
-	// 2. Where the highlight is drawn on the all-black copy.
 	if (marked.state.pageNumber !== inked.state.pageNumber) {
 		return { pass: false, problems: [`highlighted on page ${marked.state.pageNumber}; the quoted words are on page ${inked.state.pageNumber}`] };
 	}
+	// The two copies are pictured with their page at the same place on screen,
+	// so that one picture can be taken from the other.
+	const inkPageBox = await lineUp(inkViewer, marked.state.pageNumber, marked.state.page);
+	if (!inkPageBox) return { pass: false, problems: ["the two copies of the page could not be brought to the same place on screen"] };
+	await Promise.all([inkViewer, plainViewer].map((viewer) => viewer.evaluate(HIDE_HIGHLIGHTS)));
+	await Promise.all([inkViewer.evaluate(NEXT_FRAME), plainViewer.evaluate(NEXT_FRAME)]);
+	const inkImage = await screenshot(inkViewer);
+	const bareImage = await screenshot(plainViewer);
+	await Promise.all([inkViewer, plainViewer].map((viewer) => viewer.evaluate(`document.querySelector('#alignment-matrix-hide')?.remove()`)));
+	// The screenshot's own scale, in case the browser ignored the density asked for.
+	const scale = inkImage.width / inked.state.width;
+	const inkPage = { left: inkPageBox.left * scale, top: inkPageBox.top * scale, right: inkPageBox.right * scale, bottom: inkPageBox.bottom * scale };
+	const em = sizePt * ((inkPage.right - inkPage.left) / PAGE_WIDTH_PT);
+	const inkPixels = inkMask(inkImage, bareImage);
+	// Rows of ink belong to one line unless empty rows part them. Small type
+	// leaves a single empty row between two lines, so there one is enough;
+	// larger type may have one inside a line, between a dot and its letter.
+	const inkOnScreen = inkLines(inkPixels, inkPage, em < 8 ? 0 : Math.max(1, Math.round(em * 0.12)));
+	const ink = inkOnScreen.map((line) => shifted(line, -inkPage.left, -inkPage.top));
+
+	// 2. Where the highlight is drawn on the all-black copy.
 	await plainViewer.evaluate(NEXT_FRAME);
 	const markedImage = await screenshot(plainViewer);
 	const segments = marked.state.segments.map((segment) => onPage(segment, marked.state.page, scale));
 	const marks = highlightLines(segments);
-	const coverage = inkCoverage(inkImage, inkOnScreen, segments.map((segment) => shifted(segment, inkPage.left, inkPage.top)));
+	const coverage = inkCoverage(inkPixels, inkOnScreen, segments.map((segment) => shifted(segment, inkPage.left, inkPage.top)));
 	const verdict = judge({ ink, marks, coverage, em, scale });
 
 	// 3. The picture: the highlight as a reader sees it, on black text.

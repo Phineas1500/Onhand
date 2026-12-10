@@ -16,10 +16,12 @@ A highlight is drawn from the page's text layer. The words a reader sees are pai
 
 Each test document comes in two copies that are set identically:
 
-- **Ink copy.** The quoted words are printed in red, one quote to a page. A screenshot gives the red ink's box.
+- **Ink copy.** The quoted words are printed in red, one quote to a page.
 - **Plain copy.** All black, as a real document is. The viewer is asked to highlight the quote here, the way Onhand does for an answer, and the highlight's boxes are read from the page.
 
-Both are measured from the top left corner of their page, so the copies can be compared wherever each has scrolled. The plain copy matters: a browser prints a coloured phrase as a text run of its own, which would spare the viewer the harder job of placing a highlight inside a longer run.
+The two copies are brought to the same place on screen and pictured without highlights. The quoted words are the pixels that are redder in the ink copy than in the plain copy. Colour alone does not say it: on Linux black text is smoothed one colour channel at a time and has reddish fringes of its own, which are the same in both copies and so cancel.
+
+The plain copy matters for a second reason: a browser prints a coloured phrase as a text run of its own, which would spare the viewer the harder job of placing a highlight inside a longer run.
 
 ## The matrix
 
