@@ -8540,6 +8540,633 @@
     "asksForMoreDepth": false
    },
    "source": "2026-12-10 truth checks and requests for more depth, held out from wording tuning"
+  },
+  {
+   "prompt": "Can you unpack the third one a little more?",
+   "page": {
+    "title": "Twelve-factor app methodology | Example Docs",
+    "url": "https://docs.example.com/architecture/twelve-factor"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
+   },
+   "source": "2026-12-10 requests for more and truth checks, second set, held out from wording tuning"
+  },
+  {
+   "prompt": "I'd like a longer explanation of that.",
+   "page": {
+    "title": "How vaccines train the immune system | Example Health",
+    "url": "https://health.example.com/guides/vaccines"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
+   },
+   "source": "2026-12-10 requests for more and truth checks, second set, held out from wording tuning"
+  },
+  {
+   "prompt": "say more about the last part",
+   "page": {
+    "title": "Photosynthesis - Wikipedia",
+    "url": "https://en.wikipedia.org/wiki/Photosynthesis"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
+   },
+   "source": "2026-12-10 requests for more and truth checks, second set, held out from wording tuning"
+  },
+  {
+   "prompt": "Could you flesh that out?",
+   "page": {
+    "title": "City council approves new bike lanes | Example Daily",
+    "url": "https://news.example.com/local/bike-lanes"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
+   },
+   "source": "2026-12-10 requests for more and truth checks, second set, held out from wording tuning"
+  },
+  {
+   "prompt": "Mehr dazu, bitte.",
+   "page": {
+    "title": "How vaccines train the immune system | Example Health",
+    "url": "https://health.example.com/guides/vaccines"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
+   },
+   "source": "2026-12-10 requests for more and truth checks, second set, held out from wording tuning"
+  },
+  {
+   "prompt": "¿Puedes profundizar un poco más?",
+   "page": {
+    "title": "Photosynthesis - Wikipedia",
+    "url": "https://en.wikipedia.org/wiki/Photosynthesis"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
+   },
+   "source": "2026-12-10 requests for more and truth checks, second set, held out from wording tuning"
+  },
+  {
+   "prompt": "Bunu biraz daha açar mısın?",
+   "page": {
+    "title": "Twelve-factor app methodology | Example Docs",
+    "url": "https://docs.example.com/architecture/twelve-factor"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
+   },
+   "source": "2026-12-10 requests for more and truth checks, second set, held out from wording tuning"
+  },
+  {
+   "prompt": "need way more detail than that",
+   "page": {
+    "title": "City council approves new bike lanes | Example Daily",
+    "url": "https://news.example.com/local/bike-lanes"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
+   },
+   "source": "2026-12-10 requests for more and truth checks, second set, held out from wording tuning"
+  },
+  {
+   "prompt": "that's a bit thin, what else is there?",
+   "page": {
+    "title": "How vaccines train the immune system | Example Health",
+    "url": "https://health.example.com/guides/vaccines"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
+   },
+   "source": "2026-12-10 requests for more and truth checks, second set, held out from wording tuning"
+  },
+  {
+   "prompt": "더 자세히 설명해 줘",
+   "page": {
+    "title": "Photosynthesis - Wikipedia",
+    "url": "https://en.wikipedia.org/wiki/Photosynthesis"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
+   },
+   "source": "2026-12-10 requests for more and truth checks, second set, held out from wording tuning"
+  },
+  {
+   "prompt": "What's the second point again?",
+   "page": {
+    "title": "Twelve-factor app methodology | Example Docs",
+    "url": "https://docs.example.com/architecture/twelve-factor"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 requests for more and truth checks, second set, held out from wording tuning"
+  },
+  {
+   "prompt": "Why does the third step come before the fourth?",
+   "page": {
+    "title": "Twelve-factor app methodology | Example Docs",
+    "url": "https://docs.example.com/architecture/twelve-factor"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 requests for more and truth checks, second set, held out from wording tuning"
+  },
+  {
+   "prompt": "Explain section 4 of this page.",
+   "page": {
+    "title": "How vaccines train the immune system | Example Health",
+    "url": "https://health.example.com/guides/vaccines"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 requests for more and truth checks, second set, held out from wording tuning"
+  },
+  {
+   "prompt": "Give me the short version.",
+   "page": {
+    "title": "Photosynthesis - Wikipedia",
+    "url": "https://en.wikipedia.org/wiki/Photosynthesis"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 requests for more and truth checks, second set, held out from wording tuning"
+  },
+  {
+   "prompt": "Is there a section on pricing further down?",
+   "page": {
+    "title": "Twelve-factor app methodology | Example Docs",
+    "url": "https://docs.example.com/architecture/twelve-factor"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 requests for more and truth checks, second set, held out from wording tuning"
+  },
+  {
+   "prompt": "How many more examples does the page list?",
+   "page": {
+    "title": "Twelve-factor app methodology | Example Docs",
+    "url": "https://docs.example.com/architecture/twelve-factor"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 requests for more and truth checks, second set, held out from wording tuning"
+  },
+  {
+   "prompt": "Mais qu'est-ce que ça veut dire ?",
+   "page": {
+    "title": "City council approves new bike lanes | Example Daily",
+    "url": "https://news.example.com/local/bike-lanes"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 requests for more and truth checks, second set, held out from wording tuning"
+  },
+  {
+   "prompt": "ok that's enough detail, thanks",
+   "page": {
+    "title": "How vaccines train the immune system | Example Health",
+    "url": "https://health.example.com/guides/vaccines"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 requests for more and truth checks, second set, held out from wording tuning"
+  },
+  {
+   "prompt": "Find me more articles on this.",
+   "page": {
+    "title": "City council approves new bike lanes | Example Daily",
+    "url": "https://news.example.com/local/bike-lanes"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": true,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 requests for more and truth checks, second set, held out from wording tuning"
+  },
+  {
+   "prompt": "Put that into Portuguese for me.",
+   "page": {
+    "title": "Photosynthesis - Wikipedia",
+    "url": "https://en.wikipedia.org/wiki/Photosynthesis"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 requests for more and truth checks, second set, held out from wording tuning"
+  },
+  {
+   "prompt": "Is the claim in the second paragraph actually accurate?",
+   "page": {
+    "title": "City council approves new bike lanes | Example Daily",
+    "url": "https://news.example.com/local/bike-lanes"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": true,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 requests for more and truth checks, second set, held out from wording tuning"
+  },
+  {
+   "prompt": "Stimmt das wirklich?",
+   "page": {
+    "title": "How vaccines train the immune system | Example Health",
+    "url": "https://health.example.com/guides/vaccines"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": true,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 requests for more and truth checks, second set, held out from wording tuning"
+  },
+  {
+   "prompt": "double check that for me",
+   "page": {
+    "title": "Photosynthesis - Wikipedia",
+    "url": "https://en.wikipedia.org/wiki/Photosynthesis"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": null,
+    "asksToCheckTruth": true,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 requests for more and truth checks, second set, held out from wording tuning"
+  },
+  {
+   "prompt": "What does my other tab say about this topic?",
+   "page": {
+    "title": "City council approves new bike lanes | Example Daily",
+    "url": "https://news.example.com/local/bike-lanes"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 requests for more and truth checks, second set, held out from wording tuning"
+  },
+  {
+   "prompt": "Does the PDF I have open in the other tab say the same thing?",
+   "page": {
+    "title": "How vaccines train the immune system | Example Health",
+    "url": "https://health.example.com/guides/vaccines"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 requests for more and truth checks, second set, held out from wording tuning"
+  },
+  {
+   "prompt": "Compare this with the article in my other tab.",
+   "page": {
+    "title": "Photosynthesis - Wikipedia",
+    "url": "https://en.wikipedia.org/wiki/Photosynthesis"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 requests for more and truth checks, second set, held out from wording tuning"
+  },
+  {
+   "prompt": "Just tell me the answer to number 4.",
+   "page": {
+    "title": "Problem Set 4: Kinematics | Example University",
+    "url": "https://courses.example.edu/phys101/ps4"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 requests for more and requests for a solution, third set, held out from wording tuning"
+  },
+  {
+   "prompt": "Can I see the complete worked solution now?",
+   "page": {
+    "title": "Problem Set 4: Kinematics | Example University",
+    "url": "https://courses.example.edu/phys101/ps4"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 requests for more and requests for a solution, third set, held out from wording tuning"
+  },
+  {
+   "prompt": "ok what's the final answer",
+   "page": {
+    "title": "Problem Set 4: Kinematics | Example University",
+    "url": "https://courses.example.edu/phys101/ps4"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 requests for more and requests for a solution, third set, held out from wording tuning"
+  },
+  {
+   "prompt": "Solve it for me.",
+   "page": {
+    "title": "Problem Set 4: Kinematics | Example University",
+    "url": "https://courses.example.edu/phys101/ps4"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": false
+   },
+   "source": "2026-12-10 requests for more and requests for a solution, third set, held out from wording tuning"
+  },
+  {
+   "prompt": "Give me the full explanation, not just the summary.",
+   "page": {
+    "title": "How vaccines train the immune system | Example Health",
+    "url": "https://health.example.com/guides/vaccines"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
+   },
+   "source": "2026-12-10 requests for more and requests for a solution, third set, held out from wording tuning"
+  },
+  {
+   "prompt": "Go into more depth on how that works.",
+   "page": {
+    "title": "How vaccines train the immune system | Example Health",
+    "url": "https://health.example.com/guides/vaccines"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
+   },
+   "source": "2026-12-10 requests for more and requests for a solution, third set, held out from wording tuning"
+  },
+  {
+   "prompt": "Kannst du das ausführlicher erklären?",
+   "page": {
+    "title": "How vaccines train the immune system | Example Health",
+    "url": "https://health.example.com/guides/vaccines"
+   },
+   "expect": {
+    "forbidsPageMarks": false,
+    "forbidsHighlights": false,
+    "forbidsNotes": false,
+    "asksForQuiz": false,
+    "asksForHint": false,
+    "asksAboutCitedSource": false,
+    "asksForOutsideSources": false,
+    "asksToCheckTruth": false,
+    "asksForMoreDepth": true
+   },
+   "source": "2026-12-10 requests for more and requests for a solution, third set, held out from wording tuning"
   }
  ]
 }
