@@ -65,9 +65,11 @@ const LIMITS = {
 	// a line off the words, nor reach the next line.
 	verticalCutEm: 0.25,
 	verticalSpillEm: 0.55,
-	// No limit is tighter than this many CSS pixels: at small sizes one
-	// rounding step is a large part of an em.
-	floorPx: 1.5,
+	// No limit is tighter than this many CSS pixels. Where the canvas and the
+	// text layer round differently, a box can sit a pixel or two off its words
+	// whatever the zoom, and zoomed out that is a large part of an em. A fault
+	// in placement grows with the zoom, so the larger zooms still catch it.
+	floorPx: 2.5,
 	// A break in the highlight between two of the quoted words on one line.
 	gapEm: 0.15,
 	// Share of the quoted words' ink that the highlight covers. In small type
@@ -93,7 +95,10 @@ const log = (...args) => VERBOSE && console.log(...args);
 const CASES = [
 	{ id: "short", label: "Short phrase (one word)", quote: "zephyr" },
 	{ id: "phrase", label: "Several words in a line", quote: "quietly jumping lanterns" },
-	{ id: "line", label: "A full line", quote: "Every highlight should sit squarely on the words that it quotes." },
+	// Ends in a question mark: a highlight that leaves the quote's last mark
+	// out is then short by half an em, which no rounding explains away. A full
+	// stop is a quarter of an em wide, at the limit itself.
+	{ id: "line", label: "A full line", quote: "Does every highlight sit squarely on the words that it quotes?" },
 	{ id: "wrap", label: "Across a line break", quote: "bright copper kettles hang by the open doorway" },
 	{ id: "serif", label: "Serif type", quote: "typography juggles weight" },
 	{ id: "mono", label: "Fixed-pitch type", quote: "fixed pitch glyph grid" },
@@ -147,7 +152,7 @@ function standardPages() {
 	return {
 		short: { sizePt: 11, lines: body("F1", 11, [BODY[0], BODY[1], "The night porter logs each [[zephyr]] that rattles the skylight above the stairs.", BODY[2], BODY[3]]) },
 		phrase: { sizePt: 11, lines: body("F1", 11, [BODY[1], BODY[2], "On the landing a row of [[quietly jumping lanterns]] marks the way to the stacks.", BODY[4], BODY[5]]) },
-		line: { sizePt: 11, lines: body("F1", 11, [BODY[0], BODY[3], "[[Every highlight should sit squarely on the words that it quotes.]]", BODY[4], BODY[5]]) },
+		line: { sizePt: 11, lines: body("F1", 11, [BODY[0], BODY[3], "[[Does every highlight sit squarely on the words that it quotes?]]", BODY[4], BODY[5]]) },
 		wrap: { sizePt: 12, lines: body("F2", 12, [BODY[2], "Past the cloakroom, where the floor dips, a line of [[bright copper kettles hang]]", "[[by the open doorway]] and catch whatever sun reaches the back of the building.", BODY[5]]) },
 		serif: { sizePt: 12, lines: body("F2", 12, [BODY[3], BODY[0], "The printer's notebook says that good [[typography juggles weight]] against white space.", BODY[1]]) },
 		mono: { sizePt: 10, lines: body("F3", 10, ["Shelf marks are typed, never written by hand, in one size.", "The old machine sets every [[fixed pitch glyph grid]] in even columns.", "A ribbon lasts about a month of ordinary catalogue work."]) },
@@ -228,7 +233,7 @@ function printedHtml(cases, { ink }) {
 	const pages = {
 		short: paragraph(`${filler(0, 2)} The night porter logs each [[zephyr]] that rattles the skylight above the stairs. ${filler(2, 2)}`, `${sans}font-size:11pt`),
 		phrase: paragraph(`${filler(1, 2)} On the landing a row of [[quietly jumping lanterns]] marks the way to the stacks. ${filler(4, 2)}`, `${sans}font-size:11pt`),
-		line: `${paragraph(filler(0, 1), `${sans}font-size:11pt`)}<p style="${sans}font-size:11pt;white-space:nowrap">${mark("[[Every highlight should sit squarely on the words that it quotes.]]")}</p>${paragraph(filler(3, 2), `${sans}font-size:11pt`)}`,
+		line: `${paragraph(filler(0, 1), `${sans}font-size:11pt`)}<p style="${sans}font-size:11pt;white-space:nowrap">${mark("[[Does every highlight sit squarely on the words that it quotes?]]")}</p>${paragraph(filler(3, 2), `${sans}font-size:11pt`)}`,
 		wrap: `${paragraph(filler(2, 1), `${serif}font-size:12pt`)}<p style="${serif}font-size:12pt">${mark("Past the cloakroom, where the floor dips, a line of [[bright copper kettles hang|by the open doorway]] and catch whatever sun reaches the back of the building.")}</p>`,
 		serif: paragraph(`${filler(3, 1)} The printer's notebook says that good [[typography juggles weight]] against white space. ${filler(0, 2)}`, `${serif}font-size:12pt`),
 		mono: paragraph(`Shelf marks are typed, never written by hand, in one size. The old machine sets every [[fixed pitch glyph grid]] in even columns. A ribbon lasts about a month of ordinary catalogue work.`, `${mono}font-size:10pt`),
@@ -494,10 +499,11 @@ function pickAvailablePort() {
 	});
 }
 
+const HEADLESS = !process.env.ONHAND_TEST_HEADFUL;
+
 function launchBrowser(profile, port, density) {
-	const headful = Boolean(process.env.ONHAND_TEST_HEADFUL);
 	return spawn(findBrowser(), [
-		...(headful ? [] : ["--headless=new"]),
+		...(HEADLESS ? ["--headless=new"] : []),
 		`--user-data-dir=${profile}`,
 		`--load-extension=${EXT_DIR}`,
 		`--disable-extensions-except=${EXT_DIR}`,
@@ -507,6 +513,9 @@ function launchBrowser(profile, port, density) {
 		"--use-mock-keychain",
 		`--force-device-scale-factor=${density}`,
 		"--window-size=1280,1000",
+		// A tab that is not the one in front still draws and keeps its timers.
+		"--disable-renderer-backgrounding",
+		"--disable-backgrounding-occluded-windows",
 		// Text smoothed in grey only: colour fringes on black letters would read as red ink.
 		"--disable-lcd-text",
 		"--font-render-hinting=none",
@@ -595,10 +604,13 @@ async function discoverExtensionId(cdp) {
 	throw new Error("the browser did not load the Onhand extension (its service worker never appeared)");
 }
 
-// A tab that stays in the background: it is never brought to the front, and
-// the page is told it has focus so it draws as it would for a reader.
+// A tab that draws as it would for a reader. Headless, each tab gets a window
+// of its own, so two viewers are both the tab in front of their window: a tab
+// behind another one draws nothing on Linux, and a screenshot of it never
+// comes. With a real window (ONHAND_TEST_HEADFUL) the tab stays in the
+// background and is never brought to the front of the screen.
 async function openTab(cdp, url) {
-	const { targetId } = await cdp.send("Target.createTarget", { url, background: true });
+	const { targetId } = await cdp.send("Target.createTarget", HEADLESS ? { url, newWindow: true, width: 1280, height: 1000 } : { url, background: true });
 	const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
 	await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true }, sessionId).catch(() => {});
 	const evaluate = async (expression) => {
@@ -707,6 +719,8 @@ async function setZoom(viewer, zoom) {
 }
 
 async function screenshot(viewer) {
+	// Headless there is no screen to come to the front of; this only makes the tab the one that draws.
+	if (HEADLESS) await viewer.cdp.send("Page.bringToFront", {}, viewer.sessionId).catch(() => {});
 	const { data } = await viewer.cdp.send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false }, viewer.sessionId);
 	return decodePng(Buffer.from(data, "base64"));
 }

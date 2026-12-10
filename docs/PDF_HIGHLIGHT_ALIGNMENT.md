@@ -8,7 +8,7 @@ npm run test:pdf-highlight-alignment -- --case justified,line --zoom in --densit
 open tmp/pdf-highlight-alignment/index.html
 ```
 
-It needs a Chromium-family browser that loads unpacked extensions (`ONHAND_TEST_BROWSER` to name one), runs headless, takes about two minutes, and reaches only this computer. Run `npm run build:extension` first: it loads the unpacked extension. `ONHAND_TEST_EXTENSION_DIR` points it at another build, such as a released one, to compare. CI runs it in the `browser-workflows` job and keeps the pictures with that job's saved evidence.
+It needs a Chromium-family browser that loads unpacked extensions (`ONHAND_TEST_BROWSER` to name one), runs headless with each viewer tab in a window of its own, takes about two minutes, and reaches only this computer. Run `npm run build:extension` first: it loads the unpacked extension. `ONHAND_TEST_EXTENSION_DIR` points it at another build, such as a released one, to compare. CI runs it in the `browser-workflows` job and keeps the pictures with that job's saved evidence.
 
 ## How it measures
 
@@ -26,8 +26,8 @@ Both are measured from the top left corner of their page, so the copies can be c
 | | |
 |---|---|
 | Documents | **Standard**: built by hand with Helvetica, Times and Courier named but not embedded, so PDF.js draws them from its own fonts. **Printed**: an HTML page printed to PDF by the test browser, with embedded fonts. |
-| Quotes | one word; several words in a line; a full line with its full stop; across a line break; serif; fixed-pitch; 7 pt; 26 pt; a justified line; ligatures (printed only); at the right edge, the bottom edge and the top corner of the page |
-| Zoom | fit (the default, about 100%), zoomed in (about 160%), zoomed out (about 55%). The exact figures depend on the browser's window. |
+| Quotes | one word; several words in a line; a full line ending in a question mark; across a line break; serif; fixed-pitch; 7 pt; 26 pt; a justified line; ligatures (printed only); at the right edge, the bottom edge and the top corner of the page |
+| Zoom | fit (the default, about 100%), zoomed in (about 160%), zoomed out (about 60%). The exact figures depend on the browser's window. |
 | Screen density | 1 and 2 |
 
 That is 150 cells. Each gets these figures, in ems of the quoted text so they mean the same at every zoom:
@@ -38,28 +38,32 @@ That is 150 cells. Each gets these figures, in ems of the quoted text so they me
 - **pieces**: a break in the highlight between two quoted words on one line. Limit 0.15 em.
 - **covers**: the share of the quoted words' ink under the highlight. At least 80%.
 
-No limit is tighter than 1.5 CSS pixels, so a rounding step at small sizes does not fail a cell. The limits are in `LIMITS` at the top of `scripts/run-pdf-highlight-alignment-matrix.mjs`. They were set from the figures below, measured in two browsers, with room for the differences between browsers. They are still tight enough that the viewer before the two fixes fails the same 27 cells.
+No limit is tighter than 2.5 CSS pixels. Where the canvas and the text layer round differently, a box can sit a pixel or two off its words whatever the zoom, and zoomed out that is a large part of an em. A fault in placement grows with the zoom, so the larger zooms still catch it.
+
+The limits are in `LIMITS` at the top of `scripts/run-pdf-highlight-alignment-matrix.mjs`. They were set from the figures below, measured in two browsers, with room for the differences between browsers. The viewer before the two fixes fails 36 cells against them: every full-line, justified, printed fixed-pitch and printed large-type cell.
 
 ## What it found (2026-12-10)
 
-Measured on macOS in Helium and in Edge. Before the two fixes below, 27 of the 150 cells failed.
+Measured on macOS in Helium and in Edge. Before the two fixes below, 36 of the 150 cells failed.
 
-1. **A quote's own end marks were left out.** A quote is matched on its letters and digits, so a highlighted sentence stopped short of its full stop (0.28 to 0.33 em), and a quote in brackets lost both. The range now takes in the opening and closing marks the quote has, when the page has the same marks right there.
+1. **A quote's own end marks were left out.** A quote is matched on its letters and digits, so a highlighted sentence stopped short of its closing mark, and a quote in brackets lost both. A full stop left out is about 0.3 em, which is close to what rounding alone can do, so the full-line quote ends in a question mark: 0.47 to 0.60 em. The range now takes in the opening and closing marks the quote has, when the page has the same marks right there.
 2. **One box per word.** Where a PDF sets each word as its own text run (justified text, and headings and fixed-pitch text a browser printed), the highlight was drawn as one box per word with the spaces between them bare, up to 0.73 em apart. Boxes that follow one another on a line, no further apart than a wide word space, are now drawn as one.
 
 After the fixes all 150 cells pass in both browsers. The worst figures across the two:
 
-| | all zooms | at fit and zoomed in |
+| | at fit and zoomed in | zoomed out |
 |---|---|---|
-| cut | 0.20 em (1.1 px, zoomed out) | 0.17 em (up to 3 px zoomed in) |
-| past | 0.31 em (1.9 px, zoomed out) | 0.19 em |
-| cutting into letters | 0.19 em (1.1 px, zoomed out) | 0.13 em |
-| towards the next line | 0.33 em | 0.29 em |
-| ink covered | 90% | 96% |
+| cut | 0.16 em (at most 2.8 px) | 1.3 px |
+| past | 0.17 em (at most 3.3 px) | 1.3 px |
+| cutting into letters | 0.19 em (at most 1.8 px) | 2.0 px |
+| towards the next line | 0.26 em | 2.4 px |
+| ink covered | 95% | 93% |
+
+Zoomed out the figures are given in pixels: there a pixel is a fifth of an em of body text, and the offsets do not grow with the type.
 
 Both fixes also have checks in `npm run test:pdf-viewer-review`, which needs no browser.
 
 ## What is left
 
-- **A quote inside a longer run is placed by estimate.** The viewer measures the run's text in the text layer's stand-in font and takes the quote's share of the run's width. With the document's real font the letters have slightly different widths, so an edge can be off by a fraction of a letter. The worst seen is the 0.17 em above: the last letter of a quote near the end of a 70-letter line stuck out by 3 px when zoomed in. Exact edges would need each letter's position from PDF.js.
+- **A quote inside a longer run is placed by estimate.** The viewer measures the run's text in the text layer's stand-in font and takes the quote's share of the run's width. With the document's real font the letters have slightly different widths, so an edge can be off by a fraction of a letter. The worst seen is the 0.16 em above: the last letter of a quote near the end of a 70-letter line stuck out by nearly 3 px when zoomed in. Exact edges would need each letter's position from PDF.js.
 - **Not in the matrix:** documents set by LaTeX with Type 1 fonts (no tool on the test machine builds one; `test:pdf-toolkit-sweep` checks that their quotes are found, not where the highlight lands), rotated pages, right-to-left scripts, scanned pages (they have no text to highlight), and the browser's own PDF viewer.
