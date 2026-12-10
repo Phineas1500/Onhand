@@ -43,9 +43,9 @@ import { fileURLToPath } from "node:url";
 import { deflateSync, inflateSync } from "node:zlib";
 import WebSocket from "ws";
 
-const EXT_DIR = fileURLToPath(new URL("../packages/browser-extension", import.meta.url));
+// ONHAND_TEST_EXTENSION_DIR measures another build of the extension, such as a released one.
+const EXT_DIR = process.env.ONHAND_TEST_EXTENSION_DIR || fileURLToPath(new URL("../packages/browser-extension", import.meta.url));
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
-const EXT_ID_FALLBACK = "hpjpjeehgbloadhdidmecpijppodibim";
 const OVERALL_TIMEOUT_MS = 900_000;
 const PAGE_WIDTH_PT = 612;
 const PAGE_HEIGHT_PT = 792;
@@ -60,15 +60,19 @@ const LIMITS = {
 	cutEm: 0.25,
 	// The highlight runs past the quoted words onto their neighbours.
 	spillEm: 0.45,
-	// Above and below: the box may be taller than the ink (it is a line box),
-	// but the ink has to stay inside it, and it must not reach the next line.
-	verticalCutEm: 0.12,
+	// Above and below: the box may be taller than the ink (it is a line box)
+	// and may leave the tips of descenders out, but it must not sit a third of
+	// a line off the words, nor reach the next line.
+	verticalCutEm: 0.25,
 	verticalSpillEm: 0.55,
+	// No limit is tighter than this many CSS pixels: at small sizes one
+	// rounding step is a large part of an em.
 	floorPx: 1.5,
 	// A break in the highlight between two of the quoted words on one line.
 	gapEm: 0.15,
-	// Share of the quoted words' ink that the highlight covers.
-	coverage: 0.9,
+	// Share of the quoted words' ink that the highlight covers. In small type
+	// one row of pixels is a tenth of the ink.
+	coverage: 0.8,
 };
 
 const BROWSER_CANDIDATES = [
@@ -440,7 +444,7 @@ function inkCoverage(image, lines, segments) {
 
 // All boxes here are in screenshot pixels. `em` is the quoted text's font size
 // in the same unit.
-function judge({ ink, marks, coverage, em }) {
+function judge({ ink, marks, coverage, em, scale = 1 }) {
 	const problems = [];
 	const worst = { cut: 0, spill: 0, verticalCut: 0, verticalSpill: 0, gap: 0, pieces: 1 };
 	if (!ink.length) problems.push("the quoted words were not found on screen");
@@ -459,7 +463,7 @@ function judge({ ink, marks, coverage, em }) {
 		worst.gap = Math.max(worst.gap, box.gap);
 		worst.pieces = Math.max(worst.pieces, box.count);
 	}
-	const limit = (ems) => Math.max(LIMITS.floorPx, ems * em);
+	const limit = (ems) => Math.max(LIMITS.floorPx * scale, ems * em);
 	if (worst.cut > limit(LIMITS.cutEm)) problems.push(`starts or ends ${(worst.cut / em).toFixed(2)} em inside the quoted words`);
 	if (worst.spill > limit(LIMITS.spillEm)) problems.push(`runs ${(worst.spill / em).toFixed(2)} em past the quoted words`);
 	if (worst.verticalCut > limit(LIMITS.verticalCutEm)) problems.push(`sits ${(worst.verticalCut / em).toFixed(2)} em off the line, cutting into the letters`);
@@ -567,14 +571,28 @@ async function connectBrowser(port) {
 	}
 }
 
+// An unpacked extension's id depends on the folder it was loaded from, and a
+// browser's built-in extensions can have a /background.js worker of their own
+// (Edge's do). So each such worker is asked for its manifest, and the one that
+// is Onhand's gives the id.
 async function discoverExtensionId(cdp) {
 	for (let attempt = 0; attempt < 80; attempt += 1) {
 		const targets = (await cdp.send("Target.getTargets")).targetInfos;
-		const target = targets.find((item) => /^chrome-extension:\/\/[a-p]{32}\/(background\.js|sidepanel\.html|options\.html)/.test(String(item.url || "")));
-		if (target?.url) return new URL(target.url).host;
+		for (const target of targets.filter((item) => item.type === "service_worker" && /^chrome-extension:\/\/[a-p]{32}\/background\.js$/.test(String(item.url || "")))) {
+			let sessionId = "";
+			try {
+				sessionId = (await cdp.send("Target.attachToTarget", { targetId: target.targetId, flatten: true })).sessionId;
+				const manifest = (await cdp.send("Runtime.evaluate", { expression: "chrome.runtime.getManifest()", returnByValue: true }, sessionId)).result?.value;
+				if (/^Onhand\b/.test(manifest?.name || "") && manifest.background?.service_worker === "background.js") return new URL(target.url).host;
+			} catch {
+				// The worker may be restarting while the extension loads.
+			} finally {
+				if (sessionId) await cdp.send("Target.detachFromTarget", { sessionId }).catch(() => {});
+			}
+		}
 		await delay(250);
 	}
-	return EXT_ID_FALLBACK;
+	throw new Error("the browser did not load the Onhand extension (its service worker never appeared)");
 }
 
 // A tab that stays in the background: it is never brought to the front, and
@@ -622,15 +640,26 @@ const VIEWER_SETTLED = `document.querySelector('#onhand-pdf-status')?.textConten
 
 async function openViewer(cdp, extensionId, pdfUrl, pageCount) {
 	const viewer = await openTab(cdp, `chrome-extension://${extensionId}/pdf-viewer.html?url=${encodeURIComponent(pdfUrl)}`);
-	await until(async () => {
-		const state = JSON.parse(await viewer.evaluate(`JSON.stringify({
-			pages: document.querySelectorAll('.page[data-page-number]').length,
-			canvas: document.querySelector('.page[data-page-number="1"] canvas')?.width || 0,
-			error: document.querySelector('.onhand-pdf-error')?.textContent || ''
-		})`));
-		if (state.error) throw new Error(`PDF viewer error: ${state.error}`);
-		return state.pages === pageCount && state.canvas > 0;
-	}, "the PDF viewer did not show the document", { tries: 300 });
+	let state = null;
+	try {
+		await until(async () => {
+			state = JSON.parse(await viewer.evaluate(`JSON.stringify({
+				pages: document.querySelectorAll('.page[data-page-number]').length,
+				canvas: document.querySelector('.page[data-page-number="1"] canvas')?.width || 0,
+				error: document.querySelector('.onhand-pdf-error')?.textContent || '',
+				status: document.querySelector('#onhand-pdf-status')?.textContent || '',
+				address: location.origin + location.pathname,
+				ready: document.readyState,
+				visibility: document.visibilityState,
+				size: innerWidth + 'x' + innerHeight
+			})`));
+			if (state.error) throw new Error(`PDF viewer error: ${state.error}`);
+			return state.pages === pageCount && state.canvas > 0;
+		}, "the PDF viewer did not show the document", { tries: 300 });
+	} catch (error) {
+		// What the viewer tab held when the wait gave up, so a failure on another machine can be read from its log.
+		throw new Error(`${error?.message || error} (expected ${pageCount} pages; the tab had ${JSON.stringify(state)})`);
+	}
 	return viewer;
 }
 
@@ -737,7 +766,10 @@ async function measureCell(plainViewer, inkViewer, entry, sizePt, density) {
 	const scale = inkImage.width / inked.state.width;
 	const inkPage = { left: inked.state.page.left * scale, top: inked.state.page.top * scale, right: inked.state.page.right * scale, bottom: inked.state.page.bottom * scale };
 	const em = sizePt * ((inkPage.right - inkPage.left) / PAGE_WIDTH_PT);
-	const inkOnScreen = inkLines(inkImage, inkPage, Math.max(2, Math.round(em * 0.3)));
+	// Rows of ink belong to one line unless empty rows part them. Small type
+	// leaves a single empty row between two lines, so there one is enough;
+	// larger type may have one inside a line, between a dot and its letter.
+	const inkOnScreen = inkLines(inkImage, inkPage, em < 8 ? 0 : Math.max(1, Math.round(em * 0.12)));
 	const ink = inkOnScreen.map((line) => shifted(line, -inkPage.left, -inkPage.top));
 
 	// 2. Where the highlight is drawn on the all-black copy.
@@ -749,7 +781,7 @@ async function measureCell(plainViewer, inkViewer, entry, sizePt, density) {
 	const segments = marked.state.segments.map((segment) => onPage(segment, marked.state.page, scale));
 	const marks = highlightLines(segments);
 	const coverage = inkCoverage(inkImage, inkOnScreen, segments.map((segment) => shifted(segment, inkPage.left, inkPage.top)));
-	const verdict = judge({ ink, marks, coverage, em });
+	const verdict = judge({ ink, marks, coverage, em, scale });
 
 	// 3. The picture: the highlight as a reader sees it, on black text.
 	const all = [...ink, ...marks];
@@ -920,7 +952,7 @@ async function main() {
 	}
 
 	const failed = cells.filter((cell) => !cell.pass);
-	const meta = `Limits: cut ${LIMITS.cutEm} em, past ${LIMITS.spillEm} em, vertical ${LIMITS.verticalCutEm} / ${LIMITS.verticalSpillEm} em, a break of ${LIMITS.gapEm} em, each at least ${LIMITS.floorPx} px, coverage ${LIMITS.coverage * 100}%.${skippedPrinted ? ` The printed document was skipped: ${skippedPrinted}` : ""}`;
+	const meta = `Limits: cut ${LIMITS.cutEm} em, past ${LIMITS.spillEm} em, vertical ${LIMITS.verticalCutEm} / ${LIMITS.verticalSpillEm} em, a break of ${LIMITS.gapEm} em, each at least ${LIMITS.floorPx} CSS px, coverage ${LIMITS.coverage * 100}%.${skippedPrinted ? ` The printed document was skipped: ${skippedPrinted}` : ""}`;
 	await writeFile(join(options.out, "index.html"), reportHtml(cells, meta));
 	await writeFile(join(options.out, "cells.json"), JSON.stringify(cells.map(({ ink, marks, ...cell }) => ({ ...cell, ink, marks })), null, "\t"));
 	console.log(`\nPictures and table: ${join(options.out, "index.html")}`);
