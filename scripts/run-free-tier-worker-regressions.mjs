@@ -651,6 +651,27 @@ try {
 	for (let i = 0; i < 5; i += 1) assert.equal((await (await post(answer)).json()).accepted, true);
 	assert.equal((await (await post(answer)).json()).reason, "rate_limited");
 	assert.equal((await (await post(answer, "198.51.100.9")).json()).accepted, true, "another IP has its own cap");
+
+	// An email address left to be written back to is kept with the answer, and nowhere else.
+	const beforeEmail = feedbackKeys();
+	assert.equal((await (await post({ ...answer, email: "  Reader@Example.com " }, "198.51.100.20")).json()).accepted, true);
+	assert.equal(addedFeedback(beforeEmail).email, "Reader@Example.com");
+	await f.flush();
+	assert.ok(!JSON.stringify(f.events).toLowerCase().includes("example.com"), "the address is in no analytics event");
+	// Anything that is not one address is dropped, and the answer is still kept.
+	for (const bad of ["not an address", "a@b", "a@b.c, d@e.fr", "<x@y.zz>", "x@y.zz\nBcc: z@y.zz", `${"x".repeat(250)}@example.com`, 42, { address: "x@y.zz" }]) {
+		const before = feedbackKeys();
+		assert.equal((await (await post({ ...answer, email: bad }, "198.51.100.21")).json()).accepted, true);
+		assert.ok(!("email" in addedFeedback(before)), `dropped: ${JSON.stringify(bad).slice(0, 30)}`);
+	}
+	// The survey page applies the same test before it sends, so it never tells
+	// someone they will hear back at an address the Worker would drop.
+	const { readFile } = await import("node:fs/promises");
+	const addressTest = (source) => source.match(/\/\^\[\^\\s@[^\n]*?\{2,\}\$\//)?.[0];
+	const pageTest = addressTest(await readFile(new URL("../website/uninstalled.html", import.meta.url), "utf8"));
+	const workerTest = addressTest(await readFile(new URL("../workers/free-tier/src/index.mjs", import.meta.url), "utf8"));
+	assert.ok(workerTest, "the Worker's address test was found");
+	assert.equal(pageTest, workerTest, "the survey page and the Worker test an address the same way");
 	console.log("Free-tier worker regressions: PASS (uninstall feedback)");
 }
 

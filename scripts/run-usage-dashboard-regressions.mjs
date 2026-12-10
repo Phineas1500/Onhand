@@ -101,7 +101,7 @@ const historyRows = [
 ];
 const uninstallFeedback = [
 	{ received_at: "2026-11-01T10:00:00.000Z", reason: "slow", comment: "before the range" },
-	{ received_at: "2026-11-28T10:00:00.000Z", reason: "unclear", comment: "<script>alert(1)</script>", browser: "chrome", setup: "free", questions: "0", extension_version: "0.4.21", country: "DE" },
+	{ received_at: "2026-11-28T10:00:00.000Z", reason: "unclear", comment: "<script>alert(1)</script>", browser: "chrome", setup: "free", questions: "0", extension_version: "0.4.21", country: "DE", email: "reader+onhand@example.com" },
 ];
 const stores = { latest: "0.4.21", listings: [{ name: "Chrome Web Store", url: "https://example.test/chrome", version: "0.4.21", users: 76 }, { name: "Edge Add-ons", url: "https://example.test/edge", version: "0.4.20", users: 5 }] };
 
@@ -153,6 +153,8 @@ const model = buildDashboardModel({ eventRows, historyRows, uninstallFeedback, s
 	// A reader's comment is text, never markup, and the only script is ours.
 	assert.ok(html.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
 	assert.ok(!html.includes("<script>alert(1)"));
+	// The address someone left in the uninstall survey, as a link to write to.
+	assert.ok(html.includes('<a href="mailto:reader%2Bonhand%40example.com">reader+onhand@example.com</a>'));
 	assert.equal(html.match(/<script/g).length, 1);
 	assert.ok(html.includes('<script nonce="n0nce">') && html.includes('<style nonce="n0nce">'));
 	assert.ok(!/ style="/.test(html), "inline style attributes would be blocked by the page's own policy");

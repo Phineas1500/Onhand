@@ -42,6 +42,8 @@ Under each answer, a Not helpful button lets you tell Onhand that the answer mis
 
 When you remove Onhand installed from a browser's add-on store, the browser opens a short survey on useonhand.com asking why. The page address carries Onhand's version, your browser, how you set Onhand up (Onhand Free, a sign-in, your own key, or not yet) and roughly how many questions it answered (none, one, two to five, or more). That part of the address is never sent to a server: the survey sends it only if you pick a reason and press Send, together with any comment you write. Answers include your country but not your IP address or any device or install identifier.
 
+The survey also has an optional box for your email address, for when you would like to hear back. If you fill it in, the address is kept with your answer and used only to write to you about what you told us, for example to say a problem is fixed. It is not added to a mailing list, used for anything else, or shared.
+
 ## Data Onhand handles
 
 -   Questions and instructions you type into the Onhand side panel.
@@ -53,6 +55,7 @@ When you remove Onhand installed from a browser's add-on store, the browser open
 -   Highlights, margin notes, saved sessions, and replay artifacts.
 -   If you turn on the connector for other AI apps: the titles and sites of your open pages and the text of pages a connected app reads, sent to that app through Onhand's relay.
 -   The Onhand account, if you make one (for that connector, or for Onhand Free's higher daily limit): your email address, and which browsers and chat apps you connected to it.
+-   The removal survey, if you answer it after removing Onhand: your answer, and your email address if you choose to leave one.
 -   OpenAI Codex sign-in state or provider API keys if you choose to save them.
 -   An anonymous Onhand Free token, request IP-derived rate-limit counters, and aggregate location/network metadata if you choose Onhand Free or send diagnostics, error reports or answer feedback.
 -   If you use Onhand Free while signed in to an Onhand account: a count of that day's Onhand Free requests for the account.
@@ -97,7 +100,7 @@ Developers can connect a program on their own computer instead. Onhand then talk
 
 Local sessions, highlights, notes, transcripts, screenshots, API keys, and provider settings remain in browser extension storage until you delete them or uninstall the extension.
 
-Onhand Free stores anonymous tokens and short-lived quota or abuse counters in Cloudflare storage, including daily counters based on the request IP address for registration, diagnostics, explicit error report, answer feedback, and removal survey rate limits. Aggregate operations events may include country, Cloudflare data center, and user-agent family. Diagnostics events are kept for three months, and the identifier of each event for up to a week. Explicit anonymized error reports are stored for up to 90 days under a report id so they can be inspected for support and reliability work. Answer feedback is stored for up to 90 days. Removal survey answers are stored for up to a year. Redacted Sentry crash and exception events are retained according to the Sentry project retention settings.
+Onhand Free stores anonymous tokens and short-lived quota or abuse counters in Cloudflare storage, including daily counters based on the request IP address for registration, diagnostics, explicit error report, answer feedback, and removal survey rate limits. Aggregate operations events may include country, Cloudflare data center, and user-agent family. Diagnostics events are kept for three months, and the identifier of each event for up to a week. Explicit anonymized error reports are stored for up to 90 days under a report id so they can be inspected for support and reliability work. Answer feedback is stored for up to 90 days. Removal survey answers are stored for up to a year, with the email address if you left one; ask through the contact below to have it deleted sooner. Redacted Sentry crash and exception events are retained according to the Sentry project retention settings.
 
 Extension-to-provider and extension-to-Onhand Free requests use HTTPS. Onhand does not sell user data, use extension content for advertising, or share extension prompts, page content, screenshots, transcripts, saved sessions, or keys with website analytics services.
 
@@ -123,7 +126,9 @@ The extension uses powerful browser APIs, including debugging and scripting APIs
 
 ## Contact
 
-For privacy questions or support requests, open an issue in the [Onhand GitHub repository](https://github.com/Phineas1500/Onhand/issues).
+For privacy questions, or to have something deleted (for example an email address you left in the removal survey), write to [support@useonhand.com](mailto:support@useonhand.com).
+
+For bugs and other support requests you can also open an issue in the [Onhand GitHub repository](https://github.com/Phineas1500/Onhand/issues). GitHub issues are public, so leave private details out of them.
 
 Onhand
 

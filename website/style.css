@@ -578,8 +578,13 @@ footer{border-top:1px solid var(--border-subtle);padding:48px 0 56px;background:
 .uninstall-form fieldset label:hover{background:var(--bg-deep)}
 .uninstall-form input[type="radio"]{flex:none;margin:3px 0 0;width:16px;height:16px;accent-color:var(--rp-pine)}
 .uninstall-comment{display:grid;gap:8px;margin:0 0 12px;font-size:15px;color:var(--fg)}
-.uninstall-comment textarea{width:100%;box-sizing:border-box;resize:vertical;min-height:96px;padding:10px 12px;border:1px solid var(--border);border-radius:3px;background:var(--bg);color:var(--fg);font:inherit;font-size:16px;line-height:1.5}
-.uninstall-comment textarea:focus{outline:2px solid var(--rp-pine);outline-offset:1px}
+.uninstall-comment textarea,.uninstall-comment input{width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid var(--border);border-radius:3px;background:var(--bg);color:var(--fg);font:inherit;font-size:16px;line-height:1.5}
+.uninstall-comment textarea{resize:vertical;min-height:96px}
+.uninstall-comment textarea:focus,.uninstall-comment input:focus{outline:2px solid var(--rp-pine);outline-offset:1px}
+.uninstall-comment input[aria-invalid="true"]{border-color:var(--rp-love)}
+.uninstall-email{margin-top:18px}
+.uninstall-email input{max-width:380px}
+.uninstall-email small{font-size:13.5px;line-height:1.5;color:var(--fg-muted)}
 .uninstall-fine{font-size:13.5px;line-height:1.55;color:var(--fg-muted);margin:0 0 18px;max-width:60ch}
 .uninstall-actions{display:flex;flex-wrap:wrap;gap:14px;align-items:center}
 .uninstall-actions .btn-primary:disabled{opacity:0.5;cursor:default}

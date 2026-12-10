@@ -348,13 +348,15 @@ function quietCard(model) {
 
 function uninstallCard(model) {
 	if (!model.uninstallFeedback.length) return card("Uninstall survey", empty("No answers in this range."));
+	// The last column is the address someone left to be written back to.
 	return card("Uninstall survey", table([
-		{ label: "When" }, { label: "Reason" }, { label: "About them" }, { label: "Comment" },
+		{ label: "When" }, { label: "Reason" }, { label: "About them" }, { label: "Comment" }, { label: "Write back to" },
 	], model.uninstallFeedback.map((answer) => [
 		esc(dayLabel(Date.parse(answer.received_at), model.timeZone)),
 		esc(UNINSTALL_REASON_LABELS[answer.reason] || answer.reason),
 		esc([answer.browser, answer.setup && answer.setup !== "none" ? answer.setup : "never set up", QUESTION_BUCKET_LABELS[answer.questions], answer.extension_version, countryName(answer.country)].filter(Boolean).join(", ")),
 		esc(answer.comment || ""),
+		answer.email ? `<a href="mailto:${esc(encodeURIComponent(answer.email))}">${esc(answer.email)}</a>` : "",
 	])));
 }
 

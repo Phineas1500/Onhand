@@ -40,6 +40,7 @@ const DEFAULT_HEAVY_TURN_TOKENS = 100_000;
 const ERROR_REPORT_TTL_SECONDS = 60 * 60 * 24 * 90;
 const MAX_UNINSTALL_FEEDBACK_BODY_BYTES = 8_000;
 const MAX_UNINSTALL_FEEDBACK_COMMENT_CHARS = 1000;
+const MAX_UNINSTALL_FEEDBACK_EMAIL_CHARS = 254;
 const UNINSTALL_FEEDBACK_TTL_SECONDS = 60 * 60 * 24 * 365;
 const MAX_ANSWER_FEEDBACK_BODY_BYTES = 16_000;
 const MAX_ANSWER_FEEDBACK_COMMENT_CHARS = 1000;
@@ -1338,8 +1339,18 @@ function oneOf(values, value) {
 	return values.has(text) ? text : "";
 }
 
-// The comment is free text a person chose to send; it is kept for a year and
-// read in the weekly digest. Everything else is a fixed choice.
+// An address someone typed so we can write back. Anything that does not look
+// like one address is dropped, and the rest of their answer is still kept.
+function contactEmail(value) {
+	const text = String(value || "").trim();
+	if (!text || text.length > MAX_UNINSTALL_FEEDBACK_EMAIL_CHARS) return "";
+	return /^[^\s@<>"',;:()]+@[^\s@<>"',;:()]+\.[^\s@<>"',;:().]{2,}$/.test(text) ? text : "";
+}
+
+// The comment is free text a person chose to send, and so is the email address
+// they may leave to be written back to; both are kept for a year and read in
+// the weekly digest and on the usage page. Everything else is a fixed choice.
+// The address goes nowhere else: not into the analytics event, not into a log.
 async function handleUninstallFeedback(request, env, ctx) {
 	const cap = envNumber(env, "UNINSTALL_FEEDBACK_PER_IP_PER_DAY", 10);
 	const quota = await bumpDailyCounter(env, `uninstall-feedback:${clientIp(request)}:${todayKey()}`, cap);
@@ -1355,6 +1366,7 @@ async function handleUninstallFeedback(request, env, ctx) {
 	if (!reason) return json(202, { ok: true, accepted: false, reason: "invalid_feedback" });
 
 	const receivedAt = new Date().toISOString();
+	const email = contactEmail(payload?.email);
 	const feedback = {
 		received_at: receivedAt,
 		reason,
@@ -1364,6 +1376,7 @@ async function handleUninstallFeedback(request, env, ctx) {
 		setup: oneOf(UNINSTALL_SETUPS, payload?.setup),
 		questions: oneOf(UNINSTALL_QUESTION_BUCKETS, payload?.questions),
 		country: analyticsContext(request).country,
+		...(email ? { email } : {}),
 	};
 	// Keys sort by time, so the digest lists a week with one prefix scan.
 	const id = crypto.randomUUID().replaceAll("-", "").slice(0, 12);

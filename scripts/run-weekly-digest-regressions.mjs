@@ -34,14 +34,16 @@ const withFeedback = buildDigest(rows, {
 	now,
 	feedback: [
 		{ received_at: "2026-10-24T09:00:00.000Z", reason: "slow", comment: "", browser: "chrome", setup: "free", questions: "1", extension_version: "0.4.14", country: "US" },
-		{ received_at: "2026-10-25T10:00:00.000Z", reason: "not_working", comment: "my course site is blank", browser: "edge", setup: "none", questions: "0", extension_version: "0.4.14", country: "IN" },
+		{ received_at: "2026-10-25T10:00:00.000Z", reason: "not_working", comment: "my course site is blank", browser: "edge", setup: "none", questions: "0", extension_version: "0.4.14", country: "IN", email: "reader@example.com" },
 		{ received_at: "2026-10-25T11:00:00.000Z", reason: "slow", comment: "", browser: "", setup: "", questions: "", extension_version: "", country: "" },
 	],
 }).text;
 assert.match(withFeedback, /Uninstall survey: 3 answers\nReasons: too slow 2, didn't work on their page or PDF 1/);
 assert.match(withFeedback, /- 2026-10-24 {2}too slow \(chrome, free, 1 question, 0\.4\.14, US\)\n/);
-assert.match(withFeedback, /- 2026-10-25 {2}didn't work on their page or PDF \(edge, none, 0 questions, 0\.4\.14, IN\): "my course site is blank"/);
+assert.match(withFeedback, /- 2026-10-25 {2}didn't work on their page or PDF \(edge, none, 0 questions, 0\.4\.14, IN\): "my course site is blank"\n {2}Write back to: reader@example\.com\n/);
 assert.match(withFeedback, /- 2026-10-25 {2}too slow\n/);
+// Only the answer that left an address gets a line for it.
+assert.equal(withFeedback.match(/Write back to:/g).length, 1);
 assert.match(text, /Features used: none recorded this week/);
 
 // Feature use: installs and times per feature, most-used first, tests left out.
