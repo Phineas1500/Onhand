@@ -868,11 +868,25 @@ async function measureCell(plainViewer, inkViewer, bareViewer, entry, sizePt, de
 	const pad = Math.max(14 * scale, em * 1.2);
 	const dx = marked.state.page.left * scale;
 	const dy = marked.state.page.top * scale;
-	const crop = all.length ? cropPng(markedImage, {
+	const area = all.length ? {
 		left: Math.min(...all.map((box) => box.left)) + dx - pad, top: Math.min(...all.map((box) => box.top)) + dy - pad,
 		right: Math.max(...all.map((box) => box.right)) + dx + pad, bottom: Math.max(...all.map((box) => box.bottom)) + dy + pad,
-	}) : null;
-	return { ...verdict, coverage, em, scale, density, ink, marks, crop, pageNumber: marked.state.pageNumber, runLength: marked.state.runLength,
+	} : null;
+	const crop = area ? cropPng(markedImage, area) : null;
+	// For a cell that fails, what the test itself compared: the two pictures
+	// the quoted words were found from, and how each copy's page was drawn.
+	let seen = null;
+	if (!verdict.pass && area) {
+		const drawing = (viewer) => viewer.evaluate(`(() => {
+			const page = document.querySelector('.page[data-page-number="${marked.state.pageNumber}"]');
+			const canvas = page?.querySelector('canvas');
+			return JSON.stringify({ raster: page?.getAttribute('data-onhand-pdf-raster-scale'), output: page?.getAttribute('data-onhand-pdf-output-scale'), pending: page?.getAttribute('data-onhand-pdf-pending') || '',
+				canvas: canvas ? canvas.width + 'x' + canvas.height : '', shown: canvas ? canvas.style.width + ' ' + canvas.style.height : '', canvases: page ? page.querySelectorAll('canvas').length : 0,
+				top: Math.round((page?.getBoundingClientRect().top || 0) * 100) / 100, view: innerWidth + 'x' + innerHeight });
+		})()`).then(JSON.parse).catch(() => null);
+		seen = { inkCrop: cropPng(inkImage, area), bareCrop: cropPng(bareImage, area), drawing: { plain: await drawing(plainViewer), ink: await drawing(inkViewer), bare: await drawing(bareViewer) } };
+	}
+	return { ...verdict, coverage, em, scale, density, ink, marks, crop, seen, pageNumber: marked.state.pageNumber, runLength: marked.state.runLength,
 		approximate: Boolean(marked.mark.approximate || marked.mark.fallback === "approximate"), matchedText: String(marked.mark.matchedText || marked.mark.text || "") };
 }
 
@@ -901,6 +915,7 @@ function reportHtml(cells, meta) {
 				const figures = cell.worst ? `cut ${number(cell.worst.cut, cell.em)} · past ${number(cell.worst.spill, cell.em)} · up/down ${number(Math.max(cell.worst.verticalCut, 0), cell.em)} / ${number(cell.worst.verticalSpill, cell.em)} · covers ${(cell.coverage * 100).toFixed(0)}%${cell.worst.pieces > 1 ? ` · ${cell.worst.pieces} pieces on a line` : ""}` : "";
 				return `<td class="${cell.pass ? "pass" : "fail"}">
 					${cell.file ? `<img src="${escapeHtml(cell.file)}" style="width:${Math.round(cell.cropWidth / cell.scale)}px" alt="">` : ""}
+					${cell.seenFiles ? `<div class="figures">What the test compared, red words then black:</div><img src="${escapeHtml(cell.seenFiles.ink)}" style="width:${Math.round(cell.cropWidth / cell.scale)}px" alt=""><img src="${escapeHtml(cell.seenFiles.bare)}" style="width:${Math.round(cell.cropWidth / cell.scale)}px" alt="">` : ""}
 					<div class="verdict">${cell.pass ? "Pass" : "Fail"} <span>${escapeHtml(cell.zoomText)}</span></div>
 					<div class="figures">${figures}</div>
 					${cell.problems.map((problem) => `<div class="problem">${escapeHtml(problem)}</div>`).join("")}
@@ -1012,7 +1027,14 @@ async function main() {
 								cell.cropWidth = result.crop.readUInt32BE(16);
 								await writeFile(join(options.out, cell.file), result.crop);
 							}
+							if (result.seen) {
+								cell.seenFiles = { ink: cell.file.replace(/\.png$/, "-ink.png"), bare: cell.file.replace(/\.png$/, "-bare.png") };
+								await writeFile(join(options.out, cell.seenFiles.ink), result.seen.inkCrop);
+								await writeFile(join(options.out, cell.seenFiles.bare), result.seen.bareCrop);
+								cell.drawing = result.seen.drawing;
+							}
 							delete cell.crop;
+							delete cell.seen;
 							cells.push(cell);
 							const figures = cell.worst ? `cut ${(cell.worst.cut / cell.em).toFixed(2)} em, past ${(cell.worst.spill / cell.em).toFixed(2)} em, covers ${(cell.coverage * 100).toFixed(0)}%${cell.worst.pieces > 1 ? `, ${cell.worst.pieces} pieces` : ""}` : "";
 							console.log(`${cell.pass ? "pass" : "FAIL"}  ${item.id.padEnd(8)} x${density}  ${zoomText.padStart(4)}  ${entry.id.padEnd(11)}  ${figures}${cell.pass ? "" : `  — ${cell.problems.join("; ")}`}`);
