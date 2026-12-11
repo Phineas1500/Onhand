@@ -44,6 +44,9 @@ key's OpenAI project and draws from its applicable API credits.
   require a separate Responses API migration.
 - Image compression, the two-image limit, and conservative 128K visual transcript
   budget remain as client resource controls, not model context limitations.
+  The budget cuts material only: page text, tool results and earlier replies.
+  The main instructions, and the question and rules of the per-turn message,
+  are sent whole.
 - The Worker forces Standard processing, one completion, and `store: false`.
   The funding key never enters the extension.
 - Devices are identified by an anonymous token issued at first use; no
