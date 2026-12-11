@@ -20,6 +20,10 @@
 	// closed the notice that the limit is near.
 	const FREE_USAGE_STORAGE_KEY = "onhandFreeTierUsage";
 	const FREE_LIMIT_NOTICE_CLOSED_STORAGE_KEY = "onhandFreeLimitNoticeClosedDay";
+	// The day the offer of more Onhand Free calls was last counted as shown, and
+	// the one question about a paid plan: { askedAt, answer, answeredAt }.
+	const FREE_MORE_SHOWN_STORAGE_KEY = "onhandFreeMoreShownDay";
+	const PLAN_QUESTION_STORAGE_KEY = "onhandPlanQuestion";
 	// Spaced-review nudge is hidden for now; the scheduling backend
 	// (listDueReviews/snoozeReview) still runs so this can flip back on.
 	const REVIEW_NUDGE_ENABLED = false;
@@ -2515,6 +2519,13 @@
 			}
 			.onhand-first-answer-tip {
 				background: color-mix(in srgb, var(--rm-pine) 8%, transparent);
+			}
+			/* The plan question has six short answers: they sit under the question and wrap. */
+			.onhand-free-limit-notice[data-kind="plan"] .onhand-rating-text {
+				flex-basis: 100%;
+			}
+			.onhand-free-limit-notice[data-kind="plan"] .onhand-rating-actions {
+				flex-wrap: wrap;
 			}
 			.onhand-chatgpt-notice {
 				background: color-mix(in srgb, var(--rm-pine) 10%, transparent);
@@ -5684,7 +5695,22 @@
 	// question sent again after the sign-in), and in the menu's Account row.
 	// It is made only when the free-tier server has said what signing in would
 	// give, so nothing is promised that the server does not offer.
+	//
+	// A signed-in browser is offered more calls for the day instead, as many
+	// as the server says it has to give (its usage answer's `more`), added with
+	// one click. The server says when: from half of the day used, as it is
+	// set. A reader who adds calls, or is at the limit with none left to add,
+	// is then asked one question, once: would they pay for more, and how much
+	// a month. The answer is one of the fixed choices below and is sent as a
+	// feature count.
 	const FREE_LIMIT_NEAR_SHARE = 0.8;
+	const PLAN_QUESTION_CHOICES = [
+		["plan_no", "No"],
+		["plan_usd5", "$5"],
+		["plan_usd10", "$10"],
+		["plan_usd20", "$20"],
+		["plan_usd20_plus", "Over $20"],
+	];
 	const FREE_LIMIT_NOTE_MS = 8000;
 	const FREE_LIMIT_SIGN_IN_WAIT_MS = 15 * 60 * 1000;
 	let freeUsage = null;
@@ -5694,8 +5720,15 @@
 	let freeLimitNote = "";
 	let freeLimitNoteUntil = 0;
 	let freeLimitError = "";
+	// What the failed step was, so the notice offers it again: "signin" or "more".
+	let freeLimitErrorAction = "signin";
 	let freeUsageAskedFor = false;
 	let resentFreeLimitTurnId = "";
+	let freeMoreShownDay = "";
+	// The stored answer to the plan question (null until it is loaded), and
+	// whether this reader has just added calls, which is when it is asked.
+	let planQuestion = null;
+	let planQuestionOpen = false;
 
 	function freeUsageFromStored(value) {
 		if (!value || typeof value !== "object") return null;
@@ -5703,7 +5736,8 @@
 		const limit = Number(value.limit);
 		const signedInLimit = Number(value.signedInLimit);
 		if (!Number.isFinite(used) || !(limit > 0)) return null;
-		return { day: String(value.day || ""), used, limit, signedIn: value.signedIn === true, signedInLimit: Number.isFinite(signedInLimit) ? signedInLimit : limit };
+		const more = Number(value.more);
+		return { day: String(value.day || ""), used, limit, signedIn: value.signedIn === true, signedInLimit: Number.isFinite(signedInLimit) ? signedInLimit : limit, more: more > 0 ? Math.floor(more) : 0 };
 	}
 
 	// "more than three times as much", from the two limits; "" when signing
@@ -5731,12 +5765,48 @@
 		return latest?.error && !latest.pending && FREE_LIMIT_REACHED_PATTERN.test(String(latest.reply || "")) ? latest : null;
 	}
 
-	// What the notice says now: { kind: "reached" | "near" | "note" | "error", text }, or null.
+	// A question the limit refused can be sent again when it was typed (a
+	// spoken one cannot).
+	function freeLimitQuestionToResend(reached) {
+		const question = String(reached?.userPrompt || "").trim();
+		return question && !/^\[Voice\]/i.test(question) ? question : "";
+	}
+
+	// What the notice says now, or null:
+	// { kind: "reached" | "near" | "more-reached" | "more-near" | "plan" | "note" | "error", text, action, dismiss }.
+	// `action` is the button it offers ("signin", "more", "plan" or ""), and
+	// `dismiss` whether it can be put away for the day.
 	function freeLimitNoticeFor(state) {
 		if (replayState.open || state?.preferences?.aiProvider !== "onhand-free") return null;
-		if (freeLimitError) return { kind: "error", text: freeLimitError };
-		if (Date.now() < freeLimitNoteUntil) return { kind: "note", text: freeLimitNote };
+		const today = new Date().toISOString().slice(0, 10);
+		const moreOnOffer = freeUsage?.signedIn && freeUsage.day === today ? freeUsage.more : 0;
+		if (freeLimitError) {
+			const action = freeLimitErrorAction === "more" ? (moreOnOffer > 0 ? "more" : "") : "signin";
+			return { kind: "error", text: freeLimitError, action, dismiss: true };
+		}
+		if (Date.now() < freeLimitNoteUntil) return { kind: "note", text: freeLimitNote, action: "", dismiss: false };
 		const reached = latestFreeLimitTurn(state);
+		if (freeUsage?.signedIn) {
+			if (moreOnOffer > 0) {
+				const count = moreOnOffer.toLocaleString("en-US");
+				if (reached) {
+					return { kind: "more-reached", text: `You have used today's Onhand Free calls. Add ${count} more for today, free${freeLimitQuestionToResend(reached) ? ", and your question is sent again" : ""}.`, action: "more", dismiss: false };
+				}
+				// The numbers, since the server may offer more long before the limit is near.
+				if (freeLimitNoticeClosedDay !== today) {
+					return { kind: "more-near", text: `You have used ${freeUsage.used.toLocaleString("en-US")} of today's ${freeUsage.limit.toLocaleString("en-US")} Onhand Free calls. Add ${count} more for today, free.`, action: "more", dismiss: true };
+				}
+			}
+			// The one question, for a reader who has just added calls or is at
+			// the signed-in limit with none left to add. Never asked again once
+			// answered or skipped. A refusal from before the sign-in (the lower
+			// limit, just lifted) is not that.
+			const atLimit = reached && freeUsage.day === today && freeUsage.used >= freeUsage.limit;
+			if (planQuestion && !planQuestion.answer && (planQuestionOpen || atLimit)) {
+				return { kind: "plan", text: "One question: if Onhand had a paid plan with more usage, would you pay for it? How much a month?", action: "plan", dismiss: false };
+			}
+			return null;
+		}
 		// A turn refused at the limit by a version from before this one left
 		// nothing to go by: ask once.
 		if (reached && !freeUsage && !freeUsageAskedFor) {
@@ -5746,13 +5816,11 @@
 		const raise = freeLimitRaiseSentence(freeUsage);
 		if (!raise || freeUsage.signedIn) return null;
 		if (reached) {
-			const resend = String(reached.userPrompt || "").trim() && !/^\[Voice\]/i.test(String(reached.userPrompt || ""));
-			return { kind: "reached", text: `A free Onhand account ${raise}. Sign in${resend ? ", and your question is sent again" : " to keep going today"}.` };
+			return { kind: "reached", text: `A free Onhand account ${raise}. Sign in${freeLimitQuestionToResend(reached) ? ", and your question is sent again" : " to keep going today"}.`, action: "signin", dismiss: false };
 		}
-		const today = new Date().toISOString().slice(0, 10);
 		if (freeUsage.day !== today || freeLimitNoticeClosedDay === today) return null;
 		if (freeUsage.used < freeUsage.limit * FREE_LIMIT_NEAR_SHARE || freeUsage.used >= freeUsage.limit) return null;
-		return { kind: "near", text: `You are close to today's Onhand Free limit. A free Onhand account ${freeLimitRaiseSentence(freeUsage, "it")}.` };
+		return { kind: "near", text: `You are close to today's Onhand Free limit. A free Onhand account ${freeLimitRaiseSentence(freeUsage, "it")}.`, action: "signin", dismiss: true };
 	}
 
 	// In Firefox the reader is asked first, by Firefox itself, whether Onhand
@@ -5768,6 +5836,7 @@
 
 	async function signInForFreeLimit() {
 		freeLimitError = "";
+		freeLimitErrorAction = "signin";
 		// Before anything is awaited: Firefox takes its question only from the click.
 		const consent = firefoxAccountConsent();
 		if (!(await consent)) {
@@ -5781,25 +5850,76 @@
 		renderFreeLimitNotice(currentState || {});
 	}
 
+	// Sends the question the limit refused again, once, when nothing else is
+	// going on in the composer. Says whether it did.
+	function resendFreeLimitQuestion() {
+		const reached = latestFreeLimitTurn(currentState || {});
+		const question = freeLimitQuestionToResend(reached);
+		const idle = !currentState?.activeRequestId && !sending && !liveVoice;
+		if (!reached || !question || !idle || input.value.trim() || attachmentDrafts.length || resentFreeLimitTurnId === String(reached.id || "")) return false;
+		resentFreeLimitTurnId = String(reached.id || "");
+		input.value = question;
+		queueMicrotask(submitComposerInput);
+		return true;
+	}
+
+	function showFreeLimitNote(text) {
+		freeLimitNote = text;
+		freeLimitNoteUntil = Date.now() + FREE_LIMIT_NOTE_MS;
+		setTimeout(() => renderFreeLimitNotice(currentState || {}), FREE_LIMIT_NOTE_MS + 50);
+		renderFreeLimitNotice(currentState || {});
+	}
+
 	// The stored account changed. A sign-in started from the notice has
 	// finished: say so, and send the question the limit refused again.
 	function freeLimitAccountChanged(account) {
 		if (!account || !(Date.now() - freeLimitSignInStartedAt < FREE_LIMIT_SIGN_IN_WAIT_MS)) return;
 		freeLimitSignInStartedAt = 0;
 		freeLimitError = "";
-		const reached = latestFreeLimitTurn(currentState || {});
-		const question = String(reached?.userPrompt || "").trim();
-		const idle = !currentState?.activeRequestId && !sending && !liveVoice;
-		if (reached && question && !/^\[Voice\]/i.test(question) && idle && !input.value.trim() && !attachmentDrafts.length && resentFreeLimitTurnId !== String(reached.id || "")) {
-			resentFreeLimitTurnId = String(reached.id || "");
-			input.value = question;
-			queueMicrotask(submitComposerInput);
+		if (resendFreeLimitQuestion()) return;
+		showFreeLimitNote("Signed in. Your Onhand Free limit is now the higher one.");
+	}
+
+	// "Add ... more": the free-tier server is asked, and says how many it added.
+	// The refused question is sent again, and the plan question follows the note.
+	async function addMoreFreeCalls() {
+		freeLimitError = "";
+		const response = await chrome.runtime.sendMessage({ type: "free-tier:add-usage" }).catch((error) => ({ ok: false, error: error?.message || String(error) }));
+		if (!response?.ok || !(Number(response.added) > 0)) {
+			freeLimitError = response?.error || "Could not add more calls just now. Try again in a moment.";
+			freeLimitErrorAction = "more";
+			renderFreeLimitNotice(currentState || {});
 			return;
 		}
-		freeLimitNote = "Signed in. Your Onhand Free limit is now the higher one.";
-		freeLimitNoteUntil = Date.now() + FREE_LIMIT_NOTE_MS;
-		setTimeout(() => renderFreeLimitNotice(currentState || {}), FREE_LIMIT_NOTE_MS + 50);
-		renderFreeLimitNotice(currentState || {});
+		trackFeature("usage_more_added");
+		planQuestionOpen = true;
+		resendFreeLimitQuestion();
+		showFreeLimitNote(`Added ${Number(response.added).toLocaleString("en-US")} more calls for today.`);
+	}
+
+	function answerPlanQuestion(answer) {
+		trackFeature(answer);
+		planQuestion = { ...(planQuestion || {}), answer, answeredAt: Date.now() };
+		planQuestionOpen = false;
+		void chrome.storage.local.set({ [PLAN_QUESTION_STORAGE_KEY]: planQuestion }).catch(() => {});
+		if (answer === "plan_skipped") renderFreeLimitNotice(currentState || {});
+		else showFreeLimitNote("Thank you. That helps decide what Onhand offers next.");
+	}
+
+	// Each is counted once: the offer of more calls once a day, the plan
+	// question once for the install.
+	function countFreeLimitNoticeShown(notice) {
+		const today = new Date().toISOString().slice(0, 10);
+		if (notice.action === "more" && notice.kind !== "error" && freeMoreShownDay !== today) {
+			freeMoreShownDay = today;
+			void chrome.storage.local.set({ [FREE_MORE_SHOWN_STORAGE_KEY]: today }).catch(() => {});
+			trackFeature("usage_more_shown");
+		}
+		if (notice.kind === "plan" && planQuestion && !planQuestion.askedAt) {
+			planQuestion = { ...planQuestion, askedAt: Date.now() };
+			void chrome.storage.local.set({ [PLAN_QUESTION_STORAGE_KEY]: planQuestion }).catch(() => {});
+			trackFeature("plan_asked");
+		}
 	}
 
 	function renderFreeLimitNotice(state) {
@@ -5812,7 +5932,8 @@
 			return;
 		}
 		// State polls re-render often; rebuilding the buttons mid-click would drop the click.
-		const key = `${notice.kind}|${notice.text}`;
+		// The key holds what the buttons depend on as well as the words.
+		const key = `${notice.kind}|${notice.action}|${notice.action === "more" ? freeUsage.more : ""}|${notice.text}`;
 		if (!freeLimitNoticeEl.hidden && freeLimitNoticeEl.dataset.key === key) return;
 		freeLimitNoticeEl.dataset.key = key;
 		freeLimitNoticeEl.dataset.kind = notice.kind;
@@ -5821,7 +5942,8 @@
 		text.textContent = notice.text;
 		const actions = document.createElement("span");
 		actions.className = "onhand-rating-actions";
-		if (notice.kind !== "note") {
+		countFreeLimitNoticeShown(notice);
+		if (notice.action === "signin") {
 			const signIn = document.createElement("button");
 			signIn.type = "button";
 			signIn.className = "primary";
@@ -5835,7 +5957,37 @@
 			});
 			actions.append(signIn);
 		}
-		if (notice.kind === "near" || notice.kind === "error") {
+		if (notice.action === "more") {
+			const add = document.createElement("button");
+			add.type = "button";
+			add.className = "primary";
+			add.textContent = `Add ${freeUsage.more.toLocaleString("en-US")} more`;
+			add.setAttribute("data-free-limit-add-more", "");
+			add.addEventListener("click", () => {
+				add.disabled = true;
+				void addMoreFreeCalls().finally(() => {
+					add.disabled = false;
+				});
+			});
+			actions.append(add);
+		}
+		if (notice.action === "plan") {
+			for (const [answer, label] of PLAN_QUESTION_CHOICES) {
+				const choice = document.createElement("button");
+				choice.type = "button";
+				choice.textContent = label;
+				choice.setAttribute("data-plan-answer", answer);
+				choice.addEventListener("click", () => answerPlanQuestion(answer));
+				actions.append(choice);
+			}
+			const skip = document.createElement("button");
+			skip.type = "button";
+			skip.textContent = "Skip";
+			skip.setAttribute("data-plan-answer", "plan_skipped");
+			skip.addEventListener("click", () => answerPlanQuestion("plan_skipped"));
+			actions.append(skip);
+		}
+		if (notice.dismiss) {
 			const later = document.createElement("button");
 			later.type = "button";
 			later.textContent = "Not now";
@@ -5852,9 +6004,12 @@
 		freeLimitNoticeEl.hidden = false;
 	}
 
-	void chrome.storage.local.get({ [FREE_USAGE_STORAGE_KEY]: null, [FREE_LIMIT_NOTICE_CLOSED_STORAGE_KEY]: "" }).then((stored) => {
+	void chrome.storage.local.get({ [FREE_USAGE_STORAGE_KEY]: null, [FREE_LIMIT_NOTICE_CLOSED_STORAGE_KEY]: "", [FREE_MORE_SHOWN_STORAGE_KEY]: "", [PLAN_QUESTION_STORAGE_KEY]: null }).then((stored) => {
 		freeUsage = freeUsageFromStored(stored[FREE_USAGE_STORAGE_KEY]);
 		freeLimitNoticeClosedDay = String(stored[FREE_LIMIT_NOTICE_CLOSED_STORAGE_KEY] || "");
+		freeMoreShownDay = String(stored[FREE_MORE_SHOWN_STORAGE_KEY] || "");
+		const kept = stored[PLAN_QUESTION_STORAGE_KEY];
+		planQuestion = kept && typeof kept === "object" ? kept : {};
 		renderFreeLimitNotice(currentState || {});
 	}).catch(() => {});
 
@@ -10038,6 +10193,15 @@
 			}
 			if (changes[FREE_LIMIT_NOTICE_CLOSED_STORAGE_KEY]) {
 				freeLimitNoticeClosedDay = String(changes[FREE_LIMIT_NOTICE_CLOSED_STORAGE_KEY].newValue || "");
+				renderFreeLimitNotice(currentState || {});
+			}
+			// Another side panel counted the offer of more calls, or asked or
+			// answered the plan question: this one neither counts nor asks again.
+			if (changes[FREE_MORE_SHOWN_STORAGE_KEY]) freeMoreShownDay = String(changes[FREE_MORE_SHOWN_STORAGE_KEY].newValue || "");
+			if (changes[PLAN_QUESTION_STORAGE_KEY]) {
+				const kept = changes[PLAN_QUESTION_STORAGE_KEY].newValue;
+				planQuestion = kept && typeof kept === "object" ? kept : {};
+				if (planQuestion.answer) planQuestionOpen = false;
 				renderFreeLimitNotice(currentState || {});
 			}
 			const quickOpenRequest = changes[SIDEBAR_QUICK_OPEN_REQUEST_KEY]?.newValue;

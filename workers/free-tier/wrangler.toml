@@ -53,8 +53,20 @@ DAILY_REQUEST_CAP = "300"
 # $0.41/day. Set equal to DAILY_REQUEST_CAP to stop offering more for an
 # account.
 ACCOUNT_DAILY_REQUEST_CAP = "1000"
+# More calls for a signed-in browser that has used half of its day: the side
+# panel offers them and the reader takes them with one click (POST
+# /v1/usage/more). ACCOUNT_EXTRA_REQUESTS is how many each time,
+# ACCOUNT_EXTRA_PER_DAY how many times a day an account may (either at "0"
+# turns it off without a release), and ACCOUNT_EXTRA_NEAR_SHARE how much of
+# the day must be used first. With these values an account can reach 2,000
+# calls a day, about $0.82, and DAILY_COST_CAP_USD still bounds the total,
+# which every device shares.
+ACCOUNT_EXTRA_REQUESTS = "1000"
+ACCOUNT_EXTRA_PER_DAY = "1"
+ACCOUNT_EXTRA_NEAR_SHARE = "0.5"
 # Shared daily hosted-model spend cap. Set higher/lower in production as needed.
-DAILY_COST_CAP_USD = "5"
+# Raised from 5 on 2026-12-11, with the calls a signed-in browser can add.
+DAILY_COST_CAP_USD = "10"
 # Reserved before dispatch, reconciled against provider cost. This is an
 # estimate, not a guaranteed per-request upper price bound; see admission.md.
 # GPT-6 Luna calls average ~$0.0004; a body at the 2.5 MB cap with 16k output

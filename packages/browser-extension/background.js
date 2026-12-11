@@ -5188,6 +5188,39 @@ const createPageToolkit = (options = {}) => {
 	const getSearchElements = (interactiveOnly) =>
 		interactiveOnly ? getInteractiveElements() : Array.from(document.querySelectorAll("body *")).slice(0, 4000);
 
+	// Elements that show the text as their own and that the page marks as
+	// clickable with a pointer cursor, innermost first: a click there reaches
+	// whichever ancestor listens for it. A control's text is short, so a long
+	// block that merely contains the words is not a match.
+	const POINTER_TEXT_SCAN_LIMIT = 20000;
+	const POINTER_TEXT_MAX_CHARS = 200;
+	const findPointerElementsByText = (queryLower, { exact = false, includeHidden = false } = {}) => {
+		const found = [];
+		const elements = document.querySelectorAll("body *");
+		const limit = Math.min(elements.length, POINTER_TEXT_SCAN_LIMIT);
+		for (let index = 0; index < limit && found.length < 200; index += 1) {
+			const element = elements[index];
+			const tag = element.tagName.toLowerCase();
+			if (tag === "script" || tag === "style" || tag === "noscript" || tag === "template") continue;
+			if (element.hasAttribute("data-onhand-highlight-kind")) continue;
+			// textContent costs nothing to read; the cleaned text is built only
+			// for an element that could match.
+			const raw = element.textContent || "";
+			if (!raw || raw.length > POINTER_TEXT_MAX_CHARS * 4 || !lowerText(raw).includes(queryLower)) continue;
+			const text = getElementText(element);
+			if (!text || text.length > POINTER_TEXT_MAX_CHARS) continue;
+			const score = scoreCandidateText(text, queryLower);
+			if (score === 0 || (exact && score < 120)) continue;
+			if (String(element.getAttribute("aria-disabled") || "").toLowerCase() === "true") continue;
+			if (!includeHidden && !isVisible(element)) continue;
+			if (window.getComputedStyle(element).cursor !== "pointer") continue;
+			found.push({ element, score });
+		}
+		// The cursor is inherited, so a clickable card and the label inside it
+		// both pass. Keep the innermost element that matches at least as well.
+		return found.filter((entry) => !found.some((other) => other !== entry && other.score >= entry.score && entry.element.contains(other.element)));
+	};
+
 	const findElementsByText = (query, options = {}) => {
 		const queryLower = lowerText(query);
 		if (!queryLower) throw new Error("A non-empty text query is required");
@@ -5237,6 +5270,21 @@ const createPageToolkit = (options = {}) => {
 			const existing = seen.get(summary.selector);
 			if (!existing || existing.score < summary.score) {
 				seen.set(summary.selector, summary);
+			}
+		}
+
+		// A control built from a plain <div> or <span> says nothing in its
+		// markup about being clickable: a script listens for the click, and the
+		// page shows a pointer cursor over it. Quiz steppers, accordions and app
+		// menus are often built this way. Going by the markup alone, every
+		// click on one was refused as "no interactive element", and the model
+		// kept probing the page for a way in (2026-12-10: a reader's answers
+		// each spent thirty model calls on that). So when nothing in the markup
+		// carries the text, take what a person would click.
+		if (interactiveOnly && seen.size === 0) {
+			for (const { element, score } of findPointerElementsByText(queryLower, { exact, includeHidden })) {
+				const summary = summarizeElement(element, { matchedBy: "text", score, clickable: true, clickableBy: "pointer" });
+				if (summary.selector && !seen.has(summary.selector)) seen.set(summary.selector, summary);
 			}
 		}
 
@@ -5346,11 +5394,21 @@ const createPageToolkit = (options = {}) => {
 		return { matchedClaim: Boolean(block) || !claim, citations: chosen.map(resolveCitationEntry) };
 	};
 
-	const clickElement = (element) => {
+	const clickElement = (element, { pressFirst = false } = {}) => {
 		if (!(element instanceof Element)) throw new Error("Target element not found");
 		if (!isVisible(element)) throw new Error("Target element is not visible");
 		element.scrollIntoView?.({ block: "center", inline: "center" });
 		element.focus?.({ preventScroll: true });
+		// A script-built control may listen for the press instead of the click,
+		// so it is given the whole sequence a person's click produces.
+		if (pressFirst) {
+			const rect = element.getBoundingClientRect();
+			const at = { bubbles: true, cancelable: true, composed: true, view: window, clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2, button: 0 };
+			for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup"]) {
+				const pointer = type.startsWith("pointer") && typeof PointerEvent === "function";
+				element.dispatchEvent(pointer ? new PointerEvent(type, { ...at, pointerId: 1, pointerType: "mouse", isPrimary: true }) : new MouseEvent(type, at));
+			}
+		}
 		if (typeof element.click === "function") {
 			element.click();
 		} else {
@@ -5395,7 +5453,7 @@ const createPageToolkit = (options = {}) => {
 		const target = document.querySelector(matches[0].selector);
 		if (!(target instanceof Element)) throw new Error(`Matched element no longer exists for selector: ${matches[0].selector}`);
 		return {
-			element: clickElement(target),
+			element: clickElement(target, { pressFirst: matches[0].clickableBy === "pointer" }),
 			matches,
 		};
 	};
@@ -17325,6 +17383,17 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 				return;
 			}
 			sendResponse(await getOnhandBrowserRuntime().refreshFreeTierUsage());
+			return;
+		}
+
+		// The side panel's "Add ... more" button: more Onhand Free calls today
+		// for a signed-in browser that has used most of its day.
+		if (message?.type === "free-tier:add-usage") {
+			if (!String(_sender?.url || "").startsWith(chrome.runtime.getURL(""))) {
+				sendResponse({ ok: false, error: "Only Onhand pages can add Onhand Free calls." });
+				return;
+			}
+			sendResponse(await getOnhandBrowserRuntime().addFreeTierUsage());
 			return;
 		}
 

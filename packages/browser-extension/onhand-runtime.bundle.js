@@ -88060,6 +88060,19 @@ var ONHAND_FEATURE_NAMES = /* @__PURE__ */ new Set([
   "chatgpt_notice_shown",
   "chatgpt_notice_clicked",
   "chatgpt_notice_dismissed",
+  // More calls offered to a signed-in browser near Onhand Free's daily limit,
+  // and taken (sidebar.js).
+  "usage_more_shown",
+  "usage_more_added",
+  // The one question the side panel asks a reader who ran short: would they
+  // pay for more, and how much a month. One name per choice (sidebar.js).
+  "plan_asked",
+  "plan_no",
+  "plan_usd5",
+  "plan_usd10",
+  "plan_usd20",
+  "plan_usd20_plus",
+  "plan_skipped",
   // Another AI app used Onhand through the connector: which tool, and which
   // app (connector.js, usageFeatureName).
   ...["read", "highlight", "tabs"].flatMap((tool) => ["claude", "chatgpt", "claude_code", "codex", "other"].map((app) => `connector_${tool}_${app}`))
@@ -89394,7 +89407,7 @@ function classifyToolFailureTrace(trace, context = {}) {
   if (/only run on web or local-file tabs/.test(text)) return "tab_kind";
   if (/region highlight requires|instead of a region|region rect resolved/.test(text)) return "region";
   if (MISSING_ANNOTATION_ERROR_PATTERN.test(text)) return "stale_mark";
-  if (/no (visible )?(pdf |readable )?text matched|not found on (the )?page|could not (find|locate)|no match|saved source text is not currently loaded/.test(text)) {
+  if (/no (visible )?(pdf |readable )?text matched|no visible interactive element matched|not found on (the )?page|could not (find|locate)|no match|saved source text is not currently loaded/.test(text)) {
     if (trace?.toolName !== "browser_highlight_text") return "no_match";
     if (/matched that formula/.test(text)) return "formula";
     const base = /closest text only shares part/.test(text) ? "weak" : "no_match";
@@ -89429,7 +89442,11 @@ var GUARD_FAILURE_REASONS = [
   // The same open, navigation or read again.
   [/^duplicate_|^repeated_viewport_read_loop$/, "guard_repeat"],
   // One more web search after several in a row that opened no result.
-  [/^fruitless_search$/, "guard_search"]
+  [/^fruitless_search$/, "guard_search"],
+  // Many steps in a row that looked at the page and found nothing new.
+  [/^no_progress_answer_now$/, "guard_stall"],
+  // A tab the browser had already refused to let Onhand read this turn.
+  [/^closed_tab$/, "guard_noaccess"]
 ];
 function guardFailureReason(trace) {
   const kind = String(trace?.resultDetails?.guardrail?.kind || trace?.details?.guardrail?.kind || "");
@@ -90016,43 +90033,65 @@ async function getFreeTierAccountHeader() {
     return "";
   }
 }
+async function storeFreeTierUsage(data) {
+  const used = Number(data?.used);
+  const limit3 = Number(data?.limit);
+  if (data?.limit == null || !Number.isFinite(used) || !(limit3 > 0)) {
+    await chrome.storage.local.remove(ONHAND_FREE_USAGE_STORAGE_KEY);
+    return;
+  }
+  const signedInLimit = Number(data?.signedInLimit);
+  const more = Number(data?.more);
+  await chrome.storage.local.set({
+    [ONHAND_FREE_USAGE_STORAGE_KEY]: {
+      day: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+      used: Math.max(0, Math.floor(used)),
+      limit: Math.floor(limit3),
+      signedIn: data?.signedIn === true,
+      signedInLimit: Number.isFinite(signedInLimit) && signedInLimit > 0 ? Math.floor(signedInLimit) : Math.floor(limit3),
+      more: Number.isFinite(more) && more > 0 ? Math.floor(more) : 0,
+      at: Date.now()
+    }
+  });
+}
+async function freeTierUsageRequest(path4) {
+  const stored = await chrome.storage.local.get({ [ONHAND_FREE_TOKEN_STORAGE_KEY]: "" });
+  const token = String(stored[ONHAND_FREE_TOKEN_STORAGE_KEY] || "");
+  if (!token) return null;
+  const [baseUrl, quotaBypassSecret, accountHeader] = await Promise.all([getFreeTierBaseUrl(), getFreeTierQuotaBypassSecret(), getFreeTierAccountHeader()]);
+  return await fetch(`${baseUrl}${path4}`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      ...quotaBypassSecret ? { [ONHAND_FREE_QUOTA_BYPASS_HEADER]: quotaBypassSecret } : {},
+      ...accountHeader ? { [ONHAND_FREE_ACCOUNT_HEADER]: accountHeader } : {}
+    },
+    signal: AbortSignal.timeout(8e3)
+  });
+}
 async function refreshFreeTierUsage() {
   try {
-    const stored = await chrome.storage.local.get({ [ONHAND_FREE_TOKEN_STORAGE_KEY]: "" });
-    const token = String(stored[ONHAND_FREE_TOKEN_STORAGE_KEY] || "");
-    if (!token) return false;
-    const [baseUrl, quotaBypassSecret, accountHeader] = await Promise.all([getFreeTierBaseUrl(), getFreeTierQuotaBypassSecret(), getFreeTierAccountHeader()]);
-    const response = await fetch(`${baseUrl}/usage`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        ...quotaBypassSecret ? { [ONHAND_FREE_QUOTA_BYPASS_HEADER]: quotaBypassSecret } : {},
-        ...accountHeader ? { [ONHAND_FREE_ACCOUNT_HEADER]: accountHeader } : {}
-      },
-      signal: AbortSignal.timeout(8e3)
-    });
-    if (!response.ok) return false;
-    const data = await response.json().catch(() => null);
-    const used = Number(data?.used);
-    const limit3 = Number(data?.limit);
-    if (data?.limit == null || !Number.isFinite(used) || !(limit3 > 0)) {
-      await chrome.storage.local.remove(ONHAND_FREE_USAGE_STORAGE_KEY);
-      return true;
-    }
-    const signedInLimit = Number(data?.signedInLimit);
-    await chrome.storage.local.set({
-      [ONHAND_FREE_USAGE_STORAGE_KEY]: {
-        day: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-        used: Math.max(0, Math.floor(used)),
-        limit: Math.floor(limit3),
-        signedIn: data?.signedIn === true,
-        signedInLimit: Number.isFinite(signedInLimit) && signedInLimit > 0 ? Math.floor(signedInLimit) : Math.floor(limit3),
-        at: Date.now()
-      }
-    });
+    const response = await freeTierUsageRequest("/usage");
+    if (!response?.ok) return false;
+    await storeFreeTierUsage(await response.json().catch(() => null));
     return true;
   } catch {
     return false;
+  }
+}
+async function addFreeTierUsage() {
+  const failed = "Could not add more calls just now. Try again in a moment.";
+  try {
+    const response = await freeTierUsageRequest("/usage/more");
+    if (!response) return { ok: false, added: 0, error: failed };
+    const data = await response.json().catch(() => null);
+    if (data && data.used != null) await storeFreeTierUsage(data);
+    const added = Number(data?.added);
+    if (response.ok && added > 0) return { ok: true, added: Math.floor(added) };
+    if (!response.ok && data?.used == null) void refreshFreeTierUsage();
+    return { ok: false, added: 0, error: String(data?.error?.message || failed).slice(0, 200) };
+  } catch {
+    return { ok: false, added: 0, error: failed };
   }
 }
 async function getFreeTierQuotaBypassSecret() {
@@ -97112,6 +97151,118 @@ function buildRepeatedViewportReadGuardResult(toolName2, commandName, request2) 
     }
   };
 }
+var NO_PROGRESS_ANSWER_NOW_LIMIT = 10;
+var LOOKING_TOOL_NAMES = /* @__PURE__ */ new Set([
+  "browser_get_visible_text",
+  "browser_get_scroll_state",
+  "browser_get_viewport_headings",
+  "browser_get_selection",
+  "browser_find_elements",
+  "browser_get_dom",
+  "browser_capture_screenshot",
+  "browser_get_visible_region_image",
+  "browser_list_tabs",
+  "browser_list_artifacts",
+  "browser_wait_for_selector",
+  "browser_collect_console",
+  "browser_collect_network"
+]);
+var MARK_TOOL_NAMES = /* @__PURE__ */ new Set(["browser_highlight_text", "browser_show_note", "browser_scroll_to_annotation"]);
+function stepsSinceTurnProgress(request2) {
+  const traces = Array.isArray(request2?.toolTraces) ? request2.toolTraces : [];
+  const readBefore = /* @__PURE__ */ new Set();
+  let looking = 0;
+  for (const trace of traces) {
+    const toolName2 = String(trace?.toolName || "");
+    if (!toolName2 || trace?.state !== "complete" && trace?.state !== "error") continue;
+    if (trace.state === "error" || isGuardrailBlockedTrace(trace)) {
+      if (!MARK_TOOL_NAMES.has(toolName2)) looking += 1;
+      continue;
+    }
+    if (LOOKING_TOOL_NAMES.has(toolName2)) {
+      looking += 1;
+      continue;
+    }
+    if (toolName2 === "browser_extract_content") {
+      const read = `${JSON.stringify(trace.args || {})}
+${String(trace.resultSummary || "")}`;
+      if (readBefore.has(read)) {
+        looking += 1;
+        continue;
+      }
+      readBefore.add(read);
+    }
+    looking = 0;
+  }
+  return looking;
+}
+function buildNoProgressAnswerNowGuardResult(toolName2, commandName, request2) {
+  if (TURN_LENGTH_ALLOWED_COMMANDS.has(commandName)) return null;
+  if (!request2 || request2.aborted) return null;
+  if (stepsSinceTurnProgress(request2) < NO_PROGRESS_ANSWER_NOW_LIMIT) return null;
+  return {
+    guardrail: {
+      kind: "no_progress_answer_now",
+      blockedTool: toolName2,
+      blockedCommand: commandName,
+      message: [
+        "The last several steps looked at the page without finding anything new, and the user is still waiting for an answer.",
+        `Do not call ${toolName2} or other page read, navigation, or interaction tools for this turn.`,
+        "Answer the user's question now from what you have already read; you may still highlight or annotate text you have already read.",
+        "If the answer needs something the page did not give you, such as a section or step the user has to open, say in one short sentence what they should open or do. Never mention internal budgets, guardrails, or tool limits."
+      ].join(" ")
+    }
+  };
+}
+var TAB_CLOSED_TO_ONHAND_PATTERN = /cannot access (?:contents of|a \S+ url|"about:)|cannot be scripted|missing host permission|only run on web or local-file tabs|cannot attach the browser debugger to this non-web tab/i;
+var CLOSED_TAB_COMMANDS = /* @__PURE__ */ new Set([
+  "get_visible_text",
+  "extract_content",
+  "get_viewport_headings",
+  "get_scroll_state",
+  "get_selection",
+  "get_dom",
+  "find_elements",
+  "find_citation",
+  "textbook_search",
+  "click",
+  "click_text",
+  "type",
+  "type_by_label",
+  "highlight_text"
+]);
+function tabIsClosedToOnhand(request2, tabId) {
+  const initialTabId = Number(request2?.initialActiveTab?.id || 0);
+  const traces = Array.isArray(request2?.toolTraces) ? request2.toolTraces : [];
+  let closed = false;
+  for (const trace of traces) {
+    const named = traceTargetTabId(trace);
+    if (trace?.state === "complete" && !isGuardrailBlockedTrace(trace)) {
+      if (named === tabId) closed = false;
+    } else if ((named || initialTabId) === tabId && isCountableToolFailureTrace(trace) && TAB_CLOSED_TO_ONHAND_PATTERN.test(String(trace.error || ""))) {
+      closed = true;
+    }
+  }
+  return closed;
+}
+function buildClosedTabGuardResult(toolName2, commandName, effectiveParams, request2) {
+  if (!CLOSED_TAB_COMMANDS.has(commandName)) return null;
+  const targetTabId = Number(effectiveParams?.tabId || 0) || Number(request2?.initialActiveTab?.id || 0);
+  if (!targetTabId || !tabIsClosedToOnhand(request2, targetTabId)) return null;
+  return {
+    guardrail: {
+      kind: "closed_tab",
+      blockedTool: toolName2,
+      blockedCommand: commandName,
+      message: [
+        "Onhand cannot read or change this tab: the browser does not allow it there, or the tab is not a web page. It was refused when asked earlier this turn and will be again.",
+        `Do not call ${toolName2} or other page tools on this tab again for this turn.`,
+        "If the tab shows a PDF and a tool for opening PDFs in Onhand's viewer is available, open it there and read it there.",
+        "Otherwise answer from the pages you could read, and tell the user in one short sentence that Onhand could not read that tab. Never mention internal budgets, guardrails, or tool limits."
+      ].join(" ")
+    }
+  };
+}
 var LOCATION_CONCEPT_STOPWORDS = /* @__PURE__ */ new Set([
   "about",
   "area",
@@ -97318,6 +97469,9 @@ var __browserRuntimeTest = {
   normalizeCodexSpeedForTest: normalizeCodexSpeed,
   buildRepeatedToolFailureAnswerNowGuardResultForTest: buildRepeatedToolFailureAnswerNowGuardResult,
   buildTurnLengthAnswerNowGuardResultForTest: buildTurnLengthAnswerNowGuardResult,
+  buildNoProgressAnswerNowGuardResult,
+  stepsSinceTurnProgress,
+  buildClosedTabGuardResult,
   turnLengthToolsAreOffForTest: turnLengthToolsAreOff,
   turnLengthFinalAnswerStreamArgsForTest: turnLengthFinalAnswerStreamArgs,
   ensurePdfAbsenceReviewScopeForTest: ensurePdfAbsenceReviewScope,
@@ -101476,7 +101630,7 @@ ${notice}` : text;
           learningMode ? "learning" : "answer"
         ),
         (toolName2, toolCallId, _requestedParams, effectiveParams) => recordToolTraceEffectiveArgs(toolName2, toolCallId, effectiveParams),
-        (toolName2, commandName, effectiveParams) => buildUntrustedTabTargetGuardResult(toolName2, commandName, effectiveParams) || buildNoPageChangesGuardResult(toolName2, commandName, prompt) || buildHighlightTimeoutTabGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildRepeatedHighlightFailureGuardResult(toolName2, commandName, activeRequest) || buildPostHighlightFailureAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildRepeatedToolFailureAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildTurnLengthAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildRepeatedViewportReadGuardResult(toolName2, commandName, activeRequest) || buildReferredMaterialFirstGuardResult(toolName2, commandName, prompt, activeRequest) || buildVisiblePdfSelectionFirstPassGuardResult(toolName2, commandName, prompt, firstPassPdfSelectionQuestion, activeRequest?.toolTraces || []) || buildTextbookContextReadyGuardResult(toolName2, commandName, effectiveParams, activeRequest?.toolTraces || []) || buildEmptyHighlightTextGuardResult(toolName2, commandName, effectiveParams) || buildDuplicateTabNavigationGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildFruitlessSearchGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildReviewExtractionFirstGuardResult(toolName2, commandName, prompt, activeRequest) || buildWeakStructuredHighlightTextGuardResult(toolName2, commandName, effectiveParams, prompt) || buildWeakCompactTeachingHighlightGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildNamedFormulaHighlightGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildConceptLocationHighlightGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildSurplusReviewNoteGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusTeachingNoteGuardResult(toolName2, commandName, prompt, activeRequest) || buildCompactTeachingNoteFailureGuardResult(toolName2, commandName, prompt, activeRequest) || buildStructuredNoteBudgetGuardResult(toolName2, commandName, prompt, activeRequest) || buildOptionalFrameFallbackNoteGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildCompactTeachingHighlightBudgetGuardResult(toolName2, commandName, prompt, activeRequest) || buildStructuredHighlightBudgetGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusReviewHighlightGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusTeachingHighlightGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusHighlightGuardResult(toolName2, commandName, prompt, activeRequest),
+        (toolName2, commandName, effectiveParams) => buildUntrustedTabTargetGuardResult(toolName2, commandName, effectiveParams) || buildNoPageChangesGuardResult(toolName2, commandName, prompt) || buildHighlightTimeoutTabGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildRepeatedHighlightFailureGuardResult(toolName2, commandName, activeRequest) || buildPostHighlightFailureAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildRepeatedToolFailureAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildClosedTabGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildTurnLengthAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildNoProgressAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildRepeatedViewportReadGuardResult(toolName2, commandName, activeRequest) || buildReferredMaterialFirstGuardResult(toolName2, commandName, prompt, activeRequest) || buildVisiblePdfSelectionFirstPassGuardResult(toolName2, commandName, prompt, firstPassPdfSelectionQuestion, activeRequest?.toolTraces || []) || buildTextbookContextReadyGuardResult(toolName2, commandName, effectiveParams, activeRequest?.toolTraces || []) || buildEmptyHighlightTextGuardResult(toolName2, commandName, effectiveParams) || buildDuplicateTabNavigationGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildFruitlessSearchGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildReviewExtractionFirstGuardResult(toolName2, commandName, prompt, activeRequest) || buildWeakStructuredHighlightTextGuardResult(toolName2, commandName, effectiveParams, prompt) || buildWeakCompactTeachingHighlightGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildNamedFormulaHighlightGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildConceptLocationHighlightGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildSurplusReviewNoteGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusTeachingNoteGuardResult(toolName2, commandName, prompt, activeRequest) || buildCompactTeachingNoteFailureGuardResult(toolName2, commandName, prompt, activeRequest) || buildStructuredNoteBudgetGuardResult(toolName2, commandName, prompt, activeRequest) || buildOptionalFrameFallbackNoteGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildCompactTeachingHighlightBudgetGuardResult(toolName2, commandName, prompt, activeRequest) || buildStructuredHighlightBudgetGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusReviewHighlightGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusTeachingHighlightGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusHighlightGuardResult(toolName2, commandName, prompt, activeRequest),
         async (effectiveParams) => {
           if (!effectiveParams?.scanPage) return null;
           const text = compactActionText(effectiveParams?.text);
@@ -103639,6 +103793,9 @@ ${notice}` : text;
     async refreshFreeTierUsage() {
       return { ok: await refreshFreeTierUsage() };
     },
+    async addFreeTierUsage() {
+      return await addFreeTierUsage();
+    },
     async getSidebarState(params = {}) {
       await notePanelSeen(typeof params.now === "number" ? params.now : Date.now());
       const state2 = await getPublicState(params);
@@ -104560,7 +104717,7 @@ Mark and answer from this text. Call browser_extract_content again only to conti
                 learningMode ? "learning" : "answer"
               ),
               (toolName2, toolCallId, _requestedParams, effectiveParams) => recordToolTraceEffectiveArgs(toolName2, toolCallId, effectiveParams),
-              (toolName2, commandName, effectiveParams) => buildUntrustedTabTargetGuardResult(toolName2, commandName, effectiveParams) || buildNoPageChangesGuardResult(toolName2, commandName, prompt) || buildHighlightTimeoutTabGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildRepeatedHighlightFailureGuardResult(toolName2, commandName, activeRequest) || buildPostHighlightFailureAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildRepeatedToolFailureAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildTurnLengthAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildRepeatedViewportReadGuardResult(toolName2, commandName, activeRequest) || buildReferredMaterialFirstGuardResult(toolName2, commandName, prompt, activeRequest) || buildVisiblePdfSelectionFirstPassGuardResult(toolName2, commandName, prompt, firstPassPdfSelectionQuestion, activeRequest?.toolTraces || []) || buildTextbookContextReadyGuardResult(toolName2, commandName, effectiveParams, activeRequest?.toolTraces || []) || buildEmptyHighlightTextGuardResult(toolName2, commandName, effectiveParams) || buildDuplicateTabNavigationGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildFruitlessSearchGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildReviewExtractionFirstGuardResult(toolName2, commandName, prompt, activeRequest) || buildWeakStructuredHighlightTextGuardResult(toolName2, commandName, effectiveParams, prompt) || buildWeakCompactTeachingHighlightGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildNamedFormulaHighlightGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildConceptLocationHighlightGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildSurplusReviewNoteGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusTeachingNoteGuardResult(toolName2, commandName, prompt, activeRequest) || buildCompactTeachingNoteFailureGuardResult(toolName2, commandName, prompt, activeRequest) || buildStructuredNoteBudgetGuardResult(toolName2, commandName, prompt, activeRequest) || buildOptionalFrameFallbackNoteGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildCompactTeachingHighlightBudgetGuardResult(toolName2, commandName, prompt, activeRequest) || buildStructuredHighlightBudgetGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusReviewHighlightGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusTeachingHighlightGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusHighlightGuardResult(toolName2, commandName, prompt, activeRequest),
+              (toolName2, commandName, effectiveParams) => buildUntrustedTabTargetGuardResult(toolName2, commandName, effectiveParams) || buildNoPageChangesGuardResult(toolName2, commandName, prompt) || buildHighlightTimeoutTabGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildRepeatedHighlightFailureGuardResult(toolName2, commandName, activeRequest) || buildPostHighlightFailureAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildRepeatedToolFailureAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildClosedTabGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildTurnLengthAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildNoProgressAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildRepeatedViewportReadGuardResult(toolName2, commandName, activeRequest) || buildReferredMaterialFirstGuardResult(toolName2, commandName, prompt, activeRequest) || buildVisiblePdfSelectionFirstPassGuardResult(toolName2, commandName, prompt, firstPassPdfSelectionQuestion, activeRequest?.toolTraces || []) || buildTextbookContextReadyGuardResult(toolName2, commandName, effectiveParams, activeRequest?.toolTraces || []) || buildEmptyHighlightTextGuardResult(toolName2, commandName, effectiveParams) || buildDuplicateTabNavigationGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildFruitlessSearchGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildReviewExtractionFirstGuardResult(toolName2, commandName, prompt, activeRequest) || buildWeakStructuredHighlightTextGuardResult(toolName2, commandName, effectiveParams, prompt) || buildWeakCompactTeachingHighlightGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildNamedFormulaHighlightGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildConceptLocationHighlightGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildSurplusReviewNoteGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusTeachingNoteGuardResult(toolName2, commandName, prompt, activeRequest) || buildCompactTeachingNoteFailureGuardResult(toolName2, commandName, prompt, activeRequest) || buildStructuredNoteBudgetGuardResult(toolName2, commandName, prompt, activeRequest) || buildOptionalFrameFallbackNoteGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildCompactTeachingHighlightBudgetGuardResult(toolName2, commandName, prompt, activeRequest) || buildStructuredHighlightBudgetGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusReviewHighlightGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusTeachingHighlightGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusHighlightGuardResult(toolName2, commandName, prompt, activeRequest),
               async (effectiveParams) => {
                 if (!effectiveParams?.scanPage) return null;
                 const text = compactActionText(effectiveParams?.text);

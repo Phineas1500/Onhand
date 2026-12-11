@@ -8,7 +8,7 @@ url: https://useonhand.com/privacy.html
 
 Onhand is a browser extension that helps you ask questions about the page you are reading. Sessions stay on your device, and content only goes to an AI provider when you ask Onhand to help.
 
-Last updated: December 5, 2026
+Last updated: December 11, 2026
 
 [Summary](https://useonhand.com/privacy.html#summary) [Analytics and diagnostics](https://useonhand.com/privacy.html#analytics) [Data Onhand handles](https://useonhand.com/privacy.html#data) [Local storage](https://useonhand.com/privacy.html#storage) [AI providers](https://useonhand.com/privacy.html#providers) [Other AI apps](https://useonhand.com/privacy.html#connector) [Retention and security](https://useonhand.com/privacy.html#retention) [Permissions](https://useonhand.com/privacy.html#permissions) [Your choices](https://useonhand.com/privacy.html#choices) [Contact](https://useonhand.com/privacy.html#contact)
 
@@ -69,6 +69,8 @@ Onhand also keeps a count of the questions it has answered, which it uses to ask
 Onhand does not intentionally upload saved sessions to an Onhand server. Provider credentials are stored by the extension so it can make user-requested model calls. The Onhand Free anonymous token is stored locally so the hosted Worker can enforce daily usage caps without requiring an account.
 
 If this browser is signed in to an Onhand account, its daily limit on Onhand Free is higher. To get it, each Onhand Free request also carries the browser's identifier on that account and a signature that changes every day. Neither is the browser's key or your email address. Onhand Free checks them with the service that keeps accounts, which answers with a label for the account that says nothing about you. Onhand Free keeps a count of the account's requests for the day under that label, for up to a week, and its usage records note only that a request came from a signed-in browser. It does not receive your email address, and it keeps no question or page with the account.
+
+A signed-in browser that has used a good part of its day on Onhand Free can add more requests for that day with a button in the side panel. Onhand Free keeps, under the same label and for the same time, that the account did so. A reader who adds requests, or reaches the limit, may then be asked one question, once: whether they would pay for more usage, and how much a month. Answering is optional. The answer is one of the choices shown, or that the question was skipped, and it is sent with the anonymous diagnostics described above as a feature name. It is not kept with the account or with your email address.
 
 ## AI providers
 

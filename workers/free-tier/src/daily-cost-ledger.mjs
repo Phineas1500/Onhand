@@ -38,13 +38,19 @@ export class DailyCostLedger {
 		return (await this.storage.get("total")) || 0;
 	}
 
+	// Where a count is kept in this day's storage. A kind of count added after
+	// the ledger has nothing carried over from KV, and uses this alone.
+	async counterStorageKey(key) {
+		const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key));
+		return `counter:${[...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+	}
+
 	// Counter imports are only seeds. Once present, the transaction's value wins
 	// over stale legacy KV reads from another Worker isolate.
 	async counterSeeds(keys) {
 		return await Promise.all(keys.map(async (key) => {
 			if (!key) return { storageKey: "", seed: 0 };
-			const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key));
-			const storageKey = `counter:${[...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+			const storageKey = await this.counterStorageKey(key);
 			if (await this.storage.get(storageKey) !== undefined) return { storageKey, seed: 0 };
 			const seed = Number(await this.env.FREE_TIER_KV.get(key));
 			return { storageKey, seed: Number.isFinite(seed) && seed > 0 ? seed : 0 };
@@ -72,10 +78,14 @@ export class DailyCostLedger {
 	// its device and against its account, and either count can refuse it: one
 	// device gains nothing from many accounts, and one account nothing from
 	// many devices.
-	async admit({ day, id, deviceHash, dailyKey, turnKey, dailyCap, turnCap, costCap, reserve, concurrencyCap, deviceConcurrencyCap, accountKey = "", accountCap = 0 }) {
+	//
+	// extraKey names how many times the account has added more calls to its
+	// day (addExtra below), each adding extraSize to both of its limits.
+	async admit({ day, id, deviceHash, dailyKey, turnKey, dailyCap, turnCap, costCap, reserve, concurrencyCap, deviceConcurrencyCap, accountKey = "", accountCap = 0, extraKey = "", extraSize = 0 }) {
 		await this.initialize(day);
 		if (!id || !deviceHash || !(reserve > 0) || !Number.isFinite(reserve)) throw new Error("Invalid admission");
 		const [dailyCounter, turnCounter, accountCounter] = await this.counterSeeds([dailyKey, turnKey, accountKey]);
+		const extraStorageKey = accountKey && extraKey && extraSize > 0 ? await this.counterStorageKey(extraKey) : "";
 		return await this.storage.transaction(async (txn) => {
 			const prior = await txn.get(`request:${id}`);
 			if (prior) return prior.active && prior.expiresAt > Date.now()
@@ -89,8 +99,9 @@ export class DailyCostLedger {
 			const turnCurrent = turnKey ? (await txn.get(turnCounter.storageKey)) ?? turnCounter.seed : 0;
 			const accountCurrent = accountKey ? (await txn.get(accountCounter.storageKey)) ?? accountCounter.seed : 0;
 			if (total + reserved + reserve > costCap + 1e-10) return { allowed: false, reason: "daily_cost_cap", current: total + reserved, cap: costCap };
-			if (current >= dailyCap) return { allowed: false, reason: "daily_request_cap", current, cap: dailyCap };
-			if (accountKey && accountCurrent >= accountCap) return { allowed: false, reason: "daily_request_cap", current: accountCurrent, cap: accountCap };
+			const added = extraStorageKey ? ((await txn.get(extraStorageKey)) || 0) * extraSize : 0;
+			if (current >= dailyCap + added) return { allowed: false, reason: "daily_request_cap", current, cap: dailyCap + added };
+			if (accountKey && accountCurrent >= accountCap + added) return { allowed: false, reason: "daily_request_cap", current: accountCurrent, cap: accountCap + added };
 			if (turnKey && turnCurrent >= turnCap) return { allowed: false, reason: "turn_model_call_cap", current: turnCurrent, cap: turnCap };
 			if (active >= concurrencyCap || deviceActive >= deviceConcurrencyCap) return { allowed: false, reason: "concurrency_cap", current: active, cap: concurrencyCap };
 			const expiresAt = Date.now() + REQUEST_LEASE_MS;
@@ -110,14 +121,36 @@ export class DailyCostLedger {
 	}
 
 	// How much of the day is used, without using any: the device's count and,
-	// for a signed-in browser, its account's.
-	async usage({ day, dailyKey, accountKey = "" }) {
+	// for a signed-in browser, its account's, and how many times the account
+	// has added more calls today.
+	async usage({ day, dailyKey, accountKey = "", extraKey = "" }) {
 		await this.initialize(day);
 		const [dailyCounter, accountCounter] = await this.counterSeeds([dailyKey, accountKey]);
 		return {
 			device: (await this.storage.get(dailyCounter.storageKey)) ?? dailyCounter.seed,
 			account: accountKey ? (await this.storage.get(accountCounter.storageKey)) ?? accountCounter.seed : 0,
+			extra: accountKey && extraKey ? (await this.storage.get(await this.counterStorageKey(extraKey))) || 0 : 0,
 		};
+	}
+
+	// Adds more calls to an account's day: `size` more, at most `most` times a
+	// day, and only once `share` of what the account has is used, so the
+	// calls go to someone who has run short and not to whoever asks first. The
+	// count is kept with the day's others and goes when they do.
+	async addExtra({ day, dailyKey, accountKey, extraKey, cap, size, most, share }) {
+		await this.initialize(day);
+		if (!accountKey || !extraKey || !(cap > 0) || !(size > 0) || !(most > 0)) throw new Error("Invalid extra calls");
+		const [dailyCounter, accountCounter] = await this.counterSeeds([dailyKey, accountKey]);
+		const extraStorageKey = await this.counterStorageKey(extraKey);
+		return await this.storage.transaction(async (txn) => {
+			const device = (await txn.get(dailyCounter.storageKey)) ?? dailyCounter.seed;
+			const account = (await txn.get(accountCounter.storageKey)) ?? accountCounter.seed;
+			const extra = (await txn.get(extraStorageKey)) || 0;
+			if (extra >= most) return { added: false, reason: "none_left", device, account, extra };
+			if (Math.max(device, account) < (cap + extra * size) * share) return { added: false, reason: "not_near", device, account, extra };
+			await txn.put(extraStorageKey, extra + 1);
+			return { added: true, device, account, extra: extra + 1 };
+		});
 	}
 
 	// Commit the provider identity before forwarding its first bytes. If the

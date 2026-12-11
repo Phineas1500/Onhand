@@ -3382,6 +3382,213 @@ async function assertFreeLimitNoticeOffersAnAccount() {
 	console.log("Onhand Free limit notice: near the limit, at the limit, the menu line, and the sign-in for the limit passed");
 }
 
+// A signed-in reader on Onhand Free is offered more calls for the day, when
+// and as many as the server says, and is then asked one question, once: would
+// they pay for more, and how much a month.
+async function assertFreeLimitNoticeOffersMoreCallsAndAsksOnce() {
+	const today = new Date().toISOString().slice(0, 10);
+	const usage = (overrides = {}) => ({ day: today, used: 850, limit: 1000, signedIn: true, signedInLimit: 1000, more: 1000, at: Date.now(), ...overrides });
+	const shadowOf = (dom) => dom.window.document.querySelector("#onhand-extension-sidebar-host").shadowRoot;
+	const notice = (dom) => shadowOf(dom).getElementById("freeLimitNotice");
+	const said = (dom) => notice(dom).querySelector(".onhand-rating-text")?.textContent || "";
+	const buttons = (dom) => [...notice(dom).querySelectorAll("button")].map((button) => button.textContent);
+	const settle = async (dom) => {
+		for (let index = 0; index < 6; index += 1) await waitForSidebarTick(dom);
+	};
+	const keep = async (dom, value) => {
+		await dom.window.chrome.storage.local.set({ onhandFreeTierUsage: value });
+		await settle(dom);
+	};
+	const redraw = async (dom) => {
+		await dom.window.__onhandSidebarTestHooks.requestState();
+		await settle(dom);
+	};
+	const onFree = (...turns) => {
+		const state = createState();
+		state.preferences = { ...state.preferences, aiProvider: "onhand-free" };
+		state.turns.push(...turns);
+		return state;
+	};
+	const REFUSED = "Error: You've reached today's Onhand Free limit. It resets tomorrow, or switch to your own API key in options.";
+	const refusedTurn = (overrides = {}) => ({ id: "turn-limit", userPrompt: "When was the bridge finished?", reply: REFUSED, error: true, pending: false, activities: [], pageActions: [], ...overrides });
+	const counted = (messages, name) => messages.filter((message) => message?.type === "browser-runtime:track-event" && message.eventName === "feature_used" && message.data?.result === name).length;
+	const planCounts = (messages) => messages.filter((message) => message?.type === "browser-runtime:track-event" && /^plan_/.test(String(message.data?.result))).map((message) => message.data.result);
+	const adds = (messages) => messages.filter((message) => message?.type === "free-tier:add-usage").length;
+	const submitted = (messages) => messages.filter((message) => message?.type === "sidebar:submit-prompt").map((message) => message.prompt);
+	const QUESTION = "One question: if Onhand had a paid plan with more usage, would you pay for it? How much a month?";
+	const atLimit = usage({ used: 2000, limit: 2000, more: 0 });
+
+	// --- Near the limit -------------------------------------------------------
+	const messages = [];
+	let addAnswer = { ok: true, added: 1000 };
+	const state = onFree();
+	const dom = await renderSidebar(state, messages, {
+		storage: { onhandFreeTierUsage: usage({ more: 0 }) },
+		respond: (message) => (message?.type === "free-tier:add-usage" ? addAnswer : undefined),
+	});
+	await redraw(dom);
+	assert.equal(notice(dom).hidden, true, "signed in, and the server has nothing to add: nothing is offered");
+	await keep(dom, usage());
+	assert.equal(notice(dom).hidden, false);
+	assert.equal(notice(dom).dataset.kind, "more-near");
+	assert.equal(said(dom), "You have used 850 of today's 1,000 Onhand Free calls. Add 1,000 more for today, free.");
+	assert.deepEqual(buttons(dom), ["Add 1,000 more", "Not now"]);
+	assert.equal(counted(messages, "usage_more_shown"), 1);
+	// When to offer is the server's call: at half the day it is offered just the same.
+	await keep(dom, usage({ used: 500 }));
+	assert.equal(said(dom), "You have used 500 of today's 1,000 Onhand Free calls. Add 1,000 more for today, free.");
+	await keep(dom, usage());
+	assert.equal(dom.getStorageValue("onhandFreeMoreShownDay"), today);
+	for (const [label, value] of [
+		["what the server said is from another day", usage({ day: "2000-01-01" })],
+		["the browser is signed out", usage({ signedIn: false })],
+		["nothing is known", null],
+	]) {
+		await keep(dom, value);
+		assert.equal(notice(dom).hidden, true, `no offer when ${label}`);
+		await keep(dom, usage());
+		assert.equal(notice(dom).dataset.kind, "more-near");
+	}
+	state.preferences = { ...state.preferences, aiProvider: "openai" };
+	await redraw(dom);
+	assert.equal(notice(dom).hidden, true, "no offer on another provider");
+	state.preferences = { ...state.preferences, aiProvider: "onhand-free" };
+	await redraw(dom);
+	await keep(dom, usage({ more: 250 }));
+	assert.equal(said(dom), "You have used 850 of today's 1,000 Onhand Free calls. Add 250 more for today, free.", "the number is the server's");
+	assert.deepEqual(buttons(dom), ["Add 250 more", "Not now"]);
+	await keep(dom, usage());
+	notice(dom).querySelector("[data-free-limit-dismiss]").click();
+	await settle(dom);
+	assert.equal(notice(dom).hidden, true);
+	assert.equal(dom.getStorageValue("onhandFreeLimitNoticeClosedDay"), today);
+	await keep(dom, usage({ used: 950 }));
+	assert.equal(notice(dom).hidden, true, "Not now holds for the day");
+
+	// --- At the limit: shown even after "Not now" -----------------------------
+	state.turns.push(refusedTurn());
+	await keep(dom, usage({ used: 1000 }));
+	await redraw(dom);
+	assert.equal(notice(dom).dataset.kind, "more-reached");
+	assert.equal(said(dom), "You have used today's Onhand Free calls. Add 1,000 more for today, free, and your question is sent again.");
+	assert.deepEqual(buttons(dom), ["Add 1,000 more"]);
+	assert.equal(counted(messages, "usage_more_shown"), 1, "the offer is counted once a day, not once a showing");
+	assert.equal(dom.getStorageValue("onhandPlanQuestion"), undefined, "the question is not asked while there are calls to add");
+
+	// A server that cannot add them says why, and the button is still there.
+	addAnswer = { ok: false, added: 0, error: "Could not add more calls just now. Try again in a moment." };
+	notice(dom).querySelector("[data-free-limit-add-more]").click();
+	await settle(dom);
+	assert.equal(notice(dom).dataset.kind, "error");
+	assert.equal(said(dom), "Could not add more calls just now. Try again in a moment.");
+	assert.deepEqual(buttons(dom), ["Add 1,000 more", "Not now"]);
+	assert.deepEqual([submitted(messages).length, counted(messages, "usage_more_added")], [0, 0]);
+
+	// Added: counted, the refused question sent again once, and a line says how many.
+	addAnswer = { ok: true, added: 1000 };
+	notice(dom).querySelector("[data-free-limit-add-more]").click();
+	await settle(dom);
+	assert.equal(adds(messages), 2);
+	assert.deepEqual(submitted(messages), ["When was the bridge finished?"]);
+	assert.equal(counted(messages, "usage_more_added"), 1);
+	assert.equal(notice(dom).dataset.kind, "note");
+	assert.equal(said(dom), "Added 1,000 more calls for today.");
+	assert.deepEqual(buttons(dom), []);
+	dom.window.close();
+
+	// A server with none left by the time it is asked: its words, and no button
+	// once it has said so.
+	const late = await renderSidebar(onFree(refusedTurn()), [], {
+		storage: { onhandFreeTierUsage: usage({ used: 1000 }), onhandPlanQuestion: { askedAt: 1, answer: "plan_no" } },
+		respond: (message) => (message?.type === "free-tier:add-usage" ? { ok: false, added: 0, error: "There are no more calls to add today. The limit resets tomorrow." } : undefined),
+	});
+	await redraw(late);
+	notice(late).querySelector("[data-free-limit-add-more]").click();
+	await settle(late);
+	await keep(late, usage({ used: 1000, more: 0 }));
+	assert.equal(said(late), "There are no more calls to add today. The limit resets tomorrow.");
+	assert.deepEqual(buttons(late), ["Not now"]);
+	late.window.close();
+
+	// A spoken question cannot be sent again, and the offer does not say it will be.
+	const voice = await renderSidebar(onFree(refusedTurn({ userPrompt: "[Voice] When was the bridge finished?" })), [], { storage: { onhandFreeTierUsage: usage({ used: 1000 }) } });
+	await redraw(voice);
+	assert.equal(said(voice), "You have used today's Onhand Free calls. Add 1,000 more for today, free.");
+	voice.window.close();
+
+	// --- The one question: at the signed-in limit with nothing left to add ----
+	const planMessages = [];
+	const plan = await renderSidebar(onFree(refusedTurn()), planMessages, { storage: { onhandFreeTierUsage: atLimit } });
+	await redraw(plan);
+	assert.equal(notice(plan).dataset.kind, "plan");
+	assert.equal(said(plan), QUESTION);
+	assert.deepEqual(buttons(plan), ["No", "$5", "$10", "$20", "Over $20", "Skip"]);
+	assert.deepEqual([...notice(plan).querySelectorAll("button")].map((button) => button.getAttribute("data-plan-answer")), ["plan_no", "plan_usd5", "plan_usd10", "plan_usd20", "plan_usd20_plus", "plan_skipped"]);
+	assert.deepEqual(planCounts(planMessages), ["plan_asked"]);
+	assert.ok(plan.getStorageValue("onhandPlanQuestion").askedAt > 0);
+	await redraw(plan);
+	await keep(plan, { ...atLimit, at: Date.now() + 1 });
+	assert.deepEqual(planCounts(planMessages), ["plan_asked"], "asked is counted once");
+	notice(plan).querySelector("[data-plan-answer='plan_usd5']").click();
+	await settle(plan);
+	assert.deepEqual(planCounts(planMessages), ["plan_asked", "plan_usd5"], "the answer goes out as its fixed name and nothing else");
+	assert.equal(plan.getStorageValue("onhandPlanQuestion").answer, "plan_usd5");
+	assert.equal(notice(plan).dataset.kind, "note");
+	assert.equal(said(plan), "Thank you. That helps decide what Onhand offers next.");
+	plan.window.close();
+
+	// Skip puts it away for good, without a word.
+	const skipMessages = [];
+	const skip = await renderSidebar(onFree(refusedTurn()), skipMessages, { storage: { onhandFreeTierUsage: atLimit } });
+	await redraw(skip);
+	notice(skip).querySelector("[data-plan-answer='plan_skipped']").click();
+	await settle(skip);
+	assert.equal(notice(skip).hidden, true);
+	assert.equal(skip.getStorageValue("onhandPlanQuestion").answer, "plan_skipped");
+	assert.deepEqual(planCounts(skipMessages), ["plan_asked", "plan_skipped"]);
+	skip.window.close();
+
+	// Answered or skipped before, in this panel or another: never asked again.
+	for (const answer of ["plan_usd20", "plan_skipped"]) {
+		const againMessages = [];
+		const again = await renderSidebar(onFree(refusedTurn()), againMessages, { storage: { onhandFreeTierUsage: atLimit, onhandPlanQuestion: { askedAt: 1, answer, answeredAt: 2 } } });
+		await redraw(again);
+		assert.equal(notice(again).hidden, true, `not asked again after ${answer}`);
+		assert.deepEqual(planCounts(againMessages), []);
+		again.window.close();
+	}
+	const twoMessages = [];
+	const two = await renderSidebar(onFree(refusedTurn()), twoMessages, { storage: { onhandFreeTierUsage: atLimit } });
+	await redraw(two);
+	assert.equal(notice(two).dataset.kind, "plan");
+	await two.window.chrome.storage.local.set({ onhandPlanQuestion: { askedAt: 1, answer: "plan_no", answeredAt: 2 } });
+	await settle(two);
+	assert.equal(notice(two).hidden, true, "answered in another side panel, it goes from this one");
+	assert.deepEqual(planCounts(twoMessages), ["plan_asked"]);
+	two.window.close();
+
+	// Who is not asked: a signed-out reader at the limit (offered the account),
+	// a reader whose refusal is from before signing in, a reader on another
+	// provider, and one whose day is not used up.
+	for (const [label, value, turns, provider] of [
+		["a signed-out reader at the limit", { day: today, used: 300, limit: 300, signedIn: false, signedInLimit: 1000, more: 0 }, [refusedTurn()], "onhand-free"],
+		["a refusal from before the sign-in", usage({ used: 300, more: 0 }), [refusedTurn()], "onhand-free"],
+		["another provider", atLimit, [refusedTurn()], "openai"],
+		["a day that is not used up", usage({ used: 1990, limit: 2000, more: 0 }), [], "onhand-free"],
+	]) {
+		const quietMessages = [];
+		const quietState = onFree(...turns);
+		quietState.preferences = { ...quietState.preferences, aiProvider: provider };
+		const quiet = await renderSidebar(quietState, quietMessages, { storage: { onhandFreeTierUsage: value } });
+		await redraw(quiet);
+		assert.notEqual(notice(quiet).dataset.kind, "plan", `the question is not put to ${label}`);
+		assert.deepEqual(planCounts(quietMessages), [], label);
+		assert.equal(quiet.getStorageValue("onhandPlanQuestion"), undefined, label);
+		quiet.window.close();
+	}
+	console.log("Onhand Free limit notice: more calls for a signed-in reader near and at the limit, and the one question about a paid plan passed");
+}
+
 // A store install asks for a rating between questions. An ignored prompt
 // comes back a couple of times, "Not now" asks once more after ten more
 // answers, and the rating link or a second "Not now" ends it.
@@ -4011,6 +4218,7 @@ await assertFollowUpSuggestionIsCountedOnlyWhenSentUnchanged();
 await assertRatingPromptAsksOnceAfterThirdAnswer();
 await assertChatgptNoticeOffersThePluginOnce();
 await assertFreeLimitNoticeOffersAnAccount();
+await assertFreeLimitNoticeOffersMoreCallsAndAsksOnce();
 await assertContextMenuRequestAsksAboutTheSelection();
 await assertStarterQuestionsFitThePageAndAsk();
 await assertLocalFileNoticeOffersPickAndAllow();

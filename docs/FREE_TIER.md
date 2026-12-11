@@ -109,6 +109,51 @@ make an account; up to then very few devices had reached 300 calls in a day.
   goes through the notice, the offer, both kinds of sign-in and a sign-out
   made on the account's page.
 
+### More calls for a signed-in browser
+
+A signed-in browser that has used half of its day can add more calls to it,
+free, with one click. Added 2026-12-11: better to give a heavy reader more
+than to refuse them, and the calls are cheap (about $0.0004 each).
+
+- **Settings.** `ACCOUNT_EXTRA_REQUESTS` (default 1,000) is how many calls
+  one request adds, and `ACCOUNT_EXTRA_PER_DAY` (default 1) how many times a
+  day an account may ask. Either at 0 turns it off without a release.
+  `ACCOUNT_EXTRA_NEAR_SHARE` (default 0.5) is how much of the present limit
+  must be used first.
+- **How it is given.** `POST /v1/usage/more` (device token and account
+  header, no body). The ledger adds one to the account's count of helpings for
+  the day, in the same transaction that checks the rules: a signed-in
+  browser, enough of the present limit used, helpings left. A request that
+  breaks one is answered 403 `account_required` or 409 `not_near` /
+  `none_left`, and adds nothing.
+- **What it changes.** Both of the day's limits for that account, the
+  device's and the account's, rise by the calls added, so the account's
+  browsers share them as they share the limit. Another account on the same
+  device gains nothing from them: the device's own count still holds it.
+- **What the reader sees.** `/v1/usage` answers `more`: how many calls the
+  browser could add now, or 0. The side panel offers them whenever it is
+  above 0, so when to offer is this worker's call: in a notice that says how
+  much of the day is used ("Add 1,000 more", "Not now"), and under a turn
+  refused at the limit, where the question is sent again once they are
+  added. A signed-out browser is offered the account instead, as before,
+  from 80% of its day.
+- **The question.** A reader who has added calls, or who is at the
+  signed-in limit with none left to add, is asked once whether they would pay
+  for more usage and how much a month (No, $5, $10, $20, Over $20, or Skip).
+  The answer is a `feature_used` name (`plan_no`, `plan_usd5`, `plan_usd10`,
+  `plan_usd20`, `plan_usd20_plus`, `plan_skipped`; `plan_asked` when it is
+  shown), so it reaches the usage page and the weekly digest with the other
+  feature counts and is tied to no account. `usage_more_shown` and
+  `usage_more_added` count the offer and its use, and the Worker writes a
+  `usage_more_added` event of its own for each helping given.
+- **Cost.** With the defaults an account can reach 2,000 calls a day, about
+  $0.82. `DAILY_COST_CAP_USD` still bounds the total, and every device
+  shares it; it was raised from $5 to $10 with this change.
+- **Trying it locally.** The kit above, with the Worker's local run given
+  `--var ACCOUNT_EXTRA_REQUESTS:50`, and `tmp/more-calls/check-more-calls.mjs`
+  (untracked): a headless browser goes from the signed-in limit through the
+  offer, the added calls, the question and its answer.
+
 ## Cost controls
 
 - client-visible model allowlist: `gpt-6-luna`, plus `openai/gpt-5.6-luna`
@@ -120,7 +165,12 @@ make an account; up to then very few devices had reached 300 calls in a day.
   with that answer's turn id.
 - `ACCOUNT_DAILY_REQUEST_CAP` (default 1,000 model calls a day for a browser
   signed in to an Onhand account; see "The account limit" below)
-- `DAILY_COST_CAP_USD` (default `$5` shared hosted-model spend/day)
+- `ACCOUNT_EXTRA_REQUESTS`, `ACCOUNT_EXTRA_PER_DAY` and
+  `ACCOUNT_EXTRA_NEAR_SHARE` (default 1,000 more calls, once a day, for a
+  signed-in browser that has used half of its day and asks for them; see
+  "More calls for a signed-in browser")
+- `DAILY_COST_CAP_USD` (default `$10` shared hosted-model spend/day; raised
+  from `$5` on 2026-12-11)
 - `REQUEST_COST_RESERVATION_USD` (default `$0.25` estimated hold before dispatch)
 - `CONCURRENT_REQUEST_CAP` (default 4 active requests per UTC day)
 - `DEVICE_CONCURRENT_REQUEST_CAP` (default 2 active requests per device/day)

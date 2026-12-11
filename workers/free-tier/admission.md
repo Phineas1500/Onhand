@@ -13,7 +13,7 @@ Defaults in `wrangler.toml`:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `DAILY_COST_CAP_USD` | 5 | Admission allowance for known spend plus reservations |
+| `DAILY_COST_CAP_USD` | 10 | Admission allowance for known spend plus reservations |
 | `REQUEST_COST_RESERVATION_USD` | 0.25 | Positive estimated cost reserved for each model request |
 | `CONCURRENT_REQUEST_CAP` | 4 | Active requests admitted within one UTC day |
 | `DEVICE_CONCURRENT_REQUEST_CAP` | 2 | Active requests for one device within that day |
