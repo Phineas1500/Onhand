@@ -1593,6 +1593,134 @@ async function assertFreeTierVisualContextBudgeting() {
 	assert.equal(compressedBlocks[1].image_url.url, "data:image/jpeg;base64,SMALL_URL");
 }
 
+// On Onhand Free a transcript that carries a screenshot is shortened. The cut once took
+// most of the main instructions and of the per-turn rules with it. Only material may go.
+async function assertFreeTierVisualRouteKeepsRules() {
+	installChromeStorageStub();
+	const { __browserRuntimeTest } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+	const {
+		compactFreeTierVisualContextMessagesForTest: compact,
+		buildLauncherPromptPartsForTest: buildParts,
+		buildLauncherPromptForTest: buildPrompt,
+		systemPromptForTest,
+	} = __browserRuntimeTest || {};
+	assert.equal(typeof buildParts, "function", "per-turn message parts export is missing");
+	assert.equal(typeof buildPrompt, "function", "per-turn message export is missing");
+
+	const profile = { promptPolicy: "Reasoning policy line.", reason: "visual question" };
+	const tools = ["browser_highlight_text", "browser_scroll_to_annotation", "browser_extract_content", "browser_click_text"].map((name) => ({
+		name,
+		description: `${name} description`,
+	}));
+	const tabLines = Array.from({ length: 14 }, (_, index) => `- tabId=${100 + index} "Open tab ${index}" https://example.test/tab-${index}`).join("\n");
+	const browserContext = `Open-tab workspace scan: 14 tab(s) checked\n${tabLines}\nVisible text snapshot:\n${"PAGE-TEXT sentence about network idle. ".repeat(900)}PAGE-END`;
+	const sessionContext = `SESSION-START User: an earlier question\n${"Earlier answer text. ".repeat(400)}SESSION-END`;
+	const attachments = [{ kind: "text", name: "notes.txt", text: `ATTACH-START ${"attached note line. ".repeat(300)}ATTACH-END` }];
+	const savedHighlights = 'Existing session source highlights already available:\nReuse these source highlights on follow-up questions.\n1. annotationId=ann-1: "Network idle"';
+	const question = "What text is shown in the box, and where does the page define it?";
+	const formatRequirement = "Response format requirement for this visual question:\nName the region you looked at.";
+	const ruleNeedles = [
+		question,
+		"annotationId=ann-1",
+		formatRequirement,
+		"Constitution runtime contract:",
+		"Do page work before chat",
+		"Grounding budget",
+		"Failed highlight attempts are not source markers",
+		"Use Markdown structure when it improves sidebar readability",
+	];
+	const describe = (args) => {
+		const parts = buildParts(...args);
+		const text = parts.map((part) => part.text).join("\n");
+		assert.equal(buildPrompt(...args), text, "the per-turn message should be its parts joined by line breaks");
+		const keep = parts.filter((part) => part.kind === "keep");
+		const keepChars = keep.reduce((sum, part) => sum + part.text.length, 0);
+		// What a shortened message spends on material: its length less the kept parts and the line breaks between parts.
+		const materialChars = (shortened) => shortened.length - keepChars - (parts.length - 1);
+		return { parts, text, keep, materialChars };
+	};
+	const assertRulesWhole = (shortened, keep, label, needles = ruleNeedles) => {
+		for (const part of keep) assert.ok(shortened.includes(part.text), `${label}: a kept part of the per-turn message was cut`);
+		for (const needle of needles) assert.ok(shortened.includes(needle), `${label}: the per-turn message lost "${needle.slice(0, 40)}"`);
+	};
+	const image = (data) => ({ type: "image", data, mimeType: "image/png" });
+	const system = { role: "system", content: String(systemPromptForTest), toolsAdded: [], timestamp: 0 };
+	assert.ok(system.content.length > 20000, "the main instructions should be far longer than any screenshot-route cut");
+
+	const full = describe([question, browserContext, attachments, false, profile, tools, sessionContext, null, savedHighlights, formatRequirement, null, ""]);
+	assert.deepEqual(
+		full.parts.filter((part) => part.kind !== "keep").map((part) => part.kind),
+		["session", "attachments", "browser"],
+		"session, attachment and page text should be the per-turn message's only cuttable parts",
+	);
+	const keptText = full.keep.map((part) => part.text).join("\n");
+	for (const needle of ruleNeedles) assert.ok(keptText.includes(needle), `"${needle.slice(0, 40)}" should sit in a kept part`);
+	assert.doesNotMatch(keptText, /PAGE-TEXT|SESSION-START|ATTACH-START/, "kept parts should hold no page, session or attachment text");
+	const asked = () => ({ role: "user", content: [{ type: "text", text: full.text }, image("QVNLRUQ=")], timestamp: 1 });
+
+	// A question sent with a screenshot, with 14 tabs open.
+	const withScreenshot = compact([system, asked()], full.parts);
+	assert.equal(withScreenshot[0].content, system.content, "the main instructions should reach the model whole on the screenshot route");
+	const askedText = withScreenshot[1].content[0].text;
+	assertRulesWhole(askedText, full.keep, "question with a screenshot");
+	assert.ok(full.materialChars(askedText) <= 9000, `material should stay within its allowance, got ${full.materialChars(askedText)}`);
+	assert.ok(full.materialChars(askedText) > 8500, `material should use its allowance, got ${full.materialChars(askedText)}`);
+	assert.match(askedText, /SESSION-START/, "the start of the session text should stay");
+	assert.match(askedText, /ATTACH-START/, "the start of the attachment text should stay");
+	assert.match(askedText, /Open tab 13/, "the list of open tabs should stay");
+	assert.match(askedText, /PAGE-TEXT/, "the start of the page text should stay");
+	assert.doesNotMatch(askedText, /PAGE-END|SESSION-END|ATTACH-END/, "each kind of material should have been cut");
+	assert.equal(countImageBlocks(withScreenshot), 1, "the screenshot should stay");
+
+	// A first question: no session or attachment text, so the page gets the whole allowance.
+	const first = describe([question, browserContext, [], false, profile, tools, "", null, "", formatRequirement, null, ""]);
+	const firstText = compact([system, { role: "user", content: [{ type: "text", text: first.text }, image("QVNLRUQ=")], timestamp: 1 }], first.parts)[1].content[0].text;
+	assertRulesWhole(firstText, first.keep, "first question with a screenshot", ruleNeedles.filter((needle) => needle !== "annotationId=ann-1"));
+	assert.ok(first.materialChars(firstText) <= 9000 && first.materialChars(firstText) > 8900, `page text should get the whole allowance, got ${first.materialChars(firstText)}`);
+
+	// The screenshot arrives later, from a tool: the question is now an older message.
+	const capture = (id, text, data) => [
+		{ role: "assistant", content: [{ type: "toolCall", id, name: "browser_get_visible_region_image", arguments: {} }], timestamp: 2 },
+		{ role: "toolResult", toolCallId: id, toolName: "browser_get_visible_region_image", content: [{ type: "text", text }, ...(data ? [image(data)] : [])], timestamp: 3 },
+	];
+	const captured = compact([system, { role: "user", content: [{ type: "text", text: full.text }], timestamp: 1 }, ...capture("call_1", "Captured.", "TEFURVI=")], full.parts);
+	assert.equal(captured[0].content, system.content, "the main instructions should stay whole after a tool's screenshot");
+	assertRulesWhole(captured[1].content[0].text, full.keep, "screenshot from a tool");
+	assert.ok(full.materialChars(captured[1].content[0].text) <= 3600, `an older question's material should stay within the smaller allowance, got ${full.materialChars(captured[1].content[0].text)}`);
+
+	// A long turn: tool results far past the total budget squeeze each other, never the rules.
+	const longTurn = [
+		system,
+		asked(),
+		...Array.from({ length: 30 }, (_, index) => capture(`call_text_${index}`, `Tool result ${index}. ${"extracted page text ".repeat(300)}`)).flat(),
+		...capture("call_last", "Captured.", "TEFTVA=="),
+	];
+	const squeezed = compact(longTurn, full.parts);
+	assert.equal(squeezed[0].content, system.content, "the main instructions should stay whole in a long turn");
+	assertRulesWhole(squeezed[1].content[0].text, full.keep, "long turn");
+	assert.ok(textChars(squeezed.slice(2)) <= 48000, `the rest of a long turn should stay within the text budget, got ${textChars(squeezed.slice(2))}`);
+	assert.ok(textChars(squeezed.slice(2)) < textChars(longTurn.slice(2)) / 3, "a long turn's tool results should be cut hard");
+	assert.equal(longTurn[1].content[0].text, full.text, "shortening should not change the stored transcript");
+
+	// A message the caller did not describe is cut as before, and the main instructions still stay.
+	const undescribed = compact([system, asked()]);
+	assert.equal(undescribed[0].content, system.content, "the main instructions should stay whole without a described per-turn message");
+	assert.ok(undescribed[1].content[0].text.length <= 9000, "an undescribed message should keep its plain cut");
+
+	// Rule lines are de-duplicated by their wording. A question or a page quoting that wording must not vanish.
+	const quoting = buildPrompt(
+		'Why does this file say "Keep browser_run_js read-only"?',
+		"Visible text snapshot:\nFor equations, charts, diagrams, figures: see chapter 2.",
+		[],
+		false,
+		profile,
+		[],
+		"",
+	);
+	assert.match(quoting, /Why does this file say "Keep browser_run_js read-only"\?/, "a question quoting a rule's wording should stay in the message");
+	assert.match(quoting, /see chapter 2\./, "page text quoting a rule's wording should stay in the message");
+}
+
 async function assertSentryDiagnosticsGateAndScrub() {
 	installChromeStorageStub();
 	const originalFetch = globalThis.fetch;
@@ -15566,6 +15694,7 @@ async function main() {
 	await assertAssistantStreamingTextBlocksStaySeparated();
 	await assertDestinationNavigationDefaultsToNewTab();
 	await assertFreeTierVisualContextBudgeting();
+	await assertFreeTierVisualRouteKeepsRules();
 	await assertSentryDiagnosticsGateAndScrub();
 	// After the Sentry gate check: choosing Onhand Free turns diagnostics on,
 	// and Sentry keeps the fetch it first starts with.

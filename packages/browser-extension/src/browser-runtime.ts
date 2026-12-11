@@ -592,6 +592,8 @@ const ONHAND_FREE_VISUAL_TEXT_BUDGET_CHARS = 48000;
 const ONHAND_FREE_VISUAL_RECENT_TEXT_BLOCK_MAX_CHARS = 9000;
 const ONHAND_FREE_VISUAL_OLD_TOOL_TEXT_BLOCK_MAX_CHARS = 2200;
 const ONHAND_FREE_VISUAL_OLD_TEXT_BLOCK_MAX_CHARS = 3600;
+// Shares, in sixths, of the per-turn message's allowance for page, session and attachment text.
+const ONHAND_FREE_VISUAL_LAUNCHER_DATA_SHARES: Record<string, number> = { browser: 3, session: 2, attachments: 1 };
 const ONHAND_FREE_VISUAL_IMAGE_TARGET_BASE64_CHARS = 650000;
 const ONHAND_FREE_VISUAL_IMAGE_SMALL_BASE64_CHARS = 180000;
 const ONHAND_FREE_VISUAL_IMAGE_MAX_EDGE_PX = 1440;
@@ -9404,14 +9406,47 @@ function latestImageMessageIndex(messages: any[] = []) {
 	return -1;
 }
 
+function visualTextBlockMaxChars(message: any, messageIndex: number, latestImageIndex: number) {
+	return messageIndex >= latestImageIndex
+		? ONHAND_FREE_VISUAL_RECENT_TEXT_BLOCK_MAX_CHARS
+		: message?.role === "toolResult"
+			? ONHAND_FREE_VISUAL_OLD_TOOL_TEXT_BLOCK_MAX_CHARS
+			: ONHAND_FREE_VISUAL_OLD_TEXT_BLOCK_MAX_CHARS;
+}
+
 function truncateVisualTextBlock(text: string, message: any, messageIndex: number, latestImageIndex: number) {
-	const maxChars =
-		messageIndex >= latestImageIndex
-			? ONHAND_FREE_VISUAL_RECENT_TEXT_BLOCK_MAX_CHARS
-			: message?.role === "toolResult"
-				? ONHAND_FREE_VISUAL_OLD_TOOL_TEXT_BLOCK_MAX_CHARS
-				: ONHAND_FREE_VISUAL_OLD_TEXT_BLOCK_MAX_CHARS;
-	return truncateStructuredText(text, maxChars);
+	return truncateStructuredText(text, visualTextBlockMaxChars(message, messageIndex, latestImageIndex));
+}
+
+// The per-turn message with its material cut to maxDataChars and its "keep" parts whole.
+// Each kind of material has a share of the allowance; what one kind leaves unused goes to
+// the page first, then the session, then the attachments.
+function shortenLauncherPromptParts(parts: LauncherPromptPart[], maxDataChars: number) {
+	const caps = new Map<LauncherPromptPart, number>();
+	let spare = maxDataChars;
+	for (const part of parts) {
+		if (part.kind === "keep") continue;
+		const cap = Math.min(part.text.length, Math.floor((maxDataChars * ONHAND_FREE_VISUAL_LAUNCHER_DATA_SHARES[part.kind]) / 6));
+		caps.set(part, cap);
+		spare -= cap;
+	}
+	for (const kind of ["browser", "session", "attachments"]) {
+		for (const part of parts) {
+			if (part.kind !== kind || spare <= 0) continue;
+			const extra = Math.min(spare, part.text.length - (caps.get(part) || 0));
+			caps.set(part, (caps.get(part) || 0) + extra);
+			spare -= extra;
+		}
+	}
+	return parts
+		.map((part) => (part.kind === "keep" ? part.text : truncateStructuredText(part.text, caps.get(part) || 0)))
+		.join("\n");
+}
+
+// Which text block of a message is the per-turn message, or -1.
+function launcherPromptBlockIndex(message: any, launcherText: string) {
+	if (!launcherText || message?.role !== "user" || !Array.isArray(message.content)) return -1;
+	return message.content.findIndex((block: any) => contentBlockIsText(block) && block.text === launcherText);
 }
 
 function messageTextLength(message: any) {
@@ -9421,7 +9456,13 @@ function messageTextLength(message: any) {
 	return content.reduce((total, block) => total + (contentBlockIsText(block) ? block.text.length : 0), 0);
 }
 
-function compactMessageForFreeTierVisualRoute(message: any, messageIndex: number, latestImageIndex: number, imageKeysToKeep: Set<string>) {
+function compactMessageForFreeTierVisualRoute(
+	message: any,
+	messageIndex: number,
+	latestImageIndex: number,
+	imageKeysToKeep: Set<string>,
+	launcher: { blockIndex: number; parts: LauncherPromptPart[] } | null = null,
+) {
 	const content = message?.content;
 	if (typeof content === "string") {
 		return {
@@ -9436,6 +9477,9 @@ function compactMessageForFreeTierVisualRoute(message: any, messageIndex: number
 			return [{ type: "text", text: "(older visual capture omitted from compacted Onhand Free image context)" }];
 		}
 		if (contentBlockIsText(block)) {
+			if (launcher && blockIndex === launcher.blockIndex) {
+				return [{ ...block, text: shortenLauncherPromptParts(launcher.parts, visualTextBlockMaxChars(message, messageIndex, latestImageIndex)) }];
+			}
 			return [{ ...block, text: truncateVisualTextBlock(block.text, message, messageIndex, latestImageIndex) }];
 		}
 		return [{ ...block }];
@@ -9452,11 +9496,14 @@ function trimTextTowardVisualBudget(text: string, totalText: number, minChars: n
 	return { text: nextText, totalText: totalText - (text.length - nextText.length) };
 }
 
-function enforceFreeTierVisualTextBudget(messages: any[] = [], protectedStartIndex = messages.length) {
-	let totalText = messages.reduce((sum, message) => sum + messageTextLength(message), 0);
+// settled: messages whose text is already final (the main instructions and the per-turn
+// message). The budget neither counts nor cuts them.
+function enforceFreeTierVisualTextBudget(messages: any[] = [], protectedStartIndex = messages.length, settled: Set<number> = new Set()) {
+	let totalText = messages.reduce((sum, message, messageIndex) => sum + (settled.has(messageIndex) ? 0 : messageTextLength(message)), 0);
 	if (totalText <= ONHAND_FREE_VISUAL_TEXT_BUDGET_CHARS) return messages;
 	const compacted = messages.map((message) => ({ ...message, content: Array.isArray(message?.content) ? [...message.content] : message?.content }));
 	for (let messageIndex = 0; messageIndex < compacted.length && totalText > ONHAND_FREE_VISUAL_TEXT_BUDGET_CHARS; messageIndex += 1) {
+		if (settled.has(messageIndex)) continue;
 		const message = compacted[messageIndex];
 		const content = message?.content;
 		if (typeof content === "string") {
@@ -9477,6 +9524,7 @@ function enforceFreeTierVisualTextBudget(messages: any[] = [], protectedStartInd
 	}
 	for (const minChars of [120, 3]) {
 		for (let messageIndex = 0; messageIndex < compacted.length && totalText > ONHAND_FREE_VISUAL_TEXT_BUDGET_CHARS; messageIndex += 1) {
+			if (settled.has(messageIndex)) continue;
 			if (minChars === 120 && messageIndex >= protectedStartIndex) continue;
 			const message = compacted[messageIndex];
 			const content = message?.content;
@@ -9498,19 +9546,37 @@ function enforceFreeTierVisualTextBudget(messages: any[] = [], protectedStartInd
 	return compacted;
 }
 
-function compactFreeTierVisualContextMessages(messages: AgentMessage[] = []) {
+// Shortens a transcript that carries a screenshot. It cuts material: page text, tool
+// results, earlier replies. It never cuts the main instructions (the system message),
+// nor the question and rules of the per-turn message when launcherParts names them:
+// a cut there left the model answering with a fraction of its rules.
+function compactFreeTierVisualContextMessages(messages: AgentMessage[] = [], launcherParts: LauncherPromptPart[] | null = null) {
 	if (!messagesContainImage(messages)) return messages;
 	const latestImageIndex = latestImageMessageIndex(messages);
 	const imageKeysToKeep = collectImageBlockKeysToKeep(messages);
-	const compacted = messages.map((message, messageIndex) =>
-		compactMessageForFreeTierVisualRoute(message, messageIndex, latestImageIndex, imageKeysToKeep),
-	);
-	return enforceFreeTierVisualTextBudget(compacted, latestImageIndex) as AgentMessage[];
+	const launcherText = launcherParts?.length ? joinLauncherPromptParts(launcherParts) : "";
+	const settled = new Set<number>();
+	const compacted = messages.map((message: any, messageIndex) => {
+		if (message?.role === "system") {
+			settled.add(messageIndex);
+			return message;
+		}
+		const blockIndex = launcherPromptBlockIndex(message, launcherText);
+		if (blockIndex >= 0) settled.add(messageIndex);
+		return compactMessageForFreeTierVisualRoute(
+			message,
+			messageIndex,
+			latestImageIndex,
+			imageKeysToKeep,
+			blockIndex >= 0 && launcherParts ? { blockIndex, parts: launcherParts } : null,
+		);
+	});
+	return enforceFreeTierVisualTextBudget(compacted, latestImageIndex, settled) as AgentMessage[];
 }
 
-async function transformFreeTierContextForModel(model: any, messages: AgentMessage[]) {
+async function transformFreeTierContextForModel(model: any, messages: AgentMessage[], launcherParts: LauncherPromptPart[] | null = null) {
 	if (model?.provider !== ONHAND_FREE_PROVIDER) return messages;
-	const compacted = compactFreeTierVisualContextMessages(messages);
+	const compacted = compactFreeTierVisualContextMessages(messages, launcherParts);
 	return (await compressFreeTierVisualContextMessages(compacted)) as AgentMessage[];
 }
 
@@ -10900,7 +10966,22 @@ function buildToolInventory(prompt: string, tools: AgentTool[]) {
 	return tools.map((tool) => `- ${tool.name}: ${truncate(tool.description || "", 140)}`).join("\n");
 }
 
-function buildLauncherPrompt(
+// The per-turn message in named parts. "keep" parts hold the question and the rules for
+// answering it. The other kinds are material read from the session, the attachments and
+// the page, which the Onhand Free screenshot route may shorten (see
+// compactFreeTierVisualContextMessages). Joined with a line break they are the message.
+type LauncherPromptPartKind = "keep" | "session" | "attachments" | "browser";
+type LauncherPromptPart = { kind: LauncherPromptPartKind; text: string };
+
+function joinLauncherPromptParts(parts: LauncherPromptPart[]) {
+	return parts.map((part) => part.text).join("\n");
+}
+
+function buildLauncherPrompt(...args: Parameters<typeof buildLauncherPromptParts>) {
+	return joinLauncherPromptParts(buildLauncherPromptParts(...args));
+}
+
+function buildLauncherPromptParts(
 	prompt: string,
 	browserContext: string,
 	attachments: any[],
@@ -10940,17 +11021,10 @@ function buildLauncherPrompt(
 			? "- browser_run_js is a last-resort runtime-state escape hatch for complex client-side pages. Use it only when explicitly requested or when readable text, DOM, screenshot, console, network, and selector tools cannot answer a dynamic/hidden-state question.\n- Keep browser_run_js read-only unless the user explicitly asks for page interaction. Do not use it to inspect cookies, local/session storage, authentication material, secrets, payment fields, or unrelated page data.\n- For DOM value checks with browser_run_js, read .value for form controls and .textContent or relevant ARIA attributes for ordinary elements. Do not use getComputedStyle(...).content unless the user asks about CSS-generated content."
 			: "",
 	].filter(Boolean);
-	return [
-		"The user invoked Onhand from the browser extension side panel.",
-		...(recentConversation ? ["", "Recent conversation, summarized:", recentConversation] : []),
-		...(existingAnchorContext ? ["", existingAnchorContext] : []),
-		...(learnerStateSummary ? ["", learnerStateSummary] : []),
-		"",
-		`User question:\n${String(prompt || "").trim() || "(See attached files.)"}`,
-		...(attachmentContext ? ["", "Attached files:", attachmentContext] : []),
-		"",
-		"Captured browser context right before the question:",
-		browserContext,
+	const part = (kind: LauncherPromptPartKind, lines: unknown[]): LauncherPromptPart[] =>
+		lines.length ? [{ kind, text: lines.join("\n") }] : [];
+	// Everything after the captured context: the reasoning policy, the rules and the tool list.
+	const rules = [
 		"",
 		reasoningProfile.promptPolicy,
 		`Routing note: ${reasoningProfile.reason}`,
@@ -11002,8 +11076,25 @@ function buildLauncherPrompt(
 				line.includes("Keep browser_run_js read-only") ||
 				line.includes("For DOM value checks with browser_run_js")
 			);
-		})
-		.join("\n");
+		});
+	return [
+		...part("keep", [
+			"The user invoked Onhand from the browser extension side panel.",
+			...(recentConversation ? ["", "Recent conversation, summarized:"] : []),
+		]),
+		...part("session", recentConversation ? [recentConversation] : []),
+		...part("keep", [
+			...(existingAnchorContext ? ["", existingAnchorContext] : []),
+			...(learnerStateSummary ? ["", learnerStateSummary] : []),
+			"",
+			`User question:\n${String(prompt || "").trim() || "(See attached files.)"}`,
+			...(attachmentContext ? ["", "Attached files:"] : []),
+		]),
+		...part("attachments", attachmentContext ? [attachmentContext] : []),
+		...part("keep", ["", "Captured browser context right before the question:"]),
+		...part("browser", [browserContext]),
+		...part("keep", rules),
+	];
 }
 
 function extractJsonObjectText(value: unknown) {
@@ -13857,6 +13948,8 @@ export const __browserRuntimeTest = {
 	buildPageActionForTest: buildPageAction,
 	normalizeOptionalBrowserTargetNumbersForTest: normalizeOptionalBrowserTargetNumbers,
 	compactFreeTierVisualContextMessagesForTest: compactFreeTierVisualContextMessages,
+	buildLauncherPromptForTest: buildLauncherPrompt,
+	buildLauncherPromptPartsForTest: buildLauncherPromptParts,
 	compressFreeTierVisualContextMessagesForTest: compressFreeTierVisualContextMessages,
 	messagesContainImageForTest: messagesContainImage,
 	getMissingApiKeyError,
@@ -22086,6 +22179,8 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 						toolSelectionOptions,
 					);
 
+					// Set when the question is sent, read by every model call of the turn.
+					let launcherPromptParts: LauncherPromptPart[] | null = null;
 					activeAgent = new Agent({
 						initialState: {
 							systemPrompt: buildPromptEvalSystemPrompt(ONHAND_SYSTEM_PROMPT, promptEvalSystemAppend, promptEvalVariant),
@@ -22095,7 +22190,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 							thinkingLevel: "off",
 						},
 						sessionId: session.id,
-						transformContext: (messages) => transformFreeTierContextForModel(model, messages),
+						transformContext: (messages) => transformFreeTierContextForModel(model, messages, launcherPromptParts),
 						getApiKey: (provider) => resolveApiKey(provider),
 						streamFn: (streamModel: any, streamContext: any, streamOptions: any = {}) => {
 							activeRequest.modelCallCount = Number(activeRequest.modelCallCount || 0) + 1;
@@ -22132,22 +22227,23 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 					activeDevelopmentAgentObserver = observer;
 					activeAgent.subscribe((event) => handleAgentEvent(session, requestId, event));
 
+					launcherPromptParts = buildLauncherPromptParts(
+						prompt,
+						browserContext,
+						attachments,
+						learningMode,
+						reasoningProfile,
+						tools,
+						sessionContext,
+						session.learnerState,
+						existingAnchorContext,
+						responseFormatRequirement,
+						learningResearchPlan,
+						promptEvalLauncherAppend,
+					);
 					void activeAgent
 						.prompt(
-							buildLauncherPrompt(
-								prompt,
-								browserContext,
-								attachments,
-								learningMode,
-								reasoningProfile,
-								tools,
-								sessionContext,
-								session.learnerState,
-								existingAnchorContext,
-								responseFormatRequirement,
-								learningResearchPlan,
-								promptEvalLauncherAppend,
-							),
+							joinLauncherPromptParts(launcherPromptParts),
 							[
 								...buildPromptImages(attachments),
 								...buildVisualRegionPromptImages(browserContextDetails.visualRegion),

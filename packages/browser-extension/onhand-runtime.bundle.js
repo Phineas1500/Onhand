@@ -87979,6 +87979,7 @@ var ONHAND_FREE_VISUAL_TEXT_BUDGET_CHARS = 48e3;
 var ONHAND_FREE_VISUAL_RECENT_TEXT_BLOCK_MAX_CHARS = 9e3;
 var ONHAND_FREE_VISUAL_OLD_TOOL_TEXT_BLOCK_MAX_CHARS = 2200;
 var ONHAND_FREE_VISUAL_OLD_TEXT_BLOCK_MAX_CHARS = 3600;
+var ONHAND_FREE_VISUAL_LAUNCHER_DATA_SHARES = { browser: 3, session: 2, attachments: 1 };
 var ONHAND_FREE_VISUAL_IMAGE_TARGET_BASE64_CHARS = 65e4;
 var ONHAND_FREE_VISUAL_IMAGE_SMALL_BASE64_CHARS = 18e4;
 var ONHAND_FREE_VISUAL_IMAGE_MAX_EDGE_PX = 1440;
@@ -94206,9 +94207,34 @@ function latestImageMessageIndex(messages = []) {
   }
   return -1;
 }
+function visualTextBlockMaxChars(message, messageIndex, latestImageIndex) {
+  return messageIndex >= latestImageIndex ? ONHAND_FREE_VISUAL_RECENT_TEXT_BLOCK_MAX_CHARS : message?.role === "toolResult" ? ONHAND_FREE_VISUAL_OLD_TOOL_TEXT_BLOCK_MAX_CHARS : ONHAND_FREE_VISUAL_OLD_TEXT_BLOCK_MAX_CHARS;
+}
 function truncateVisualTextBlock(text, message, messageIndex, latestImageIndex) {
-  const maxChars = messageIndex >= latestImageIndex ? ONHAND_FREE_VISUAL_RECENT_TEXT_BLOCK_MAX_CHARS : message?.role === "toolResult" ? ONHAND_FREE_VISUAL_OLD_TOOL_TEXT_BLOCK_MAX_CHARS : ONHAND_FREE_VISUAL_OLD_TEXT_BLOCK_MAX_CHARS;
-  return truncateStructuredText(text, maxChars);
+  return truncateStructuredText(text, visualTextBlockMaxChars(message, messageIndex, latestImageIndex));
+}
+function shortenLauncherPromptParts(parts, maxDataChars) {
+  const caps = /* @__PURE__ */ new Map();
+  let spare = maxDataChars;
+  for (const part of parts) {
+    if (part.kind === "keep") continue;
+    const cap = Math.min(part.text.length, Math.floor(maxDataChars * ONHAND_FREE_VISUAL_LAUNCHER_DATA_SHARES[part.kind] / 6));
+    caps.set(part, cap);
+    spare -= cap;
+  }
+  for (const kind of ["browser", "session", "attachments"]) {
+    for (const part of parts) {
+      if (part.kind !== kind || spare <= 0) continue;
+      const extra = Math.min(spare, part.text.length - (caps.get(part) || 0));
+      caps.set(part, (caps.get(part) || 0) + extra);
+      spare -= extra;
+    }
+  }
+  return parts.map((part) => part.kind === "keep" ? part.text : truncateStructuredText(part.text, caps.get(part) || 0)).join("\n");
+}
+function launcherPromptBlockIndex(message, launcherText) {
+  if (!launcherText || message?.role !== "user" || !Array.isArray(message.content)) return -1;
+  return message.content.findIndex((block) => contentBlockIsText(block) && block.text === launcherText);
 }
 function messageTextLength(message) {
   const content = message?.content;
@@ -94216,7 +94242,7 @@ function messageTextLength(message) {
   if (!Array.isArray(content)) return 0;
   return content.reduce((total, block) => total + (contentBlockIsText(block) ? block.text.length : 0), 0);
 }
-function compactMessageForFreeTierVisualRoute(message, messageIndex, latestImageIndex, imageKeysToKeep) {
+function compactMessageForFreeTierVisualRoute(message, messageIndex, latestImageIndex, imageKeysToKeep, launcher = null) {
   const content = message?.content;
   if (typeof content === "string") {
     return {
@@ -94231,6 +94257,9 @@ function compactMessageForFreeTierVisualRoute(message, messageIndex, latestImage
       return [{ type: "text", text: "(older visual capture omitted from compacted Onhand Free image context)" }];
     }
     if (contentBlockIsText(block)) {
+      if (launcher && blockIndex === launcher.blockIndex) {
+        return [{ ...block, text: shortenLauncherPromptParts(launcher.parts, visualTextBlockMaxChars(message, messageIndex, latestImageIndex)) }];
+      }
       return [{ ...block, text: truncateVisualTextBlock(block.text, message, messageIndex, latestImageIndex) }];
     }
     return [{ ...block }];
@@ -94245,11 +94274,12 @@ function trimTextTowardVisualBudget(text, totalText, minChars) {
   const nextText = truncateStructuredText(text, nextLength);
   return { text: nextText, totalText: totalText - (text.length - nextText.length) };
 }
-function enforceFreeTierVisualTextBudget(messages = [], protectedStartIndex = messages.length) {
-  let totalText = messages.reduce((sum, message) => sum + messageTextLength(message), 0);
+function enforceFreeTierVisualTextBudget(messages = [], protectedStartIndex = messages.length, settled = /* @__PURE__ */ new Set()) {
+  let totalText = messages.reduce((sum, message, messageIndex) => sum + (settled.has(messageIndex) ? 0 : messageTextLength(message)), 0);
   if (totalText <= ONHAND_FREE_VISUAL_TEXT_BUDGET_CHARS) return messages;
   const compacted = messages.map((message) => ({ ...message, content: Array.isArray(message?.content) ? [...message.content] : message?.content }));
   for (let messageIndex = 0; messageIndex < compacted.length && totalText > ONHAND_FREE_VISUAL_TEXT_BUDGET_CHARS; messageIndex += 1) {
+    if (settled.has(messageIndex)) continue;
     const message = compacted[messageIndex];
     const content = message?.content;
     if (typeof content === "string") {
@@ -94270,6 +94300,7 @@ function enforceFreeTierVisualTextBudget(messages = [], protectedStartIndex = me
   }
   for (const minChars of [120, 3]) {
     for (let messageIndex = 0; messageIndex < compacted.length && totalText > ONHAND_FREE_VISUAL_TEXT_BUDGET_CHARS; messageIndex += 1) {
+      if (settled.has(messageIndex)) continue;
       if (minChars === 120 && messageIndex >= protectedStartIndex) continue;
       const message = compacted[messageIndex];
       const content = message?.content;
@@ -94290,18 +94321,32 @@ function enforceFreeTierVisualTextBudget(messages = [], protectedStartIndex = me
   }
   return compacted;
 }
-function compactFreeTierVisualContextMessages(messages = []) {
+function compactFreeTierVisualContextMessages(messages = [], launcherParts = null) {
   if (!messagesContainImage(messages)) return messages;
   const latestImageIndex = latestImageMessageIndex(messages);
   const imageKeysToKeep = collectImageBlockKeysToKeep(messages);
-  const compacted = messages.map(
-    (message, messageIndex) => compactMessageForFreeTierVisualRoute(message, messageIndex, latestImageIndex, imageKeysToKeep)
-  );
-  return enforceFreeTierVisualTextBudget(compacted, latestImageIndex);
+  const launcherText = launcherParts?.length ? joinLauncherPromptParts(launcherParts) : "";
+  const settled = /* @__PURE__ */ new Set();
+  const compacted = messages.map((message, messageIndex) => {
+    if (message?.role === "system") {
+      settled.add(messageIndex);
+      return message;
+    }
+    const blockIndex = launcherPromptBlockIndex(message, launcherText);
+    if (blockIndex >= 0) settled.add(messageIndex);
+    return compactMessageForFreeTierVisualRoute(
+      message,
+      messageIndex,
+      latestImageIndex,
+      imageKeysToKeep,
+      blockIndex >= 0 && launcherParts ? { blockIndex, parts: launcherParts } : null
+    );
+  });
+  return enforceFreeTierVisualTextBudget(compacted, latestImageIndex, settled);
 }
-async function transformFreeTierContextForModel(model2, messages) {
+async function transformFreeTierContextForModel(model2, messages, launcherParts = null) {
   if (model2?.provider !== ONHAND_FREE_PROVIDER) return messages;
-  const compacted = compactFreeTierVisualContextMessages(messages);
+  const compacted = compactFreeTierVisualContextMessages(messages, launcherParts);
   return await compressFreeTierVisualContextMessages(compacted);
 }
 function imageAttachmentFromDataUrl(dataUrl, name = "visible-region.png") {
@@ -95343,7 +95388,13 @@ function buildToolInventory(prompt, tools) {
   if (!shouldIncludeToolInventory(prompt) || !tools.length) return "";
   return tools.map((tool) => `- ${tool.name}: ${truncate2(tool.description || "", 140)}`).join("\n");
 }
-function buildLauncherPrompt(prompt, browserContext, attachments, learningMode, reasoningProfile, tools = [], recentConversation = "", learnerState = null, existingAnchorContext = "", responseFormatRequirement = "", learningResearchPlan = null, promptEvalLauncherAppend = "") {
+function joinLauncherPromptParts(parts) {
+  return parts.map((part) => part.text).join("\n");
+}
+function buildLauncherPrompt(...args) {
+  return joinLauncherPromptParts(buildLauncherPromptParts(...args));
+}
+function buildLauncherPromptParts(prompt, browserContext, attachments, learningMode, reasoningProfile, tools = [], recentConversation = "", learnerState = null, existingAnchorContext = "", responseFormatRequirement = "", learningResearchPlan = null, promptEvalLauncherAppend = "") {
   const attachmentContext = buildAttachmentContext(attachments);
   const toolInventory = buildToolInventory(prompt, tools);
   const learnerStateSummary = learningMode ? buildLearnerStatePromptSummary(learnerState, prompt) : "";
@@ -95359,18 +95410,8 @@ function buildLauncherPrompt(prompt, browserContext, attachments, learningMode, 
     hasAnyTool(VISUAL_CONTEXT_TOOL_NAMES) ? "- For equations, charts, diagrams, figures, screenshots, or weak text extraction, use browser_get_visible_region_image or browser_pdf_capture_page_image to inspect the visible region; for a named or described web figure that is offscreen or not the first on the page, capture it with browser_get_visible_region_image match set to words from its caption or alt text, and answer what it shows from that image. Visual claims must name the captured region and still use exact text highlights when text sources are needed or requested. If the user explicitly asks to highlight a formula/equation, call browser_highlight_text with the selected formula text or closest visible formula label; the page tool will use a block formula highlight when rendered math is involved. For explicit named formula/equation/theorem requests, locate that named formula or section first; do not substitute a nearby unrelated formula just because it is visible. If the named formula is not in the visible snapshot, call browser_extract_content once. Highlight the equation itself, not the sentence that introduces it: extraction shows display equations as $$...$$ blocks carrying the page's own LaTeX \u2014 pass the text between the $$ exactly as shown, and the page tool marks the rendered equation. Fall back to the nearest phrase that names the formula only when the page has no rendered equation for it. For ordinary source grounding where rendered math extraction is collapsed or fragmented, prefer the nearby explanatory sentence, label, or caption instead of copying broken formula text." : "- For equations, charts, diagrams, figures, screenshots, or weak text extraction, use readable text first. If the user explicitly asks to highlight a formula/equation and highlighting is available, use the selected formula text or closest visible formula label; the page tool will use a block formula highlight when rendered math is involved. For explicit named formula/equation/theorem requests, locate that named formula or section first; do not substitute a nearby unrelated formula just because it is visible. If the named formula is not in the visible snapshot, call browser_extract_content once. Highlight the equation itself, not the sentence that introduces it: extraction shows display equations as $$...$$ blocks carrying the page's own LaTeX \u2014 pass the text between the $$ exactly as shown, and the page tool marks the rendered equation. Fall back to the nearest phrase that names the formula only when the page has no rendered equation for it. If visual context is required but no visual capture tool is available, say what visual context is missing instead of guessing.",
     hasAnyTool(RUNTIME_JS_TOOL_NAMES) ? "- browser_run_js is a last-resort runtime-state escape hatch for complex client-side pages. Use it only when explicitly requested or when readable text, DOM, screenshot, console, network, and selector tools cannot answer a dynamic/hidden-state question.\n- Keep browser_run_js read-only unless the user explicitly asks for page interaction. Do not use it to inspect cookies, local/session storage, authentication material, secrets, payment fields, or unrelated page data.\n- For DOM value checks with browser_run_js, read .value for form controls and .textContent or relevant ARIA attributes for ordinary elements. Do not use getComputedStyle(...).content unless the user asks about CSS-generated content." : ""
   ].filter(Boolean);
-  return [
-    "The user invoked Onhand from the browser extension side panel.",
-    ...recentConversation ? ["", "Recent conversation, summarized:", recentConversation] : [],
-    ...existingAnchorContext ? ["", existingAnchorContext] : [],
-    ...learnerStateSummary ? ["", learnerStateSummary] : [],
-    "",
-    `User question:
-${String(prompt || "").trim() || "(See attached files.)"}`,
-    ...attachmentContext ? ["", "Attached files:", attachmentContext] : [],
-    "",
-    "Captured browser context right before the question:",
-    browserContext,
+  const part = (kind, lines) => lines.length ? [{ kind, text: lines.join("\n") }] : [];
+  const rules = [
     "",
     reasoningProfile.promptPolicy,
     `Routing note: ${reasoningProfile.reason}`,
@@ -95414,7 +95455,26 @@ ${String(prompt || "").trim() || "(See attached files.)"}`,
     if (typeof line !== "string") return true;
     if (toolSpecificPolicyLines.includes(line)) return lines.lastIndexOf(line) === index;
     return !(line.includes("browser_textbook_search first") || line.includes("For selected/highlighted PDF questions") || line.includes("For equations, charts, diagrams, figures") || line.includes("browser_run_js is a last-resort") || line.includes("Keep browser_run_js read-only") || line.includes("For DOM value checks with browser_run_js"));
-  }).join("\n");
+  });
+  return [
+    ...part("keep", [
+      "The user invoked Onhand from the browser extension side panel.",
+      ...recentConversation ? ["", "Recent conversation, summarized:"] : []
+    ]),
+    ...part("session", recentConversation ? [recentConversation] : []),
+    ...part("keep", [
+      ...existingAnchorContext ? ["", existingAnchorContext] : [],
+      ...learnerStateSummary ? ["", learnerStateSummary] : [],
+      "",
+      `User question:
+${String(prompt || "").trim() || "(See attached files.)"}`,
+      ...attachmentContext ? ["", "Attached files:"] : []
+    ]),
+    ...part("attachments", attachmentContext ? [attachmentContext] : []),
+    ...part("keep", ["", "Captured browser context right before the question:"]),
+    ...part("browser", [browserContext]),
+    ...part("keep", rules)
+  ];
 }
 function extractJsonObjectText(value) {
   const text = String(value || "").trim();
@@ -97647,6 +97707,8 @@ var __browserRuntimeTest = {
   buildPageActionForTest: buildPageAction,
   normalizeOptionalBrowserTargetNumbersForTest: normalizeOptionalBrowserTargetNumbers,
   compactFreeTierVisualContextMessagesForTest: compactFreeTierVisualContextMessages,
+  buildLauncherPromptForTest: buildLauncherPrompt,
+  buildLauncherPromptPartsForTest: buildLauncherPromptParts,
   compressFreeTierVisualContextMessagesForTest: compressFreeTierVisualContextMessages,
   messagesContainImageForTest: messagesContainImage,
   getMissingApiKeyError,
@@ -104749,6 +104811,7 @@ Mark and answer from this text. Call browser_extract_content again only to conti
             session.learnerState,
             toolSelectionOptions
           );
+          let launcherPromptParts = null;
           activeAgent = new Agent({
             initialState: {
               systemPrompt: buildPromptEvalSystemPrompt(ONHAND_SYSTEM_PROMPT, promptEvalSystemAppend, promptEvalVariant),
@@ -104758,7 +104821,7 @@ Mark and answer from this text. Call browser_extract_content again only to conti
               thinkingLevel: "off"
             },
             sessionId: session.id,
-            transformContext: (messages) => transformFreeTierContextForModel(model2, messages),
+            transformContext: (messages) => transformFreeTierContextForModel(model2, messages, launcherPromptParts),
             getApiKey: (provider2) => resolveApiKey3(provider2),
             streamFn: (streamModel, streamContext, streamOptions = {}) => {
               activeRequest.modelCallCount = Number(activeRequest.modelCallCount || 0) + 1;
@@ -104794,21 +104857,22 @@ Mark and answer from this text. Call browser_extract_content again only to conti
           }
           activeDevelopmentAgentObserver = observer;
           activeAgent.subscribe((event) => handleAgentEvent(session, requestId, event));
+          launcherPromptParts = buildLauncherPromptParts(
+            prompt,
+            browserContext,
+            attachments,
+            learningMode,
+            reasoningProfile,
+            tools,
+            sessionContext,
+            session.learnerState,
+            existingAnchorContext,
+            responseFormatRequirement,
+            learningResearchPlan,
+            promptEvalLauncherAppend
+          );
           void activeAgent.prompt(
-            buildLauncherPrompt(
-              prompt,
-              browserContext,
-              attachments,
-              learningMode,
-              reasoningProfile,
-              tools,
-              sessionContext,
-              session.learnerState,
-              existingAnchorContext,
-              responseFormatRequirement,
-              learningResearchPlan,
-              promptEvalLauncherAppend
-            ),
+            joinLauncherPromptParts(launcherPromptParts),
             [
               ...buildPromptImages(attachments),
               ...buildVisualRegionPromptImages(browserContextDetails.visualRegion),
