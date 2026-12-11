@@ -42,6 +42,15 @@ export const FEATURE_LABELS = {
 	chatgpt_notice_shown: "saw the notice about Onhand in ChatGPT",
 	chatgpt_notice_clicked: "clicked Add to ChatGPT",
 	chatgpt_notice_dismissed: "clicked Not now on the ChatGPT notice",
+	usage_more_shown: "was offered more Onhand Free calls near the account limit",
+	usage_more_added: "added more Onhand Free calls for the day",
+	plan_asked: "was asked whether they would pay for more usage",
+	plan_no: "answered: would not pay",
+	plan_usd5: "answered: would pay $5 a month",
+	plan_usd10: "answered: would pay $10 a month",
+	plan_usd20: "answered: would pay $20 a month",
+	plan_usd20_plus: "answered: would pay over $20 a month",
+	plan_skipped: "skipped the question about paying",
 	// Another AI app used Onhand through the connector (connector.js, usageFeatureName).
 	...Object.fromEntries(
 		[

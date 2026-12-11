@@ -2659,6 +2659,67 @@ async function assertWebCitationLookup() {
 	console.log("Web citation lookup: claim, fragment, short reference, marker number, and missing claim passed");
 }
 
+async function assertScriptBuiltControlsCanBeClicked() {
+	// A quiz stepper built from plain divs (2026-12-10): a script listens for
+	// the click and only a pointer cursor says so. Every click was refused as
+	// "no interactive element", and the model looked the page over until the
+	// turn limit. What a person would click, Onhand clicks.
+	const page = await createToolkitAtUrl(`<!doctype html><html><head><style>
+		.head, .dot, .card, .card * { cursor: pointer }
+		.gone { display: none }
+	</style></head><body>
+		<p id="prose">Late work is covered in the policy below, and Next week has no lecture.</p>
+		<div class="head" id="late">Late work</div>
+		<div class="dots"><span class="dot" id="dot7">7</span><span class="dot" id="dot9">9</span></div>
+		<div class="card" id="card"><h3 id="cardTitle">Week 6 notes</h3><p>Expected value and standard error</p></div>
+		<div class="head gone" id="hiddenHead">Regrade requests</div>
+		<div class="head" id="off" aria-disabled="true">Archived term</div>
+		<div id="plain">Syllabus</div>
+		<div class="head" id="long">${"Grading explained at length. ".repeat(12)}</div>
+		<button id="real" type="button">Next</button><div class="head" id="nextStep">Next step</div>
+	</body></html>`, "https://course.example/policies");
+	const { document } = page.dom.window;
+	const heard = [];
+	for (const id of ["late", "dot9", "card", "real", "plain", "hiddenHead", "off"]) {
+		for (const type of ["pointerdown", "mousedown", "mouseup", "click"]) document.getElementById(id).addEventListener(type, (event) => heard.push(`${id}:${type}:${event.target.id}`));
+	}
+	const kinds = (id) => heard.filter((entry) => entry.startsWith(`${id}:`)).map((entry) => entry.split(":")[1]);
+
+	const late = page.toolkit.clickByText("Late work", { exact: true });
+	assert.equal(late.element.id, "late", "the div heading is clicked");
+	assert.equal(late.matches[0].clickableBy, "pointer");
+	assert.equal(late.matches[0].clickable, true);
+	assert.deepEqual(kinds("late"), ["pointerdown", "mousedown", "mouseup", "click"], "it gets the press as well as the click, as from a person");
+
+	assert.equal(page.toolkit.clickByText("9", { exact: true }).element.id, "dot9", "a one-character control is found by its exact text");
+	assert.ok(kinds("dot9").includes("click"));
+
+	// The cursor is inherited: the label inside the card is the match, and
+	// the click on it reaches the card's listener.
+	const found = JSON.parse(JSON.stringify(page.toolkit.findElementsByText("Week 6 notes")));
+	assert.deepEqual(found.map((match) => match.id), ["cardTitle"], "the innermost element showing the text, once");
+	page.toolkit.clickByText("Week 6 notes");
+	assert.ok(heard.includes("card:click:cardTitle"), "the click reaches the card that listens for it");
+
+	// Markup that says it can be clicked still comes first, and is clicked as before.
+	heard.length = 0;
+	const next = page.toolkit.clickByText("Next");
+	assert.equal(next.element.id, "real");
+	assert.equal(next.matches.some((match) => match.clickableBy === "pointer"), false, "no fallback when the markup has a match");
+	assert.deepEqual(kinds("real"), ["click"]);
+
+	// Nothing a person could click: text in a paragraph, a control that is
+	// not showing or is switched off, a plain div, a long block with the words in it.
+	for (const text of ["no lecture", "Regrade requests", "Archived term", "Syllabus", "Grading explained"]) {
+		assert.throws(() => page.toolkit.clickByText(text), /No visible interactive element matched text/, text);
+	}
+	assert.equal(page.toolkit.findElementsByText("Regrade requests").length, 0, "a control that is not showing is not offered");
+	assert.equal(page.toolkit.findElementsByText("Regrade requests", { includeHidden: true })[0]?.id, "hiddenHead", "unless hidden ones are asked for");
+	assert.deepEqual(heard.filter((entry) => /^(plain|hiddenHead|off):/.test(entry)), [], "none of them was clicked");
+	page.dom.window.close();
+	console.log("Script-built controls: what shows a pointer cursor can be found and clicked passed");
+}
+
 async function assertSearchResultLinks() {
 	// A research turn read Google's results as text with no links, guessed
 	// article URLs from titles and breadcrumbs, and opened 404s until it ran
@@ -6144,6 +6205,7 @@ async function main() {
 	await assertBlockedNavigationClassification();
 	await assertWebCitationLookup();
 	await assertSearchResultLinks();
+	await assertScriptBuiltControlsCanBeClicked();
 	await assertZeroViewportTabStillHighlights();
 	await assertLooseTextOutsideProseContainersHighlights();
 	await assertStrayEditableCaptionsHighlightByBlock();

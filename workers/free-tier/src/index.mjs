@@ -18,7 +18,7 @@ import { OPENROUTER_CHAT_URL, REGION_UNAVAILABLE_MESSAGE, isOpenAIRegionRefusal,
 const MAX_BODY_BYTES = 2_500_000;
 const MAX_TELEMETRY_BODY_BYTES = 32_000;
 const MAX_ERROR_REPORT_BODY_BYTES = 64_000;
-const DEFAULT_DAILY_COST_CAP_USD = 5;
+const DEFAULT_DAILY_COST_CAP_USD = 10;
 const DEFAULT_REQUEST_COST_RESERVATION_USD = 0.25;
 const DEFAULT_CONCURRENT_REQUEST_CAP = 4;
 const DEFAULT_DEVICE_CONCURRENT_REQUEST_CAP = 2;
@@ -32,6 +32,15 @@ const DEFAULT_DAILY_REQUEST_CAP = 300;
 // below, checked by the relay). Equal to DAILY_REQUEST_CAP, an account gives
 // nothing more and the extension offers nothing.
 const DEFAULT_ACCOUNT_DAILY_REQUEST_CAP = 1000;
+// More calls for a signed-in browser that has used most of its day: how many
+// each time it asks, and how many times a day it may. Either at 0 turns it off.
+const DEFAULT_ACCOUNT_EXTRA_REQUESTS = 1000;
+const DEFAULT_ACCOUNT_EXTRA_PER_DAY = 1;
+// How much of the day must be used before more is given, and before the
+// extension is told there is more to offer (ACCOUNT_EXTRA_NEAR_SHARE, above 0
+// and at most 1). Half: the owner's choice of 2026-12-11, so a heavy reader
+// is offered more well before a question is refused.
+const DEFAULT_ACCOUNT_EXTRA_NEAR_SHARE = 0.5;
 const DEFAULT_TURN_MODEL_CALL_CAP = 50;
 const DEFAULT_HEAVY_TURN_MODEL_CALLS = 10;
 // Warning threshold remains independently configurable from model pricing.
@@ -241,6 +250,26 @@ function dailyRequestCaps(env, account) {
 	return { signedOut, signedIn, cap: account ? signedIn : signedOut };
 }
 const accountDailyKey = (account, day) => (account ? `account:${account}:${day}` : "");
+// More calls an account can add to its day (handleUsageMore): { size, most,
+// share }, and the name of the day's count of how many times it has.
+function accountExtra(env) {
+	const size = Math.floor(envNumber(env, "ACCOUNT_EXTRA_REQUESTS", DEFAULT_ACCOUNT_EXTRA_REQUESTS));
+	const most = Math.floor(envNumber(env, "ACCOUNT_EXTRA_PER_DAY", DEFAULT_ACCOUNT_EXTRA_PER_DAY));
+	const set = Number(env?.ACCOUNT_EXTRA_NEAR_SHARE);
+	const share = set > 0 && set <= 1 ? set : DEFAULT_ACCOUNT_EXTRA_NEAR_SHARE;
+	return size > 0 && most > 0 ? { size, most, share } : { size: 0, most: 0, share };
+}
+const accountExtraKey = (account, day) => (account ? `extra:${account}:${day}` : "");
+// What the extension is told about a device's day. `limit` includes the calls
+// the account has added; `more` is how many it could add now, or 0.
+function usageAnswer(env, account, caps, counts) {
+	const extra = accountExtra(env);
+	const taken = account ? Math.min(Number(counts.extra) || 0, extra.most) : 0;
+	const limit = caps.cap + taken * extra.size;
+	const used = Math.max(counts.device, counts.account);
+	const more = account && taken < extra.most && used >= limit * extra.share ? extra.size : 0;
+	return { used, limit, signedIn: Boolean(account), signedInLimit: caps.signedIn, more };
+}
 
 function firstFiniteNumber(...values) {
 	for (const value of values) {
@@ -893,6 +922,8 @@ async function handleChatCompletions(request, env, ctx) {
 				dailyCap: dailyRequestCap,
 				accountKey: accountDailyKey(account, accountingDay),
 				accountCap: dailyRequestCap,
+				extraKey: accountExtraKey(account, accountingDay),
+				extraSize: accountExtra(env).size,
 				turnCap: envNumber(env, "TURN_MODEL_CALL_CAP", DEFAULT_TURN_MODEL_CALL_CAP),
 				costCap: envNumber(env, "DAILY_COST_CAP_USD", DEFAULT_DAILY_COST_CAP_USD),
 				reserve: envNumber(env, "REQUEST_COST_RESERVATION_USD", DEFAULT_REQUEST_COST_RESERVATION_USD),
@@ -1000,7 +1031,8 @@ async function handleChatCompletions(request, env, ctx) {
 // How much of today's limit this device has used, for the extension's notice
 // that the limit is near and its offer of the higher one. Nothing is counted
 // or recorded for asking. `signedInLimit` is what a signed-in browser gets:
-// when it is no more than `limit`, signing in would add nothing.
+// when it is no more than `limit`, signing in would add nothing. `more` is how
+// many calls a signed-in browser could add to its day now (handleUsageMore).
 async function handleUsage(request, env) {
 	const day = todayKey();
 	const auth = request.headers.get("Authorization") || "";
@@ -1008,16 +1040,54 @@ async function handleUsage(request, env) {
 	if (!token || !token.startsWith("oft_")) return json(401, { error: { message: "Missing free-tier token." } });
 	if (!(await env.FREE_TIER_KV.get(`token:${token}`))) return json(401, { error: { message: "Unknown free-tier token." } });
 	// A device the limits do not apply to has nothing to be told.
-	if (quotaBypassAuthorized(request, env, await hashIdentifier(token))) return json(200, { used: 0, limit: null, signedIn: false, signedInLimit: null });
+	if (quotaBypassAuthorized(request, env, await hashIdentifier(token))) return json(200, { used: 0, limit: null, signedIn: false, signedInLimit: null, more: 0 });
 	const account = await signedInAccount(request, env);
 	const caps = dailyRequestCaps(env, account);
 	let counts;
 	try {
-		counts = await ledgerOperation(env, day, "usage", { day, dailyKey: `use:${token}:${day}`, accountKey: accountDailyKey(account, day) });
+		counts = await ledgerOperation(env, day, "usage", { day, dailyKey: `use:${token}:${day}`, accountKey: accountDailyKey(account, day), extraKey: accountExtraKey(account, day) });
 	} catch {
 		return json(503, { error: { message: "Onhand Free usage accounting is temporarily unavailable." } });
 	}
-	return json(200, { used: Math.max(counts.device, counts.account), limit: caps.cap, signedIn: Boolean(account), signedInLimit: caps.signedIn });
+	return json(200, usageAnswer(env, account, caps, counts));
+}
+
+// A signed-in browser that has used enough of its day (half, by default) asks for more calls
+// (the side panel's "Add ... more" button). Given ACCOUNT_EXTRA_PER_DAY times
+// a day to an account, ACCOUNT_EXTRA_REQUESTS calls each time, and shared by
+// the account's browsers as its limit is. Answers as handleUsage does, with
+// `added`. Costs nothing by itself: the calls are charged as they are used,
+// and DAILY_COST_CAP_USD still bounds the day.
+async function handleUsageMore(request, env, ctx) {
+	const day = todayKey();
+	const auth = request.headers.get("Authorization") || "";
+	const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+	if (!token || !token.startsWith("oft_")) return json(401, { error: { message: "Missing free-tier token." } });
+	if (!(await env.FREE_TIER_KV.get(`token:${token}`))) return json(401, { error: { message: "Unknown free-tier token." } });
+	const deviceHash = await hashIdentifier(token);
+	if (quotaBypassAuthorized(request, env, deviceHash)) return json(200, { used: 0, limit: null, signedIn: false, signedInLimit: null, more: 0, added: 0 });
+	const account = await signedInAccount(request, env);
+	if (!account) return json(403, { error: { message: "Sign in to your Onhand account to add more calls.", code: "account_required" } });
+	const caps = dailyRequestCaps(env, account);
+	const extra = accountExtra(env);
+	if (!extra.size) return json(409, { error: { message: "There are no more calls to add today.", code: "none_left" } });
+	let result;
+	try {
+		result = await ledgerOperation(env, day, "addExtra", {
+			day, dailyKey: `use:${token}:${day}`, accountKey: accountDailyKey(account, day), extraKey: accountExtraKey(account, day),
+			cap: caps.cap, size: extra.size, most: extra.most, share: extra.share,
+		});
+	} catch {
+		return json(503, { error: { message: "Onhand Free usage accounting is temporarily unavailable." } });
+	}
+	const answer = usageAnswer(env, account, caps, result);
+	if (!result.added) {
+		const message = result.reason === "not_near" ? "More calls can be added once more of today's have been used." : "There are no more calls to add today. The limit resets tomorrow.";
+		return json(409, { error: { message, code: result.reason }, ...answer });
+	}
+	// Which account is not recorded: the device's hash, as on its chat events.
+	writeAnalytics(ctx, env, "usage_more_added", { source: "free-tier", deviceHash, authMode: "account", result: "ok", status: 200 }, request);
+	return json(200, { ...answer, added: extra.size });
 }
 
 const DEFAULT_DAILY_DECISIONS_CAP = 400;
@@ -1479,6 +1549,9 @@ export default {
 		}
 		if (request.method === "POST" && url.pathname === "/v1/usage") {
 			return await handleUsage(request, env);
+		}
+		if (request.method === "POST" && url.pathname === "/v1/usage/more") {
+			return await handleUsageMore(request, env, ctx);
 		}
 		if (request.method === "POST" && url.pathname === "/v1/decisions") {
 			return await handleDecisions(request, env, ctx);

@@ -13,6 +13,7 @@ import { runCodexSpeedRegressions } from "./lib/codex-speed-regressions.mjs";
 import { runNoteTitleRegressions } from "./lib/note-title-regressions.mjs";
 import { runHighlightMissRegressions } from "./lib/highlight-miss-regressions.mjs";
 import { runHighlightRefusalRegressions } from "./lib/highlight-refusal-regressions.mjs";
+import { runStalledTurnRegressions } from "./lib/stalled-turn-regressions.mjs";
 import { runTurnLengthRegressions } from "./lib/turn-length-regressions.mjs";
 import { runStaleHighlightRegressions } from "./lib/stale-highlight-regressions.mjs";
 import assert from "node:assert/strict";
@@ -976,14 +977,14 @@ async function assertFreeTierUsageIsKeptForTheSidePanel() {
 		assert.equal(asked[0].method, "POST");
 		assert.equal(asked[0].headers.Authorization, "Bearer oft_fixture");
 		assert.equal(ACCOUNT_HEADER in asked[0].headers, false, "a signed-out browser sends no account header");
-		assert.deepEqual(kept(), { day: today, used: 240, limit: 300, signedIn: false, signedInLimit: 1000 });
+		assert.deepEqual(kept(), { day: today, used: 240, limit: 300, signedIn: false, signedInLimit: 1000, more: 0 });
 		assert.equal(typeof storage.onhandFreeTierUsage.at, "number");
 
 		accountHeader = async () => signedIn;
 		answer = () => Response.json({ used: 240, limit: 1000, signedIn: true, signedInLimit: 1000 });
 		await runtime.refreshFreeTierUsage();
 		assert.equal(asked.at(-1).headers[ACCOUNT_HEADER], signedIn, "a signed-in browser names itself");
-		assert.deepEqual(kept(), { day: today, used: 240, limit: 1000, signedIn: true, signedInLimit: 1000 });
+		assert.deepEqual(kept(), { day: today, used: 240, limit: 1000, signedIn: true, signedInLimit: 1000, more: 0 });
 
 		// Only an id and a signature are ever sent: never whatever else a host hands over.
 		for (const [label, source] of [
@@ -1008,7 +1009,58 @@ async function assertFreeTierUsageIsKeptForTheSidePanel() {
 		// An older server that knows no account limit: nothing more to offer.
 		answer = () => Response.json({ used: 12, limit: 300 });
 		await runtime.refreshFreeTierUsage();
-		assert.deepEqual(kept(), { day: today, used: 12, limit: 300, signedIn: false, signedInLimit: 300 });
+		assert.deepEqual(kept(), { day: today, used: 12, limit: 300, signedIn: false, signedInLimit: 300, more: 0 });
+
+		// More calls a signed-in browser could add now are kept as a whole number, or 0.
+		accountHeader = async () => signedIn;
+		for (const [sent, keptMore] of [[1000, 1000], [250.9, 250], [0, 0], [-5, 0], ["many", 0], [undefined, 0]]) {
+			answer = () => Response.json({ used: 850, limit: 1000, signedIn: true, signedInLimit: 1000, more: sent });
+			await runtime.refreshFreeTierUsage();
+			assert.deepEqual(kept(), { day: today, used: 850, limit: 1000, signedIn: true, signedInLimit: 1000, more: keptMore });
+		}
+
+		// Adding them: asked of the server with the same two headers, and its
+		// answer about the day is kept.
+		const addAsked = [];
+		let addAnswer = () => Response.json({ used: 850, limit: 2000, signedIn: true, signedInLimit: 1000, more: 0, added: 1000 });
+		const usageFetch = globalThis.fetch;
+		globalThis.fetch = async (url, init = {}) => {
+			if (String(url) === "https://free.test/v1/usage/more") { addAsked.push({ method: init.method, headers: { ...init.headers }, body: init.body }); return addAnswer(); }
+			return usageFetch(url, init);
+		};
+		assert.deepEqual(await runtime.addFreeTierUsage(), { ok: true, added: 1000 });
+		assert.deepEqual([addAsked[0].method, addAsked[0].headers.Authorization, addAsked[0].headers[ACCOUNT_HEADER], addAsked[0].body], ["POST", "Bearer oft_fixture", signedIn, undefined], "nothing but the device and the account's signature is sent");
+		assert.deepEqual(kept(), { day: today, used: 850, limit: 2000, signedIn: true, signedInLimit: 1000, more: 0 });
+		// None left: the server's words are passed on, and what it said about the day is kept.
+		addAnswer = () => Response.json({ error: { message: "There are no more calls to add today. The limit resets tomorrow.", code: "none_left" }, used: 1990, limit: 2000, signedIn: true, signedInLimit: 1000, more: 0 }, { status: 409 });
+		assert.deepEqual(await runtime.addFreeTierUsage(), { ok: false, added: 0, error: "There are no more calls to add today. The limit resets tomorrow." });
+		assert.deepEqual(kept(), { day: today, used: 1990, limit: 2000, signedIn: true, signedInLimit: 1000, more: 0 });
+		// Signed out by the time it asks: the refusal is passed on, and usage is asked for again.
+		const askedBefore = asked.length;
+		answer = () => Response.json({ used: 1990, limit: 300, signedIn: false, signedInLimit: 1000, more: 0 });
+		addAnswer = () => Response.json({ error: { message: "Sign in to your Onhand account to add more calls.", code: "account_required" } }, { status: 403 });
+		assert.deepEqual(await runtime.addFreeTierUsage(), { ok: false, added: 0, error: "Sign in to your Onhand account to add more calls." });
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		assert.equal(asked.length, askedBefore + 1);
+		assert.equal(kept().signedIn, false);
+		// A server that is down, or says something else, adds nothing and changes nothing kept.
+		const beforeAdd = JSON.stringify(storage.onhandFreeTierUsage);
+		for (const down of [() => { throw new Error("offline"); }, () => new Response("<html>bad gateway</html>", { status: 502 }), () => Response.json({ added: 1000 }, { status: 500 })]) {
+			addAnswer = down;
+			answer = () => { throw new Error("offline"); };
+			const result = await runtime.addFreeTierUsage();
+			assert.deepEqual([result.ok, result.added], [false, 0]);
+			assert.match(result.error, /Could not add more calls just now/);
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			assert.equal(JSON.stringify(storage.onhandFreeTierUsage), beforeAdd);
+		}
+		// A device that never used Onhand Free asks nothing.
+		const tokenKept = storage.onhandFreeTierToken;
+		delete storage.onhandFreeTierToken;
+		const addCount = addAsked.length;
+		assert.deepEqual([(await runtime.addFreeTierUsage()).ok, addAsked.length], [false, addCount]);
+		storage.onhandFreeTierToken = tokenKept;
+		globalThis.fetch = usageFetch;
 
 		// A device the limits do not apply to has nothing to show.
 		answer = () => Response.json({ used: 0, limit: null, signedIn: false, signedInLimit: null });
@@ -1018,7 +1070,7 @@ async function assertFreeTierUsageIsKeptForTheSidePanel() {
 		globalThis.fetch = originalFetch;
 		installChromeStorageStub();
 	}
-	console.log("Onhand Free usage is asked for with the account's signature and kept for the side panel passed");
+	console.log("Onhand Free usage is asked for with the account's signature and kept for the side panel, and more calls are added on request passed");
 }
 
 // Registration takes about a second. Choosing Onhand Free again before it
@@ -15489,6 +15541,7 @@ async function main() {
 	await runHighlightMissRegressions({ installChromeStorageStub });
 	await runHighlightRefusalRegressions({ installChromeStorageStub });
 	await runTurnLengthRegressions({ installChromeStorageStub });
+	await runStalledTurnRegressions({ installChromeStorageStub });
 	await runStaleHighlightRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion, getStoredStore });
 	await assertPreparationCanBeStoppedWithoutLateContinuation();
 	await assertColdSubmissionAndSessionTransitionsAreExclusive();

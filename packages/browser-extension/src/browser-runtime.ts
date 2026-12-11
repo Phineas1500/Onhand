@@ -700,6 +700,19 @@ const ONHAND_FEATURE_NAMES = new Set([
 	"chatgpt_notice_shown",
 	"chatgpt_notice_clicked",
 	"chatgpt_notice_dismissed",
+	// More calls offered to a signed-in browser near Onhand Free's daily limit,
+	// and taken (sidebar.js).
+	"usage_more_shown",
+	"usage_more_added",
+	// The one question the side panel asks a reader who ran short: would they
+	// pay for more, and how much a month. One name per choice (sidebar.js).
+	"plan_asked",
+	"plan_no",
+	"plan_usd5",
+	"plan_usd10",
+	"plan_usd20",
+	"plan_usd20_plus",
+	"plan_skipped",
 	// Another AI app used Onhand through the connector: which tool, and which
 	// app (connector.js, usageFeatureName).
 	...["read", "highlight", "tabs"].flatMap((tool) => ["claude", "chatgpt", "claude_code", "codex", "other"].map((app) => `connector_${tool}_${app}`)),
@@ -2404,7 +2417,7 @@ function classifyToolFailureTrace(trace: any, context: { pdf?: boolean } = {}) {
 	if (/region highlight requires|instead of a region|region rect resolved/.test(text)) return "region";
 	// A mark the turn asked for by id is not on the page, and could not be put back.
 	if (MISSING_ANNOTATION_ERROR_PATTERN.test(text)) return "stale_mark";
-	if (/no (visible )?(pdf |readable )?text matched|not found on (the )?page|could not (find|locate)|no match|saved source text is not currently loaded/.test(text)) {
+	if (/no (visible )?(pdf |readable )?text matched|no visible interactive element matched|not found on (the )?page|could not (find|locate)|no match|saved source text is not currently loaded/.test(text)) {
 		if (trace?.toolName !== "browser_highlight_text") return "no_match";
 		if (/matched that formula/.test(text)) return "formula";
 		// A missed highlight says which kind of miss it was, still without any
@@ -2453,6 +2466,10 @@ const GUARD_FAILURE_REASONS: Array<[RegExp, string]> = [
 	[/^duplicate_|^repeated_viewport_read_loop$/, "guard_repeat"],
 	// One more web search after several in a row that opened no result.
 	[/^fruitless_search$/, "guard_search"],
+	// Many steps in a row that looked at the page and found nothing new.
+	[/^no_progress_answer_now$/, "guard_stall"],
+	// A tab the browser had already refused to let Onhand read this turn.
+	[/^closed_tab$/, "guard_noaccess"],
 ];
 
 function guardFailureReason(trace: any) {
@@ -3167,48 +3184,80 @@ async function getFreeTierAccountHeader(): Promise<string> {
 	}
 }
 
+// Keeps what the free-tier server said about today's usage for the side
+// panel: { day, used, limit, signedIn, signedInLimit, more }. `more` is how
+// many calls a signed-in browser could add to its day now, or 0.
+async function storeFreeTierUsage(data: any): Promise<void> {
+	const used = Number(data?.used);
+	const limit = Number(data?.limit);
+	// A device the limits do not apply to (limit: null) has nothing to show.
+	if (data?.limit == null || !Number.isFinite(used) || !(limit > 0)) {
+		await chrome.storage.local.remove(ONHAND_FREE_USAGE_STORAGE_KEY);
+		return;
+	}
+	const signedInLimit = Number(data?.signedInLimit);
+	const more = Number(data?.more);
+	await chrome.storage.local.set({
+		[ONHAND_FREE_USAGE_STORAGE_KEY]: {
+			day: new Date().toISOString().slice(0, 10),
+			used: Math.max(0, Math.floor(used)),
+			limit: Math.floor(limit),
+			signedIn: data?.signedIn === true,
+			signedInLimit: Number.isFinite(signedInLimit) && signedInLimit > 0 ? Math.floor(signedInLimit) : Math.floor(limit),
+			more: Number.isFinite(more) && more > 0 ? Math.floor(more) : 0,
+			at: Date.now(),
+		},
+	});
+}
+
+async function freeTierUsageRequest(path: string): Promise<Response | null> {
+	const stored = await chrome.storage.local.get({ [ONHAND_FREE_TOKEN_STORAGE_KEY]: "" });
+	const token = String(stored[ONHAND_FREE_TOKEN_STORAGE_KEY] || "");
+	if (!token) return null;
+	const [baseUrl, quotaBypassSecret, accountHeader] = await Promise.all([getFreeTierBaseUrl(), getFreeTierQuotaBypassSecret(), getFreeTierAccountHeader()]);
+	return await fetch(`${baseUrl}${path}`, {
+		method: "POST",
+		headers: {
+			Authorization: `Bearer ${token}`,
+			...(quotaBypassSecret ? { [ONHAND_FREE_QUOTA_BYPASS_HEADER]: quotaBypassSecret } : {}),
+			...(accountHeader ? { [ONHAND_FREE_ACCOUNT_HEADER]: accountHeader } : {}),
+		},
+		signal: AbortSignal.timeout(8000),
+	});
+}
+
 // Asks the free-tier server how much of today's limit this device has used
 // and keeps the answer for the side panel. Asking uses none of it. A device
 // that has never used Onhand Free is not registered just to ask, and a server
 // that does not answer leaves what was kept as it is.
 async function refreshFreeTierUsage(): Promise<boolean> {
 	try {
-		const stored = await chrome.storage.local.get({ [ONHAND_FREE_TOKEN_STORAGE_KEY]: "" });
-		const token = String(stored[ONHAND_FREE_TOKEN_STORAGE_KEY] || "");
-		if (!token) return false;
-		const [baseUrl, quotaBypassSecret, accountHeader] = await Promise.all([getFreeTierBaseUrl(), getFreeTierQuotaBypassSecret(), getFreeTierAccountHeader()]);
-		const response = await fetch(`${baseUrl}/usage`, {
-			method: "POST",
-			headers: {
-				Authorization: `Bearer ${token}`,
-				...(quotaBypassSecret ? { [ONHAND_FREE_QUOTA_BYPASS_HEADER]: quotaBypassSecret } : {}),
-				...(accountHeader ? { [ONHAND_FREE_ACCOUNT_HEADER]: accountHeader } : {}),
-			},
-			signal: AbortSignal.timeout(8000),
-		});
-		if (!response.ok) return false;
-		const data: any = await response.json().catch(() => null);
-		const used = Number(data?.used);
-		const limit = Number(data?.limit);
-		// A device the limits do not apply to (limit: null) has nothing to show.
-		if (data?.limit == null || !Number.isFinite(used) || !(limit > 0)) {
-			await chrome.storage.local.remove(ONHAND_FREE_USAGE_STORAGE_KEY);
-			return true;
-		}
-		const signedInLimit = Number(data?.signedInLimit);
-		await chrome.storage.local.set({
-			[ONHAND_FREE_USAGE_STORAGE_KEY]: {
-				day: new Date().toISOString().slice(0, 10),
-				used: Math.max(0, Math.floor(used)),
-				limit: Math.floor(limit),
-				signedIn: data?.signedIn === true,
-				signedInLimit: Number.isFinite(signedInLimit) && signedInLimit > 0 ? Math.floor(signedInLimit) : Math.floor(limit),
-				at: Date.now(),
-			},
-		});
+		const response = await freeTierUsageRequest("/usage");
+		if (!response?.ok) return false;
+		await storeFreeTierUsage(await response.json().catch(() => null));
 		return true;
 	} catch {
 		return false;
+	}
+}
+
+// Asks the free-tier server for more calls today, for a signed-in browser
+// that has used most of its day (the side panel's button). The server decides
+// whether there are any to give; its answer about usage is kept either way.
+async function addFreeTierUsage(): Promise<{ ok: boolean; added: number; error?: string }> {
+	const failed = "Could not add more calls just now. Try again in a moment.";
+	try {
+		const response = await freeTierUsageRequest("/usage/more");
+		if (!response) return { ok: false, added: 0, error: failed };
+		const data: any = await response.json().catch(() => null);
+		if (data && data.used != null) await storeFreeTierUsage(data);
+		const added = Number(data?.added);
+		if (response.ok && added > 0) return { ok: true, added: Math.floor(added) };
+		// "No more today" or "sign in first": what is kept may be out of date.
+		if (!response.ok && data?.used == null) void refreshFreeTierUsage();
+		return { ok: false, added: 0, error: String(data?.error?.message || failed).slice(0, 200) };
+	} catch {
+		return { ok: false, added: 0, error: failed };
 	}
 }
 
@@ -13258,6 +13307,149 @@ function buildRepeatedViewportReadGuardResult(toolName: string, commandName: str
 	};
 }
 
+// A turn can keep looking at a page without getting anywhere: reading what is
+// showing once more, listing elements, taking a picture, trying a click the
+// page refuses. Too few of these fail to reach the failure limit, so a
+// reader's first answers on 2026-12-10 each ran to the 30-call turn limit, a
+// minute apiece, on a page whose controls would not take a click. Ten such
+// steps in a row, with nothing read, opened, clicked or marked in between, is
+// a turn that is stuck, and it is told to answer.
+const NO_PROGRESS_ANSWER_NOW_LIMIT = 10;
+const LOOKING_TOOL_NAMES = new Set([
+	"browser_get_visible_text",
+	"browser_get_scroll_state",
+	"browser_get_viewport_headings",
+	"browser_get_selection",
+	"browser_find_elements",
+	"browser_get_dom",
+	"browser_capture_screenshot",
+	"browser_get_visible_region_image",
+	"browser_list_tabs",
+	"browser_list_artifacts",
+	"browser_wait_for_selector",
+	"browser_collect_console",
+	"browser_collect_network",
+]);
+const MARK_TOOL_NAMES = new Set(["browser_highlight_text", "browser_show_note", "browser_scroll_to_annotation"]);
+
+// How many steps the turn has spent looking since it last got somewhere.
+// Marks that miss keep their own budgets and count neither way. The same read
+// asked for again, giving back what it gave before, is looking again; a read
+// that continues further down a long page is not.
+function stepsSinceTurnProgress(request: any) {
+	const traces = Array.isArray(request?.toolTraces) ? request.toolTraces : [];
+	const readBefore = new Set<string>();
+	let looking = 0;
+	for (const trace of traces) {
+		const toolName = String(trace?.toolName || "");
+		if (!toolName || (trace?.state !== "complete" && trace?.state !== "error")) continue;
+		if (trace.state === "error" || isGuardrailBlockedTrace(trace)) {
+			if (!MARK_TOOL_NAMES.has(toolName)) looking += 1;
+			continue;
+		}
+		if (LOOKING_TOOL_NAMES.has(toolName)) {
+			looking += 1;
+			continue;
+		}
+		if (toolName === "browser_extract_content") {
+			const read = `${JSON.stringify(trace.args || {})}\n${String(trace.resultSummary || "")}`;
+			if (readBefore.has(read)) {
+				looking += 1;
+				continue;
+			}
+			readBefore.add(read);
+		}
+		looking = 0;
+	}
+	return looking;
+}
+
+function buildNoProgressAnswerNowGuardResult(toolName: string, commandName: string, request: any) {
+	if (TURN_LENGTH_ALLOWED_COMMANDS.has(commandName)) return null;
+	if (!request || request.aborted) return null;
+	if (stepsSinceTurnProgress(request) < NO_PROGRESS_ANSWER_NOW_LIMIT) return null;
+	return {
+		guardrail: {
+			kind: "no_progress_answer_now",
+			blockedTool: toolName,
+			blockedCommand: commandName,
+			message: [
+				"The last several steps looked at the page without finding anything new, and the user is still waiting for an answer.",
+				`Do not call ${toolName} or other page read, navigation, or interaction tools for this turn.`,
+				"Answer the user's question now from what you have already read; you may still highlight or annotate text you have already read.",
+				"If the answer needs something the page did not give you, such as a section or step the user has to open, say in one short sentence what they should open or do. Never mention internal budgets, guardrails, or tool limits.",
+			].join(" "),
+		},
+	};
+}
+
+// Some tabs cannot be read at all: the browser closes them to extensions
+// (another extension's page, a site a policy shuts them out of), or they are
+// not web pages (a blank tab, a page's source). Such a tab refuses every read
+// the same way, and a refused read can take ten seconds to come back. A reader
+// who kept one open had it asked for three and four times in one answer (25
+// refused reads in ten answers, 2026-11-11 to 12-10). After the first refusal
+// the tab is known to be closed, so the next call for it is answered at once,
+// until something does work there (it was sent to another address, or opened
+// in Onhand's PDF viewer).
+//
+// The pattern holds the browsers' own wording (Chrome's and Firefox's) and
+// Onhand's for a tab that is not a web page. It is narrower than the
+// "restricted" name telemetry gives a failure, which any message with an
+// extension address in it would also get.
+const TAB_CLOSED_TO_ONHAND_PATTERN =
+	/cannot access (?:contents of|a \S+ url|"about:)|cannot be scripted|missing host permission|only run on web or local-file tabs|cannot attach the browser debugger to this non-web tab/i;
+const CLOSED_TAB_COMMANDS = new Set([
+	"get_visible_text",
+	"extract_content",
+	"get_viewport_headings",
+	"get_scroll_state",
+	"get_selection",
+	"get_dom",
+	"find_elements",
+	"find_citation",
+	"textbook_search",
+	"click",
+	"click_text",
+	"type",
+	"type_by_label",
+	"highlight_text",
+]);
+
+function tabIsClosedToOnhand(request: any, tabId: number) {
+	const initialTabId = Number(request?.initialActiveTab?.id || 0);
+	const traces = Array.isArray(request?.toolTraces) ? request.toolTraces : [];
+	let closed = false;
+	for (const trace of traces) {
+		const named = traceTargetTabId(trace);
+		if (trace?.state === "complete" && !isGuardrailBlockedTrace(trace)) {
+			if (named === tabId) closed = false;
+		} else if ((named || initialTabId) === tabId && isCountableToolFailureTrace(trace) && TAB_CLOSED_TO_ONHAND_PATTERN.test(String(trace.error || ""))) {
+			closed = true;
+		}
+	}
+	return closed;
+}
+
+function buildClosedTabGuardResult(toolName: string, commandName: string, effectiveParams: Record<string, unknown>, request: any) {
+	if (!CLOSED_TAB_COMMANDS.has(commandName)) return null;
+	const targetTabId = Number((effectiveParams as any)?.tabId || 0) || Number(request?.initialActiveTab?.id || 0);
+	if (!targetTabId || !tabIsClosedToOnhand(request, targetTabId)) return null;
+	return {
+		guardrail: {
+			kind: "closed_tab",
+			blockedTool: toolName,
+			blockedCommand: commandName,
+			message: [
+				"Onhand cannot read or change this tab: the browser does not allow it there, or the tab is not a web page. It was refused when asked earlier this turn and will be again.",
+				`Do not call ${toolName} or other page tools on this tab again for this turn.`,
+				"If the tab shows a PDF and a tool for opening PDFs in Onhand's viewer is available, open it there and read it there.",
+				"Otherwise answer from the pages you could read, and tell the user in one short sentence that Onhand could not read that tab. Never mention internal budgets, guardrails, or tool limits.",
+			].join(" "),
+		},
+	};
+}
+
 const LOCATION_CONCEPT_STOPWORDS = new Set([
 	"about",
 	"area",
@@ -13487,6 +13679,9 @@ export const __browserRuntimeTest = {
 	normalizeCodexSpeedForTest: normalizeCodexSpeed,
 	buildRepeatedToolFailureAnswerNowGuardResultForTest: buildRepeatedToolFailureAnswerNowGuardResult,
 	buildTurnLengthAnswerNowGuardResultForTest: buildTurnLengthAnswerNowGuardResult,
+	buildNoProgressAnswerNowGuardResult,
+	stepsSinceTurnProgress,
+	buildClosedTabGuardResult,
 	turnLengthToolsAreOffForTest: turnLengthToolsAreOff,
 	turnLengthFinalAnswerStreamArgsForTest: turnLengthFinalAnswerStreamArgs,
 	ensurePdfAbsenceReviewScopeForTest: ensurePdfAbsenceReviewScope,
@@ -18319,7 +18514,9 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					buildRepeatedHighlightFailureGuardResult(toolName, commandName, activeRequest) ||
 					buildPostHighlightFailureAnswerNowGuardResult(toolName, commandName, activeRequest) ||
 					buildRepeatedToolFailureAnswerNowGuardResult(toolName, commandName, activeRequest) ||
+					buildClosedTabGuardResult(toolName, commandName, effectiveParams, activeRequest) ||
 					buildTurnLengthAnswerNowGuardResult(toolName, commandName, activeRequest) ||
+					buildNoProgressAnswerNowGuardResult(toolName, commandName, activeRequest) ||
 					buildRepeatedViewportReadGuardResult(toolName, commandName, activeRequest) ||
 					buildReferredMaterialFirstGuardResult(toolName, commandName, prompt, activeRequest) ||
 					buildVisiblePdfSelectionFirstPassGuardResult(toolName, commandName, prompt, firstPassPdfSelectionQuestion, activeRequest?.toolTraces || []) ||
@@ -20797,6 +20994,9 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		async refreshFreeTierUsage() {
 			return { ok: await refreshFreeTierUsage() };
 		},
+		async addFreeTierUsage() {
+			return await addFreeTierUsage();
+		},
 
 		async getSidebarState(params: { knownHistoryRevision?: string; activeUrl?: string; now?: number } = {}) {
 			await notePanelSeen(typeof params.now === "number" ? params.now : Date.now());
@@ -21827,7 +22027,9 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 								buildRepeatedHighlightFailureGuardResult(toolName, commandName, activeRequest) ||
 								buildPostHighlightFailureAnswerNowGuardResult(toolName, commandName, activeRequest) ||
 								buildRepeatedToolFailureAnswerNowGuardResult(toolName, commandName, activeRequest) ||
+								buildClosedTabGuardResult(toolName, commandName, effectiveParams, activeRequest) ||
 								buildTurnLengthAnswerNowGuardResult(toolName, commandName, activeRequest) ||
+								buildNoProgressAnswerNowGuardResult(toolName, commandName, activeRequest) ||
 								buildRepeatedViewportReadGuardResult(toolName, commandName, activeRequest) ||
 								buildReferredMaterialFirstGuardResult(toolName, commandName, prompt, activeRequest) ||
 								buildVisiblePdfSelectionFirstPassGuardResult(toolName, commandName, prompt, firstPassPdfSelectionQuestion, activeRequest?.toolTraces || []) ||
