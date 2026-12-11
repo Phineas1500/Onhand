@@ -1,6 +1,6 @@
 # Onhand
 
-> Onhand is a free, open-source AI reading assistant for Chrome. Ask about the webpage, PDF or research paper you're reading, and Onhand highlights the passages that answer it right on the page, with a note in the margin beside each, and explains them in the side panel.
+> Onhand is a free, open-source AI reading assistant for Chrome, Firefox and Edge. Ask about the webpage, PDF or research paper you're reading, and Onhand highlights the passages that answer it right on the page, with a note in the margin beside each, and explains them in the side panel.
 
 - Install: Chrome Web Store, https://chromewebstore.google.com/detail/ogjmncmkpgdkkcibdiacmagaehjohljb (works in Chrome and other Chromium browsers).
 - Install on Firefox: Firefox Add-ons, https://addons.mozilla.org/firefox/addon/onhand-ai/ (voice isn't available in Firefox yet).

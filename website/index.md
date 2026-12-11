@@ -1,6 +1,6 @@
 ---
 title: "Onhand: AI reading assistant for webpages and PDFs"
-description: "Onhand is a free AI Chrome extension for reading webpages, PDFs and research papers. Ask a question and it highlights the answer right on the page."
+description: "Onhand is a free AI browser extension for Chrome, Firefox and Edge. Ask about a webpage, PDF or research paper and it highlights the answer right on the page."
 url: https://useonhand.com/
 ---
 
