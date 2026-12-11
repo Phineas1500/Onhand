@@ -8,6 +8,14 @@
 // releases sees the newest few lines.
 globalThis.ONHAND_WHATS_NEW = Object.freeze([
 	{
+		version: "0.5.3",
+		items: [
+			"The page moves once per answer, and never away from text you have selected or a place you scrolled to after asking.",
+			"“Is this true?” now checks another source, “tell me more” reads further, and a Search the web button sits under the latest answer.",
+			"Onhand can press more kinds of buttons on a page. On Onhand Free, a signed-in browser can add more calls once half the day's are used.",
+		],
+	},
+	{
 		version: "0.5.2",
 		items: [
 			"Onhand Free: a free Onhand account raises your daily limit to more than three times as much. Onhand offers it as you near the limit.",
