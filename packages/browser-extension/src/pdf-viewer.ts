@@ -1488,6 +1488,10 @@ async function pdfHighlightText(query: string, options: Record<string, any> = {}
 	if (failedPageNumbers.length) {
 		throw new Error(`PDF text search is incomplete: could not read pages ${failedPageNumbers.join(", ")}. No readable text matched: ${rawQuery}`);
 	}
+	// On a scan no quote can match. Said in the error, so the caller stops
+	// trying other wordings and is sent to a region mark instead.
+	const textLayer = await describePdfTextLayer().catch(() => null);
+	if (textLayer?.likelyScanned === true) throw new Error(`No visible text matched: ${rawQuery} (${PDF_SCAN_MISS_NOTE})`);
 	throw new Error(`No visible text matched: ${rawQuery}`);
 }
 
@@ -2596,6 +2600,9 @@ function parsePdfPageNumbers(options: Record<string, any> = {}) {
 }
 
 let cachedPdfTextLayerInfo: { extractableChars: number; checkedPages: number; failedPageNumbers: number[]; likelyScanned: boolean | null } | null = null;
+// Ends a missed highlight's error on a scan. The runtime looks for these
+// words (PDF_SCAN_PATTERN in browser-runtime.ts): keep the two in step.
+const PDF_SCAN_MISS_NOTE = "this PDF appears to be a scanned image without an extractable text layer, so no quote can match";
 
 // Distinguish "no matches" from "nothing searchable": a scanned/image-only
 // PDF has no text layer at all, and reporting a plain miss misleads the model
@@ -3098,6 +3105,10 @@ async function pdfReadPages(options: Record<string, any> = {}) {
 			rect: rectToObject(page.getBoundingClientRect()),
 		});
 	}
+	// Pages that were read and hold no text: say whether the PDF has any text at
+	// all. A scan has none, and "no text returned" alone reads like a failed
+	// load, so the model kept trying text tools on it.
+	const textLayer = !blocks.length && readPageNumbers.length && !failedPageNumbers.length ? await describePdfTextLayer().catch(() => null) : null;
 	return {
 		surface: "pdf",
 		viewer: "onhand-pdf-viewer",
@@ -3114,6 +3125,7 @@ async function pdfReadPages(options: Record<string, any> = {}) {
 		sections: await pdfSectionList(),
 		blocks,
 		text: blocks.map((block) => `[p. ${block.pageNumber}] ${block.text}`).join("\n\n").slice(0, maxChars),
+		...(textLayer ? { textLayer } : {}),
 	};
 }
 

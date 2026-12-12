@@ -89054,6 +89054,27 @@ function isFormulaOnlyHighlightText(value) {
   return Boolean(text) && (text.match(/[A-Za-z]{3,}/g) || []).length < 3 && /[=∫∑∏√^_\\]|[⁰-⁹₀-₉]/u.test(text);
 }
 var FORMULA_HIGHLIGHT_MISS_MESSAGE = "No visible text matched that formula: rendered math rarely reads back as the same text. Highlight the sentence that introduces or names the formula instead.";
+var PDF_SCAN_PATTERN = /scanned image without an extractable text layer/i;
+var PDF_SCAN_SENTENCE = "This PDF appears to be a scanned image without an extractable text layer, so text search and exact-text highlights cannot work here.";
+var PDF_SCAN_NEXT_STEP = "Tell the user it is a scan, ground the answer visually with browser_pdf_capture_page_image, and if a durable mark is warranted place a region mark: browser_highlight_text with a short descriptive label as text and pdfAnchor { pageNumber, regionRect: { left, top, width, height } } in 0-1 page fractions measured from the captured image.";
+var PDF_SCAN_HIGHLIGHT_MISS_MESSAGE = `No visible text matched: no quote can match here. ${PDF_SCAN_SENTENCE} ${PDF_SCAN_NEXT_STEP} Do not retry with other wordings.`;
+var isPdfScanMiss = (error2) => PDF_SCAN_PATTERN.test(String(error2?.message || error2 || ""));
+var PDF_NO_TEXT_PLAIN = "No PDF page text returned.";
+function pdfNoTextNotice(pages) {
+  const plain = PDF_NO_TEXT_PLAIN;
+  const readPages = (Array.isArray(pages?.readPageNumbers) ? pages.readPageNumbers : []).map(Number).filter((page) => page > 0);
+  const scanned = pages?.textLayer?.likelyScanned;
+  if (!readPages.length || typeof scanned !== "boolean") return plain;
+  if (scanned) return `${plain} ${PDF_SCAN_SENTENCE} ${PDF_SCAN_NEXT_STEP}`;
+  const pageCount = Number(pages.pageCount || 0);
+  const range = formatPageNumberRanges(readPages);
+  return `${plain} ${readPages.length === 1 ? "Page" : "Pages"} ${range}${pageCount ? ` of ${pageCount}` : ""} ${readPages.length === 1 ? "holds" : "hold"} no extractable text (pictures of pages, such as a cover or scanned slides), but other pages of this PDF do. Read further pages with browser_pdf_read_pages or search with browser_pdf_search, and look at ${readPages.length === 1 ? "this page" : "these pages"} with browser_pdf_capture_page_image.`;
+}
+function pdfNoTextPreflightContext(tabId, pages) {
+  const notice = pdfNoTextNotice(pages);
+  if (notice === PDF_NO_TEXT_PLAIN) return "";
+  return `Onhand already tried to read the opening pages of this PDF in its viewer for you (a browser_pdf_read_pages call on tabId ${tabId}) and found no text. ${notice.slice(PDF_NO_TEXT_PLAIN.length).trim()}`;
+}
 var HIDDEN_HIGHLIGHT_TEXT_PATTERN = /on the page but hidden/i;
 var HIDDEN_HIGHLIGHT_MISS_MESSAGE = "That passage is on the page but hidden (in a collapsed or inactive section), so it cannot be highlighted. Do not ask for it again: highlight a passage that is showing instead, or make the point without a mark.";
 function buildHighlightRetryCandidates(value) {
@@ -89408,6 +89429,7 @@ function classifyToolFailureTrace(trace, context = {}) {
   if (/only run on web or local-file tabs/.test(text)) return "tab_kind";
   if (/region highlight requires|instead of a region|region rect resolved/.test(text)) return "region";
   if (MISSING_ANNOTATION_ERROR_PATTERN.test(text)) return "stale_mark";
+  if (PDF_SCAN_PATTERN.test(text)) return "scanned";
   if (/no (visible )?(pdf |readable )?text matched|no visible interactive element matched|not found on (the )?page|could not (find|locate)|no match|saved source text is not currently loaded/.test(text)) {
     if (trace?.toolName !== "browser_highlight_text") return "no_match";
     if (/matched that formula/.test(text)) return "formula";
@@ -95707,8 +95729,8 @@ function formatOnePdfSearchForModel(search, limits) {
       return [
         miss,
         coverageLine,
-        "This PDF appears to be a scanned image without an extractable text layer, so text search and exact-text highlights cannot work here.",
-        "Tell the user it is a scan, ground the answer visually with browser_pdf_capture_page_image, and if a durable mark is warranted place a region mark: browser_highlight_text with a short descriptive label as text and pdfAnchor { pageNumber, regionRect: { left, top, width, height } } in 0-1 page fractions measured from the captured image."
+        PDF_SCAN_SENTENCE,
+        PDF_SCAN_NEXT_STEP
       ].join(" ");
     }
     return [
@@ -95818,10 +95840,10 @@ var PDF_READ_NEXT_STEP = "Next step: if you answer from this offscreen/deeper PD
 function formatPdfPagesForModel(details) {
   const pages = details.pages || details || {};
   const blocks = Array.isArray(pages.blocks) ? pages.blocks : [];
-  if (!blocks.length) return "No PDF page text returned.";
+  if (!blocks.length) return pdfNoTextNotice(pages);
   const text = blocks.map((block) => `[p. ${block.pageNumber || "?"}]
 ${String(block.text || "").trim()}`).filter(Boolean).join("\n\n");
-  if (!text) return "No PDF page text returned.";
+  if (!text) return pdfNoTextNotice(pages);
   const pageCount = Number(pages.pageCount || 0);
   const returned = formatPageNumberRanges(blocks.map((block) => block.pageNumber));
   const returnedCount = new Set(blocks.map((block) => Number(block.pageNumber)).filter((page) => page > 0)).size;
@@ -97518,6 +97540,7 @@ var __browserRuntimeTest = {
   assistantRoundToolCallsForTest: assistantRoundToolCalls,
   deterministicPdfReviewScopeForTest: deterministicPdfReviewScope,
   buildUnloadedPdfTabContextForTest: buildUnloadedPdfTabContext,
+  buildPdfNoTextContextForTest: pdfNoTextPreflightContext,
   providerRetryDelayMsForTest: providerRetryDelayMs,
   withModelStreamIdleTimeoutForTest: withModelStreamIdleTimeout,
   collectResearchScaffoldingTabIdsForTest: collectResearchScaffoldingTabIds,
@@ -98258,7 +98281,7 @@ function createTools(host, artifactHooks, prepareCommandParams = (params) => par
             return await runHighlightScanFallback({ ...effectiveParams, scanDeadline }, lastError);
           };
           let attemptedCandidateCount = 0;
-          const retryBudgetSpent = (lastError) => Boolean(lastError) && highlightRetryBudgetSpent(scanDeadline);
+          const retryBudgetSpent = (lastError) => Boolean(lastError) && (isPdfScanMiss(lastError) || highlightRetryBudgetSpent(scanDeadline));
           try {
             if (commandName === "highlight_text" && shouldTryHighlightScanFallbackBeforeOriginal(params?.text)) {
               try {
@@ -98289,6 +98312,7 @@ function createTools(host, artifactHooks, prepareCommandParams = (params) => par
             }
           } catch (error2) {
             if (commandName !== "highlight_text") throw error2;
+            if (isPdfScanMiss(error2) || isPdfScanMiss(lastHighlightError)) throw new Error(PDF_SCAN_HIGHLIGHT_MISS_MESSAGE);
             if (isFormulaOnlyHighlightText(params?.text) && /No visible text matched/i.test(String(error2?.message || error2))) {
               throw new Error(FORMULA_HIGHLIGHT_MISS_MESSAGE);
             }
@@ -98375,7 +98399,7 @@ function createTools(host, artifactHooks, prepareCommandParams = (params) => par
         try {
           highlighted = await withToolCommandTimeout(`${name} tool call`, HIGHLIGHT_TOOL_CALL_TIMEOUT_MS, executeCommand);
         } catch (error2) {
-          if (!alsoHighlight.length) throw error2;
+          if (!alsoHighlight.length || isPdfScanMiss(error2)) throw error2;
           missed = error2;
         }
         const guardrail = highlighted?.details?.guardrail || null;
@@ -101551,7 +101575,9 @@ function createOnhandBrowserRuntime(host) {
       const result = await requestHost.runCommand("pdf_read_pages", params);
       const pages = result?.pages || {};
       const readPages = (Array.isArray(pages.readPageNumbers) ? pages.readPageNumbers : []).map(Number).filter((page) => page > 0);
-      if (!readPages.length || !Number(pages.charCount || 0)) throw new Error("No PDF page text returned.");
+      if (!readPages.length || !Number(pages.charCount || 0)) {
+        throw Object.assign(new Error(pdfNoTextNotice(pages)), { modelContext: readPages.length ? pdfNoTextPreflightContext(tabId, pages) : "" });
+      }
       const readingNote = pdfReadingNote(activeRequest, prompt, toolName2, result);
       recordToolTraceEnd(toolName2, activityId, { details: readingNote ? { ...result, readingNote } : result }, false);
       appendActivity({ id: activityId, kind: "tool", label: getToolStatusMessage(toolName2), toolName: toolName2, state: "complete" });
@@ -101572,7 +101598,7 @@ function createOnhandBrowserRuntime(host) {
       host.log?.("PDF read preflight failed", error2);
       recordToolTraceEnd(toolName2, activityId, { details: { error: error2?.message || String(error2) } }, true);
       appendActivity({ id: activityId, kind: "tool", label: getToolStatusMessage(toolName2), toolName: toolName2, state: "error" });
-      return "";
+      return String(error2?.modelContext || "");
     }
   }
   async function runPdfPassagePreflight(prompt, tabId, fromPage, targetWindowId, requestHost = host) {

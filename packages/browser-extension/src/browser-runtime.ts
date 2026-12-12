@@ -1918,6 +1918,43 @@ function isFormulaOnlyHighlightText(value: unknown) {
 const FORMULA_HIGHLIGHT_MISS_MESSAGE =
 	"No visible text matched that formula: rendered math rarely reads back as the same text. Highlight the sentence that introduces or names the formula instead.";
 
+// A PDF made of page pictures (a scan) has no text to read, search or quote.
+// Only a failed search said so: the opening read failed without a word to the
+// model, which then answered from the page picture and tried a text highlight
+// that could not land (a reader stopped two such answers in a row). The
+// read, the search and a missed highlight now all give the same two sentences.
+// The viewer ends a missed highlight on a scan with the words of
+// PDF_SCAN_PATTERN (PDF_SCAN_MISS_NOTE in pdf-viewer.ts): keep them in step.
+const PDF_SCAN_PATTERN = /scanned image without an extractable text layer/i;
+const PDF_SCAN_SENTENCE = "This PDF appears to be a scanned image without an extractable text layer, so text search and exact-text highlights cannot work here.";
+const PDF_SCAN_NEXT_STEP =
+	"Tell the user it is a scan, ground the answer visually with browser_pdf_capture_page_image, and if a durable mark is warranted place a region mark: browser_highlight_text with a short descriptive label as text and pdfAnchor { pageNumber, regionRect: { left, top, width, height } } in 0-1 page fractions measured from the captured image.";
+const PDF_SCAN_HIGHLIGHT_MISS_MESSAGE = `No visible text matched: no quote can match here. ${PDF_SCAN_SENTENCE} ${PDF_SCAN_NEXT_STEP} Do not retry with other wordings.`;
+const isPdfScanMiss = (error: unknown) => PDF_SCAN_PATTERN.test(String((error as any)?.message || error || ""));
+
+// What a page read with no text means, from what the viewer found in the rest
+// of the PDF: a scan, pages of pictures in a PDF that has text elsewhere, or
+// (nothing known) the plain message.
+const PDF_NO_TEXT_PLAIN = "No PDF page text returned.";
+function pdfNoTextNotice(pages: any) {
+	const plain = PDF_NO_TEXT_PLAIN;
+	const readPages = (Array.isArray(pages?.readPageNumbers) ? pages.readPageNumbers : []).map(Number).filter((page: number) => page > 0);
+	const scanned = pages?.textLayer?.likelyScanned;
+	if (!readPages.length || typeof scanned !== "boolean") return plain;
+	if (scanned) return `${plain} ${PDF_SCAN_SENTENCE} ${PDF_SCAN_NEXT_STEP}`;
+	const pageCount = Number(pages.pageCount || 0);
+	const range = formatPageNumberRanges(readPages);
+	return `${plain} ${readPages.length === 1 ? "Page" : "Pages"} ${range}${pageCount ? ` of ${pageCount}` : ""} ${readPages.length === 1 ? "holds" : "hold"} no extractable text (pictures of pages, such as a cover or scanned slides), but other pages of this PDF do. Read further pages with browser_pdf_read_pages or search with browser_pdf_search, and look at ${readPages.length === 1 ? "this page" : "these pages"} with browser_pdf_capture_page_image.`;
+}
+
+// What the model is told before its first step when Onhand's own opening read
+// of the PDF found no text. Empty when nothing is known about why.
+function pdfNoTextPreflightContext(tabId: number, pages: any) {
+	const notice = pdfNoTextNotice(pages);
+	if (notice === PDF_NO_TEXT_PLAIN) return "";
+	return `Onhand already tried to read the opening pages of this PDF in its viewer for you (a browser_pdf_read_pages call on tabId ${tabId}) and found no text. ${notice.slice(PDF_NO_TEXT_PLAIN.length).trim()}`;
+}
+
 // The page toolkit reports a quote that is in the page but not showing (a
 // collapsed section, an inactive tab panel). No rewording of it can land, so
 // its fragments aren't tried and the model is told to move on: every retry
@@ -2419,6 +2456,9 @@ function classifyToolFailureTrace(trace: any, context: { pdf?: boolean } = {}) {
 	if (/region highlight requires|instead of a region|region rect resolved/.test(text)) return "region";
 	// A mark the turn asked for by id is not on the page, and could not be put back.
 	if (MISSING_ANNOTATION_ERROR_PATTERN.test(text)) return "stale_mark";
+	// The PDF is pictures of pages (a scan): nothing to read or quote. Its own
+	// name, apart from a PDF that did not load and from a quote that missed.
+	if (PDF_SCAN_PATTERN.test(text)) return "scanned";
 	if (/no (visible )?(pdf |readable )?text matched|no visible interactive element matched|not found on (the )?page|could not (find|locate)|no match|saved source text is not currently loaded/.test(text)) {
 		if (trace?.toolName !== "browser_highlight_text") return "no_match";
 		if (/matched that formula/.test(text)) return "formula";
@@ -11518,8 +11558,8 @@ function formatOnePdfSearchForModel(search: any, limits: { maxMatches: number; m
 			return [
 				miss,
 				coverageLine,
-				"This PDF appears to be a scanned image without an extractable text layer, so text search and exact-text highlights cannot work here.",
-				"Tell the user it is a scan, ground the answer visually with browser_pdf_capture_page_image, and if a durable mark is warranted place a region mark: browser_highlight_text with a short descriptive label as text and pdfAnchor { pageNumber, regionRect: { left, top, width, height } } in 0-1 page fractions measured from the captured image.",
+				PDF_SCAN_SENTENCE,
+				PDF_SCAN_NEXT_STEP,
 			].join(" ");
 		}
 		return [
@@ -11660,12 +11700,12 @@ const PDF_READ_NEXT_STEP =
 function formatPdfPagesForModel(details: any) {
 	const pages = details.pages || details || {};
 	const blocks = Array.isArray(pages.blocks) ? pages.blocks : [];
-	if (!blocks.length) return "No PDF page text returned.";
+	if (!blocks.length) return pdfNoTextNotice(pages);
 	const text = blocks
 		.map((block: any) => `[p. ${block.pageNumber || "?"}]\n${String(block.text || "").trim()}`)
 		.filter(Boolean)
 		.join("\n\n");
-	if (!text) return "No PDF page text returned.";
+	if (!text) return pdfNoTextNotice(pages);
 	// Which pages this is, out of how many: a model that is not told the
 	// document's length takes its first two pages for the document.
 	const pageCount = Number(pages.pageCount || 0);
@@ -13759,6 +13799,7 @@ export const __browserRuntimeTest = {
 	assistantRoundToolCallsForTest: assistantRoundToolCalls,
 	deterministicPdfReviewScopeForTest: deterministicPdfReviewScope,
 	buildUnloadedPdfTabContextForTest: buildUnloadedPdfTabContext,
+	buildPdfNoTextContextForTest: pdfNoTextPreflightContext,
 	providerRetryDelayMsForTest: providerRetryDelayMs,
 	withModelStreamIdleTimeoutForTest: withModelStreamIdleTimeout,
 	collectResearchScaffoldingTabIdsForTest: collectResearchScaffoldingTabIds,
@@ -14667,7 +14708,8 @@ function createTools(
 				};
 				let attemptedCandidateCount = 0;
 				// True once this call has a miss to report and no time for another try.
-				const retryBudgetSpent = (lastError: unknown) => Boolean(lastError) && highlightRetryBudgetSpent(scanDeadline);
+				// On a scan no wording can match, so the first miss is the answer.
+				const retryBudgetSpent = (lastError: unknown) => Boolean(lastError) && (isPdfScanMiss(lastError) || highlightRetryBudgetSpent(scanDeadline));
 				try {
 					if (commandName === "highlight_text" && shouldTryHighlightScanFallbackBeforeOriginal((params as any)?.text)) {
 						try {
@@ -14698,6 +14740,7 @@ function createTools(
 					}
 				} catch (error) {
 					if (commandName !== "highlight_text") throw error;
+					if (isPdfScanMiss(error) || isPdfScanMiss(lastHighlightError)) throw new Error(PDF_SCAN_HIGHLIGHT_MISS_MESSAGE);
 					if (isFormulaOnlyHighlightText((params as any)?.text) && /No visible text matched/i.test(String((error as any)?.message || error))) {
 						throw new Error(FORMULA_HIGHLIGHT_MISS_MESSAGE);
 					}
@@ -14789,7 +14832,8 @@ function createTools(
 			} catch (error) {
 				// A call that carries other passages still places them when its own
 				// passage is not found; the miss is reported with their results.
-				if (!alsoHighlight.length) throw error;
+				// Not on a scan, where the passages it carries cannot land either.
+				if (!alsoHighlight.length || isPdfScanMiss(error)) throw error;
 				missed = error;
 			}
 			const guardrail = (highlighted as any)?.details?.guardrail || null;
@@ -18418,7 +18462,11 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			const result = await requestHost.runCommand("pdf_read_pages", params);
 			const pages = result?.pages || {};
 			const readPages = (Array.isArray(pages.readPageNumbers) ? pages.readPageNumbers : []).map(Number).filter((page: number) => page > 0);
-			if (!readPages.length || !Number(pages.charCount || 0)) throw new Error("No PDF page text returned.");
+			if (!readPages.length || !Number(pages.charCount || 0)) {
+				// Read, and no text in it: the model is told what that means (a
+				// scan, or picture pages before the text) with the failed step.
+				throw Object.assign(new Error(pdfNoTextNotice(pages)), { modelContext: readPages.length ? pdfNoTextPreflightContext(tabId, pages) : "" });
+			}
 			// A comparison between whole sources: this excerpt is the document's
 			// opening, and the note says to read on before answering. Recorded
 			// with the read, as for a read the model asks for.
@@ -18455,7 +18503,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			host.log?.("PDF read preflight failed", error);
 			recordToolTraceEnd(toolName, activityId, { details: { error: (error as any)?.message || String(error) } }, true);
 			appendActivity({ id: activityId, kind: "tool", label: getToolStatusMessage(toolName), toolName, state: "error" });
-			return "";
+			return String((error as any)?.modelContext || "");
 		}
 	}
 
