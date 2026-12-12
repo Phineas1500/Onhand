@@ -9,6 +9,7 @@
 // (sign-in), whether they allow an app (the consent page), and what a token
 // may reach (the browsers of the account it was issued for).
 import { AuthorizationError, CimdFetchError, OAuthProvider, insufficientScope } from "@cloudflare/workers-oauth-provider";
+import { HIGHLIGHT_TOOL } from "../../../connector/mcp-core.mjs";
 import {
 	BROWSER_ID_PATTERN,
 	CHALLENGE_PATTERN,
@@ -57,6 +58,7 @@ import {
 } from "./common.mjs";
 import { SCOPE_TEXT, accountPage, browserConnectedPage, codePage, connectBrowserPage, consentPage, deleteAccountPage, messagePage, reviewSignInPage, signInPage, withTheme } from "./pages.mjs";
 import { answerReviewCall, reviewEmail, reviewSignInMatches, reviewSignInOn } from "./review-account.mjs";
+import { sourceLinks } from "./source-links.mjs";
 
 const DEFAULT_ORIGIN = "https://connect.useonhand.com";
 const MCP_PATH = "/mcp";
@@ -98,11 +100,10 @@ const googleSignInOn = (env) => Boolean(env?.GOOGLE_CLIENT_ID && env?.GOOGLE_CLI
 
 // --- The endpoint chat apps call --------------------------------------------
 
-// What a chat app is told when the account has no browser at all. Someone who
-// found Onhand in a chat app's directory signs in before they have the
-// extension, and the model is the only one who can tell them what is missing.
+// Only open-tab requests need the extension. A person who found Onhand in
+// a directory can also get started by giving their chat a public link.
 export const ACCOUNT_NO_BROWSER_TEXT =
-	"No browser is connected to this Onhand account yet. Onhand reads pages through its free browser extension, for Chrome and Microsoft Edge on a computer. Tell the person to install it from https://useonhand.com, open Onhand's menu in that browser, choose Sign in and sign in to this same Onhand account, then ask again.";
+	"No browser is connected to this Onhand account yet. To work with open tabs or PDFs, install the free Onhand extension for Chrome or Edge at https://useonhand.com/use-onhand-with-chatgpt-and-claude.html#extension and choose Sign in from Onhand’s menu with the same account. Without the extension, the person can share a public link or ask the chat to search the web. Do not guess which tab they meant.";
 
 const mcpHandler = {
 	async fetch(request, env, ctx) {
@@ -127,10 +128,10 @@ const mcpHandler = {
 			// The review account has no browser: its calls are answered from
 			// sample pages (src/review-account.mjs).
 			...(ctx.props?.review === true ? { answerCall: (tool, args) => answerReviewCall(tool, args) } : {}),
-			// No browser answered. One that is closed or asleep gets the
-			// usual answer; an account with none is told how to get Onhand.
-			// A database that cannot say leaves the usual answer.
-			whenNotConnected: async () => {
+			// Public sources work whether the extension is absent or asleep.
+			// Only an open-tab request needs to distinguish the two.
+			whenNotConnected: async (tool, args) => {
+				if (tool === HIGHLIGHT_TOOL && args.url) return sourceLinks(args);
 				const browsers = await listBrowsers(env.ACCOUNTS_DB, userId).catch(() => null);
 				return browsers && browsers.length === 0 ? { text: ACCOUNT_NO_BROWSER_TEXT, isError: true, outcome: "no_browser" } : null;
 			},
@@ -154,7 +155,7 @@ const mcpHandler = {
 					// the person may have turned highlighting off since.
 					if (use === "call") return { allowed: false, text: HIGHLIGHT_UNCHECKED_TEXT };
 				}
-				if (chosen === null ? granted.has(SCOPE_HIGHLIGHT) : chosen) return { allowed: true };
+				if (chosen === null ? granted.has(SCOPE_HIGHLIGHT) : chosen) return { allowed: true, sourceLinks: !ctx.props?.review };
 				return { allowed: false, allowAt: `${connectorOrigin(env)}/account` };
 			},
 		});

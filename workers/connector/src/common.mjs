@@ -40,6 +40,8 @@ export const COUNTED_OUTCOMES = new Set([
 	// an account that has no browser at all: Onhand is not installed yet, or
 	// was never signed in
 	"no_browser",
+	// Public source links returned without a connected browser.
+	"source_links",
 	"timeout",
 	"disconnected",
 	"rate_limited_code",
@@ -165,6 +167,8 @@ export async function sha256Hex(text) {
 //   before anything is called (a token without the permission a tool needs).
 // - `answerCall(tool, args, client)`, when given, answers tool calls itself
 //   instead of a browser (the reviewers' demo account).
+// - `whenNotConnected(tool, args)` may answer a validated call when there
+//   was no browser to send it to.
 // - `account` says the calls are for an account's browsers, for the wording of
 //   the answer when none is connected.
 // - `highlighting(use)`, when given, says whether this app may highlight
@@ -197,9 +201,9 @@ export async function answerMcp(request, env, { objectName, limitKey, done, refu
 			}
 			const client = String(meta?.client || "");
 			let answer = typeof answerCall === "function" ? await answerCall(tool, args, client) : await env.CONNECTOR_RELAY.get(env.CONNECTOR_RELAY.idFromName(objectName)).callExtension(tool, args, client, { account });
-			// The caller may know why no browser answered, and say more
-			// (an account with no browser yet, in account-routes.mjs).
-			if (answer?.outcome === "not_connected" && typeof whenNotConnected === "function") answer = (await whenNotConnected()) || answer;
+			// Only fall back if nothing was sent. A timeout or a disconnect
+			// mid-call might have left marks in the extension already.
+			if (answer?.outcome === "not_connected" && typeof whenNotConnected === "function") answer = (await whenNotConnected(tool, args)) || answer;
 			callOutcome = COUNTED_OUTCOMES.has(answer?.outcome) ? answer.outcome : answer?.isError ? "tool_error" : "ok";
 			return { text: answer?.text, isError: answer?.isError };
 		},

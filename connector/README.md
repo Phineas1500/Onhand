@@ -4,7 +4,7 @@ Lets an AI app you already use read the pages open in your browser and highlight
 
 There are two ways an app reaches Onhand. Each has its own switch in Onhand's settings, under **Other AI apps**, and both are off until you turn them on.
 
-- **Chat websites (ChatGPT, Claude).** They reach your browser through Onhand's relay. Setup steps: <https://useonhand.com/use-onhand-with-chatgpt-and-claude.html>. The relay's code is in `workers/connector/`.
+- **Chat websites (ChatGPT, Claude).** A signed-in app can turn exact quotes from public web sources into highlight links without an extension. For open tabs and PDFs, connect the extension through Onhand's relay. [Setup steps](https://useonhand.com/use-onhand-with-chatgpt-and-claude.html). The relay's code is in `workers/connector/`.
 - **A program on this computer (Claude Code, Codex and other agents that speak MCP over stdio).** That is `local-server.mjs` in this folder, described below. The relay is not involved and page text does not leave the computer on its way to the agent.
 
 How it works, what the relay sees, and how it is tested: [docs/CONNECTOR.md](../docs/CONNECTOR.md).

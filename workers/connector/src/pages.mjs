@@ -7,8 +7,8 @@ export const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (ch
 
 // What each permission lets an app do, in the reader's terms.
 export const SCOPE_TEXT = Object.freeze({
-	"pages:read": "See which pages are open in your browser and read the ones you ask about",
-	"pages:highlight": "Highlight passages and add notes on those pages",
+	"pages:read": "List and read open tabs only in browsers you connect",
+	"pages:highlight": "Create highlight links for public sources and mark up connected tabs with notes",
 });
 
 // Light and dark follow the system unless the page was given Onhand's own
@@ -23,6 +23,7 @@ const STYLE = `
 html,body{margin:0;background:var(--bg);color:var(--fg);font:18px/1.55 'New York','Charter','Iowan Old Style',Georgia,serif;-webkit-font-smoothing:antialiased}
 main{max-width:31rem;margin:0 auto;padding:clamp(2rem,9vh,5rem) 1.25rem 3rem}
 .brand{font:700 12px/1 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);margin:0 0 2rem}
+@media(max-width:540px){main{padding-top:1.5rem}.brand{margin-bottom:1.25rem}}
 h1{font-size:1.75rem;line-height:1.15;letter-spacing:-.01em;margin:0 0 .75rem;text-wrap:balance}
 h2{font-size:1.05rem;margin:2rem 0 .5rem}
 p{margin:0 0 1rem}
@@ -49,6 +50,7 @@ ul.plain li:first-child{border-top:0}
 .row-actions{display:flex;flex:0 0 auto;gap:.5rem}
 .check{display:flex;gap:.6rem;align-items:flex-start;margin:.6rem 0;font-size:1rem;color:var(--fg)}
 .check input{margin-top:.4rem}
+form:has(input[name=scope]:not(:checked)) + .example{display:none}
 .or{display:flex;align-items:center;gap:.8rem;color:var(--muted);font-size:.85rem;margin:1.5rem 0 0}
 .or::before,.or::after{content:"";flex:1;border-top:1px solid var(--line)}
 footer{margin-top:3rem;font-size:.8rem;color:var(--muted)}
@@ -126,11 +128,11 @@ export async function withTheme(request, response) {
 
 const hidden = (name, value) => `<input type="hidden" name="${escapeHtml(name)}" value="${escapeHtml(value)}">`;
 const notice = (text) => (text ? `<p class="notice" role="alert">${escapeHtml(text)}</p>` : "");
-// Said wherever someone signs in, since the first sign-in makes the account.
-// Where a person without Onhand gets it. In a new tab, so that the page they
-// are on (allowing an app, say) is still there when they come back.
-const GET_ONHAND_LINK = `<a href="https://useonhand.com" target="_blank" rel="noopener">useonhand.com</a>`;
+// Open the store separately so the reader can still finish consent.
+const EXTENSION_TIP = `<p><strong>Recommended for your own tabs and PDFs</strong><br>Install the free Onhand extension for <a href="https://chromewebstore.google.com/detail/ogjmncmkpgdkkcibdiacmagaehjohljb" target="_blank" rel="noopener noreferrer">Chrome</a> or <a href="https://microsoftedge.microsoft.com/addons/detail/icbhigkjjhkcheejmdfkfhiljnkommoj" target="_blank" rel="noopener noreferrer">Edge</a>. Choose <strong>Sign in</strong> from its menu and use this same account.</p>`;
+const FIRST_QUESTION = `<p><strong>Try it without the extension</strong><br>“Why does bread rise? Search the web and use Onhand to highlight the evidence in your sources.”</p>`;
 
+// Said wherever someone signs in, since the first sign-in makes the account.
 const AGREEMENT = `<p class="muted" style="margin-top:1.5rem">By signing in you agree to Onhand's <a href="https://useonhand.com/terms.html">Terms of Use</a> and <a href="https://useonhand.com/privacy.html">Privacy Policy</a>.</p>`;
 
 export function messagePage({ title, text, status = 200, link }) {
@@ -157,6 +159,7 @@ ${hidden("next", next)}
 <div class="actions"><button class="primary" type="submit">Send code</button></div>
 </form>`
 		: "";
+	const fromApp = next.split("?")[0] === "/authorize";
 	const lede = emailOn
 		? "Enter your email and we will send you a six-digit code. There is no password, and the first sign-in makes your account."
 		: "There is no password, and the first sign-in makes your account.";
@@ -164,13 +167,13 @@ ${hidden("next", next)}
 		title: "Sign in to Onhand",
 		status,
 		body: `<h1>Sign in to Onhand</h1>
-<p>${lede}</p>
+${fromApp ? `<p>Choose which apps can highlight web sources. Add the Onhand extension to use your own tabs and PDFs too.</p>` : ""}
+<p${fromApp ? ' class="muted"' : ""}>${lede}</p>
 ${notice(error)}
 ${google}
 ${google && emailForm ? `<p class="or">or</p>` : ""}
 ${emailForm}
 ${AGREEMENT}
-<p class="muted">An account is for connecting chat apps such as ChatGPT and Claude to your browser. The rest of Onhand works without one.</p>
 ${reviewOn ? `<p class="muted">Reviewing Onhand for a store or directory? <a href="/signin/review${next ? `?next=${encodeURIComponent(next)}` : ""}">Use the review sign-in</a>.</p>` : ""}`,
 	});
 }
@@ -221,6 +224,9 @@ ${hidden("next", next)}${hidden("email", email)}
 // description of the request; every string in it may come from the app.
 export function consentPage({ details, scopes, handle, user, formToken, hasBrowser, headers }) {
 	const name = escapeHtml(details.clientName);
+	const showSetup = !user.demo && !hasBrowser;
+	const canHighlight = scopes.includes("pages:highlight");
+	const scopeText = user.demo ? { "pages:read": "Read the two sample pages", "pages:highlight": "Highlight passages and add notes on the sample pages" } : SCOPE_TEXT;
 	const origin = details.clientDomain ? `Published by <strong>${escapeHtml(details.clientDomain)}</strong>.` : "This app gave its own name, which Onhand cannot check.";
 	// Reading is what connecting means, so it is stated; highlighting is a
 	// choice, and is left out when the app asked for reading alone.
@@ -228,29 +234,30 @@ export function consentPage({ details, scopes, handle, user, formToken, hasBrows
 		.filter((scope) => SCOPE_TEXT[scope])
 		.map((scope) =>
 			scope === "pages:read"
-				? `<p class="check"><span aria-hidden="true">✓</span> <span>${escapeHtml(SCOPE_TEXT[scope])}</span></p>`
-				: `<label class="check"><input type="checkbox" name="scope" value="${escapeHtml(scope)}" checked> <span>${escapeHtml(SCOPE_TEXT[scope])}</span></label>`,
+				? `<p class="check"><span aria-hidden="true">✓</span> <span>${escapeHtml(scopeText[scope])}</span></p>`
+				: `<label class="check"><input type="checkbox" name="scope" value="${escapeHtml(scope)}" checked> <span>${escapeHtml(scopeText[scope])}</span></label>`,
 		)
 		.join("");
 	return htmlPage({
 		title: `Connect ${details.clientName} to Onhand`,
 		headers,
-		body: `<h1>Let ${name} use Onhand in your browser?</h1>
-<p>${origin} Access goes to <strong>${escapeHtml(details.redirectHost)}</strong>.</p>
+		body: `<h1>Connect ${name} to Onhand?</h1>
+<p class="muted">${origin} Access goes to <strong>${escapeHtml(details.redirectHost)}</strong>.</p>
 ${details.redirectIsLoopback ? `<p class="notice"><strong>This gives access to an app on this computer.</strong> Continue only if you have just started connecting Onhand from that app.</p>` : ""}
 <form method="post" action="/authorize">
 ${hidden("handle", handle)}${hidden("form", formToken)}
 <div class="card">
-<p><strong>${name} will be able to:</strong></p>
 ${permissions}
-<p class="muted">It works while the browser with Onhand is open, and only on pages open there. Each page it reads is listed in Onhand's settings.</p>
+${!user.demo && canHighlight ? `<p class="muted">Without a connected browser, links include the quoted words. Anyone with the link can see them.</p>` : ""}
 </div>
-${user.demo ? `<p class="notice">This is the review account. It has no browser: the app will be answered from two sample pages.</p>` : hasBrowser ? "" : `<p class="notice">No browser is connected to this account yet. Onhand reads your pages through its free extension for Chrome and Edge: if you do not have it, get it at ${GET_ONHAND_LINK}. After this, choose Sign in on Onhand's menu and sign in there with the same email.</p>`}
+${user.demo ? `<p class="notice">This is the review account. It has no browser. The app will be answered from two sample pages.</p>` : ""}
+${showSetup ? EXTENSION_TIP : ""}
 <div class="actions">
 <button class="primary" name="decision" value="approve" type="submit">Allow</button>
 <button name="decision" value="deny" type="submit">Cancel</button>
 </div>
 </form>
+${showSetup && canHighlight ? `<div class="card example">${FIRST_QUESTION}</div>` : ""}
 <p class="muted" style="margin-top:1.5rem">Signed in as ${escapeHtml(user.email)}. You can change this or disconnect ${name} at any time on your <a href="/account">account page</a>.</p>`,
 	});
 }
@@ -318,15 +325,15 @@ export function accountPage({ user, browsers, apps, formToken, notice: note = ""
 							`<li><span>${escapeHtml(browser.label)}<br><span class="muted">Connected ${dateText(browser.createdAt)} · last seen ${dateText(browser.lastSeenAt)}</span></span><form method="post" action="/account/browsers/remove">${hidden("form", formToken)}${hidden("id", browser.id)}<button class="quiet" type="submit">Remove</button></form></li>`,
 					)
 					.join("")}</ul>`
-			: `<p class="muted">None yet. Open Onhand in your browser and choose <strong>Sign in</strong> on its menu. Onhand is a free extension for Chrome and Edge: if you do not have it, get it at ${GET_ONHAND_LINK}.</p>`;
+			: `<div class="card">${apps.some((app) => app.highlight) ? FIRST_QUESTION : ""}${EXTENSION_TIP}</div>`;
 	const appState = (app) =>
 		review
 			? app.highlight
 				? "Reads the sample pages, highlights and adds notes on them"
 				: "Reads the sample pages. Highlights and notes are off"
 			: app.highlight
-				? "Reads your open pages, highlights and adds notes on them"
-				: "Reads your open pages. Highlights and notes are off";
+				? "Creates source links and can read and highlight connected tabs"
+				: "Can read connected tabs. Highlights and notes are off";
 	const highlightForm = (app) =>
 		`<form method="post" action="/account/apps/highlight">${hidden("form", formToken)}${hidden("id", app.id)}${hidden("allow", app.highlight ? "0" : "1")}<button class="quiet" type="submit">${app.highlight ? "Stop highlights" : "Allow highlights"}</button></form>`;
 	const appActions = (app) => {
@@ -347,10 +354,10 @@ export function accountPage({ user, browsers, apps, formToken, notice: note = ""
 <p>Signed in as <strong>${escapeHtml(user.email)}</strong>.</p>
 ${notice(note)}
 <h2>Browsers</h2>
-<p class="muted">The browsers chat apps can reach through this account.</p>
+<p class="muted">${review || browsers.length ? "The browsers chat apps can reach through this account." : "No browser is connected yet. Your open tabs are private."}</p>
 ${browserRows}
 <h2>Connected apps</h2>
-<p class="muted">${review ? "The chat apps reviewers have connected to this account. The account is shared, so an app cannot be disconnected here, and its highlights can be allowed but not stopped." : "The chat apps you have allowed to read pages in those browsers, and whether each may highlight and add notes on them. If an app does not notice a change, start a new chat in it."}</p>
+<p class="muted">${review ? "The chat apps reviewers have connected to this account. The account is shared, so an app cannot be disconnected here, and its highlights can be allowed but not stopped." : "Stopping highlights also stops new source links. If an app does not notice a change, start a new chat in it."}</p>
 ${appRows}
 <h2>Account</h2>
 <div class="actions">

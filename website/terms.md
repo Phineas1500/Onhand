@@ -8,7 +8,7 @@ url: https://useonhand.com/terms.html
 
 These terms cover the Onhand browser extension, this website, and the services Onhand runs for it: Onhand Free, the connector's relay and the optional Onhand account. They are an agreement between you and the person who makes Onhand.
 
-Last updated: December 5, 2026
+Last updated: December 11, 2026
 
 [Summary](https://useonhand.com/terms.html#summary) [Who can use Onhand](https://useonhand.com/terms.html#eligibility) [Accounts](https://useonhand.com/terms.html#accounts) [AI providers and answers](https://useonhand.com/terms.html#ai) [Other AI apps](https://useonhand.com/terms.html#connector) [Acceptable use](https://useonhand.com/terms.html#use) [Your content](https://useonhand.com/terms.html#content) [Code and name](https://useonhand.com/terms.html#code) [Cost](https://useonhand.com/terms.html#cost) [Changes and ending](https://useonhand.com/terms.html#changes) [No warranty](https://useonhand.com/terms.html#warranty) [Limits on liability](https://useonhand.com/terms.html#liability) [Governing law](https://useonhand.com/terms.html#law) [Changes to these terms](https://useonhand.com/terms.html#updates) [Contact](https://useonhand.com/terms.html#contact)
 
@@ -30,7 +30,7 @@ Onhand's hosted services are not offered in every country or region. You may not
 
 ## Accounts
 
-Onhand works without an account. An account does two things: connecting another AI app, such as ChatGPT or Claude, to your browser needs one, and a browser signed in to one gets a higher daily limit on Onhand Free.
+Onhand works without an account. An account does two things: connecting another AI app, such as ChatGPT or Claude, to Onhand needs one, and a browser signed in to one gets a higher daily limit on Onhand Free.
 
 If you make an account:
 
@@ -52,7 +52,7 @@ If you use Onhand for coursework, following your school's and your instructor's 
 
 ## Other AI apps (the connector)
 
-The connector is off until you turn it on. While it is on, the AI apps you connect, such as ChatGPT or Claude, can read the pages open in your browser and highlight them.
+Apps you connect to Onhand can make links to passages in public sources if you allow highlights. Without a connected browser, those links include the quoted words and anyone with a link can see them. To let an app read your open tabs, you also need to connect your browser through the extension.
 
 -   Those apps are run by other companies under their own terms and privacy policies. Onhand does not control what they do with what they read, so connect only apps you trust.
 -   Apps reach your browser through your Onhand account. An app you allow keeps that access until you remove it on the account page, sign that browser out or turn the connector off.
@@ -93,7 +93,7 @@ Onhand is free, and there is nothing to buy in the extension. If you sponsor Onh
 
 Onhand may add, change or remove features, and may suspend or stop Onhand Free, the connector's relay, accounts or all of Onhand, at any time. Where practical, a notice will be posted on this site or in the release notes before something people rely on goes away.
 
-You can stop at any time by removing the extension. Deleting your account on the account page removes it from Onhand's servers.
+You can disconnect chat apps on your account page and remove the extension at any time. Deleting your account on the account page removes it from Onhand's servers.
 
 Onhand may suspend or end your access to its hosted services if you break these terms, if the law requires it, or to protect the service or other people.
 

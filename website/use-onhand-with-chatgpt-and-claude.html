@@ -4,11 +4,11 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>Use Onhand with ChatGPT and Claude — Onhand</title>
-<meta name="description" content="Connect ChatGPT or Claude to Onhand so the chat you already use can read the page you have open and highlight the passages behind its answer. Setup steps and what is shared." />
+<meta name="description" content="Get links to highlighted passages in the web sources ChatGPT or Claude uses. Add the Onhand extension for your own tabs, PDFs and margin notes." />
 <link rel="canonical" href="https://useonhand.com/use-onhand-with-chatgpt-and-claude.html" />
 <meta property="og:url" content="https://useonhand.com/use-onhand-with-chatgpt-and-claude.html" />
 <meta property="og:title" content="Use Onhand with ChatGPT and Claude — Onhand" />
-<meta property="og:description" content="Connect ChatGPT or Claude to Onhand so the chat you already use can read the page you have open and highlight the passages behind its answer. Setup steps and what is shared." />
+<meta property="og:description" content="Get links to highlighted passages in the web sources ChatGPT or Claude uses. Add the Onhand extension for your own tabs, PDFs and margin notes." />
 <meta property="og:image" content="https://useonhand.com/og-image.jpg" />
 <meta property="og:type" content="article" />
 <meta name="twitter:card" content="summary_large_image" />
@@ -43,10 +43,10 @@
   "mainEntity": [
     {
       "@type": "Question",
-      "name": "Can ChatGPT or Claude read the page I have open?",
+      "name": "Do I need the extension?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "Yes, with Onhand connected. Choose Sign in on Onhand's menu to make a free Onhand account, then install the Onhand Page Highlights plugin in ChatGPT, or add Onhand to Claude as a custom connector, and sign in to the same account there. The chat can then read the page or PDF open in your browser and highlight the passages its answer relies on."
+        "text": "You can get links to highlighted passages in public web sources without it. To read your own tabs and PDFs, add margin notes or keep highlights in Onhand history, connect the Chrome or Edge extension."
       }
     },
     {
@@ -54,23 +54,23 @@
       "name": "Does this cost anything or use Onhand Free's daily limit?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "No. Onhand runs no AI model for this: the model is the one in your chat app, on your plan there. Onhand only reads the page and draws the highlights, and Onhand Free's daily limit is not used."
+        "text": "No. Your chat app uses its own model on your plan there. These requests do not count toward Onhand Free's daily limit."
       }
     },
     {
       "@type": "Question",
-      "name": "Do I need an Onhand account for this?",
+      "name": "Why sign in to Onhand?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "Yes. A chat app's servers find your browser through an Onhand account, so connecting ChatGPT or Claude needs one. It is free, you sign in with Google or a code sent to your email address, and it holds your email address and which browsers and apps you connected, never your pages. The rest of Onhand works without an account."
+        "text": "Your free account controls which chat apps can make source links and which can reach a browser you connect. You can turn off highlights or disconnect an app at any time."
       }
     },
     {
       "@type": "Question",
-      "name": "What can a connected chat app see?",
+      "name": "Can a chat app see my tabs as soon as I install the plugin?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "The titles and sites of the pages open in your browser, and the text of any open page it reads, not only the one you ask about. Tabs in private windows are left out of the list. Every page an app reads is listed in Onhand's options, under Other AI apps."
+        "text": "No. You need to connect a browser through the extension. Once connected, an allowed app can list and read open pages while the browser is running and the switch is on."
       }
     },
     {
@@ -78,7 +78,7 @@
       "name": "Does page text go through Onhand's servers?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "Yes. A chat website cannot reach your browser directly, so page text passes through Onhand's relay on its way to the chat app. The relay passes it on and does not store it."
+        "text": "Yes. For public highlights, your chat sends the address and excerpts to Onhand's relay. When an app reads a connected tab, the page text also passes through the relay. The relay does not store it."
       }
     },
     {
@@ -86,7 +86,7 @@
       "name": "Does it work in Firefox?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "Not yet. The connector is available in Chrome and Edge."
+        "text": "You can open direct links to public passages in browsers that support text fragments. Connecting your own tabs through the extension is available in Chrome and Edge."
       }
     }
   ]
@@ -126,15 +126,13 @@
   <section class="legal-hero">
     <div class="container">
       <div class="section-eyebrow"><span class="mc">☞</span><span>Other AI apps</span></div>
-      <h1>Let ChatGPT or Claude read and highlight the page you have open.</h1>
-      <p>If you already do your thinking in ChatGPT or Claude, you can connect it to Onhand. Ask the chat about the page or PDF open in your browser: it reads the page through Onhand, answers as usual, and Onhand highlights the passages the answer relies on, each with a link from the chat straight to the passage. The model is your chat app's; Onhand reads the page and draws the marks.</p>
+      <h1>See the passages behind a ChatGPT or Claude answer.</h1>
+      <p>Ask your chat to search the web and highlight its sources with Onhand. Follow a link in the answer to see the passage on the original page. You can start with a free Onhand account and no extension.</p>
       <div class="hero-ctas guide-ctas">
-        <a class="btn-primary" href="https://chromewebstore.google.com/detail/ogjmncmkpgdkkcibdiacmagaehjohljb" target="_blank" rel="noopener" data-onhand-store-link>
-          <span class="mc" style="font-size:20px">☞</span>
-          <span>Add to Chrome</span>
-        </a>
+        <a class="btn-primary" href="https://chatgpt.com/plugins/plugin_asdk_app_6b14622338c08191ad9574e856367e9b" target="_blank" rel="noopener">Add to ChatGPT</a>
+        <a class="btn-secondary" href="#claude">Set up Claude</a>
       </div>
-      <p class="hero-note">Needs Onhand 0.5.1 or later and a free Onhand account, in Chrome or <a href="https://microsoftedge.microsoft.com/addons/detail/icbhigkjjhkcheejmdfkfhiljnkommoj" target="_blank" rel="noopener">Edge</a>. Experimental, and off until you turn it on.</p>
+      <p>Want to use your own tabs and PDFs? We recommend the <a href="#extension">Onhand extension for Chrome and Edge</a>.</p>
     </div>
   </section>
 
@@ -142,107 +140,44 @@
     <div class="container">
       <article class="legal-card">
         <section class="legal-section">
-          <h2>What you get</h2>
-          <ul>
-            <li><strong>The chat reads your page:</strong> the article, paper or PDF open in your browser, including pages you are signed in to. Nothing to paste or upload.</li>
-            <li><strong>Highlights on the page:</strong> the passages the answer relies on are marked where they are, with a short note beside each.</li>
-            <li><strong>Links from the answer:</strong> each highlight has a link the chat can cite. Following it takes you to the passage in your browser.</li>
-            <li><strong>Several tabs in one question:</strong> ask the chat to compare two open pages and it reads and marks each.</li>
-            <li><strong>Pages the chat found by searching:</strong> it can save highlights for them. Such a page opens only when you follow one of those links, or choose Restore pages for that conversation in Onhand.</li>
-          </ul>
-        </section>
-
-        <section class="legal-section">
-          <h2>1. Sign in, in Onhand</h2>
-          <ol>
-            <li>Open Onhand's side panel: click the Onhand icon in your browser's toolbar.</li>
-            <li>Open the menu at the top of the panel (the three dots) and choose <strong>Sign in</strong>.</li>
-            <li>A tab opens on connect.useonhand.com. Sign in with Google, or with a code sent to your email address, then choose <strong>Connect this browser</strong>.</li>
-          </ol>
-          <p>
-            That turns the connector on for this browser. The same
-            <strong>Sign in</strong> is in Onhand's options page, under
-            <strong>Other AI apps</strong>, along with the switch that turns
-            the connector off.
-          </p>
-          <p>
-            The first sign-in makes your Onhand account. It is free, has no
-            password, and holds your email address and which browsers and
-            apps you connected, never your pages. A chat app finds your
-            browser through it, which is why the connector needs one. The
-            rest of Onhand works without an account.
-          </p>
-          <p>
-            The address Claude asks for in the next step is
-            <code>https://connect.useonhand.com/mcp</code>. It is the same
-            for everyone and is no secret: signing in is what makes it reach
-            your browser and no one else's.
-          </p>
-        </section>
-
-        <section class="legal-section">
-          <h2>2. Add Onhand to your chat app</h2>
-          <p>
-            In ChatGPT, Onhand is a plugin you install from ChatGPT's
-            directory. In Claude you add it as a custom connector. Their
-            menus change from time to time.
-          </p>
-          <h3>Claude</h3>
-          <ol>
-            <li>In Claude, open <strong>Plugins</strong> and choose <strong>Add</strong>.</li>
-            <li>Choose <strong>Add custom connector</strong>.</li>
-            <li>Give it the address <code>https://connect.useonhand.com/mcp</code>. Claude fills in a name from the address ("Useonhand MCP"): change it to Onhand. Leave the sign-in fields as Claude sets them.</li>
-            <li>Choose <strong>Add</strong>, then <strong>Connect</strong>.</li>
-            <li>Claude sends you to Onhand. Sign in to the same account and choose <strong>Allow</strong>.</li>
-            <li>Claude asks before each use of a tool at first. To change that, open Onhand's <strong>Permissions</strong> in Claude and choose <strong>Always allow</strong> for the tools you are happy for it to use without asking: reading the open page, listing your open tabs, and highlighting.</li>
-          </ol>
-          <p class="compare-note">
-            Steps checked in Claude on December 4, 2026. Available on
-            Claude's free and paid plans; the free plan allows one custom
-            connector. On a Team or Enterprise plan an owner adds it for the
-            organization.
-            <a href="https://claude.com/docs/connectors/custom/add-unlisted" target="_blank" rel="nofollow noopener">Claude's instructions</a>
-          </p>
+          <h2>Connect your chat app</h2>
+          <p>Sign in to Onhand with Google or a code sent by email. Your first sign-in creates your account. Keep highlights checked when you choose <strong>Allow</strong>. You can change permissions for each app on your <a href="https://connect.useonhand.com/account">account page</a>.</p>
           <h3>ChatGPT</h3>
           <ol>
-            <li>Open <a href="https://chatgpt.com/plugins/plugin_asdk_app_6b14622338c08191ad9574e856367e9b" target="_blank" rel="noopener">Onhand Page Highlights</a> in ChatGPT's plugin directory.</li>
-            <li>Choose <strong>Install plugin</strong>.</li>
-            <li>ChatGPT opens Onhand in a new tab. Sign in to the same account and choose <strong>Allow</strong>.</li>
+            <li>Open <a href="https://chatgpt.com/plugins/plugin_asdk_app_6b14622338c08191ad9574e856367e9b" target="_blank" rel="noopener">Onhand Page Highlights</a> by Onhand in the plugin directory. The plugin named just “Onhand” is a different product.</li>
+            <li>Choose <strong>Install plugin</strong>, then sign in to Onhand and choose <strong>Allow</strong>.</li>
           </ol>
-          <p class="compare-note">
-            In ChatGPT's plugin directory since December 7, 2026. If you
-            search the directory instead of following the link, look for the
-            full name, Onhand Page Highlights, by Onhand: a plugin named only
-            "Onhand" is a different product.
-          </p>
-          <p>
-            The page where you choose Allow names the app and lets you leave
-            highlighting out, so the app can read your pages but not mark
-            them. You can change that later for each app on your
-            <a href="https://connect.useonhand.com/account">account page</a>,
-            which <strong>Manage account</strong> on Onhand's menu opens.
-          </p>
+          <h3 id="claude" style="scroll-margin-top:84px">Claude</h3>
+          <ol>
+            <li>Open <strong>Customize</strong> and select <strong>Connectors</strong>. Choose <strong>Add</strong>, then <strong>Custom</strong> and <strong>Web</strong>. In versions with a Plugins menu, choose <strong>Add custom connector</strong>.</li>
+            <li>Name it Onhand and enter <code>https://connect.useonhand.com/mcp</code>. Keep the default authentication settings and choose <strong>Add</strong>.</li>
+            <li>Choose <strong>Connect</strong>, sign in to Onhand and choose <strong>Allow</strong>.</li>
+          </ol>
+          <p class="compare-note">On a managed plan, an owner may need to add the connector first. <a href="https://support.claude.com/en/articles/11176164-use-connectors-to-extend-claude-s-capabilities" target="_blank" rel="nofollow noopener">Claude's instructions</a></p>
         </section>
 
         <section class="legal-section">
-          <h2>3. Ask about a page</h2>
-          <p>
-            Keep the page open in the browser where Onhand is installed, then
-            ask in your chat, for example:
-          </p>
-          <ul>
-            <li>"Read the page I have open and highlight the passage that explains why the bridge collapsed."</li>
-            <li>"Compare the two papers I have open and mark where they disagree."</li>
-          </ul>
-          <p>
-            The chat app asks before it uses Onhand the first time. The
-            highlights appear on the page, and Onhand's history keeps them in
-            a session named after the app.
-          </p>
+          <h2>Try a web search without the extension</h2>
+          <p>“Why does bread rise? Search the web and use Onhand to highlight the evidence in your sources.”</p>
+          <p>Your chat reads the sources and sends Onhand the public page address and exact words to highlight. Onhand can only make links for passages the chat sends it. If the answer has ordinary citations, ask the chat to use Onhand for those sources.</p>
+          <p>Open a link in the answer. If your browser finds the words, it scrolls to them and highlights them. Try a <a href="./privacy.html#:~:text=An%20account%20never%20holds%20page%20text%2C%20page%20titles%20or%20page%20addresses." target="_blank" rel="noopener noreferrer">sample highlight in our privacy policy</a>.</p>
+          <p>These links contain the quoted words, so anyone with a link can see them. A page can open without a highlight if it changed, the quote is inexact, or the site or browser does not support text highlights. Onhand does not check the match or save notes or history for these links.</p>
+        </section>
+
+        <section class="legal-section" id="extension">
+          <h2>Recommended for your own tabs and PDFs</h2>
+          <p>The free extension lets your chat read and compare pages you already have open, including pages you are signed in to. You get highlights with margin notes and a history you can reopen in Onhand.</p>
+          <ol>
+            <li>Install Onhand for <a href="https://chromewebstore.google.com/detail/ogjmncmkpgdkkcibdiacmagaehjohljb" target="_blank" rel="noopener" data-onhand-store-link>Chrome</a> or <a href="https://microsoftedge.microsoft.com/addons/detail/icbhigkjjhkcheejmdfkfhiljnkommoj" target="_blank" rel="noopener" data-onhand-store-link data-onhand-fixed-store="edge">Edge</a> on your computer. Tab access requires version 0.5.1 or later.</li>
+            <li>Click Onhand in your browser toolbar. Open the three-dot menu in its side panel and choose <strong>Sign in</strong>.</li>
+            <li>Use the same Onhand account you connected in chat and choose <strong>Connect this browser</strong>. This turns on the switch under <strong>Other AI apps</strong> in Onhand's settings.</li>
+          </ol>
+          <p>Keep your tabs open and try “Compare the two papers I have open and mark where they disagree.”</p>
+          <p>With the extension connected, Onhand also saves highlights for public sources your chat finds. Open those links in that browser or choose <strong>Restore pages</strong> in Onhand.</p>
         </section>
 
         <section class="legal-section">
-          <h2>What a connected app can see</h2>
+          <h2>What a connected app can see in your browser</h2>
           <ul>
             <li><strong>Your open pages:</strong> the titles and sites of the pages open in your browser, and the text of any of them it reads, not only the one you asked about. Tabs in private windows are left out of the list, and the chat's own tab is never read.</li>
             <li><strong>A record of every read:</strong> each page an app reads is listed in Onhand's options, under Other AI apps, so nothing is read out of your sight. The list says which page and when, not what the page says.</li>
@@ -258,9 +193,9 @@
         <section class="legal-section">
           <h2>Turn it off, or remove an app</h2>
           <ul>
-            <li><strong>Turn it off:</strong> switch it off in Onhand's options page, under Other AI apps. Nothing can reach your browser while it is off, and you stay signed in for when you turn it back on.</li>
+            <li><strong>Turn it off:</strong> switch it off in Onhand's options page, under Other AI apps. Chat apps lose access to your tabs. They can still make public source links if you allow highlights.</li>
             <li><strong>Let an app read but not highlight, or allow it later:</strong> on your <a href="https://connect.useonhand.com/account">account page</a>, choose <strong>Stop highlights</strong> or <strong>Allow highlights</strong> beside the app. If the app does not notice the change, start a new chat in it.</li>
-            <li><strong>Remove one app:</strong> your <a href="https://connect.useonhand.com/account">account page</a> lists the apps and browsers on your account. Removing an app there ends its access at once, and you can remove the connector in the chat app as well.</li>
+            <li><strong>Remove one app:</strong> your <a href="https://connect.useonhand.com/account">account page</a> lists the apps and browsers on your account. Removing an app ends its access. Direct links to public passages already in your chat still work.</li>
             <li><strong>Sign this browser out:</strong> choose <strong>Sign out</strong> on Onhand's menu, or remove the browser on your account page.</li>
             <li><strong>Delete the account:</strong> on your account page. Your email address and the lists of browsers and apps are deleted with it.</li>
             <li><strong>Clear the record:</strong> choose <strong>Clear this list</strong> under the list of pages read, and delete the app's sessions in Onhand's history to remove its highlights.</li>
@@ -273,8 +208,7 @@
             Onhand 0.5.0 connected a chat app with a private link you pasted
             into it. Newer versions use an account instead, and a private
             link stops reaching your browser once Onhand updates. Remove the
-            old Onhand connector in your chat app, then follow the two steps
-            above.
+            old Onhand connector in your chat app, then connect the app again with your Onhand account.
           </p>
         </section>
 
@@ -282,28 +216,28 @@
           <h2>Common questions</h2>
           <div class="guide-faq">
             <div class="faq-item">
-              <h3>Can ChatGPT or Claude read the page I have open?</h3>
-              <p>Yes, with Onhand connected. Choose Sign in on Onhand's menu to make a free Onhand account, then install the Onhand Page Highlights plugin in ChatGPT, or add Onhand to Claude as a custom connector, and sign in to the same account there. The chat can then read the page or PDF open in your browser and highlight the passages its answer relies on.</p>
+              <h3>Do I need the extension?</h3>
+              <p>You can get links to highlighted passages in public web sources without it. To read your own tabs and PDFs, add margin notes or keep highlights in Onhand history, connect the Chrome or Edge extension.</p>
             </div>
             <div class="faq-item">
               <h3>Does this cost anything or use Onhand Free's daily limit?</h3>
-              <p>No. Onhand runs no AI model for this: the model is the one in your chat app, on your plan there. Onhand only reads the page and draws the highlights, and Onhand Free's daily limit is not used.</p>
+              <p>No. Your chat app uses its own model on your plan there. These requests do not count toward Onhand Free's daily limit.</p>
             </div>
             <div class="faq-item">
-              <h3>Do I need an Onhand account for this?</h3>
-              <p>Yes. A chat app's servers find your browser through an Onhand account, so connecting ChatGPT or Claude needs one. It is free, you sign in with Google or a code sent to your email address, and it holds your email address and which browsers and apps you connected, never your pages. The rest of Onhand works without an account.</p>
+              <h3>Why sign in to Onhand?</h3>
+              <p>Your free account controls which chat apps can make source links and which can reach a browser you connect. You can turn off highlights or disconnect an app at any time.</p>
             </div>
             <div class="faq-item">
-              <h3>What can a connected chat app see?</h3>
-              <p>The titles and sites of the pages open in your browser, and the text of any open page it reads, not only the one you ask about. Tabs in private windows are left out of the list. Every page an app reads is listed in Onhand's options, under Other AI apps.</p>
+              <h3>Can a chat app see my tabs as soon as I install the plugin?</h3>
+              <p>No. You need to connect a browser through the extension. Once connected, an allowed app can list and read open pages while the browser is running and the switch is on.</p>
             </div>
             <div class="faq-item">
               <h3>Does page text go through Onhand's servers?</h3>
-              <p>Yes. A chat website cannot reach your browser directly, so page text passes through Onhand's relay on its way to the chat app. The relay passes it on and does not store it.</p>
+              <p>Yes. For public highlights, your chat sends the address and excerpts to Onhand's relay. When an app reads a connected tab, the page text also passes through the relay. The relay does not store it.</p>
             </div>
             <div class="faq-item">
               <h3>Does it work in Firefox?</h3>
-              <p>Not yet. The connector is available in Chrome and Edge.</p>
+              <p>You can open direct links to public passages in browsers that support text fragments. Connecting your own tabs through the extension is available in Chrome and Edge.</p>
             </div>
           </div>
         </section>
