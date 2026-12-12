@@ -26169,9 +26169,9 @@ async function pdfHighlightText(query, options = {}) {
   const targetPageNumber = pdfAnchorPageNumber(options.pdfAnchor);
   if (targetPageNumber) await ensurePageRendered(targetPageNumber);
   async function applyHighlightToPage(page, nearMatch = null) {
-    const textLayer = page.querySelector(".textLayer");
-    if (!textLayer) return null;
-    const match = nearMatch || findMappedTextRange(textLayer, rawQuery, occurrence, options.pdfAnchor?.textQuote);
+    const textLayer2 = page.querySelector(".textLayer");
+    if (!textLayer2) return null;
+    const match = nearMatch || findMappedTextRange(textLayer2, rawQuery, occurrence, options.pdfAnchor?.textQuote);
     if (!match) return null;
     const rects = rangeRectsForPage(match.range, page);
     if (!rects.length) return null;
@@ -26252,6 +26252,8 @@ async function pdfHighlightText(query, options = {}) {
   if (failedPageNumbers.length) {
     throw new Error(`PDF text search is incomplete: could not read pages ${failedPageNumbers.join(", ")}. No readable text matched: ${rawQuery}`);
   }
+  const textLayer = await describePdfTextLayer().catch(() => null);
+  if (textLayer?.likelyScanned === true) throw new Error(`No visible text matched: ${rawQuery} (${PDF_SCAN_MISS_NOTE})`);
   throw new Error(`No visible text matched: ${rawQuery}`);
 }
 async function findNearPdfTextMatch(rawQuery, pages) {
@@ -27187,6 +27189,7 @@ function parsePdfPageNumbers(options = {}) {
   return [...new Set(values)].sort((a, b) => a - b);
 }
 var cachedPdfTextLayerInfo = null;
+var PDF_SCAN_MISS_NOTE = "this PDF appears to be a scanned image without an extractable text layer, so no quote can match";
 async function describePdfTextLayer() {
   if (cachedPdfTextLayerInfo) return cachedPdfTextLayerInfo;
   const pageCount = Number(pdfDocument?.numPages || 0);
@@ -27595,6 +27598,7 @@ async function pdfReadPages(options = {}) {
       rect: rectToObject(page.getBoundingClientRect())
     });
   }
+  const textLayer = !blocks.length && readPageNumbers.length && !failedPageNumbers.length ? await describePdfTextLayer().catch(() => null) : null;
   return {
     surface: "pdf",
     viewer: "onhand-pdf-viewer",
@@ -27610,7 +27614,8 @@ async function pdfReadPages(options = {}) {
     truncated: usedChars >= maxChars,
     sections: await pdfSectionList(),
     blocks,
-    text: blocks.map((block) => `[p. ${block.pageNumber}] ${block.text}`).join("\n\n").slice(0, maxChars)
+    text: blocks.map((block) => `[p. ${block.pageNumber}] ${block.text}`).join("\n\n").slice(0, maxChars),
+    ...textLayer ? { textLayer } : {}
   };
 }
 function isPrivateIpv4Address(hostname) {

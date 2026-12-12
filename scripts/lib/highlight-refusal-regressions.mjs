@@ -90,6 +90,10 @@ export async function runHighlightRefusalRegressions({ installChromeStorageStub 
 	// A PDF tool aimed at a web page (a course site's file page).
 	assert.equal(reasons([failed("browser_pdf_search", "That tab is a web page, not a PDF in Onhand's viewer, so the PDF tools have nothing to read there. Read it with the page tools. If it links to a PDF file, open that link with browser_open_pdf_in_onhand_viewer (pdfUrl) and use the tab id it returns.")]), "pdf_search:not_pdf*1");
 	assert.equal(reasons([failed("browser_pdf_read_pages", "No PDF page text returned.")]), "pdf_read_pages:pdf_load*1");
+	// A scan has its own name, on the read and on a highlight that could not land.
+	assert.equal(reasons([failed("browser_pdf_read_pages", "No PDF page text returned. This PDF appears to be a scanned image without an extractable text layer, so text search and exact-text highlights cannot work here.")]), "pdf_read_pages:scanned*1");
+	assert.equal(reasons([failed("browser_highlight_text", "No visible text matched: no quote can match here. This PDF appears to be a scanned image without an extractable text layer, so text search and exact-text highlights cannot work here.")]), "highlight_text:scanned*1");
+	assert.equal(reasons([failed("browser_pdf_read_pages", "No PDF page text returned. Pages 1-12 of 40 hold no extractable text (pictures of pages, such as a cover or scanned slides), but other pages of this PDF do.")]), "pdf_read_pages:pdf_load*1");
 	assert.equal(reasons([failed("browser_open_pdf_in_onhand_viewer", "Onhand PDF viewer failed to load the PDF: Invalid PDF structure.")]), "open_pdf_in_onhand_viewer:pdf_load*1");
 	assert.equal(
 		reasons([failed("browser_open_pdf_in_onhand_viewer", "Onhand PDF viewer failed to load the PDF: Unexpected server response (403).")]),

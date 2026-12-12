@@ -478,7 +478,9 @@ mark it, such as a viewer without a text layer or an embed inside a web
 page), `tab_kind` (a tab that is not a web page), `region` (a region
 highlight the PDF viewer turned down), `not_pdf` (an address that looked
 like a PDF and was a web page), `pdf_load` (the viewer could not load or
-read the PDF), `expired_link` (a PDF's download link had stopped working
+read the PDF), `scanned` (the PDF is pictures of pages with no text in it,
+so a read came back empty or a quote had nothing to match), `expired_link`
+(a PDF's download link had stopped working
 and the browser held no copy of the file to open instead) and `download` (an
 address the browser saved as a file instead of opening, where the file was not
 a PDF Onhand could open). Four name a tab that shows something other than the

@@ -1100,6 +1100,10 @@ async function assertPdfViewerShowNoteKeepsExpandedLayoutOrder() {
 	assert.match(source, /function describePdfTextLayer/, "the viewer must diagnose missing text layers instead of reporting bare no-match results");
 	assert.match(source, /likelyScanned: extractableChars >= 40 \? false : failedPageNumbers\.length \? null : true/, "scan detection should distinguish near-zero text from failed extraction");
 	assert.match(source, /function pdfHighlightRegion/, "scanned pages need region marks (behavior doc §3.13)");
+	assert.match(source, /const textLayer = !blocks\.length && readPageNumbers\.length && !failedPageNumbers\.length \? await describePdfTextLayer\(\)\.catch\(\(\) => null\) : null;/, "a page read with no text says whether the PDF has any");
+	assert.match(source, /if \(textLayer\?\.likelyScanned === true\) throw new Error\(`No visible text matched: \$\{rawQuery\} \(\$\{PDF_SCAN_MISS_NOTE\}\)`\);/, "a missed highlight on a scan says it is a scan");
+	assert.match(source, /const PDF_SCAN_MISS_NOTE = "[^"]*scanned image without an extractable text layer[^"]*";/, "in the words the runtime looks for");
+	assert.match(await readFile(new URL("../packages/browser-extension/src/browser-runtime.ts", import.meta.url), "utf8"), /const PDF_SCAN_PATTERN = \/scanned image without an extractable text layer\/i;/, "the runtime's pattern for that message");
 	assert.match(source, /This page has extractable text; anchor with an exact text quote instead of a region\./, "region marks must be refused on text pages so citations stay verifiable");
 	assert.match(source, /if \(regionRect\) return await pdfHighlightRegion\(rawQuery, regionRect, options\);/, "region anchors must replay through the normal highlight path for zoom rebuilds and restores");
 	assert.match(source, /case "searchPdf":/, "PDF toolkit bridge should route full-document search");

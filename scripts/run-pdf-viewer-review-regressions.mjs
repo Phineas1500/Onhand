@@ -444,6 +444,24 @@ async function assertExtractionCoverage() {
 		pdfDocument: { numPages: 1, async getPage() { return { async getTextContent() { return { items: [] }; } }; } },
 	});
 	assert.equal((await blank.describePdfTextLayer()).likelyScanned, true, "a successfully extracted empty page remains a scanned-page candidate");
+	// A read of pages with no text says whether the PDF has any: "no text
+	// returned" alone read like a failed load, and a scan was never named.
+	const scanPages = pages.slice(0, 1);
+	// An override of the check replaces the production one (a loaded function would shadow it).
+	const scanRead = (overrides = {}) => loadFunctions(["normalizeText", "textFromPdfTextItems", "getPageTextContent", ...(overrides.describePdfTextLayer ? [] : ["describePdfTextLayer"]), "pdfReadPages"], {
+		...dependencies, pageTextContentCache: new Map(), cachedPdfTextLayerInfo: null,
+		pdfDocument: { numPages: 1, async getPage() { return { async getTextContent() { return { items: [] }; } }; } },
+		getPdfPages: () => scanPages, getPdfPageByNumber: () => scanPages[0], parsePdfPageNumbers: () => [1], ...overrides,
+	}).pdfReadPages();
+	const scan = await scanRead();
+	assert.equal(scan.charCount, 0);
+	assert.deepEqual(scan.readPageNumbers, [1]);
+	assert.equal(scan.textLayer?.likelyScanned, true, "a read that found no text reports the scan");
+	assert.equal("textLayer" in successfulRead, false, "a read with text carries no verdict");
+	assert.equal("textLayer" in read, false, "nor does a read with a page that failed");
+	const uncheckable = await scanRead({ describePdfTextLayer: async () => { throw new Error("check failed"); } });
+	assert.equal("textLayer" in uncheckable, false, "a check that fails leaves the read as it was");
+	assert.equal(uncheckable.charCount, 0);
 	const unavailable = loadFunctions(["normalizeText", "textFromPdfTextItems", "getPageTextContent"], {
 		...dependencies, pageTextContentCache: new Map(),
 		pdfDocument: { async getPage() { throw new Error("Page unavailable"); } },
@@ -561,14 +579,24 @@ async function assertCitationAndHighlightSearchSurvivePageFailures() {
 	assert.equal(await viewer.findPendingPageWithText("Target passage", failedPageNumbers), 3,
 		"a failed pending page must not hide a matching later page");
 	assert.deepEqual(failedPageNumbers, [2]);
+	let textLayerVerdict = async () => ({ likelyScanned: false });
 	const highlightViewer = loadFunctions(["pdfHighlightText", "findNearPdfTextMatch"], {
 		...dependencies, ...viewer, normalizePdfRegionRect: () => null, pdfAnchorPageNumber: () => null,
 		visibleEnough: () => false, window: { innerHeight: 600 },
+		describePdfTextLayer: () => textLayerVerdict(), PDF_SCAN_MISS_NOTE: constant("PDF_SCAN_MISS_NOTE"),
 	});
 	await assert.rejects(highlightViewer.pdfHighlightText("Absent passage"), /search is incomplete: could not read pages 2/,
 		"a pending-page miss must preserve the extraction failure instead of claiming a complete no-match");
 	failures.clear();
-	await assert.rejects(highlightViewer.pdfHighlightText("Absent passage"), /No visible text matched/);
+	await assert.rejects(highlightViewer.pdfHighlightText("Absent passage"), /^Error: No visible text matched: Absent passage$/);
+	// On a scan the miss says so: no other wording could land either.
+	textLayerVerdict = async () => ({ likelyScanned: true });
+	await assert.rejects(highlightViewer.pdfHighlightText("Absent passage."),
+		/^Error: No visible text matched: Absent passage\. \(this PDF appears to be a scanned image without an extractable text layer, so no quote can match\)$/);
+	textLayerVerdict = async () => ({ likelyScanned: null });
+	await assert.rejects(highlightViewer.pdfHighlightText("Absent passage"), /^Error: No visible text matched: Absent passage$/, "an unfinished check is not a verdict");
+	textLayerVerdict = async () => { throw new Error("check failed"); };
+	await assert.rejects(highlightViewer.pdfHighlightText("Absent passage"), /^Error: No visible text matched: Absent passage$/, "a check that fails leaves the plain miss");
 	// Unrendered pages of a long PDF hold a text layer for find-in-page. A
 	// highlight compares their PDF.js text and never walks those layers.
 	assert.deepEqual(layerLookups.filter((selector) => /textLayer/.test(selector)), [], "a highlight leaves the text layers of unrendered pages alone");

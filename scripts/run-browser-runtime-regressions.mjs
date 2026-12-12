@@ -5187,6 +5187,26 @@ async function assertConstitutionPromptContract() {
 	assert.match(scannedPdfSearchText, /scanned image without an extractable text layer/, "zero-match searches on scans must diagnose the missing text layer, not imply the terms are absent");
 	assert.match(scannedPdfSearchText, /regionRect/, "the scan diagnosis should teach the region-mark fallback");
 	assert.match(scannedPdfSearchText, /browser_pdf_capture_page_image/, "the scan diagnosis should point at visual grounding");
+	// A reader's first two answers on a scan were stopped: only a failed
+	// search said the PDF was a scan. A page read with no text says it too.
+	const scannedPages = { pageCount: 9, readPageNumbers: [1, 2, 3], blocks: [], charCount: 0, textLayer: { extractableChars: 0, checkedPages: 9, failedPageNumbers: [], likelyScanned: true } };
+	const scannedPdfReadText = formatToolResultForModel("browser_pdf_read_pages", { pages: scannedPages });
+	assert.match(scannedPdfReadText, /^No PDF page text returned\. This PDF appears to be a scanned image without an extractable text layer/, "a read of a scan names the scan");
+	assert.match(scannedPdfReadText, /browser_pdf_capture_page_image[\s\S]*regionRect/, "and gives the same next step as the search: the page picture, then a region mark");
+	const picturePagesText = formatToolResultForModel("browser_pdf_read_pages", { pages: { ...scannedPages, pageCount: 40, textLayer: { extractableChars: 400, checkedPages: 6, failedPageNumbers: [], likelyScanned: false } } });
+	assert.match(picturePagesText, /Pages 1–3 of 40 hold no extractable text[\s\S]*other pages of this PDF do/, "picture pages before the text are not called a scan");
+	assert.doesNotMatch(picturePagesText, /scanned image without/);
+	assert.match(formatToolResultForModel("browser_pdf_read_pages", { pages: { ...scannedPages, readPageNumbers: [4], pageCount: 40, textLayer: { likelyScanned: false } } }), /Page 4 of 40 holds no extractable text[\s\S]*look at this page with browser_pdf_capture_page_image/);
+	assert.equal(formatToolResultForModel("browser_pdf_read_pages", { pages: { pageCount: 9, readPageNumbers: [1], blocks: [], charCount: 0 } }), "No PDF page text returned.", "with nothing known about the rest of the PDF the plain message stays");
+	assert.equal(formatToolResultForModel("browser_pdf_read_pages", { pages: { pageCount: 9, readPageNumbers: [1], blocks: [], charCount: 0, textLayer: { likelyScanned: null } } }), "No PDF page text returned.", "an unfinished check is not a verdict");
+	{
+		const { __browserRuntimeTest: scanTest } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+		const upFront = scanTest.buildPdfNoTextContextForTest(31, scannedPages);
+		assert.match(upFront, /^Onhand already tried to read the opening pages of this PDF in its viewer for you \(a browser_pdf_read_pages call on tabId 31\) and found no text\. This PDF appears to be a scanned image/, "the model hears it before its first step");
+		assert.match(upFront, /regionRect/);
+		assert.doesNotMatch(upFront, /No PDF page text returned/);
+		assert.equal(scanTest.buildPdfNoTextContextForTest(31, { readPageNumbers: [1], blocks: [], charCount: 0 }), "", "nothing is added when the read says nothing about the PDF's text");
+	}
 	assert.match(
 		formatToolResultForModel("browser_navigate", {
 			tab: { id: 9, title: "spiff.cis.rit.edu", url: "http://spiff.cis.rit.edu/paper.pdf" },
@@ -8542,6 +8562,38 @@ async function assertHighlightMissOnLongPageReturnsBeforeTimeout() {
 	assert.match(`${toolTrace.error || ""}`, /No visible text matched|not currently loaded/);
 	assert.ok(host.calls.some((call) => call.name === "run_js" && String(call.args.expression || "").includes("maxY")), "the page scan ran");
 	assert.ok(Date.now() - startedAt < 12000, `the miss took ${Date.now() - startedAt} ms`);
+}
+
+async function assertScannedPdfHighlightMissStopsAtOnce() {
+	// On a scan no wording can match. The first miss ends the call (no other
+	// wordings, no page scan), and the model is sent to a region mark.
+	installChromeStorageStub();
+	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+	const viewerUrl = `chrome-extension://onhand-test/pdf-viewer.html?url=${encodeURIComponent("https://example.test/scan.pdf")}`;
+	const host = createReplayHost({ tabs: [replaySmokeTab({ id: 31, windowId: 4, title: "scan.pdf", url: viewerUrl })] });
+	const runCommand = host.runCommand.bind(host);
+	host.runCommand = async (name, args) => {
+		if (name === "highlight_text") {
+			host.calls.push({ name, args });
+			throw new Error(`No visible text matched: ${args.text} (this PDF appears to be a scanned image without an extractable text layer, so no quote can match)`);
+		}
+		return await runCommand(name, args);
+	};
+	const runtime = createOnhandBrowserRuntime(host);
+	await runtime.updateSettings({ aiProvider: "onhand-smoke", aiModel: "onhand-smoke-1", aiApiKey: "test", authMode: "api-key" });
+	await runtime.submitPrompt({ prompt: "Try to highlight Alpha smoke content.", displayPrompt: "scan miss smoke", attachments: [], learningMode: false, targetWindowId: 4 });
+	const completedState = await waitForRuntimeCompletion(runtime);
+	assert.equal(completedState?.activeRequestId, null, "runtime did not complete the scan-miss regression");
+	const store = getStoredStore();
+	const turn = store.sessions[store.currentSessionId].turns[0];
+	const traces = (turn.toolTraces || []).filter((trace) => trace.toolName === "browser_highlight_text");
+	assert.ok(traces.length >= 1, "the missed highlight keeps a trace");
+	assert.equal(traces[0].state, "error");
+	assert.match(traces[0].error || "", /^No visible text matched: no quote can match here\. This PDF appears to be a scanned image without an extractable text layer/, "the miss says the PDF is a scan");
+	assert.match(traces[0].error || "", /pdfAnchor \{ pageNumber, regionRect/, "and how to place a region mark");
+	assert.match(traces[0].error || "", /Do not retry with other wordings\./);
+	assert.equal(host.calls.filter((call) => call.name === "highlight_text").length, traces.length, "each highlight call reaches the viewer once: no other wordings are tried");
+	assert.equal(host.calls.some((call) => call.name === "run_js" && String(call.args.expression || "").includes("maxY")), false, "and the page is not scanned for the quote");
 }
 
 async function assertFailedToolTraceSummarizesError() {
@@ -12141,6 +12193,12 @@ async function assertPdfQuestionsReadOpeningPagesDuringPreparation() {
 	assert.equal(trace?.state, "complete", "the read is recorded as a completed browser_pdf_read_pages call");
 	const selection = await run("What does this mean?");
 	assert.equal(selection.host.calls.some((call) => call.name === "pdf_read_pages" && call.args.startPage === 1 && call.args.maxChars === 8000), false, "selection questions keep using the selection");
+	// A scan: the read is recorded as failed, with the reason in its own words.
+	Object.assign(pdfReadPages, { readPageNumbers: [1, 2, 3, 4, 5, 6], charCount: 0, blocks: [], textLayer: { extractableChars: 0, checkedPages: 6, failedPageNumbers: [], likelyScanned: true } });
+	const scan = await run("Summarize this and highlight the key points");
+	const scanTrace = scan.turn.toolTraces?.find((candidate) => candidate.toolName === "browser_pdf_read_pages" && String(candidate.toolCallId || candidate.id || "").startsWith("tool:preflight:"));
+	assert.equal(scanTrace?.state, "error", "a read that found no text is not recorded as a completed read");
+	assert.match(String(scanTrace?.error || scanTrace?.resultSummary || ""), /scanned image without an extractable text layer/, "and its record says the PDF is a scan");
 }
 
 async function assertMarkupWithMarginNotesBypassesOptionalNoteBudget() {
@@ -15739,6 +15797,7 @@ async function main() {
 	await runRuntimeReviewRegressions({ createOnhandBrowserRuntime: (await import("../packages/browser-extension/onhand-runtime.bundle.js")).createOnhandBrowserRuntime, installChromeStorageStub, createReplayHost, replaySmokeTab, getStoredStore, storedStoreEntries });
 	await assertSessionReplayRestore();
 	await assertFailedToolTraceSummarizesError();
+	await assertScannedPdfHighlightMissStopsAtOnce();
 	await assertHighlightMissOnLongPageReturnsBeforeTimeout();
 	await assertSelectedPdfAnchorIsReusedForPromptHighlight();
 	await assertAnswerMarksCarryPageMoveDetails();
