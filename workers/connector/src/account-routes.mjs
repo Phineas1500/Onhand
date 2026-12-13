@@ -131,9 +131,12 @@ const mcpHandler = {
 			// Public sources work whether the extension is absent or asleep.
 			// Only an open-tab request needs to distinguish the two.
 			whenNotConnected: async (tool, args) => {
-				if (tool === HIGHLIGHT_TOOL && args.url) return sourceLinks(args);
 				const browsers = await listBrowsers(env.ACCOUNTS_DB, userId).catch(() => null);
-				return browsers && browsers.length === 0 ? { text: ACCOUNT_NO_BROWSER_TEXT, isError: true, outcome: "no_browser" } : null;
+				const none = Boolean(browsers) && browsers.length === 0;
+				// The links say why they are links: no extension yet, or a
+				// browser that is not open.
+				if (tool === HIGHLIGHT_TOOL && args.url) return sourceLinks(args, { browser: !browsers ? "unknown" : none ? "none" : "away" });
+				return none ? { text: ACCOUNT_NO_BROWSER_TEXT, isError: true, outcome: "no_browser" } : null;
 			},
 			// Reading is the base of every permission: a token without it
 			// calls nothing.
