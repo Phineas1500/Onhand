@@ -1115,6 +1115,41 @@ await test("saved pages: the tool takes an address or a tab number, not both", (
 	assert.match(INSTRUCTIONS, /Pass that code as chat on every later highlight_on_page call/);
 });
 
+// What a chat app is told: the server's instructions, and each tool's name,
+// description and inputs. Claude's and ChatGPT's directories reviewed these
+// words, and a relay that serves other words is reviewed again. So a change
+// here is a decision of its own, taken with that in mind. Once it is taken,
+// replace the fingerprint below with the one the failure prints. Wording for
+// something new can wait behind a switch, as the source-link wording does
+// (SOURCE_LINK_WORDING in workers/connector/wrangler.toml).
+await test("wording: an app is told what the chat apps' directories reviewed, word for word, unless source-link wording is switched on", async () => {
+	const REVIEWED = "8da523c15c8c5bbba601841c8acb19c948d48ce390a2a655b0acd11d9675d4d1";
+	const served = createHash("sha256")
+		.update(JSON.stringify({ instructions: INSTRUCTIONS, tools: TOOLS, readOnlyInstructions: readOnlyInstructions("ADDRESS"), readOnlyTools: READ_ONLY_TOOLS }))
+		.digest("hex");
+	assert.equal(served, REVIEWED, `the server instructions or a tool's description or inputs changed (fingerprint now ${served}): see the comment above this test`);
+
+	// The other wording is served only on the host's word, and leaves the reviewed one as it was.
+	const told = async (highlighting) => ({
+		instructions: (await handleRpcMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {} } }, { highlighting })).response.result.instructions,
+		tools: (await handleRpcMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" }, { highlighting })).response.result.tools,
+	});
+	for (const answer of [{ allowed: true }, { allowed: true, sourceLinks: false }]) {
+		assert.deepEqual(await told(async () => answer), { instructions: INSTRUCTIONS, tools: TOOLS });
+	}
+	const source = await told(async () => ({ allowed: true, sourceLinks: true }));
+	assert.match(source.instructions, /This works without the extension/);
+	assert.notEqual(source.instructions, INSTRUCTIONS);
+	assert.deepEqual(source.tools.map((tool) => tool.name), TOOLS.map((tool) => tool.name));
+	for (const tool of source.tools) assert.notEqual(tool.description, TOOLS.find((usual) => usual.name === tool.name).description);
+	// The tab list says when to use it in the source wording's fewer words.
+	const tabs = source.tools.find((tool) => tool.name === "list_open_tabs").description;
+	assert.match(tabs, /Use it for questions about multiple open tabs, or to find which open page says something\. /);
+	assert.doesNotMatch(tabs, /comparing two articles/);
+	assert.match(tabs, /Requires a connected Onhand browser extension\.$/);
+	assert.equal(served, createHash("sha256").update(JSON.stringify({ instructions: INSTRUCTIONS, tools: TOOLS, readOnlyInstructions: readOnlyInstructions("ADDRESS"), readOnlyTools: READ_ONLY_TOOLS })).digest("hex"));
+});
+
 const freePort = () =>
 	new Promise((resolve) => {
 		const probe = net.createServer();

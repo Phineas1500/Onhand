@@ -9,7 +9,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
-import { HOST_PROOF_PREFIX, TOOLS, hmacHex, usageDay, usageProof } from "../connector/mcp-core.mjs";
+import { HOST_PROOF_PREFIX, INSTRUCTIONS, TOOLS, hmacHex, usageDay, usageProof } from "../connector/mcp-core.mjs";
 
 const require = createRequire(import.meta.url);
 const wranglerRequire = createRequire(require.resolve("wrangler/package.json"));
@@ -573,17 +573,30 @@ try {
 		assert.deepEqual(readerTokens.scope.split(" ").sort(), ["pages:highlight", "pages:read"]);
 		neverCounted.push(readerTokens.access_token, readerTokens.refresh_token);
 
-		const listed = await mcp(readerTokens.access_token, rpc("tools/list"));
-		assert.equal(listed.status, 200);
-		const offered = (await listed.json()).result.tools;
+		// What the app is told is what the directories reviewed, word for word:
+		// the wording written for source links waits on the relay's setting.
+		const described = async () => {
+			const listed = await mcp(readerTokens.access_token, rpc("tools/list"));
+			assert.equal(listed.status, 200);
+			const hello = (await (await mcp(readerTokens.access_token, rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "claude-ai", version: "1" } }))).json()).result;
+			assert.equal(hello.serverInfo.name, "onhand");
+			return { offered: (await listed.json()).result.tools, instructions: hello.instructions };
+		};
+		for (const setting of [{}, { SOURCE_LINK_WORDING: "off" }, { SOURCE_LINK_WORDING: "yes" }]) {
+			await setEnv(setting);
+			const usual = await described();
+			assert.deepEqual(usual.offered, JSON.parse(JSON.stringify(TOOLS)));
+			assert.equal(usual.instructions, INSTRUCTIONS);
+		}
+		await setEnv({ SOURCE_LINK_WORDING: "on" });
+		const { offered, instructions: sourceInstructions } = await described();
+		await setEnv({});
 		assert.deepEqual(offered.map((tool) => tool.name), TOOLS.map((tool) => tool.name));
 		const highlight = offered.find((tool) => tool.name === "highlight_on_page");
 		assert.match(highlight.description, /web search.*without the Onhand extension/);
 		assert.doesNotMatch(highlight.description, /\b(?:you|your|cite|markdown|must|never|always)\b/i);
 		assert.match(highlight.inputSchema.properties.url.description, /Works without an extension/);
-		const hello = (await (await mcp(readerTokens.access_token, rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "claude-ai", version: "1" } }))).json()).result;
-		assert.equal(hello.serverInfo.name, "onhand");
-		assert.match(hello.instructions, /go straight to highlight_on_page, without listing or reading tabs/);
+		assert.match(sourceInstructions, /go straight to highlight_on_page, without listing or reading tabs/);
 
 		for (const request of [toolCall("read_open_page"), toolCall("list_open_tabs"), toolCall("highlight_on_page", { tab: 2, highlights: source.highlights })]) {
 			const read = await mcp(readerTokens.access_token, request);
@@ -1271,6 +1284,14 @@ try {
 		const tokens = await (await call("/oauth/token", { form: { grant_type: "authorization_code", code: back.searchParams.get("code"), redirect_uri: client.redirectUri, client_id: client.id, code_verifier: verifier, resource: RESOURCE }, origin: "" })).json();
 		neverCounted.push(tokens.access_token, tokens.refresh_token);
 		const ask = async (name, args) => (await (await mcp(tokens.access_token, toolCall(name, args))).json()).result;
+
+		// A reviewer's app is told what was reviewed, whatever the relay's setting for source-link wording.
+		for (const wording of ["off", "on"]) {
+			await setEnv({ REVIEW_EMAIL: " Review@Example.com ", REVIEW_PASSWORD: password, SOURCE_LINK_WORDING: wording });
+			assert.deepEqual((await (await mcp(tokens.access_token, rpc("tools/list"))).json()).result.tools, JSON.parse(JSON.stringify(TOOLS)));
+			assert.equal((await (await mcp(tokens.access_token, rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {} }))).json()).result.instructions, INSTRUCTIONS);
+		}
+		await setEnv({ REVIEW_EMAIL: " Review@Example.com ", REVIEW_PASSWORD: password });
 
 		const tabs = await ask("list_open_tabs");
 		assert.equal(tabs.isError, false);
