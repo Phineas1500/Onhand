@@ -9,7 +9,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
-import { HOST_PROOF_PREFIX, TOOLS, hmacHex, usageDay, usageProof } from "../connector/mcp-core.mjs";
+import { HOST_PROOF_PREFIX, INSTRUCTIONS, TOOLS, hmacHex, usageDay, usageProof } from "../connector/mcp-core.mjs";
 
 const require = createRequire(import.meta.url);
 const wranglerRequire = createRequire(require.resolve("wrangler/package.json"));
@@ -496,6 +496,24 @@ try {
 	// An app the reader allowed to read only, and its tokens.
 	let readerOnlyApp;
 	let readOnlyTokens;
+	const source = {
+		url: "https://papers.example.org/report_(draft)?edition=2&lang=en#results:~:text=old",
+		highlights: [
+			{ quote: "  A well-known,  surprising (result) & more!  ", title: "Private title", note: "Private note" },
+			{ quote: "Café's 50% share #2 &text=other" },
+		],
+		chat: "privatechat",
+	};
+	const checkWelcome = (html) => {
+		assert.match(html, /Try it without the extension/);
+		assert.match(html, /Search the web and use Onhand/);
+		assert.match(html, /Recommended for your own tabs and PDFs/);
+		for (const store of ["chromewebstore.google.com", "microsoftedge.microsoft.com"]) {
+			assert.ok(html.includes(`href="https://${store}/`));
+			assert.match(html.split(`href="https://${store}/`)[1].split(">")[0], /target="_blank" rel="noopener noreferrer"/);
+		}
+		assert.match(html, /Sign in<\/strong> from its menu and use this same account/);
+	};
 	await test("allowing an app: sign in first, see who is asking and where access goes, and the app gets tokens only with the PKCE secret", async () => {
 		claude = await registerClient({ name: "Claude" });
 		const verifier = randomToken();
@@ -505,6 +523,7 @@ try {
 		const first = await call(path);
 		assert.equal(first.status, 303);
 		assert.equal(first.headers.get("location"), `/signin?next=${encodeURIComponent(path)}`);
+		assert.match(await (await call(first.headers.get("location"))).text(), /Choose which apps can highlight web sources/);
 		reader = await signIn("reader@example.com", { next: path });
 		assert.equal(reader.location, path);
 
@@ -512,16 +531,15 @@ try {
 		assert.equal(page.status, 200);
 		assert.equal(page.headers.get("x-frame-options"), "DENY");
 		const html = await page.text();
-		assert.match(html, /Let Claude use Onhand in your browser\?/);
+		assert.match(html, /Connect Claude to Onhand\?/);
 		assert.match(html, /Access goes to <strong>claude\.ai<\/strong>/);
 		assert.match(html, /gave its own name, which Onhand cannot check/);
-		assert.match(html, /read the ones you ask about/);
+		assert.match(html, /List and read open tabs only in browsers you connect/);
 		assert.match(html, /name="scope" value="pages:highlight" checked/);
-		// Someone who met Onhand in the app's directory has no extension yet:
-		// the notice says what Onhand is and where to get it, in a new tab so
-		// this page is still here afterwards.
-		assert.match(html, /No browser is connected to this account yet\. Onhand reads your pages through its free extension for Chrome and Edge/);
-		assert.match(html, /get it at <a href="https:\/\/useonhand\.com" target="_blank" rel="noopener">useonhand\.com<\/a>/);
+		assert.match(html, /Create highlight links for public sources/);
+		assert.match(html, /Anyone with the link can see them/);
+		assert.ok(html.indexOf("Recommended for your own tabs") < html.indexOf('value="approve"'));
+		checkWelcome(html);
 		assert.match(html, /Signed in as reader@example\.com/);
 
 		// The form is tied to this browser and this session.
@@ -555,26 +573,167 @@ try {
 		assert.deepEqual(readerTokens.scope.split(" ").sort(), ["pages:highlight", "pages:read"]);
 		neverCounted.push(readerTokens.access_token, readerTokens.refresh_token);
 
-		const listed = await mcp(readerTokens.access_token, rpc("tools/list"));
-		assert.equal(listed.status, 200);
-		assert.deepEqual((await listed.json()).result.tools.map((tool) => tool.name), TOOLS.map((tool) => tool.name));
-		const hello = await mcp(readerTokens.access_token, rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "claude-ai", version: "1" } }));
-		assert.equal((await hello.json()).result.serverInfo.name, "onhand");
+		// What the app is told is what the directories reviewed, word for word:
+		// the wording written for source links waits on the relay's setting.
+		const described = async () => {
+			const listed = await mcp(readerTokens.access_token, rpc("tools/list"));
+			assert.equal(listed.status, 200);
+			const hello = (await (await mcp(readerTokens.access_token, rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "claude-ai", version: "1" } }))).json()).result;
+			assert.equal(hello.serverInfo.name, "onhand");
+			return { offered: (await listed.json()).result.tools, instructions: hello.instructions };
+		};
+		for (const setting of [{}, { SOURCE_LINK_WORDING: "off" }, { SOURCE_LINK_WORDING: "yes" }]) {
+			await setEnv(setting);
+			const usual = await described();
+			assert.deepEqual(usual.offered, JSON.parse(JSON.stringify(TOOLS)));
+			assert.equal(usual.instructions, INSTRUCTIONS);
+		}
+		await setEnv({ SOURCE_LINK_WORDING: "on" });
+		const { offered, instructions: sourceInstructions } = await described();
+		await setEnv({});
+		assert.deepEqual(offered.map((tool) => tool.name), TOOLS.map((tool) => tool.name));
+		const highlight = offered.find((tool) => tool.name === "highlight_on_page");
+		assert.match(highlight.description, /web search.*without the Onhand extension/);
+		assert.doesNotMatch(highlight.description, /\b(?:you|your|cite|markdown|must|never|always)\b/i);
+		assert.match(highlight.inputSchema.properties.url.description, /Works without an extension/);
+		assert.match(sourceInstructions, /go straight to highlight_on_page, without listing or reading tabs/);
 
-		// Signed in, allowed, but no browser yet: the model is told what Onhand
-		// is and where the person gets it, since they may never have installed it.
-		const read = await mcp(readerTokens.access_token, toolCall("read_open_page"));
-		assert.equal(read.status, 200);
-		const answer = await read.json();
-		assert.equal(answer.result.isError, true);
-		assert.match(toolText(answer), /No browser is connected to this Onhand account yet\. Onhand reads pages through its free browser extension, for Chrome and Microsoft Edge/);
-		assert.match(toolText(answer), /install it from https:\/\/useonhand\.com/);
-		// Their account page says the same where it lists no browser.
-		const emptyAccount = await (await call("/account", { jar: reader.jar })).text();
-		assert.match(emptyAccount, /None yet\. Open Onhand in your browser and choose <strong>Sign in<\/strong> on its menu\. Onhand is a free extension for Chrome and Edge: if you do not have it, get it at <a href="https:\/\/useonhand\.com" target="_blank" rel="noopener">useonhand\.com<\/a>/);
+		for (const request of [toolCall("read_open_page"), toolCall("list_open_tabs"), toolCall("highlight_on_page", { tab: 2, highlights: source.highlights })]) {
+			const read = await mcp(readerTokens.access_token, request);
+			assert.equal(read.status, 200);
+			const answer = await read.json();
+			assert.equal(answer.result.isError, true);
+			assert.match(toolText(answer), /No browser is connected to this Onhand account yet/);
+			assert.match(toolText(answer), /extension for Chrome or Edge at https:\/\/useonhand\.com\/use-onhand-with-chatgpt-and-claude\.html#extension/);
+			assert.match(toolText(answer), /public link/);
+		}
+		checkWelcome(await (await call("/account", { jar: reader.jar })).text());
 		// Only POST, and only the endpoint itself.
 		assert.equal((await call("/mcp", { headers: { authorization: `Bearer ${readerTokens.access_token}` } })).status, 405);
 		assert.equal((await call("/mcp/extra/path", { body: rpc("tools/list"), headers: { authorization: `Bearer ${readerTokens.access_token}` } })).status, 404);
+	});
+
+	await test("an authorized app gets direct links for public sources without a browser, fetching nothing and leaking no notes", async () => {
+		const request = toolCall("highlight_on_page", source);
+		const before = outsideRequests.length;
+		assert.equal((await mcp("", request)).status, 401);
+		const result = await (await mcp(readerTokens.access_token, request, { "user-agent": "ChatGPT" })).json();
+		assert.equal(result.result.isError, false);
+		const links = toolText(result).split("\n").filter((line) => line.includes("Link: "));
+		const base = "https://papers.example.org/report_%28draft%29?edition=2&lang=en#results:~:text=";
+		// Both quotes are short and go whole, cut back to their outer letters
+		// (the first loses its "!").
+		assert.deepEqual(links, [
+			`1. Link: ${base}A%20well%2Dknown%2C%20surprising%20%28result%29%20%26%20more`,
+			`2. Link: ${base}Caf%C3%A9%27s%2050%25%20share%20%232%20%26text%3Dother`,
+		]);
+		assert.match(toolText(result), /has not verified/);
+		assert.doesNotMatch(toolText(result), /private|install|connect\.useonhand\.com/i);
+		// The last line says why these are links, as fact: no address, nothing
+		// told to the model, and the note that was sent is owned up to.
+		const why = toolText(result).split("\n").at(-1);
+		assert.match(why, /^No Onhand browser extension is connected to this account, so these are browser links only: nothing is placed on the page, and notes and history are not saved\. With the extension connected, Onhand places the highlights and notes on the page itself, and reads and marks the person's own open tabs and PDFs\. The note sent with one of these passages is not shown anywhere\.$/);
+		assert.doesNotMatch(why, /https?:|\byou\b|\btell\b|\bmust\b|\bfree\b|\bbetter\b|recommend/i);
+		const noNotes = toolText(await (await mcp(readerTokens.access_token, toolCall("highlight_on_page", { url: source.url, highlights: [{ quote: "Plain words only here" }] }))).json());
+		assert.doesNotMatch(noNotes, /not shown anywhere/, "a call without notes is told nothing about notes");
+		assert.match(noNotes, /:~:text=Plain%20words%20only%20here\n/);
+		neverCounted.push("papers.example.org", "surprising", "Private note", "Private title", source.chat);
+		assert.equal(outsideRequests.length, before);
+
+		const client = await registerClient({ name: "Sources read only" });
+		const restricted = await connectApp(reader.jar, client, { scope: "pages:read" });
+		assert.doesNotMatch(restricted.html, /Try it without the extension|Create highlight links/);
+		const denied = await (await mcp(restricted.access_token, request)).json();
+		assert.equal(denied.result.isError, true);
+		assert.doesNotMatch(toolText(denied), /:~:text=/);
+		assert.match(toolText(denied), /not to highlight/);
+	});
+
+	await test("a source link carries one clean sentence whole, and any other quote as opening and closing words a page sets as typed", async () => {
+		const { textDirective, sourceLinks } = await import("../workers/connector/src/source-links.mjs");
+		const sent = (quote) => decodeURIComponent(textDirective(quote));
+		// One sentence without a character that gets retyped: the whole of it,
+		// cut back to its outer letters. A sign that belongs to a word stays.
+		assert.equal(sent("The first problem is heat."), "The first problem is heat");
+		assert.equal(sent("On a summer afternoon the water in a shallow pool can warm by more than ten degrees before the tide returns."), "On a summer afternoon the water in a shallow pool can warm by more than ten degrees before the tide returns");
+		assert.equal(sent("the results (see Fig. 3.5) were not statistically significant in the second cohort [14]."), "the results (see Fig. 3.5) were not statistically significant in the second cohort [14");
+		assert.equal(sent("(see Fig. 3.5)"), "see Fig. 3.5");
+		assert.equal(sent("#2 of 50%"), "#2 of 50%");
+		// More than one sentence may run over a paragraph break, where no
+		// whole-quote link can match: six opening words, four closing words,
+		// and the browser highlights from one to the other.
+		assert.equal(sent("Snails seal their shells with a plate. The third problem is air, which dries the pool."), "Snails seal their shells with a,which dries the pool");
+		assert.equal(sent("One two three four five six. Seven eight nine ten."), "One two three four five six,Seven eight nine ten");
+		// Neither end is found across a paragraph break, so neither holds the
+		// end of a sentence: after a short first sentence the opening words are
+		// the next sentence's, and the same at the other end.
+		assert.equal(sent("It is preventable and curable. The infection is caused by a parasite and does not spread from person to person."), "The infection is caused by a,from person to person");
+		assert.equal(sent("The infection is caused by a parasite and does not spread from person to person. It is curable."), "The infection is caused by a,from person to person");
+		assert.equal(sent("As shown by Dr. Smith and others, the effect holds in every cohort that was studied there."), "Smith and others, the effect holds,that was studied there");
+		// Quotation marks, apostrophes, hyphens and dashes are typed differently
+		// from how a page sets them, so neither end holds one. At a phrase's
+		// outer edge they are cut off; inside, the end moves inward.
+		assert.equal(sent('"Warm water holds less oxygen there," she said - so limpets and anemones slow right down to save energy.'), "Warm water holds less oxygen there,down to save energy");
+		assert.equal(sent('She said - "warm water holds less oxygen" - so limpets and anemones slow right down to save energy.'), "so limpets and anemones slow right,down to save energy");
+		assert.equal(sent("The well-known result holds for every one of the cases they looked at, isn't that so?"), "result holds for every one of,cases they looked at");
+		assert.equal(sent('"It is written in C++," she said of the new parser, and nobody in the room objected.'), "she said of the new parser,in the room objected");
+		// No room for two such ends: the whole quote, and with it the longest
+		// sure stretch of six words or more as a second chance. Fewer words
+		// could be anywhere on the page.
+		assert.equal(sent("Symptoms usually start within 10\u201315 days of getting bitten by an infected mosquito."), "Symptoms usually start within 10\u201315 days of getting bitten by an infected mosquito&text=days of getting bitten by an infected mosquito");
+		assert.equal(sent("Caf\u00e9's 50% share of sales this year"), "Caf\u00e9's 50% share of sales this year&text=50% share of sales this year");
+		assert.equal(sent("Caf\u00e9's 50% share of sales"), "Caf\u00e9's 50% share of sales", "four sure words are too few to stand alone");
+		assert.equal(sent("It's well-known - isn't it?"), "It's well-known - isn't it");
+		assert.equal(sent("He agreed. So did she."), "He agreed. So did she", "two short sentences have no six words to open with");
+		// Nothing but punctuation, or a language written without spaces: as it came.
+		assert.equal(sent("?!"), "?!");
+		assert.equal(sent("\u4eca\u65e5\u306f\u6674\u308c\u3067\u3059\u3002"), "\u4eca\u65e5\u306f\u6674\u308c\u3067\u3059\u3002");
+		// The separators of a text directive never go out bare: one comma
+		// between two ends, or one "&text=" between two chances.
+		for (const quote of ["a, b - c & d, e-f g & h i j k l m n", "x&text=y a-b c,d e f g h i j k l m", "Plain words only here", "It's one, two & three - four five six seven eight", "Wow! What (a) 'result' * it was, they all said of it"]) {
+			const directive = textDirective(quote);
+			for (const piece of directive.split("&text=")) {
+				assert.doesNotMatch(piece.replace(/^[^,]*,/, ""), /[,&-]/);
+				assert.doesNotMatch(piece, /[&\-\s()!'*]/);
+			}
+			assert.ok(directive.split("&text=").length <= 2);
+		}
+		// With no room for the second chance, the whole quote goes alone; a
+		// clean sentence too long for a link goes as its two ends.
+		const retyped = `${"it's ".repeat(190)}${Array(6).fill("w".repeat(30)).join(" ")}`;
+		const start = "https://example.org/a#:~:text=";
+		const linkFor = (quote) => /Link: (\S+)/.exec(sourceLinks({ url: "https://example.org/a", highlights: [{ quote }] }).text)[1];
+		assert.ok(retyped.length <= 1200 && textDirective(retyped).includes("&text=") && (start + textDirective(retyped)).length > 2048);
+		assert.ok(linkFor(retyped).length <= 2048 && !linkFor(retyped).includes("&text="));
+		const clean = Array(100).fill("\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9").join(" ");
+		assert.ok(clean.length <= 1200 && (start + textDirective(clean)).length > 2048);
+		assert.match(linkFor(clean), /:~:text=[^,&]+,[^,&]+$/);
+		assert.ok(linkFor(clean).length < 1000);
+		// The line about why: each kind of account, and notes counted.
+		const ask = (highlights, browser) => sourceLinks({ url: "https://example.org/a", highlights }, browser ? { browser } : undefined).text.split("\n").at(-1);
+		assert.match(ask([{ quote: "Plain words only here" }], "none"), /^No Onhand browser extension is connected to this account, .* own open tabs and PDFs\.$/);
+		assert.match(ask([{ quote: "Plain words only here" }], "away"), /^The person's browser with Onhand is not open right now, .* own open tabs and PDFs\.$/);
+		assert.match(ask([{ quote: "Plain words only here" }]), /^No browser with Onhand is connected right now, so these are browser links only: nothing is placed on the page, and notes and history are not saved\.$/);
+		assert.match(ask([{ quote: "Plain words only here", note: "n" }], "none"), /The note sent with this passage is not shown anywhere\.$/);
+		assert.match(ask([{ quote: "Plain words only here", note: "n" }, { quote: "Other plain words here", note: " " }], "none"), /The note sent with one of these passages is not shown anywhere\.$/);
+		assert.match(ask([{ quote: "Plain words only here", note: "n" }, { quote: "Other plain words here", note: "m" }], "away"), /The notes sent with these passages are not shown anywhere\.$/);
+	});
+
+	await test("source links reject unsafe addresses and bad quotes without reflecting them into the answer", async () => {
+		const refused = async (args) => {
+			const result = await (await mcp(readerTokens.access_token, toolCall("highlight_on_page", args))).json();
+			assert.equal(result.result.isError, true);
+			assert.doesNotMatch(toolText(result), /:~:text=|privatechat|secret/);
+		};
+		for (const url of [
+			"file:///etc/hosts", "data:text/html,x", "javascript:alert(1)", "https://account:secret@example.org/",
+			"https://example.org/?access_token=secret", "https://example.org/#id_token=secret", "https://www.chatgpt.com/",
+			"https://example.org:8888/", "http://localhost/", "http://docs.local/", "https://intranet/",
+			"http://2130706433/", "https://[::1]/", "https://group.internal/", "http://chatgpt.com/c/123",
+			"https://claude.ai/", "https://connect.useonhand.com/go", "https://example.org/" + "x".repeat(500),
+		]) await refused({ ...source, url });
+		await refused({ ...source, tab: 3 });
+		for (const quote of [" ", "\ud800", "x".repeat(1201), "界".repeat(300)]) await refused({ ...source, highlights: [{ quote }] });
 	});
 
 	await test("an app's name is shown as text, a refusal goes back to the app, and a request the app got wrong is shown here and sent nowhere", async () => {
@@ -608,7 +767,7 @@ try {
 		cimdDocument = { client_id: CIMD_CLIENT_ID, client_name: "Chat Example", redirect_uris: [CIMD_CALLBACK], token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"], response_types: ["code"] };
 		const client = { id: CIMD_CLIENT_ID, redirectUri: CIMD_CALLBACK };
 		const tokens = await connectApp(reader.jar, client);
-		assert.match(tokens.html, /Let Chat Example use Onhand/);
+		assert.match(tokens.html, /Connect Chat Example to Onhand/);
 		assert.match(tokens.html, /Published by <strong>chat\.example<\/strong>/);
 		assert.ok(outsideRequests.includes("GET https://chat.example/oauth/client.json"));
 		assert.equal((await mcp(tokens.access_token, rpc("tools/list"))).status, 200);
@@ -725,6 +884,21 @@ try {
 		neverCounted.push(asked.access_token, asked.refresh_token);
 	});
 
+	await test("a connected browser keeps handling source URLs, including its own failures", async () => {
+		const previous = chromeSocket.answer;
+		try {
+			for (const isError of [false, true]) {
+				chromeSocket.answer = () => ({ text: "extension response", isError });
+				const answer = await (await mcp(readerTokens.access_token, toolCall("highlight_on_page", source))).json();
+				assert.equal(answer.result.isError, isError);
+				assert.equal(toolText(answer), "extension response");
+				assert.deepEqual(chromeSocket.calls.at(-1).args, source);
+			}
+		} finally {
+			chromeSocket.answer = previous;
+		}
+	});
+
 	await test("one person's token never reaches another person's browser", async () => {
 		const other = await signIn("other@example.com");
 		const tokens = await connectApp(other.jar, claude);
@@ -752,8 +926,14 @@ try {
 		assert.match(text, /No browser is connected to this Onhand account right now\. Ask the person to open the browser where Onhand is installed/);
 		assert.ok(!text.includes("useonhand.com") && !text.includes("install it"));
 		// With a browser on the account, no page tells them to get Onhand.
-		assert.ok(!awayTokens.html.includes("No browser is connected to this account yet"));
-		assert.ok(!(await (await call("/account", { jar: away.jar })).text()).includes("get it at"));
+		assert.doesNotMatch(awayTokens.html, /Recommended for your own tabs/);
+		assert.doesNotMatch(await (await call("/account", { jar: away.jar })).text(), /Recommended for your own tabs/);
+		const linked = await (await mcp(awayTokens.access_token, toolCall("highlight_on_page", source))).json();
+		assert.equal(linked.result.isError, false);
+		assert.match(toolText(linked), /:~:text=/);
+		// And the links say the browser is not open, not that there is none.
+		assert.match(toolText(linked), /\nThe person's browser with Onhand is not open right now, so these are browser links only: [^\n]* When it is open, Onhand places the highlights and notes on the page itself/);
+		assert.doesNotMatch(toolText(linked), /No Onhand browser extension is connected|useonhand\.com|install/);
 	});
 
 	let edge;
@@ -814,8 +994,8 @@ try {
 		const form = field(await page(), "form");
 		const full = await row("Claude");
 		const limited = await row("Reader Only");
-		assert.deepEqual([full.state, full.button, full.allow], ["Reads your open pages, highlights and adds notes on them", "Stop highlights", "0"]);
-		assert.deepEqual([limited.state, limited.button, limited.allow], ["Reads your open pages. Highlights and notes are off", "Allow highlights", "1"]);
+		assert.deepEqual([full.state, full.button, full.allow], ["Creates source links and can read and highlight connected tabs", "Stop highlights", "0"]);
+		assert.deepEqual([limited.state, limited.button, limited.allow], ["Can read connected tabs. Highlights and notes are off", "Allow highlights", "1"]);
 		// Allowing an app records the box as it was left.
 		assert.deepEqual(await kept(readerOnlyApp.id), [0]);
 
@@ -834,7 +1014,7 @@ try {
 		assert.deepEqual(await tools(readOnlyTokens.access_token), ALL);
 		assert.equal((await mark(readOnlyTokens.access_token)).result.isError, false);
 		assert.equal(marksSeen(), before + 1);
-		assert.deepEqual([(await row("Reader Only")).state, (await row("Reader Only")).button], ["Reads your open pages, highlights and adds notes on them", "Stop highlights"]);
+		assert.deepEqual([(await row("Reader Only")).state, (await row("Reader Only")).button], ["Creates source links and can read and highlight connected tabs", "Stop highlights"]);
 
 		// Stopped: an app that was allowed everything goes on reading and no longer highlights.
 		assert.equal((await call("/account/apps/highlight", { jar: reader.jar, form: { form, id: full.id, allow: "0" } })).status, 303);
@@ -956,7 +1136,10 @@ try {
 		const code = `code-${randomHex(6)}`;
 		googleCodes.set(code, typeof payload === "function" ? payload(target.searchParams.get("nonce")) : { ...payload, nonce: target.searchParams.get("nonce") });
 		const back = await call(`/signin/google/callback?${new URLSearchParams({ state: tamperState ? "someone-elses" : target.searchParams.get("state"), code })}`, { jar });
-		return { jar, target, back };
+		// Read here, not by the caller later: a body left unread can be gone
+		// by then (the test server's fetch cancels it when it tidies memory),
+		// which failed the refusals below in about one run in three.
+		return { jar, target, back, text: await back.text() };
 	}
 
 	await test("signing in with Google: the request names only what is needed, the answer must belong to this browser and to this relay, and the address must be verified", async () => {
@@ -983,7 +1166,7 @@ try {
 		];
 		for (const [attempt, words] of refusals) {
 			assert.equal(attempt.back.status, 400);
-			assert.match(await attempt.back.text(), words);
+			assert.match(attempt.text, words);
 			assert.ok(!attempt.jar.cookies.has("__Host-onhand-session"));
 		}
 		// Cancelled at Google.
@@ -1007,7 +1190,7 @@ try {
 		// A different Google account claiming the first address is not let in.
 		const taken = await googleSignIn(googleAnswer({ sub: "google-sub-someone-else", email: "both@example.com" }));
 		assert.equal(taken.back.status, 400);
-		assert.match(await taken.back.text(), /already has an Onhand account/);
+		assert.match(taken.text, /already has an Onhand account/);
 	});
 
 	// --- Leaving ---------------------------------------------------------------------------------
@@ -1095,12 +1278,20 @@ try {
 		const consent = await call(path, { jar });
 		const consentHtml = await consent.text();
 		assert.match(consentHtml, /This is the review account/);
-		assert.ok(!consentHtml.includes("No browser is connected to this account yet"));
+		assert.doesNotMatch(consentHtml, /Recommended for your own tabs|Try it without the extension/);
 		const approved = await call("/authorize", { jar, form: [["handle", field(consentHtml, "handle")], ["form", field(consentHtml, "form")], ["decision", "approve"], ["scope", "pages:highlight"]] });
 		const back = new URL(approved.headers.get("location"));
 		const tokens = await (await call("/oauth/token", { form: { grant_type: "authorization_code", code: back.searchParams.get("code"), redirect_uri: client.redirectUri, client_id: client.id, code_verifier: verifier, resource: RESOURCE }, origin: "" })).json();
 		neverCounted.push(tokens.access_token, tokens.refresh_token);
 		const ask = async (name, args) => (await (await mcp(tokens.access_token, toolCall(name, args))).json()).result;
+
+		// A reviewer's app is told what was reviewed, whatever the relay's setting for source-link wording.
+		for (const wording of ["off", "on"]) {
+			await setEnv({ REVIEW_EMAIL: " Review@Example.com ", REVIEW_PASSWORD: password, SOURCE_LINK_WORDING: wording });
+			assert.deepEqual((await (await mcp(tokens.access_token, rpc("tools/list"))).json()).result.tools, JSON.parse(JSON.stringify(TOOLS)));
+			assert.equal((await (await mcp(tokens.access_token, rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {} }))).json()).result.instructions, INSTRUCTIONS);
+		}
+		await setEnv({ REVIEW_EMAIL: " Review@Example.com ", REVIEW_PASSWORD: password });
 
 		const tabs = await ask("list_open_tabs");
 		assert.equal(tabs.isError, false);
@@ -1317,7 +1508,7 @@ try {
 		const all = await points();
 		const account = all.filter((point) => point.blobs[6] === "account");
 		const seen = new Set(account.map((point) => `${point.blobs[0]}:${point.blobs[3]}`));
-		for (const expected of ["mcp:unauthorized", "mcp:ok", "mcp:not_connected", "mcp:no_browser", "mcp:insufficient_scope", "mcp:bad_request", "socket:connected", "socket:proof_failed", "socket:replaced", "socket:signed_out", "socket:forbidden_origin", "socket:bad_request"]) {
+		for (const expected of ["mcp:unauthorized", "mcp:ok", "mcp:not_connected", "mcp:no_browser", "mcp:source_links", "mcp:insufficient_scope", "mcp:bad_request", "socket:connected", "socket:proof_failed", "socket:replaced", "socket:signed_out", "socket:forbidden_origin", "socket:bad_request"]) {
 			assert.ok(seen.has(expected), `${expected} was counted`);
 		}
 		assert.ok(account.some((point) => point.blobs[4] === "claude" && point.blobs[2] === "read_open_page"));

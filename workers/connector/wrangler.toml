@@ -104,6 +104,13 @@ allowed_sender_addresses = ["signin@useonhand.com"]
 # connection. Set to "retired" once the release that has Sign in has been in
 # the stores long enough for 0.5.0 to have updated (docs/CONNECTOR.md).
 PASTED_LINKS = "on"
+# What an account's apps are told about source links (links to a public
+# source, made when no browser answers). "off" serves every app the server
+# instructions and tool descriptions that the chat apps' directories
+# reviewed, word for word, so a deploy changes none of them. "on" serves the
+# wording written for source links (connector/mcp-core.mjs), which the
+# directories then review again. The links are made either way.
+SOURCE_LINK_WORDING = "off"
 SIGNIN_FROM = "signin@useonhand.com"
 # A ceiling on sign-in emails in a day, whoever asks for them.
 EMAIL_CODES_PER_DAY = "500"

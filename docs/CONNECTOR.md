@@ -1,10 +1,28 @@
 # Connector: other AI apps
 
-The connector lets an AI app the reader already uses (ChatGPT, Claude, Claude Code, Codex) see which pages are open in their browser, read them, and highlight passages on them through Onhand. Onhand runs no model on this path: the app's model reads and decides, and Onhand reads the page and draws the marks.
+The connector lets an AI app the reader already uses highlight the sources behind its answer. A signed-in chat app can make links to passages on public web pages without an extension. With a connected extension it can also list and read open tabs and PDFs, draw marks with notes, and keep them in Onhand history. The chat app runs the model.
 
 It is experimental and off until the reader turns it on. Reader-facing setup steps are on the site: <https://useonhand.com/use-onhand-with-chatgpt-and-claude.html>.
 
-## Two paths, two switches
+## Public sources without an extension
+
+Onhand receives the arguments of tool calls. It has no feed of the chat app's searches. The server instructions ask the model to mark the pages an answer found by searching, with `highlight_on_page` and each page's address as `url`. The chat app decides whether to call it. The reader can also explicitly ask “Search the web and use Onhand to highlight the evidence in your sources.”
+
+**What an app is told, and the switch for it.** Claude's and ChatGPT's directories reviewed the server instructions and tool descriptions, and a relay that serves other words is reviewed again. So the links ship without a change to either: with `SOURCE_LINK_WORDING = "off"` in `wrangler.toml` every app is served the reviewed wording (`INSTRUCTIONS` and `TOOLS` in `connector/mcp-core.mjs`), word for word, and a deploy changes none of it. A test in `run-connector-regressions.mjs` holds its fingerprint. With `"on"`, an account's apps are served the wording written for this path (`SOURCE_INSTRUCTIONS` and `SOURCE_TOOLS`): it says that a public source needs no extension, and sends the model straight to `highlight_on_page` with the URL and exact quotes, once per source, without first asking for tabs. The review account is served the reviewed wording either way. Turning the switch on is a decision of its own, since it starts those reviews. The links are made either way.
+
+The signed-in endpoint checks the app's current highlight permission, arguments and rate limit as usual. A connected extension keeps handling URL calls as before. Only when the relay says `not_connected` does `whenNotConnected` in `account-routes.mjs` call [source-links.mjs](../workers/connector/src/source-links.mjs). This works for an account with no browser and for a browser that is asleep or switched off. A failed call that reached a browser, a pasted link, the review account and the local program do not take this path.
+
+Each passage gets a direct [text fragment](https://developer.mozilla.org/en-US/docs/Web/URI/Reference/Fragment/Text_fragments) link on the original site. The browser tries to find the passage when the reader follows the link. The model must preserve the fragment. A missing match or an unsupported site or browser can leave the page unmarked.
+
+The fragment is the whole quote only for one sentence typed the way a page sets it (no quotation marks, apostrophes, hyphens or dashes), which can only be found where it stands. Any other quote of ten words or more is sent as six opening words and four closing words (`text=start,end`), and the browser highlights from one to the other. That link still works when the quote runs over a paragraph break, where a link carrying every word highlights nothing, and when a curly quote was typed plain or a footnote number left out in between. Both ends are taken from words without those characters and from inside one sentence each (a paragraph may end where a sentence does), moving inward as needed, and punctuation at a phrase's outer edges is left off. A quote with no room for two such ends is sent whole, and its longest run of six or more such words goes along as a second directive (`&text=`); the browser marks whichever it finds.
+
+The browser starts at the first place the opening words occur on the page. A page that opens two sentences with the same six words gets a highlight that runs from the earlier one to the end of the quoted one. The relay cannot check, because it never fetches the page. `textDirective` in source-links.mjs makes the fragment.
+
+Some pages do not show a browser highlight whatever the link. On GitHub's repository front page the reader stays at the top of the page (the README's own file page does scroll to the passage).
+
+The answer's last line says why the result is links and not marks: no extension on the account, or a browser that is not open. It says what the extension does and that notes sent with the call are not shown. It gives no address and no instruction to the model, because the directories' rules keep tool results to the request and away from recommending products. The consent, sign-in and account pages are where the extension is offered. No page is fetched or stored by the relay. There is no conversation code, note or history entry for these marks. Creating links needs an authorized app, while opening one needs no Onhand sign-in. The URL contains words of the quote, so anyone with it can read them even after the app is disconnected. The counter outcome is `source_links` and contains no source details.
+
+## Connecting a browser through either of two switches
 
 Both switches are in the options page under **Other AI apps**. Signing in, which a chat website needs, is also on the side panel's menu (its **Account** row), so a reader never has to open the options page to connect a chat app.
 
@@ -15,7 +33,7 @@ Both switches are in the options page under **Other AI apps**. Signing in, which
 | What the extension connects to | The relay, `wss://connect.useonhand.com` | `ws://127.0.0.1:8793` |
 | Code | `workers/connector/` | `connector/local-server.mjs` ([readme](../connector/README.md)) |
 | What the app is given | One address for everyone, `https://connect.useonhand.com/mcp`, and a sign-in to the reader's Onhand account | The pairing code, as `ONHAND_CONNECTOR_TOKEN` |
-| What else it needs | This browser signed in to that account (**Sign in**, on the side panel's menu or under the switch) | Nothing |
+| What else it needs for tab access | This browser signed in to that account (**Sign in**, on the side panel's menu or under the switch) | Nothing |
 
 Each switch opens only its own connection. The chat-websites switch opens one only once the browser is signed in: an account is the only way a chat website reaches a browser (see "Accounts", and "Pasted links, being phased out"). An install from before there were two switches (the one old switch turned both on) keeps both until the reader changes either.
 
@@ -68,7 +86,7 @@ A finished sign-in also turns the chat-websites switch on (`signedInUpdate` in `
 
 **The account page** (`/account`) lists the browsers and apps and removes either at once, says what each app may do and changes it, and deletes the account. A signed-in reader reaches it from **Manage account** in the side panel's menu, beside Sign out, or from the link in settings; both open it in Onhand's theme.
 
-**An account with no browser yet.** Someone who finds Onhand in a chat app's directory signs in before they have the extension. The consent page and the account page then say that Onhand is a free extension for Chrome and Edge and link to useonhand.com (in a new tab, so the page is still there afterwards), and a tool call is answered with the same thing for the model to pass on (`ACCOUNT_NO_BROWSER_TEXT` in `account-routes.mjs`). It is counted as `no_browser`, apart from `not_connected`, which is an account whose browser is closed or asleep and which is only asked to open it.
+**An account with no browser yet.** The consent and account pages recommend the free Chrome and Edge extension for open tabs and PDFs. They link directly to the stores in a new tab and show a first web search prompt when highlights are available. Requests that need a tab get setup instructions and the option to share a public URL instead (`ACCOUNT_NO_BROWSER_TEXT`, counted as `no_browser`). An account with a browser that is closed or asleep gets a reminder to reconnect it (`not_connected`).
 
 **The review account** (`REVIEW_EMAIL`, `REVIEW_PASSWORD`) is for store and directory reviewers, who cannot read an inbox for a code. It is the only account with a password, it is answered from two sample pages in `review-account.mjs`, and no browser can be connected to it, since every reviewer knows the password.
 
@@ -122,7 +140,7 @@ The privacy page's "Other AI apps" section says the same in the reader's terms. 
 
 ## What the reader sees
 
-- **Marks:** each conversation in a chat app is a session in Onhand's history, named "<App>: <the first marked page's title>". A tab shows one conversation's marks at a time. No tool asks the app's model for what the person typed: `highlight_on_page` took an optional `question` until 2026-12-04, to name the session by, and it was dropped before any directory listing (Claude's and OpenAI's rules against collecting conversation data a tool does not need, and Google's against asking for the user's prompt). One that an app still sends is discarded in `mcp-core.mjs` and never reaches the browser. The runtime still accepts a question (`recordConnectorMarks`), which nothing sends. Without it, a conversation started with no code within three minutes of the same app's last highlights joins that session.
+- **Marks in a connected extension:** each conversation in a chat app is a session in Onhand's history, named "<App>: <the first marked page's title>". A tab shows one conversation's marks at a time. No tool asks the app's model for what the person typed: `highlight_on_page` took an optional `question` until 2026-12-04, to name the session by, and it was dropped before any directory listing (Claude's and OpenAI's rules against collecting conversation data a tool does not need, and Google's against asking for the user's prompt). One that an app still sends is discarded in `mcp-core.mjs` and never reaches the browser. The runtime still accepts a question (`recordConnectorMarks`), which nothing sends. Without it, a conversation started with no code within three minutes of the same app's last highlights joins that session.
 - **Reads:** every page an app reads, and every look at the list of open pages, is added to a list in the options page under **Other AI apps** ("Pages these apps have read"): the app, the time, the page's title and its site and path, never its text, and no title or address for a page in a private window. The list is kept on the device (`onhandConnectorReads`, the most recent 100) and can be cleared there. It was a session in history for a day; the owner found it in the way of the conversations. Before this, an app could read any open page without leaving a trace.
 - **Nothing an app wrote reaches Onhand's own model.** These sessions are records; a question typed while one is open starts a new session.
 - **Usage counts:** where the reader shares diagnostics, each tool call is counted as a `feature_used` event named `connector_<read|highlight|tabs>_<claude|chatgpt|claude_code|codex|other>`.
@@ -147,6 +165,10 @@ npx wrangler deploy
 - The tool definitions are bundled into the relay, so a change to them in `mcp-core.mjs` reaches chat websites only after a relay deploy. A change inside the extension does not need one.
 
 ## Store listings
+
+Suggested copy for chat app directories after deploying the relay and setup guide:
+
+> Get links to highlighted passages in the web sources behind an answer. Sign in with a free Onhand account to choose which apps can create links. We recommend the Onhand extension for Chrome or Edge to let your chat read your own open tabs and PDFs, add margin notes and save highlights.
 
 Before a release that carries the connector, the stores' data-use forms need to match the privacy page:
 

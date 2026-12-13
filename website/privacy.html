@@ -268,7 +268,8 @@
             <li>Personal communications if you choose to use Onhand on pages such as webmail, chat, or messaging apps.</li>
             <li>Optional screenshots or visible-region captures used for visual grounding.</li>
             <li>Highlights, margin notes, saved sessions, and replay artifacts.</li>
-            <li>If you turn on the connector for other AI apps: the titles and sites of your open pages and the text of pages a connected app reads, sent to that app through Onhand's relay.</li>
+            <li>For public source highlights, the page address, quotes and any notes a connected chat app sends to Onhand's relay.</li>
+            <li>For a browser you connect, the titles and sites of your open pages and the text of pages a chat app reads through the relay.</li>
             <li>The Onhand account, if you make one (for that connector, or for Onhand Free's higher daily limit): your email address, and which browsers and chat apps you connected to it.</li>
             <li>The removal survey, if you answer it after removing Onhand: your answer, and your email address if you choose to leave one.</li>
             <li>OpenAI Codex sign-in state or provider API keys if you choose to save them.</li>
@@ -375,16 +376,23 @@
         <section id="connector" class="legal-section">
           <h2>Other AI apps (the connector)</h2>
           <p>
-            Onhand has an optional connector, off unless you turn it on, by
-            signing in from Onhand's menu or in the options page under
-            "Other AI apps". With it on, and with this
-            browser signed in to your Onhand account, a chat app you have
-            connected to that account (for example ChatGPT or Claude) can
-            see the titles and sites of the pages open in your browser, read
-            the text of those pages and PDFs, and have Onhand highlight
-            passages and add notes on them. Tabs in private windows are left
-            out of the list of open pages. The connector is in Onhand for
-            Chrome and Edge; Onhand for Firefox does not have it.
+            When you connect a chat app such as ChatGPT or Claude and allow
+            highlights, it can send Onhand's relay a public source address,
+            quoted passages and optional notes. If no browser is connected,
+            the relay makes links to the original page without fetching it.
+            Each link includes the quoted words after the #. Anyone with the
+            link can see them. These links can stay in your chat or browser
+            history even after you disconnect the app. They contain no
+            Onhand notes or account details.
+          </p>
+          <p>
+            Access to your open tabs is separate. It is off until you connect
+            the extension from Onhand's menu or under "Other AI apps" in
+            settings. While it is on, a chat app you have connected to the
+            same Onhand account can see the titles and sites of your open
+            pages, read their text and the text of open PDFs and, if you allow
+            highlights, add highlights and notes. Tabs in private windows are left out
+            of the list. You can connect tabs in Chrome and Edge.
           </p>
           <p>
             The chat app's model does the answering, not Onhand's, and the
@@ -413,7 +421,7 @@
             daily limit for this browser. A sign-in started from Onhand Free's
             own notices about its limit is for the limit alone: it leaves the
             connector off, so no chat app can read your pages through it. The
-            same is true of every sign-in in Firefox, which has no connector.
+            same is true of every sign-in in the Firefox extension.
             You sign this browser in from
             Onhand's menu or under "Other AI apps" in its options, and
             connect a chat app by signing in to the
@@ -452,7 +460,7 @@
             browser.
           </p>
           <p>
-            On your device, Onhand's options page lists the pages a connected
+            In a connected browser, Onhand's options page lists the pages a connected
             app has read (each page's title and site, not its text), and
             Onhand's history keeps the highlights and notes the app makes. If
             you share
