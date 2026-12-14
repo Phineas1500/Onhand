@@ -1725,6 +1725,157 @@ async function assertReadableContentKeepsPageWideFormContent() {
 	assert.doesNotMatch(content.markdown, /Health Information/, "nav inside the root is still chrome");
 }
 
+async function assertReadableContentKeepsAnswerOptions() {
+	// A multiple-choice exercise: its options are radio-button or checkbox
+	// labels, often inside a form. A read took paragraphs and list items only
+	// and skipped every form, so it held the question without its options, or
+	// (in a form) nothing of the question. A follow-up such as "why is it not
+	// b?" then had nothing that said what b was.
+	const declaration = await loadBackgroundFunction("extractReadableContentInPage");
+	const intro =
+		"<p>Esta lista reúne exercícios de termodinâmica para a turma do segundo ano, com gabarito comentado ao final de cada unidade e indicação das páginas do livro.</p>" +
+		"<p>Resolva cada questão antes de conferir a resposta. As questões seguem a ordem dos capítulos e podem ser refeitas quantas vezes for preciso durante o bimestre.</p>" +
+		"<p>Em caso de dúvida, releia o resumo teórico que acompanha a lista e anote as passagens que não ficaram claras para discutir em aula.</p>";
+	const question = "<h2>Questão 1</h2><p>Um gás ideal ocupa 2,0 litros a uma pressão de 3,0 atmosferas.</p><p>Qual é a pressão final do gás?</p>";
+	const options = ["a) 1,0 atmosfera", "b) 2,0 atmosferas", "c) 9,0 atmosferas"];
+	const read = async (body, readOptions = { maxChars: 6000 }) => {
+		const dom = new JSDOM(`<!doctype html><html><head><title>Lista</title></head><body>${body}</body></html>`, {
+			url: "https://example.test/lista",
+			pretendToBeVisual: true,
+			runScripts: "outside-only",
+		});
+		return dom.window.eval(`(${declaration})`)(readOptions);
+	};
+	const optionLines = (content) => content.markdown.split("\n").filter((line) => /^- [abc]\) /.test(line));
+	const builds = {
+		"labels in a block": `<main><h1>Lista</h1>${intro}${question}<div>${options.map((text) => `<label><input type="radio" name="q"> ${text}</label>`).join("")}</div></main>`,
+		"labels in a form": `<main><h1>Lista</h1>${intro}<form>${question}<div>${options.map((text) => `<label><input type="radio" name="q"> ${text}</label>`).join("")}</div><button>Enviar resposta</button></form></main>`,
+		"list items": `<main><h1>Lista</h1>${intro}${question}<ol>${options.map((text) => `<li><label><input type="radio" name="q"> ${text}</label></li>`).join("")}</ol></main>`,
+		"list items in a form": `<main><h1>Lista</h1>${intro}<form>${question}<ol>${options.map((text) => `<li><label><input type="radio" name="q"> ${text}</label></li>`).join("")}</ol></form></main>`,
+		"a label beside its button": `<main><h1>Lista</h1>${intro}${question}<div>${options.map((text, index) => `<div><input type="radio" name="q" id="o${index}"><label for="o${index}">${text}</label></div>`).join("")}</div></main>`,
+		"elements that play a radio button": `<main><h1>Lista</h1>${intro}${question}<div role="radiogroup">${options.map((text) => `<div role="radio" aria-checked="false" tabindex="0">${text}</div>`).join("")}</div></main>`,
+		"checkboxes": `<main><h1>Lista</h1>${intro}<form>${question}<div>${options.map((text) => `<label><input type="checkbox"> ${text}</label>`).join("")}</div></form></main>`,
+		"a label that holds a paragraph": `<main><h1>Lista</h1>${intro}${question}<div>${options.map((text) => `<label><input type="radio" name="q"><p>${text}</p></label>`).join("")}</div></main>`,
+	};
+	for (const [name, body] of Object.entries(builds)) {
+		const content = await read(body);
+		assert.match(content.markdown, /Qual é a pressão final do gás\?/, `${name}: the question is read`);
+		for (const text of options) {
+			assert.equal(content.markdown.split(text).length - 1, 1, `${name}: "${text}" is read, once`);
+		}
+		assert.ok(
+			content.markdown.indexOf("Qual é a pressão final") < content.markdown.indexOf(options[0]) &&
+				content.markdown.indexOf(options[0]) < content.markdown.indexOf(options[1]) &&
+				content.markdown.indexOf(options[1]) < content.markdown.indexOf(options[2]),
+			`${name}: the options follow their question, in the page's order`,
+		);
+		assert.doesNotMatch(content.markdown, /Enviar resposta/, `${name}: a form's button is still not content`);
+	}
+	assert.deepEqual(optionLines(await read(builds["labels in a block"])), options.map((text) => `- ${text}`), "an option reads as a list line");
+	assert.deepEqual([...(await read(builds["labels in a form"])).blocks].filter((block) => block.tag === "option").map((block) => block.selector), ["label", "label", "label"]);
+
+	// An option with no text on the page (only a name for assistive
+	// technology) is not read: there would be nothing to highlight.
+	assert.doesNotMatch((await read(`<main><h1>Lista</h1>${intro}${question}<div role="radiogroup"><div role="radio" aria-label="1,0 atmosfera"></div><div role="radio" aria-label="2,0 atmosferas"></div></div></main>`)).markdown, /1,0 atmosfera|2,0 atmosferas/);
+
+	// The same options under each question ("true", "false") are all kept:
+	// the read otherwise leaves out a block whose text it has already read.
+	for (const [wrap, open, close] of [["div", "", ""], ["ul", "<li>", "</li>"], ["div", "<p>", "</p>"]]) {
+		const group = (name) => `<${wrap}>${["Verdadeiro", "Falso"].map((text) => `${open}<label><input type="radio" name="${name}"> ${text}</label>${close}`).join("")}</${wrap}>`;
+		const content = await read(`<main><h1>Lista</h1>${intro}<form><p>O calor flui do corpo mais quente para o mais frio.</p>${group("q1")}<p>A pressão de um gás não depende da temperatura.</p>${group("q2")}</form></main>`);
+		// A paragraph that is an option reads as a paragraph, the rest as list lines.
+		const lines = content.markdown.split("\n").map((line) => line.replace(/^- /, ""));
+		assert.equal(lines.filter((line) => line === "Verdadeiro").length, 2, `${open || "label"}: both questions keep their first option`);
+		assert.equal(lines.filter((line) => line === "Falso").length, 2, `${open || "label"}: and their second`);
+		assert.ok(lines.indexOf("A pressão de um gás não depende da temperatura.") < lines.lastIndexOf("Verdadeiro"), "the second question's options follow it");
+	}
+
+	// Continuing a long read (startBlock) counts options like any block.
+	{
+		const long = Array.from({ length: 12 }, (_, index) => `<p>Parágrafo ${index + 1} do resumo teórico: a energia interna de um gás ideal depende apenas da sua temperatura absoluta, medida em kelvin.</p>`).join("");
+		const body = `<main><h1>Lista</h1>${long}<form>${question}<div>${options.map((text) => `<label><input type="radio" name="q"> ${text}</label>`).join("")}</div></form></main>`;
+		const whole = [...(await read(body)).blocks].map((block) => block.text);
+		const first = await read(body, { maxChars: 1000 });
+		assert.equal(first.truncated, true);
+		const kept = [...first.blocks].slice(0, -1).map((block) => block.text);
+		const rest = [...(await read(body, { maxChars: 6000, startBlock: kept.length })).blocks].map((block) => block.text);
+		assert.deepEqual([...kept, ...rest], whole);
+		assert.deepEqual(rest.slice(-3), options.map((text) => `- ${text}`));
+	}
+
+	// Tabs drawn with radio buttons (each followed by its panel) and a column
+	// of switches (each with its description) are not a question's options:
+	// other text stands between them. Seen on a paper's abstract page.
+	{
+		const tabs = await read(
+			`<main><h1>Lista</h1>${intro}
+				<div class="tabs">
+					<input type="radio" name="tabs" id="t1" checked><label for="t1">Ferramentas bibliográficas</label>
+					<div class="tab"><h2>Ferramentas de citação</h2>
+						<div class="row"><label class="switch"><input type="checkbox"><span>Alternar explorador</span></label><span>Explorador bibliográfico (o que é o explorador?)</span></div>
+						<div class="row"><label class="switch"><input type="checkbox"><span>Alternar mapa</span></label><span>Mapa de artigos relacionados (o que é o mapa?)</span></div>
+					</div>
+					<input type="radio" name="tabs" id="t2"><label for="t2">Código, dados e mídia</label>
+					<div class="tab"><h2>Código e dados associados a este artigo</h2></div>
+				</div>
+			</main>`,
+		);
+		assert.doesNotMatch(tabs.markdown, /Ferramentas bibliográficas|Código, dados e mídia|Alternar/);
+		assert.match(tabs.markdown, /Ferramentas de citação/, "what the page reads otherwise is unchanged");
+		// Options with a letter in front of each still stand together.
+		const lettered = await read(`<main><h1>Lista</h1>${intro}${question}<div>${options.map((text, index) => `<div><span>(${"ABC"[index]})</span> <input type="radio" name="q" id="o${index}"><label for="o${index}">${text.slice(3)}</label></div>`).join("")}</div></main>`);
+		assert.deepEqual(lettered.markdown.split("\n").filter((line) => line.startsWith("- ")), ["- 1,0 atmosfera", "- 2,0 atmosferas", "- 9,0 atmosferas"]);
+	}
+
+	// What is not a question stays out, as before: one switch on its own, a
+	// comment form with its consent boxes, and boxes in the page's chrome.
+	const chrome = await read(
+		`<main><h1>Lista</h1>${intro}${question}
+			<label><input type="checkbox"> Mostrar o gabarito</label>
+			<form class="comment"><p>Seu endereço de email não será publicado.</p><textarea></textarea><input type="text" name="author">
+				<label><input type="checkbox"> Salvar meus dados neste navegador</label>
+				<label><input type="checkbox"> Avise-me sobre novos comentários</label>
+				<label><input type="checkbox"> Avise-me sobre novas publicações</label>
+			</form>
+			<form class="search"><input type="search"><label><input type="checkbox"> Somente títulos</label></form>
+			<form class="review"><p>Deixe sua avaliação desta lista.</p><textarea></textarea>
+				<label><input type="radio" name="stars"> Uma estrela</label><label><input type="radio" name="stars"> Duas estrelas</label><label><input type="radio" name="stars"> Três estrelas</label>
+			</form>
+		</main>
+		<aside><label><input type="checkbox"> Somente questões resolvidas</label><label><input type="checkbox"> Somente questões difíceis</label></aside>
+		<footer><form><label><input type="radio" name="lang"> Português</label><label><input type="radio" name="lang"> English</label></form></footer>`,
+	);
+	assert.match(chrome.markdown, /Qual é a pressão final do gás\?/);
+	for (const left of [/Mostrar o gabarito/, /não será publicado/, /Salvar meus dados/, /Avise-me/, /Somente títulos/, /Somente questões/, /Português/, /English/, /avaliação desta lista/, /estrela/]) {
+		assert.doesNotMatch(chrome.markdown, left, `${left} is not a question's option`);
+	}
+
+	// A test with written answers too is still read: it has several questions
+	// to choose in, which a comment or contact form does not.
+	{
+		const mixed = await read(
+			`<main><h1>Lista</h1>${intro}<form>
+				${question}<div>${options.map((text) => `<label><input type="radio" name="q1"> ${text}</label>`).join("")}</div>
+				<p>O calor flui do corpo mais quente para o mais frio.</p><div><label><input type="radio" name="q2"> Verdadeiro</label><label><input type="radio" name="q2"> Falso</label></div>
+				<p>Explique com suas palavras a lei de Boyle.</p><textarea></textarea>
+			</form></main>`,
+		);
+		assert.match(mixed.markdown, /Qual é a pressão final do gás\?\n\n- a\) 1,0 atmosfera\n\n- b\) 2,0 atmosferas\n\n- c\) 9,0 atmosferas/);
+		assert.match(mixed.markdown, /mais frio\.\n\n- Verdadeiro\n\n- Falso\n\nExplique com suas palavras a lei de Boyle\./);
+	}
+
+	// What a read gives, a highlight can mark: an option quoted from the read
+	// lands on its label, with or without the read's list mark.
+	{
+		const { dom, toolkit } = await createToolkit(`<!doctype html><html><head><title>Lista</title></head><body>${builds["labels in a form"]}</body></html>`);
+		const marked = (result) => dom.window.document.querySelector(`[data-onhand-annotation-id="${result.annotationId}"]`);
+		const plain = await toolkit.highlightText("b) 2,0 atmosferas", { scrollIntoView: false });
+		assert.equal(marked(plain)?.closest("label")?.textContent.trim(), "b) 2,0 atmosferas");
+		const listed = await toolkit.highlightText("- c) 9,0 atmosferas", { scrollIntoView: false });
+		assert.equal(marked(listed)?.closest("label")?.textContent.trim(), "c) 9,0 atmosferas");
+	}
+}
+
 async function assertHighlightTextMatchesAcrossTableRowCells() {
 	// Models quote a row ("Adults 19–70 years 15 mcg (600 IU)") or extraction's
 	// "| label | value |" form. No single cell holds that text, so it used to
@@ -3528,6 +3679,141 @@ async function assertNoteTextCannotBendNoteMarkup() {
 	// A code span inside a formula is rendered from the text as written.
 	assert.match(parse(render("$\\text{`a`}$")).textContent, /`a`/);
 	console.log("Note text cannot place rendered pieces inside markup passed");
+}
+
+// A session remembers what it read and highlighted on a page by the page's
+// address. An exercise page that swaps each question in place keeps its
+// address, so the page is asked what it still holds (checkStillShown) before
+// a follow-up is told that the earlier text and highlights are there.
+async function assertChangedPageSaysWhatItStillHolds() {
+	const { dom, toolkit } = await createToolkit(`
+		<main>
+			<h2>Questão 1</h2>
+			<p>Um gás ideal ocupa 2,0 litros a uma pressão de 3,0 atmosferas.</p>
+			<p>Segundo a lei de Boyle, o produto da pressão pelo volume permanece constante.</p>
+		</main>
+		<script type="application/json">{"next": "A energia interna de um gás ideal depende apenas da temperatura."}</script>
+		<style>main::after { content: "palavras que só existem na folha de estilo"; }</style>
+		<noscript>Ative o JavaScript para ver a próxima questão.</noscript>
+	`);
+	const document = dom.window.document;
+	const mark = await toolkit.highlightText("Um gás ideal ocupa 2,0 litros", { scrollIntoView: false });
+	await toolkit.showNote(mark.annotationId, "A pressão cai para um terço do valor inicial.", { scrollIntoView: false });
+	const ask = (extra = []) => {
+		const answer = toolkit.checkStillShown([
+			{ key: "mark", annotationId: mark.annotationId, pieces: ["Um gás ideal ocupa 2,0 litros"] },
+			{ key: "section", pieces: ["Questão 1 Um gás ideal ocupa", "Segundo a lei de Boyle, o produto", "da pressão pelo volume permanece constante."] },
+			{ key: "script", pieces: ["A energia interna de um gás ideal depende"] },
+			{ key: "style", pieces: ["palavras que só existem na folha de estilo"] },
+			{ key: "noscript", pieces: ["Ative o JavaScript para ver"] },
+			{ key: "note", pieces: ["A pressão cai para um terço"] },
+			{ key: "spacing", pieces: ["SEGUNDO   a lei\n de BOYLE"] },
+			{ key: "id-only", annotationId: mark.annotationId },
+			...extra,
+		]);
+		// Spread into this realm: the toolkit's objects belong to the page.
+		return Object.fromEntries([...answer.items].map((item) => [item.key, { marked: item.marked, found: item.found, pieces: item.pieces }]));
+	};
+
+	const before = ask();
+	assert.deepEqual(before.mark, { marked: true, found: 1, pieces: 1 }, "a highlight that is on the page, and its words");
+	assert.deepEqual(before.section, { marked: false, found: 3, pieces: 3 }, "pieces are found across elements and across the highlight's own wrapper");
+	assert.deepEqual(before.script, { marked: false, found: 0, pieces: 1 }, "words kept in a script are not the page's text");
+	assert.equal(before.style.found, 0, "nor words in a style sheet");
+	assert.equal(before.noscript.found, 0, "nor a noscript fallback");
+	assert.equal(before.note.found, 0, "Onhand's own note is not the page's text");
+	assert.equal(before.spacing.found, 1, "spacing, punctuation and letter case do not matter");
+	assert.deepEqual(before["id-only"], { marked: true, found: 0, pieces: 0 });
+
+	// The page moves on to its next question, at the same address.
+	document.querySelector("main").innerHTML = "<h2>Questão 2</h2><p>A energia interna de um gás ideal depende apenas da temperatura.</p>";
+	const after = ask();
+	assert.deepEqual(after.mark, { marked: false, found: 0, pieces: 1 }, "the highlight went with the content it was on");
+	assert.deepEqual(after.section, { marked: false, found: 0, pieces: 3 }, "none of the earlier section is left");
+	assert.equal(after.script.found, 1, "the new question is the page's text now");
+	assert.equal(after["id-only"].marked, false);
+
+	// A page that only lost one sentence still holds the rest.
+	document.querySelector("main").innerHTML = "<h2>Questão 1</h2><p>Um gás ideal ocupa 2,0 litros a uma pressão de 3,0 atmosferas.</p>";
+	assert.deepEqual(ask().section, { marked: false, found: 1, pieces: 3 });
+
+	// A saved read and the page differ in brackets and punctuation: a heading
+	// read as "Histoire modifier modifier le code" is "Histoire[modifier |
+	// modifier le code]" in the page. Only letters and digits are compared, or
+	// an encyclopedia article that had not changed looked as if it had.
+	document.querySelector("main").innerHTML = '<h2>Histoire<span>[<a href="#">modifier</a> | <a href="#">modifier le code</a>]</span></h2><p>La photosynthèse (du grec « lumière » et « composition ») est le processus bioénergétique des plantes.</p><p>E = mc<sup>2</sup>, ou ΔL = α · L<sub>0</sub> · ΔT.</p>';
+	const looser = ask([
+		{ key: "heading", pieces: ["Histoire modifier modifier le code"] },
+		{ key: "quotes", pieces: ["La photosynthèse (du grec \"lumière\" et \"composition\") est"] },
+		{ key: "formula", pieces: ["ΔL = α · L0 · ΔT"] },
+		{ key: "other-words", pieces: ["Histoire de la photosynthèse artificielle"] },
+	]);
+	assert.equal(looser.heading.found, 1);
+	assert.equal(looser.quotes.found, 1);
+	assert.equal(looser.formula.found, 1);
+	assert.equal(looser["other-words"].found, 0, "other words are still other words");
+
+	// Bounded: a long list is cut, and so is a long list of pieces.
+	const many = toolkit.checkStillShown(Array.from({ length: 80 }, (_, index) => ({ key: `k${index}`, pieces: Array.from({ length: 12 }, () => "Um gás ideal") })));
+	assert.equal([...many.items].length, 60);
+	assert.equal(many.items[0].pieces, 8);
+	assert.equal([...toolkit.checkStillShown().items].length, 0, "nothing asked, nothing answered");
+
+	// A tab's frames are asked one by one and give one answer: a highlight is
+	// there if any frame has it, and a passage is counted where most of it is.
+	const mergeStillShownFrameValues = new Function(`${await loadBackgroundFunction("mergeStillShownFrameValues")}\nreturn mergeStillShownFrameValues;`)();
+	const merged = mergeStillShownFrameValues([
+		{ ok: true, value: { items: [{ key: "a", marked: false, found: 0, pieces: 3 }, { key: "b", marked: false, found: 1, pieces: 2 }] } },
+		{ ok: true, value: { items: [{ key: "a", marked: true, found: 2, pieces: 3 }, { key: "b", marked: false, found: 0, pieces: 2 }] } },
+		{ ok: true, value: null },
+	]);
+	assert.deepEqual(merged.items, [{ key: "a", marked: true, found: 2, pieces: 3 }, { key: "b", marked: false, found: 1, pieces: 2 }]);
+	assert.equal(merged.frameCount, 3);
+	assert.equal(merged.failedFrames, 0);
+	assert.equal(mergeStillShownFrameValues([{ ok: true, value: { items: [] } }], 2).failedFrames, 2, "frames that gave no answer are counted, so the caller can stay unsure");
+	assert.deepEqual(mergeStillShownFrameValues([]).items, []);
+
+	const backgroundSource = await readSourceFile("packages/browser-extension/background.js");
+	assert.match(backgroundSource, /case "check_still_shown": \{/, "the runtime's command for the check");
+	assert.match(backgroundSource, /if \(methodName === "checkStillShown"\) return mergeStillShownFrameValues\(/, "frames give one merged answer");
+	assert.match(backgroundSource, /if \(methodName === "checkStillShown" && payloads\.length\) return mergeStillShownFrameValues\(payloads, errors\.length\);/, "and so does the debugger route Chromium needs");
+	// A bare scripting call builds the toolkit with eval, which Chromium
+	// refuses to an extension's page scripts, so the page's own document is
+	// asked by the route every page tool takes.
+	const commandSource = backgroundSource.slice(backgroundSource.indexOf('case "check_still_shown": {'), backgroundSource.indexOf('case "remove_annotations": {'));
+	assert.match(commandSource, /await runPageToolkitMethod\(tab\.id, "checkStillShown", items\)/);
+	assert.doesNotMatch(commandSource, /executePageToolkitMethodViaScripting\(/);
+
+	// The frames' answer counts only when every web frame gave one.
+	const framesHelper = async ({ frames, scripting, debuggerRoute, hasDebugger = true }) => {
+		const calls = [];
+		const checkStillShownInFrames = new Function(
+			"getAllFramesForTab", "withOperationTimeout", "executePageToolkitMethodViaScriptingFrames", "executePageToolkitMethodViaGenericWebFrames", "chrome", "SCRIPT_EXECUTION_TIMEOUT_MS",
+			`${await loadBackgroundFunction("checkStillShownInFrames")}\nreturn checkStillShownInFrames;`,
+		)(
+			async () => frames,
+			(promise) => promise,
+			async () => { calls.push("scripting"); return scripting(); },
+			async () => { calls.push("debugger"); return debuggerRoute(); },
+			hasDebugger ? { debugger: {} } : {},
+			2500,
+		);
+		return { answer: await checkStillShownInFrames(5, [{ key: "a", pieces: ["x"] }], {}), calls };
+	};
+	const twoFrames = [{ frameId: 0, url: "https://curso.example.test/aula" }, { frameId: 4, url: "https://conteudo.example.test/licao" }, { frameId: 9, url: "chrome-extension://abc/note-frame.html" }, { frameId: 11, url: "about:blank" }];
+	const found = { items: [{ key: "a", marked: false, found: 1, pieces: 1 }], frameCount: 2, failedFrames: 0 };
+	const gecko = await framesHelper({ frames: twoFrames, scripting: () => found, debuggerRoute: () => { throw new Error("not reached"); }, hasDebugger: false });
+	assert.deepEqual(gecko.calls, ["scripting"]);
+	assert.equal(gecko.answer.complete, true, "both web frames answered; Onhand's own note frame and an empty frame do not count");
+	const chromium = await framesHelper({ frames: twoFrames, scripting: () => ({ items: [], frameCount: 0, failedFrames: 2 }), debuggerRoute: () => found });
+	assert.deepEqual(chromium.calls, ["scripting", "debugger"], "no frame took the script, so the debugger route runs");
+	assert.equal(chromium.answer.complete, true);
+	assert.deepEqual([...chromium.answer.items], found.items);
+	assert.equal((await framesHelper({ frames: twoFrames, scripting: () => { throw new Error("refused"); }, debuggerRoute: () => ({ ...found, frameCount: 1 }) })).answer.complete, false, "a frame that was not reached");
+	assert.equal((await framesHelper({ frames: twoFrames, scripting: () => ({ ...found, failedFrames: 1 }), debuggerRoute: () => found })).answer.complete, false, "a frame that failed to answer");
+	assert.equal((await framesHelper({ frames: [], scripting: () => found, debuggerRoute: () => found })).answer.complete, false, "the frames could not be listed");
+	assert.match(await readSourceFile("packages/browser-extension/page-toolkit-content.js"), /const checkStillShown = /, "the generated toolkit file carries the check (run npm run build:browser-runtime)");
+	console.log("A page that changed under its address says what it still holds passed");
 }
 
 async function assertNotesShowTheirTitle() {
@@ -6105,6 +6391,7 @@ async function main() {
 	await assertGoogleDocsReadableContentDoesNotFallbackToToolbarOnExportFailure();
 	await assertReadableContentChoosesFullRootAndIncludesTables();
 	await assertReadableContentKeepsPageWideFormContent();
+	await assertReadableContentKeepsAnswerOptions();
 	await assertHighlightTextMatchesAcrossTableRowCells();
 	await assertReadableContentMatchesHighlightableSurface();
 	await assertReadableContentQuerySnippetsCoverDistantTerms();
@@ -6214,6 +6501,7 @@ async function main() {
 	await assertLooseTextOutsideProseContainersHighlights();
 	await assertStrayEditableCaptionsHighlightByBlock();
 	await assertFuzzyMatchingWorksOutsideLatinScript();
+	await assertChangedPageSaysWhatItStillHolds();
 	await assertNotesShowTheirTitle();
 	await assertNoteTextCannotBendNoteMarkup();
 	await assertFramedNoteKeepsItsWordsOutOfThePage();

@@ -471,7 +471,9 @@ reasons instead: `tool:reason*count` entries such as
 reason one of `guard`, `timeout`, `no_match`, `tab`, `unreachable`,
 `restricted`, `page_changed`, `network`, `bad_args` or `other`. A missed
 highlight says more: `no_match`, `weak` (the closest passage shares only part
-of the quote), `hidden` or `formula`, with `_pdf` when asked on a PDF and
+of the quote), `gone` (the quote is text an earlier answer in the session read
+on that page, and the page no longer holds it: its content changed under the
+same address), `hidden` or `formula`, with `_pdf` when asked on a PDF and
 `_nl` when the quote is not in Latin script. Refusals that never reach a
 matcher have their own names: `pdf_surface` (a PDF shown where Onhand cannot
 mark it, such as a viewer without a text layer or an embed inside a web
@@ -496,7 +498,8 @@ made more than 30 model calls, so page reads and navigation were refused and
 the model was told to answer; past 40 calls the next model call goes out
 without tools) and `stale_mark` (a highlight asked for by id was no longer on
 the page, usually after a reload, and could not be put back from the
-session's saved text, on its own page or after reopening that page). A call
+session's saved text, on its own page or after reopening that page; this
+includes a page whose content changed under the same address). A call
 refused by one of Onhand's own rules says which kind: `guard_budget` (the
 highlight or note budget for that kind of answer was reached), `guard_fails`
 (refused after calls of the same kind kept failing), `guard_tab` (a tab id the
