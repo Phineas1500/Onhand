@@ -487,6 +487,25 @@ const RETIRED_OPENAI_CODEX_MODELS = new Set(["gpt-5.5", "gpt-5.3-codex-spark"]);
 // transport used by the catalog-backed models above/below them.
 const OPENAI_CODEX_ADDITIONAL_MODELS = [
 	{
+		// Released in December 2026, after pi-ai 1.4's catalog. The values are
+		// the ones pi-ai 1.10's catalog gives it: it cannot turn reasoning off,
+		// and Codex gives ChatGPT accounts a 272K window. Codex lists Fast for
+		// it and no Ultrafast.
+		id: "gpt-6.3-astra",
+		name: "GPT-6.3 Astra",
+		api: "openai-codex-responses",
+		provider: OPENAI_CODEX_PROVIDER,
+		baseUrl: "https://chatgpt.com/backend-api",
+		reasoning: true,
+		thinkingLevelMap: { off: null, minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" },
+		input: ["text", "image"],
+		cost: { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10, tiers: [{ inputTokensAbove: 272000, input: 16, output: 60, cacheRead: 0.8, cacheWrite: 20 }] },
+		contextWindow: 272000,
+		maxTokens: 128000,
+		compat: { supportsOpenAIGrammarTools: true, supportsAdditionalTools: true, supportsToolSearch: true, supportsMidConvoSystemMessages: true },
+		inputLimits: { images: { resize: { maxWidth: 2000, maxHeight: 2000, maxBytes: 4718592, jpegQuality: 80 } } },
+	},
+	{
 		// Released 2026-11-17, after pi-ai 1.4's catalog. Same shape as the
 		// catalog's GPT-6.1 Sol: it cannot turn reasoning off, and Codex gives
 		// ChatGPT accounts a 500K window.

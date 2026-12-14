@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 
-// ChatGPT sign-in offers GPT-6.2 Sol and a three-way speed choice. Fast is
+// ChatGPT sign-in offers GPT-6.3 Astra, GPT-6.2 Sol and a three-way speed choice. Fast is
 // service_tier "priority" on every Codex model; Ultrafast is service_tier
 // "ultrafast" on the models Codex lists it for, and falls back to Fast on the
 // others (the internal calls that run on GPT-6 Luna).
@@ -12,13 +12,27 @@ export async function runCodexSpeedRegressions({ installChromeStorageStub, creat
 	// The picker.
 	const codexModels = test.getProviderModelOptions("openai-codex");
 	const byId = (id) => codexModels.find((model) => model.id === id);
-	assert.equal(codexModels[0]?.id, "gpt-6.2-sol", "the newest Codex model leads the picker");
+	assert.deepEqual(
+		codexModels.slice(0, 2).map((model) => model.id),
+		["gpt-6.3-astra", "gpt-6.2-sol"],
+		"the newest Codex models lead the picker",
+	);
+	assert.equal(byId("gpt-6.3-astra").name, "GPT-6.3 Astra");
 	assert.equal(byId("gpt-6.2-sol").name, "GPT-6.2 Sol");
 	assert.deepEqual(byId("gpt-6.2-sol").speeds, ["standard", "fast", "ultrafast"], "GPT-6.2 Sol offers Ultrafast");
-	for (const id of ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra", "gpt-5.6-sol"]) {
+	for (const id of ["gpt-6.3-astra", "gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra", "gpt-5.6-sol"]) {
 		assert.deepEqual(byId(id)?.speeds, ["standard", "fast"], `${id} offers Standard and Fast`);
 	}
-	assert.equal(codexModels.filter((model) => model.id === "gpt-6.2-sol").length, 1, "a catalog that later lists the model must not duplicate it");
+	for (const id of ["gpt-6.3-astra", "gpt-6.2-sol"]) {
+		assert.equal(codexModels.filter((model) => model.id === id).length, 1, `a catalog that later lists ${id} must not duplicate it`);
+	}
+	assert.equal(byId("gpt-6.3-astra").tools, true, "GPT-6.3 Astra can use Onhand's page tools");
+	assert.ok(byId("gpt-6.3-astra").input.includes("image"), "GPT-6.3 Astra takes screenshots");
+	assert.equal(test.normalizeModelForProvider("gpt-6.3-astra", "openai-codex", "oauth"), "gpt-6.3-astra", "the choice is kept");
+	const astra = test.buildOpenAICodexFallbackModel("gpt-6.3-astra");
+	assert.equal(astra?.api, "openai-codex-responses");
+	assert.equal(astra?.thinkingLevelMap?.off, null, "GPT-6.3 Astra cannot turn reasoning off");
+	assert.equal(astra?.contextWindow, 272000, "Codex gives ChatGPT accounts a 272K window on GPT-6.3 Astra");
 	assert.equal(test.getProviderModelOptions("openai")[0]?.speeds, undefined, "speed is a ChatGPT sign-in setting only");
 	assert.equal(test.normalizeModelForProvider("gpt-6.2-sol", "openai-codex", "oauth"), "gpt-6.2-sol", "the choice is kept");
 	const fallback = test.buildOpenAICodexFallbackModel("gpt-6.2-sol");
@@ -32,6 +46,9 @@ export async function runCodexSpeedRegressions({ installChromeStorageStub, creat
 	assert.equal(tier("gpt-6.2-sol", "fast"), "priority");
 	assert.equal(tier("gpt-6.2-sol", "standard"), undefined);
 	assert.equal(tier("gpt-6-luna", "ultrafast"), "priority", "a model without Ultrafast gets Fast");
+	assert.equal(tier("gpt-6.3-astra", "ultrafast"), "priority", "GPT-6.3 Astra has Fast and no Ultrafast");
+	assert.equal(tier("gpt-6.3-astra", "fast"), "priority");
+	assert.equal(tier("gpt-6.3-astra", "standard"), undefined);
 	assert.equal(tier("gpt-6.1-sol", "fast"), "priority");
 	for (const unset of [undefined, null, "", true, "priority", "ULTRAFAST"]) assert.equal(tier("gpt-6.2-sol", unset), undefined, `${JSON.stringify(unset)} is Standard`);
 
@@ -70,7 +87,12 @@ export async function runCodexSpeedRegressions({ installChromeStorageStub, creat
 		}
 	};
 	const requestBody = async (modelId, onhandCodexSpeed) => {
-		const model = modelId === "gpt-6.2-sol" ? fallback : { ...fallback, id: modelId, name: modelId, thinkingLevelMap: { off: "none", minimal: "low", low: "low" } };
+		const model =
+			modelId === "gpt-6.2-sol"
+				? fallback
+				: modelId === "gpt-6.3-astra"
+					? astra
+					: { ...fallback, id: modelId, name: modelId, thinkingLevelMap: { off: "none", minimal: "low", low: "low" } };
 		let body = null;
 		const stream = test.streamOnhandProviderForTest(
 			model,
@@ -98,6 +120,12 @@ export async function runCodexSpeedRegressions({ installChromeStorageStub, creat
 		assert.equal("service_tier" in (await requestBody("gpt-6.2-sol", undefined)), false);
 		assert.equal((await requestBody("gpt-6-luna", "ultrafast")).service_tier, "priority", "Luna calls under an Ultrafast choice run on Fast");
 		assert.equal("service_tier" in (await requestBody("gpt-6-luna", "standard")), false);
+		const astraFast = await requestBody("gpt-6.3-astra", "fast");
+		assert.equal(astraFast.model, "gpt-6.3-astra");
+		assert.equal(astraFast.service_tier, "priority");
+		assert.equal(astraFast.reasoning?.effort, "low", "GPT-6.3 Astra has no effort none, so Onhand asks for low");
+		assert.equal((await requestBody("gpt-6.3-astra", "ultrafast")).service_tier, "priority", "an Ultrafast choice runs GPT-6.3 Astra on Fast");
+		assert.equal("service_tier" in (await requestBody("gpt-6.3-astra", "standard")), false);
 	} finally {
 		globalThis.fetch = originalFetch;
 		globalThis.WebSocket = originalWebSocket;
@@ -117,5 +145,5 @@ export async function runCodexSpeedRegressions({ installChromeStorageStub, creat
 	assert.match(backgroundJs, /codexSpeed: message\.codexSpeed,/, "the background passes the speed to the runtime");
 	assert.doesNotMatch(backgroundJs, /codexFastModeEnabled/);
 
-	console.log("Codex speed: GPT-6.2 Sol is offered, Ultrafast goes out as its own tier and falls back to Fast elsewhere passed");
+	console.log("Codex speed: GPT-6.3 Astra and GPT-6.2 Sol are offered, Ultrafast goes out as its own tier and falls back to Fast elsewhere passed");
 }

@@ -1337,7 +1337,11 @@ async function assertProviderApiKeyStorageAndRouting() {
 	assert.equal(getProviderModelOptions("onhand-free")[0].id, "gpt-6-luna", "free tier should pin its model");
 	assert.deepEqual(getProviderModelOptions("onhand-free")[0].input, ["text", "image"], "free tier must preserve image payloads for server-side visual routing");
 	const codexModelIds = getProviderModelOptions("openai-codex").map((model) => model.id);
-	assert.deepEqual(codexModelIds.slice(0, 4), ["gpt-6.2-sol", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"], "Codex should offer GPT-6.2 Sol and all GPT-5.6 tiers");
+	assert.deepEqual(
+		codexModelIds.slice(0, 5),
+		["gpt-6.3-astra", "gpt-6.2-sol", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"],
+		"Codex should offer GPT-6.3 Astra, GPT-6.2 Sol and all GPT-5.6 tiers",
+	);
 	assert.equal(buildOpenAICodexFallbackModel("gpt-5.6-sol")?.api, "openai-codex-responses");
 	assert.equal(buildOpenAICodexFallbackModel("gpt-5.6")?.id, "gpt-5.6", "the GPT-5.6 alias should resolve to the Sol transport shape");
 	assert.equal(buildOpenAICodexFallbackModel("gpt-5.5"), null, "catalog-backed Codex models should not use the fallback builder");
