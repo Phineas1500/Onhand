@@ -10026,6 +10026,22 @@ const createPageToolkit = (options = {}) => {
 			}
 		}
 
+		// An answer option quoted with its letter or number ("b. 2,0 atmosferas",
+		// "(c) ...", "2) ..."): pages often keep the letter in a box of its own
+		// beside the answer's text (Moodle's quiz answers), or draw it without
+		// any text at all, and a quote cannot run across the two. Before giving
+		// up, look for the quote without it.
+		if (!options.droppedEnumerator) {
+			const withoutEnumerator = rawQuery.replace(/^\s*(?:[-*•]\s+)?(?:\([\p{L}\p{N}]{1,2}\)|[\p{L}\p{N}]{1,2}[.)])\s+/u, "");
+			if (withoutEnumerator !== rawQuery && (withoutEnumerator.match(/[\p{L}\p{N}]/gu) || []).length >= 3) {
+				try {
+					return await highlightText(withoutEnumerator, { ...options, droppedEnumerator: true });
+				} catch {
+					// Not there either: the miss below is reported for the quote as given.
+				}
+			}
+		}
+
 		// The words may be in the page but not showing (a collapsed section, an
 		// inactive tab panel). Say so: asking again for the same passage can't
 		// work, and each retry costs the reader a model round.
@@ -10387,6 +10403,61 @@ const createPageToolkit = (options = {}) => {
 	const findAnnotationElementOrNull = (annotationId) => {
 		const element = document.querySelector(annotationSelector(annotationId));
 		return element instanceof Element ? element : null;
+	};
+
+	// Whether this document still holds what an earlier answer used.
+	//
+	// A session remembers the highlights it made and the text it read, by the
+	// page's address. A page can change under its address: an exercise page
+	// swaps each question in place, an app redraws its view. What the session
+	// remembers is then no longer there, and a model told otherwise quotes
+	// text that is gone and jumps to highlights that are gone, question after
+	// question through a long session.
+	//
+	// Each item is a highlight's id, pieces of a passage, or both. The answer
+	// says whether the highlight is here and how many of the pieces are. Only
+	// letters and digits are compared, without their case: a saved read and
+	// the page differ in spaces, brackets and punctuation (a heading read as
+	// "History edit" is "History[edit]" in the page). Text in scripts and
+	// styles is not the page's text (apps keep their other views' words there),
+	// and Onhand's own notes are not either. Text that is in the document but
+	// not showing still counts as here: only what is gone is reported gone.
+	const STILL_SHOWN_ITEM_LIMIT = 60;
+	const STILL_SHOWN_PIECE_LIMIT = 8;
+	const checkStillShown = (items = []) => {
+		const compactForPresence = (value) => String(value ?? "").normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}\p{M}]+/gu, "");
+		let pageText = null;
+		const readPageText = () => {
+			if (pageText !== null) return pageText;
+			const parts = [];
+			const root = document.body || document.documentElement;
+			if (root) {
+				const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+				for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+					const parent = node.parentElement;
+					if (!parent) continue;
+					const tag = parent.tagName.toLowerCase();
+					if (tag === "script" || tag === "style" || tag === "noscript" || tag === "template") continue;
+					if (parent.closest("[data-onhand-note-kind], [data-onhand-note-part]")) continue;
+					parts.push(node.nodeValue || "");
+				}
+			}
+			pageText = compactForPresence(parts.join(""));
+			return pageText;
+		};
+		return {
+			url: location.href,
+			items: (Array.isArray(items) ? items : []).slice(0, STILL_SHOWN_ITEM_LIMIT).map((item) => {
+				const annotationId = String(item?.annotationId || "").trim();
+				const pieces = (Array.isArray(item?.pieces) ? item.pieces : []).map(compactForPresence).filter(Boolean).slice(0, STILL_SHOWN_PIECE_LIMIT);
+				return {
+					key: String(item?.key ?? ""),
+					marked: Boolean(annotationId && findAnnotationElementOrNull(annotationId)),
+					found: pieces.filter((piece) => readPageText().includes(piece)).length,
+					pieces: pieces.length,
+				};
+			}),
+		};
 	};
 
 	const PDF_PAGE_NAVIGATION_CONTROL_SELECTORS = [
@@ -11041,6 +11112,7 @@ const createPageToolkit = (options = {}) => {
 		showNote,
 		drawNoteInFrame,
 		captureState,
+		checkStillShown,
 		clearAnnotations,
 		removeAnnotations,
 		syncAnnotationTheme,
@@ -11942,6 +12014,59 @@ function mergeClearAnnotationResults(primary, secondary) {
 	return merged;
 }
 
+// One answer for a tab's frames from checkStillShown run in each of them: a
+// highlight is here if any frame has it, and a passage sits in one document,
+// so the frame that holds most of its pieces speaks for it. "failedFrames"
+// counts frames that were asked and gave no answer.
+function mergeStillShownFrameValues(payloads, failedFrames = 0) {
+	const merged = new Map();
+	for (const payload of payloads) {
+		for (const item of Array.isArray(payload?.value?.items) ? payload.value.items : []) {
+			const key = String(item?.key ?? "");
+			const known = merged.get(key) || { key, marked: false, found: 0, pieces: 0 };
+			merged.set(key, {
+				key,
+				marked: known.marked || item?.marked === true,
+				found: Math.max(known.found, Number(item?.found) || 0),
+				pieces: Math.max(known.pieces, Number(item?.pieces) || 0),
+			});
+		}
+	}
+	return { items: [...merged.values()], frameCount: payloads.length, failedFrames };
+}
+
+// Shorter than the time the answer is waited for (EARLIER_PAGE_CHECK_TIMEOUT_MS
+// in the runtime), so a check that is given up on is not still holding the tab.
+const STILL_SHOWN_COMMAND_TIMEOUT_MS = 2000;
+
+// checkStillShown in every web frame of a tab. "complete" says that each of
+// them answered: only then can a passage that none of them holds be called
+// gone. The frames are asked by script first; when no frame answers that way
+// and the browser has a debugger (Chromium), they are asked through it.
+async function checkStillShownInFrames(tabId, items, toolkitOptions) {
+	const webFrames = (await getAllFramesForTab(tabId)).filter((frame) => /^(?:https?|file):/i.test(String(frame?.url || ""))).length;
+	let merged = null;
+	try {
+		merged = await withOperationTimeout(
+			executePageToolkitMethodViaScriptingFrames(tabId, "checkStillShown", [items], toolkitOptions),
+			SCRIPT_EXECUTION_TIMEOUT_MS,
+			"Page toolkit frame scripting timed out: checkStillShown",
+		);
+	} catch {}
+	if (!(Number(merged?.frameCount) > 0) && chrome.debugger) {
+		merged = await withOperationTimeout(
+			executePageToolkitMethodViaGenericWebFrames(tabId, "checkStillShown", [items], toolkitOptions),
+			SCRIPT_EXECUTION_TIMEOUT_MS,
+			"Page toolkit debugger-frame timed out: checkStillShown",
+		);
+	}
+	const answered = Number(merged?.frameCount) || 0;
+	return {
+		items: Array.isArray(merged?.items) ? merged.items : [],
+		complete: webFrames > 0 && answered >= webFrames && !(Number(merged?.failedFrames) > 0),
+	};
+}
+
 function aggregateClearAnnotationFrameValues(payloads, method = "chrome-scripting-all-frames") {
 	const numericKeys = ["clearedNotes", "clearedInline", "clearedBlock", "clearedPdf", "clearedPdfSegments"];
 	const totals = Object.fromEntries(numericKeys.map((key) => [key, 0]));
@@ -12065,6 +12190,7 @@ async function executePageToolkitMethodViaScriptingFrames(tabId, methodName, arg
 				!visibleTextFrameAreas || payload.frameId === 0 || frameAreaIsDominant(visibleTextFrameAreas, payload.frameId),
 		);
 	if (methodName === "clearAnnotations") return aggregateClearAnnotationFrameValues(payloads.filter((payload) => payload.ok));
+	if (methodName === "checkStillShown") return mergeStillShownFrameValues(payloads.filter((payload) => payload.ok), payloads.filter((payload) => !payload.ok).length);
 	const bestPayload = pickBestPageToolkitFramePayload(payloads, methodName, args);
 	if (bestPayload) {
 		return annotatePageToolkitFrameValue(bestPayload.value, bestPayload, "chrome-scripting-all-frames");
@@ -12127,6 +12253,7 @@ async function executePageToolkitMethodViaGenericWebFrames(tabId, methodName, ar
 			}
 		}
 		if (methodName === "clearAnnotations") return aggregateClearAnnotationFrameValues(payloads, "debugger-frame");
+		if (methodName === "checkStillShown" && payloads.length) return mergeStillShownFrameValues(payloads, errors.length);
 		const bestPayload = pickBestPageToolkitFramePayload(payloads, methodName, args);
 		if (bestPayload) return annotatePageToolkitFrameValue(bestPayload.value, bestPayload, "debugger-frame");
 		throw errors[0] || new Error(`No readable web frame could run page toolkit method: ${methodName}`);
@@ -14712,11 +14839,38 @@ async function extractReadableContentInPage(options = {}) {
 		if (className) bits.push(`.${className}`);
 		return bits.join("");
 	};
+	// A multiple-choice exercise is built from radio buttons or checkboxes,
+	// very often inside a <form>, and a form is otherwise skipped as page
+	// chrome (search, sign-up, comments). A form that asks the reader to choose
+	// is content: without it a read of a quiz page held nothing of the question.
+	// Where something is typed as well, a choice or two says little (a comment
+	// form has its consent boxes and its star rating, a contact form its "by
+	// email or by phone"): such a form is content only with several questions
+	// to choose in, as a test with some written answers has.
+	const CHOICE_RADIO_SELECTOR = 'input[type="radio"], [role="radio"]';
+	const CHOICE_CHECKBOX_SELECTOR = 'input[type="checkbox"], [role="checkbox"]';
+	const TEXT_ENTRY_SELECTOR =
+		'textarea, input:not([type]), input[type="text"], input[type="email"], input[type="url"], input[type="password"], input[type="search"], input[type="tel"], input[type="number"]';
+	const choiceForms = new WeakMap();
+	const isChoiceForm = (form) => {
+		if (!(form instanceof Element) || form.tagName.toLowerCase() !== "form") return false;
+		if (!choiceForms.has(form)) {
+			const radios = Array.from(form.querySelectorAll(CHOICE_RADIO_SELECTOR));
+			let asks = radios.length >= 2 || form.querySelectorAll(CHOICE_CHECKBOX_SELECTOR).length >= 2;
+			if (asks && form.querySelector(TEXT_ENTRY_SELECTOR)) {
+				const questions = new Set(radios.map((radio) => radio.closest('[role="radiogroup"]') || `name:${radio.getAttribute("name") || ""}`));
+				asks = questions.size >= 2;
+			}
+			choiceForms.set(form, asks);
+		}
+		return choiceForms.get(form);
+	};
 	const readableRootScore = (element) => {
 		if (!(element instanceof Element)) return 0;
 		const clone = element.cloneNode(true);
 		if (clone instanceof Element) {
 			for (const node of Array.from(clone.querySelectorAll("script, style, noscript, svg, nav, header, footer, aside, form, button, input, select, textarea"))) {
+				if (isChoiceForm(node)) continue;
 				node.remove();
 			}
 		}
@@ -14747,7 +14901,8 @@ async function extractReadableContentInPage(options = {}) {
 	// <form>. An ignored element that contains the readable root is page
 	// scaffolding, not chrome; skipping it dropped every block on such pages.
 	const isInsideIgnored = (element) => {
-		const ignored = element.closest(ignoredSelector);
+		let ignored = element.closest(ignoredSelector);
+		while (ignored && isChoiceForm(ignored)) ignored = ignored.parentElement?.closest(ignoredSelector) || null;
 		return Boolean(ignored) && !ignored.contains(root);
 	};
 	const blocks = [];
@@ -14952,12 +15107,37 @@ async function extractReadableContentInPage(options = {}) {
 	// closed dialogs) that the page never renders inside the block, so copied
 	// text containing them could never be highlighted.
 	const hiddenBlockDescendantSelector = '[hidden], [aria-hidden="true"], [role="tooltip"], tool-tip, template, dialog';
+	// A drop-down list holds every choice as text, so a sentence with one in it
+	// (a gap to fill in) read "We sometimes readreads books." A list of a few
+	// choices reads as those choices, "(read / reads)"; a longer one reads as
+	// the choice it shows.
+	const SELECT_CHOICES_MAX = 6;
+	const SELECT_CHOICES_MAX_CHARS = 120;
+	const selectText = (select) => {
+		const choices = [...new Set(Array.from(select.options || []).map((option) => normalize(option.textContent || "")).filter(Boolean))];
+		const listed = choices.join(" / ");
+		if (choices.length >= 2 && choices.length <= SELECT_CHOICES_MAX && listed.length <= SELECT_CHOICES_MAX_CHARS) return ` (${listed}) `;
+		const shown = normalize(select.selectedOptions?.[0]?.textContent || "");
+		return shown ? ` ${shown} ` : " ";
+	};
+	// A copy of an element for reading its text: without what the selector
+	// names, and with each drop-down list left in it as text. Null when the
+	// element's own text is right as it stands.
+	const cloneForText = (element, selector) => {
+		const selects = Array.from(element.querySelectorAll("select"));
+		if (!selects.length && !(selector && element.querySelector(selector))) return null;
+		const clone = element.cloneNode(true);
+		const copies = Array.from(clone.querySelectorAll("select"));
+		if (selector) for (const node of Array.from(clone.querySelectorAll(selector))) node.remove();
+		copies.forEach((copy, index) => {
+			if (clone.contains(copy) && selects[index]) copy.replaceWith(selectText(selects[index]));
+		});
+		return clone;
+	};
 	const withoutRemoved = (element, selector) => {
 		if (!(element instanceof Element)) return "";
-		if (!element.querySelector(selector)) return element.textContent || "";
-		const clone = element.cloneNode(true);
-		for (const node of Array.from(clone.querySelectorAll(selector))) node.remove();
-		return clone.textContent || "";
+		const clone = cloneForText(element, selector);
+		return (clone || element).textContent || "";
 	};
 	// Old-school pages (paulgraham.com) hold a whole essay in one <p> and
 	// separate paragraphs with <br><br>. textContent drops the breaks, gluing
@@ -14965,8 +15145,7 @@ async function extractReadableContentInPage(options = {}) {
 	// double breaks; a single break reads as a space. Null when no <br>.
 	const lineBreakParagraphs = (element) => {
 		if (!(element instanceof Element) || !element.querySelector("br")) return null;
-		const clone = element.cloneNode(true);
-		for (const node of Array.from(clone.querySelectorAll(hiddenBlockDescendantSelector))) node.remove();
+		const clone = cloneForText(element, hiddenBlockDescendantSelector) || element.cloneNode(true);
 		for (const br of Array.from(clone.querySelectorAll("br"))) br.replaceWith("\u2029");
 		return String(clone.textContent || "")
 			.split(/\u2029\s*\u2029\s*/)
@@ -15042,6 +15221,37 @@ async function extractReadableContentInPage(options = {}) {
 	// A list item's textContent concatenates any nested list into one unhighlightable
 	// glued string; the nested items are collected as their own blocks anyway.
 	const listItemOwnText = (element) => withoutRemoved(element, `ul, ol, ${hiddenBlockDescendantSelector}`);
+	// The answer options of a multiple-choice question: the label of a radio
+	// button or checkbox, or an element that plays that part (role "radio" or
+	// "checkbox"). They are neither paragraphs nor list items, so a read of an
+	// exercise held the question without what could be answered. Empty for an
+	// element that is no option, for one whose text is read anyway (inside a
+	// paragraph, list item or table, or holding blocks of its own), and for one
+	// with no text on the page: a read gives only what a highlight can mark.
+	const CHOICE_OPTION_SELECTOR = 'label, [role="radio"], [role="checkbox"]';
+	// The most text that may stand between two options of one question (a
+	// letter or a number in front of each, say).
+	const CHOICE_OPTION_GAP_CHARS = 24;
+	const READ_AS_BLOCK_SELECTOR = "h1, h2, h3, h4, h5, h6, p, li, blockquote, pre, figcaption, caption, table";
+	const choiceOptionText = (element, named = false) => {
+		if (!(element instanceof Element) || element.tagName.toLowerCase() === "input") return "";
+		if (named) {
+			// Named as its option's text by the control itself (aria-labelledby).
+		} else if (element.tagName.toLowerCase() === "label") {
+			const control = element.control || (element.htmlFor ? document.getElementById(element.htmlFor) : null);
+			const choice = `${CHOICE_RADIO_SELECTOR}, ${CHOICE_CHECKBOX_SELECTOR}`;
+			if (!(control instanceof Element && control.matches(choice)) && !element.querySelector(choice)) return "";
+		} else if (element.closest("label")) {
+			return "";
+		}
+		if (element.parentElement?.closest(READ_AS_BLOCK_SELECTOR)) return "";
+		// An option whose text an editor wrapped in one paragraph is still one
+		// option (and keeps the letter that stands beside the paragraph). With
+		// more blocks than that inside it, the blocks are read as they are.
+		const held = Array.from(element.querySelectorAll(READ_AS_BLOCK_SELECTOR));
+		if (held.length > 1 || (held.length && held[0].tagName.toLowerCase() !== "p")) return "";
+		return normalize(withoutRemoved(element, `input, select, textarea, button, script, style, svg, ${hiddenBlockDescendantSelector}`));
+	};
 	// Docs sites append self-link anchors ("¶", "#", "§") to headings; they are
 	// separate link elements, so copied heading text never matches with them glued on.
 	const headingOwnText = (element) => {
@@ -15102,17 +15312,19 @@ async function extractReadableContentInPage(options = {}) {
 		return visibleBlockText(element);
 	};
 	let skipBlocks = startBlock;
-	const pushBlock = (kind, text, element) => {
+	// repeats: the block is kept although the same text was read before. A
+	// question's options often are ("True", "False" under each question).
+	const pushBlock = (kind, text, element, repeats = false) => {
 		const clean = normalize(text);
-		if (!clean || clean.length < 2) return;
+		if (!clean || clean.length < (repeats ? 1 : 2)) return;
 		const key = clean.toLowerCase();
-		if (seen.has(key)) return;
+		if (seen.has(key) && !repeats) return;
 		seen.add(key);
 		if (skipBlocks > 0) {
 			skipBlocks -= 1;
 			return;
 		}
-		const prefix = /^h[1-6]$/.test(kind) ? `${"#".repeat(Number(kind.slice(1)) || 2)} ` : kind === "li" ? "- " : kind === "blockquote" ? "> " : "";
+		const prefix = /^h[1-6]$/.test(kind) ? `${"#".repeat(Number(kind.slice(1)) || 2)} ` : kind === "li" || kind === "option" ? "- " : kind === "blockquote" ? "> " : "";
 		const body =
 			kind === "pre"
 				? `\`\`\`\n${String(text || "").trim().slice(0, 3000)}\n\`\`\``
@@ -15191,7 +15403,160 @@ async function extractReadableContentInPage(options = {}) {
 		}
 	}
 
-	for (const element of root.querySelectorAll(`h1, h2, h3, h4, h5, h6, p, li, blockquote, pre, figcaption, caption, table, ${DISPLAY_MATH_SELECTOR}, ${CODE_VIEWER_ROOT_SELECTOR}`)) {
+	// The page's answer options, and the list items and paragraphs that are
+	// nothing but one. A question's options stand next to each other: no
+	// heading or paragraph between two of them, and hardly any text. A radio
+	// button or checkbox that stands apart is something else (tabs drawn with
+	// radio buttons, each followed by its panel; a column of switches, each
+	// with its description; one consent box) and is left out as before.
+	const choiceOptions = new Map();
+	const choiceBlocks = new Set();
+	const optionCandidates = [];
+	const CHOICE_CONTROL_SELECTOR = `${CHOICE_RADIO_SELECTOR}, ${CHOICE_CHECKBOX_SELECTOR}`;
+	const NOT_OPTION_TEXT_SELECTOR = `input, select, textarea, button, script, style, svg, ${hiddenBlockDescendantSelector}`;
+	const optionControlText = (element) => normalize(withoutRemoved(element, NOT_OPTION_TEXT_SELECTOR));
+	// Text kept for screen readers only (clipped to a pixel) is on the page but
+	// cannot be seen, so a highlight on it would show nothing.
+	const shownToSightedReader = (element) => {
+		if (!isVisible(element)) return false;
+		if (!pageLayoutAvailable) return true;
+		const rect = element.getBoundingClientRect();
+		return rect.width > 2 && rect.height > 2;
+	};
+	const inPageOrder = (elements) => elements.sort((first, second) => (first === second ? 0 : first.compareDocumentPosition(second) & 4 ? -1 : 1));
+	// An option's text can stand in an element that is no label: the control
+	// names it with aria-labelledby (Moodle's quiz answers are built this way).
+	// A control that has a label too gives one option, its label: a switch on
+	// arXiv's abstract pages has a label for screen readers and names the
+	// visible text beside it as well, and the two read as a pair of options.
+	const namedOptions = new Set();
+	for (const control of root.querySelectorAll("[aria-labelledby]")) {
+		if (!(control instanceof Element) || !control.matches(CHOICE_CONTROL_SELECTOR)) continue;
+		if (control.labels?.length || control.closest("label")) continue;
+		const named = document.getElementById(String(control.getAttribute("aria-labelledby") || "").trim().split(/\s+/)[0] || "");
+		if (!named || named === control || !root.contains(named) || named.contains(control)) continue;
+		if (named.matches(CHOICE_OPTION_SELECTOR) || named.closest("label")) continue;
+		namedOptions.add(named);
+	}
+	const optionElements = Array.from(root.querySelectorAll(CHOICE_OPTION_SELECTOR));
+	for (const element of namedOptions.size ? inPageOrder([...optionElements, ...namedOptions]) : optionElements) {
+		if (!(element instanceof Element) || !shownToSightedReader(element) || isInsideIgnored(element)) continue;
+		const named = namedOptions.has(element);
+		const item = element.closest("li, p");
+		if (item && root.contains(item)) {
+			const ownText = optionControlText(element);
+			const itemText = normalize(item.tagName.toLowerCase() === "li" ? listItemOwnText(item) : visibleBlockText(item));
+			if (ownText && itemText === ownText && (named || element.querySelector(CHOICE_CONTROL_SELECTOR))) choiceBlocks.add(item);
+			continue;
+		}
+		const text = choiceOptionText(element, named);
+		if (text) optionCandidates.push({ element, text });
+	}
+	const optionsStandTogether = (first, second) => {
+		const between = document.createRange();
+		between.setStartAfter(first);
+		between.setEndBefore(second);
+		if (normalize(between.toString()).length > CHOICE_OPTION_GAP_CHARS) return false;
+		return !between.cloneContents().querySelector(READ_AS_BLOCK_SELECTOR);
+	};
+	const togetherWithNext = optionCandidates.map((candidate, index) => index + 1 < optionCandidates.length && optionsStandTogether(candidate.element, optionCandidates[index + 1].element));
+	// The paragraph inside an option that is read as that option.
+	const optionParagraphs = new Set();
+	optionCandidates.forEach((candidate, index) => {
+		if (!(togetherWithNext[index] || (index > 0 && togetherWithNext[index - 1]))) return;
+		choiceOptions.set(candidate.element, candidate.text);
+		for (const paragraph of candidate.element.querySelectorAll("p")) optionParagraphs.add(paragraph);
+	});
+
+	// A group's own question, when it stands where the read does not look: the
+	// legend of the group's fieldset, the element the group is labelled or
+	// described by, or else the words that stand right in front of the first
+	// option and would go unread ("Was this helpful?" above its yes and no, a
+	// question kept in a plain box). It is read with the options. Without it
+	// they follow whatever was read last, and read as answers to that. A
+	// question in a paragraph or heading is read already and is not repeated;
+	// a letter in front of the first option is not a question.
+	const CHOICE_PROMPT_MAX_CHARS = 300;
+	const CHOICE_PROMPT_MAX_CLIMB = 3;
+	const choicePrompts = new Map();
+	const candidateElements = new Set(optionCandidates.map((candidate) => candidate.element));
+	const insideOptionCandidate = (element) => {
+		for (let current = element; current && current !== root; current = current.parentElement) {
+			if (candidateElements.has(current)) return true;
+		}
+		return false;
+	};
+	const promptTextOf = (element) => {
+		if (!(element instanceof Element) || !root.contains(element) || !shownToSightedReader(element) || isInsideIgnored(element)) return "";
+		if (element.closest(READ_AS_BLOCK_SELECTOR) || element.querySelector(READ_AS_BLOCK_SELECTOR)) return "";
+		if (insideOptionCandidate(element) || element.querySelector(CHOICE_CONTROL_SELECTOR)) return "";
+		const text = optionControlText(element);
+		return text.length <= CHOICE_PROMPT_MAX_CHARS ? text : "";
+	};
+	const isLettering = (text) => (String(text).match(/[\p{L}\p{N}]/gu) || []).length <= 3;
+	// The text inside "scope" that stands in front of "node", back to the last
+	// thing the read takes anyway (a paragraph, a heading, another option).
+	const unreadTextBefore = (node, scope) => {
+		const parts = [];
+		let holder = null;
+		let length = 0;
+		const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+		walker.currentNode = node;
+		for (let text = walker.previousNode(); text; text = walker.previousNode()) {
+			const parent = text.parentElement;
+			if (!parent || !normalize(text.nodeValue)) continue;
+			if (parent.closest(NOT_OPTION_TEXT_SELECTOR) || !shownToSightedReader(parent) || isInsideIgnored(parent)) continue;
+			if (parent.closest(READ_AS_BLOCK_SELECTOR) || insideOptionCandidate(parent)) return { text: normalize(parts.join(" ")), holder, reachedRead: true };
+			parts.unshift(text.nodeValue);
+			holder = parent;
+			length += text.nodeValue.length;
+			if (length > CHOICE_PROMPT_MAX_CHARS * 2) return { text: "", holder: null, reachedRead: true };
+		}
+		return { text: normalize(parts.join(" ")), holder, reachedRead: false };
+	};
+	const choicePromptsFor = (first, last) => {
+		const span = document.createRange();
+		span.setStartBefore(first);
+		span.setEndAfter(last);
+		let box = span.commonAncestorContainer;
+		if (!(box instanceof Element)) box = box.parentElement;
+		if (!box || !root.contains(box)) return [];
+		const found = [];
+		const group = box.closest('fieldset, [role="radiogroup"], [role="group"]');
+		if (group && root.contains(group)) {
+			const legend = group.tagName.toLowerCase() === "fieldset" ? Array.from(group.children).find((child) => child.tagName.toLowerCase() === "legend") : null;
+			const named = ["aria-labelledby", "aria-describedby"].flatMap((name) => String(group.getAttribute(name) || "").split(/\s+/).filter(Boolean).map((id) => document.getElementById(id)));
+			for (const element of [legend, ...named]) {
+				const text = promptTextOf(element);
+				if (text && !isLettering(text) && !found.some((prompt) => prompt.element === element)) found.push({ text, element });
+			}
+		}
+		if (found.length) return inPageOrder(found.map((prompt) => prompt.element)).map((element) => found.find((prompt) => prompt.element === element));
+		let node = first;
+		let scope = box;
+		for (let climbed = 0; climbed <= CHOICE_PROMPT_MAX_CLIMB; climbed += 1) {
+			const before = unreadTextBefore(node, scope);
+			if (before.text && !isLettering(before.text)) return before.text.length <= CHOICE_PROMPT_MAX_CHARS && before.holder ? [{ text: before.text, element: before.holder }] : [];
+			if (before.reachedRead || scope === root || !scope.parentElement || !root.contains(scope.parentElement)) return [];
+			node = scope;
+			scope = scope.parentElement;
+		}
+		return [];
+	};
+	for (let index = 0; index < optionCandidates.length; index += 1) {
+		if (!choiceOptions.has(optionCandidates[index].element)) continue;
+		let end = index;
+		while (togetherWithNext[end]) end += 1;
+		const prompts = choicePromptsFor(optionCandidates[index].element, optionCandidates[end].element);
+		if (prompts.length) choicePrompts.set(optionCandidates[index].element, prompts);
+		index = end;
+	}
+
+	const readSelector = `${READ_AS_BLOCK_SELECTOR}, ${DISPLAY_MATH_SELECTOR}, ${CODE_VIEWER_ROOT_SELECTOR}, ${CHOICE_OPTION_SELECTOR}`;
+	let readOrder = Array.from(root.querySelectorAll(readSelector));
+	const namedOptionsKept = [...namedOptions].filter((element) => choiceOptions.has(element) && !element.matches(readSelector));
+	if (namedOptionsKept.length) readOrder = inPageOrder([...readOrder, ...namedOptionsKept]);
+	for (const element of readOrder) {
 		if (usedChars >= maxChars) break;
 		// Checked before isVisible: GitHub's rendered code layer is aria-hidden
 		// even though it is exactly what a sighted reader sees.
@@ -15202,6 +15567,14 @@ async function extractReadableContentInPage(options = {}) {
 		}
 		if (!(element instanceof Element) || !isVisible(element)) continue;
 		if (isInsideIgnored(element) && !["pre"].includes(element.tagName.toLowerCase())) continue;
+		if (choiceOptions.has(element)) {
+			for (const prompt of choicePrompts.get(element) || []) pushBlock("p", prompt.text, prompt.element);
+			pushBlock("option", choiceOptions.get(element), element, true);
+			continue;
+		}
+		if (optionParagraphs.has(element)) continue;
+		// A label or a role element that is no answer option is not a block.
+		if (!element.matches(`${READ_AS_BLOCK_SELECTOR}, ${DISPLAY_MATH_SELECTOR}`)) continue;
 		if (element.matches(DISPLAY_MATH_SELECTOR)) {
 			// Math inside a paragraph, list item, or another display block is
 			// already part of that block's text.
@@ -15224,7 +15597,7 @@ async function extractReadableContentInPage(options = {}) {
 			for (const part of parts) pushBlock(tag, part, element);
 			continue;
 		}
-		pushBlock(tag, blockTextFor(tag, element), element);
+		pushBlock(tag, blockTextFor(tag, element), element, choiceBlocks.has(element));
 	}
 
 	if (blocks.length < 3 && startBlock === 0) {
@@ -16846,6 +17219,58 @@ async function handleCommandInner(name, args = {}) {
 					...cleared,
 				};
 			});
+		}
+		// Which of a session's earlier highlights and passages this tab still
+		// holds (see checkStillShown in the page toolkit). "known: false" means
+		// the page could not be asked; the caller then changes nothing.
+		//
+		// The page's own document answers first. An item marked "frame" may
+		// have been read or highlighted inside one of the page's frames (a
+		// lesson in a course site's frame): when the page's own document lacks
+		// it, the frames are asked, and unless every frame answers, such an
+		// item comes back "unsure" and is not called gone.
+		case "check_still_shown": {
+			const items = (Array.isArray(args.items) ? args.items : []).slice(0, 60).map((item) => ({
+				key: String(item?.key ?? ""),
+				annotationId: String(item?.annotationId || "").trim(),
+				pieces: (Array.isArray(item?.pieces) ? item.pieces : []).map((piece) => String(piece || "").slice(0, 400)).filter(Boolean).slice(0, 8),
+				frame: item?.frame === true,
+			}));
+			const tab = await resolveReadTargetTab(args);
+			const unknown = { tab: simplifyTab(tab), known: false, items: [] };
+			if (!items.length || !canRunPageToolkitOnTab(tab) || isChromeWebStoreUrl(tab.url) || isGoogleDocsDocumentUrl(tab.url) || isOnhandPdfViewerLikeUrl(tab.url)) return unknown;
+			return await withTabCommand(tab.id, () =>
+				withOperationTimeout(
+					(async () => {
+						// By the route every page tool takes. A bare scripting call
+						// builds the toolkit with eval, which Chromium refuses to an
+						// extension's page scripts: every answer was then "unknown".
+						const top = await runPageToolkitMethod(tab.id, "checkStillShown", items);
+						const answers = new Map((Array.isArray(top?.items) ? top.items : []).map((item) => [String(item?.key ?? ""), item]));
+						if (!answers.size) return unknown;
+						// Only what the page's own document holds nothing of: the
+						// caller calls nothing else gone.
+						const mayBeGone = (item) => !item || (item.marked !== true && Number(item.found) === 0);
+						const askFrames = items.filter((item) => item.frame && mayBeGone(answers.get(item.key)));
+						if (askFrames.length) {
+							const frames = await checkStillShownInFrames(tab.id, askFrames, await getPageToolkitOptions(tab)).catch(() => null);
+							for (const item of askFrames) {
+								const own = answers.get(item.key) || { key: item.key, marked: false, found: 0, pieces: item.pieces.length };
+								const framed = frames?.complete ? frames.items.find((entry) => entry?.key === item.key) : null;
+								answers.set(
+									item.key,
+									framed
+										? { key: item.key, marked: own.marked === true || framed.marked === true, found: Math.max(Number(own.found) || 0, Number(framed.found) || 0), pieces: Math.max(Number(own.pieces) || 0, Number(framed.pieces) || 0) }
+										: { ...own, unsure: true },
+								);
+							}
+						}
+						return { tab: simplifyTab(tab), known: true, items: [...answers.values()] };
+					})(),
+					STILL_SHOWN_COMMAND_TIMEOUT_MS,
+					"Timed out asking the page what it still shows",
+				),
+			);
 		}
 		case "remove_annotations": {
 			const annotationIds = (Array.isArray(args.annotationIds) ? args.annotationIds : [])

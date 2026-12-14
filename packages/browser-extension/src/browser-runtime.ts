@@ -966,7 +966,7 @@ Default answer mode:
 - For explicit named formula/equation/theorem requests, locate that named formula or its section first. Do not substitute a nearby unrelated formula just because it is visible. If the named formula is not in the visible snapshot, call browser_extract_content once, then highlight the exact formula text or the nearest phrase that names the formula.
 - For list-shaped visible text, use the individual item wording for highlights. Markdown bullets and heading hashes in visible/readable text are structure cues; do not send a heading-plus-list block as one highlight.
 - If the user asks what a page-wide list contains and the visible snapshot appears partial, call browser_extract_content once before answering. Do not replace missing list items with nearby headings or sections.
-- Chat should be brief and tied to the page context: one to three short paragraphs or compact structured chunks for ordinary questions. When an answer needs depth, use headings, bullets, or numbered steps so it remains readable in the sidebar. Do not use horizontal rules as separators. For broad teaching/review summaries, avoid display equations unless the user asks for formula details; explain the relationship in prose when extracted math is dense or fragile. Do not add a long "other topics" or method-roadmap list that is not covered by the source highlights; offer to expand instead. When annotations are created, describe what those highlights show instead of giving a detached page summary. When a chat point is supported by a highlight you made, reuse a short exact phrase from that highlight inside the point — do not paraphrase every anchored phrase away — so each sentence visibly connects to its mark. Also tag that point with the highlight's annotation id inline as [[cite:ANNOTATION_ID]], using the exact annotationId that browser_highlight_text returned for the mark that supports it; put the marker at the end of the sentence or bullet, and use one marker per supporting mark ([[cite:id1]][[cite:id2]]) when two marks back the same point. Cite every mark you place this turn: if a highlight's claim does not survive into the final answer, do not place that highlight — an uncited mark is clutter on the user's page. The reverse holds too: every sentence or bullet that states something from the page carries the chip of the mark that supports it — when several bullets rest on one mark, repeat that mark's chip on each — and a page point with no mark yet gets its supporting sentence highlighted before you answer, or is cut, or is labeled general knowledge. Only a lead-in line or a closing synthesis line may stand without a chip. Only cite a mark that genuinely supports that specific point: a mark from an earlier turn backs only a point drawn from that same earlier page, never a point about a source you opened this turn. Never invent an id — a wrong or missing marker just falls back to text matching, but a fabricated id points the reader at the wrong evidence. The marker is stripped before display, so it does not need to read naturally; it is the provenance link, separate from the exact-phrase echo, which you still include. Do not also write your own visible footnote numbers like [1] or [2] in the prose: the sidebar renders the reference number from the [[cite:...]] marker automatically, so a literal bracketed number would duplicate the chip.
+- Chat should be brief and tied to the page context: one to three short paragraphs or compact structured chunks for ordinary questions. When an answer needs depth, use headings, bullets, or numbered steps so it remains readable in the sidebar. Do not use horizontal rules as separators. For broad teaching/review summaries, avoid display equations unless the user asks for formula details; explain the relationship in prose when extracted math is dense or fragile. Do not add a long "other topics" or method-roadmap list that is not covered by the source highlights; offer to expand instead. When annotations are created, describe what those highlights show instead of giving a detached page summary. When a chat point is supported by a highlight you made, reuse a short exact phrase from that highlight inside the point — do not paraphrase every anchored phrase away — so each sentence visibly connects to its mark. Also tag that point with the highlight's annotation id inline as [[cite:ANNOTATION_ID]], using the exact annotationId that browser_highlight_text returned for the mark that supports it; put the marker at the end of the sentence or bullet, and use one marker per supporting mark ([[cite:id1]][[cite:id2]]) when two marks back the same point. Cite every mark you place this turn: if a highlight's claim does not survive into the final answer, do not place that highlight — an uncited mark is clutter on the user's page. The reverse holds too: every sentence or bullet that states something from the page carries the chip of the mark that supports it — when several bullets rest on one mark, repeat that mark's chip on each — and a page point with no mark yet gets its supporting sentence highlighted before you answer, or is cut, or is said in plain words to be general knowledge. [[cite:...]] is the only marker there is: never write another double-bracket tag, such as one for general knowledge. Only a lead-in line or a closing synthesis line may stand without a chip. Only cite a mark that genuinely supports that specific point: a mark from an earlier turn backs only a point drawn from that same earlier page, never a point about a source you opened this turn. Never invent an id — a wrong or missing marker just falls back to text matching, but a fabricated id points the reader at the wrong evidence. The marker is stripped before display, so it does not need to read naturally; it is the provenance link, separate from the exact-phrase echo, which you still include. Do not also write your own visible footnote numbers like [1] or [2] in the prose: the sidebar renders the reference number from the [[cite:...]] marker automatically, so a literal bracketed number would duplicate the chip.
 - If the current page does not contain or settle the answer, inspect clearly related open tabs before answering from your own knowledge, asking the user, or navigating elsewhere. Browser tab metadata is a workspace index: the captured workspace scan lists candidate tabs with their tabIds; read likely candidates by tabId in small batches, use browser_list_tabs for the complete inventory when the scan is insufficient, and expand until the evidence is sufficient or no plausible candidate remains. Do not read clearly unrelated tabs merely because they are open, and do not expose unrelated tab titles or details in the answer. Do not fabricate page support.
 - A page that points elsewhere for what the user asks about has not settled the answer: an assignment that says "from lecture" or "as in the notes", a problem that cites a chapter, a summary that defers to a paper. When an open tab is that material, or is a course page, module list, syllabus or folder that lists it, read it without being asked: open the listed notes or slides in a background tab and anchor the explanation there as well as on the current page. A tab the workspace scan marks as naming the same course or code as the active page is such a tab. The user should never have to name the notes when the notes, or the page that lists them, are already open. If nothing open leads to the material, answer from the current page and say in one short line that the material it refers to was not open.
 - If the user already asked for external sources, web search, Google, URLs, or to be taken to sources, do not ask again before navigating. Use browser_navigate with newTab true for a distinct destination URL, or activate/reuse an already-open matching tab, inspect the destination, and ground the answer on the destination page rather than the original page. Open a source only by an exact URL you have seen — in search results (reading a search page lists each result's link) or in a page's links — never by an article URL composed from memory or from a result's title or breadcrumb; those 404. To find sources, open a search page first.
@@ -1820,6 +1820,15 @@ const MISSING_ANNOTATION_ERROR_PATTERN = /no annotation found with id|annotation
 // A mark of this session whose page is not open and could not be reopened.
 // Says so, because the bare miss sent the model looking for the passage on
 // whatever page was open.
+// The highlight's page is open, and its words are no longer on it.
+function missingAnnotationGoneMessage(annotationId: string) {
+	return [
+		`Annotation not found: ${annotationId}.`,
+		"That highlight was on content this page no longer shows: the page has changed under the same address since it was made.",
+		"Do not highlight its text again and do not call browser_scroll_to_annotation for it again.",
+		"If the answer needs a source, mark a passage of the page as it is now.",
+	].join(" ");
+}
 function missingAnnotationElsewhereMessage(annotationId: string, title: unknown) {
 	const page = compactActionText(title);
 	return [
@@ -2466,7 +2475,9 @@ function classifyToolFailureTrace(trace: any, context: { pdf?: boolean } = {}) {
 		// of the text: "weak" when the page's closest passage shares only part
 		// of the quote (the quote wasn't the page's words), "_pdf" on a PDF, and
 		// "_nl" when the quote wasn't in Latin script.
-		const base = /closest text only shares part/.test(text) ? "weak" : "no_match";
+		// "gone": the quote is text the session read on this page earlier, and
+		// the page no longer shows it (its content changed under one address).
+		const base = /page no longer shows it/.test(text) ? "gone" : /closest text only shares part/.test(text) ? "weak" : "no_match";
 		const quote = String(trace?.args?.text || trace?.effectiveArgs?.text || "");
 		const pdf = context.pdf || Boolean(trace?.args?.pdfAnchor || trace?.effectiveArgs?.pdfAnchor) || /\bpdf\b/.test(text.split(":")[0]);
 		const nonLatin = (quote.match(/[^\P{L}\p{Script=Latin}]/gu) || []).length > (quote.match(/\p{Script=Latin}/gu) || []).length;
@@ -4536,9 +4547,326 @@ function buildSessionNotesMarkdown(session: RuntimeSession, exportedAt: Date = n
 	};
 }
 
-function buildExistingAnchorContext(session: RuntimeSession, maxAnchors = 8) {
+// ---- What a session remembers of a page, against the page as it is now ----
+//
+// A session keeps the highlights it made and the text it read, by the page's
+// address. A page can change under its address: an exercise page swaps each
+// question in place, an app redraws its view, a hash route moves on. A
+// follow-up question then told the model that the earlier text was "already
+// read from the active page" and that the earlier highlights were "already
+// available", and the model quoted text that was gone and scrolled to
+// highlights that were gone, question after question through a long session:
+// most of its highlights missed.
+// So before a follow-up is put together the page is asked what it still
+// holds, and only that is offered. When the page cannot be asked, nothing
+// changes.
+const EARLIER_PAGE_CHECK_TIMEOUT_MS = 2500;
+const EARLIER_PAGE_CHECK_MARK_LIMIT = 40;
+const STILL_SHOWN_PIECE_WORDS = 7;
+const STILL_SHOWN_PIECE_MIN_WORDS = 4;
+const STILL_SHOWN_PIECE_MIN_CHARS = 16;
+const STILL_SHOWN_WHOLE_MIN_CHARS = 8;
+const STILL_SHOWN_SECTION_MIN_PIECES = 2;
+const EARLIER_PAGE_LATEST_READ_SECTIONS = 8;
+const EARLIER_PAGE_CONTENT_MAX_SECTIONS = 3;
+const EARLIER_PAGE_CONTENT_MAX_CHARS = 2400;
+
+// Letters and digits only, without their case: the same comparison the page
+// makes (checkStillShown in the page toolkit).
+function compactForStillShown(value: unknown) {
+	return String(value ?? "").normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}\p{M}]+/gu, "");
+}
+
+// Pieces of a passage to look for on a page: runs of plain words spread over
+// it, so one changed word or a cut-off end does not hide the rest. A word an
+// extract may have written itself (Markdown marks, a link, a table bar, a
+// list's dash or number) ends a run, because the page's own text does not
+// have it, and so does a word of a style rule that a read picked up. A passage too short for a run is looked for whole ("shortWhole"):
+// right for a highlight's words, which are the page's own, and not for a
+// saved read, whose short lines carry marks Onhand wrote ("### A heading").
+function stillShownPieces(value: unknown, maxPieces = 4, shortWhole = true): string[] {
+	const text = stripReplayCitationMarkers(String(value ?? "")).replace(/…|\.{3,}/g, " ");
+	const windows: string[] = [];
+	let run: string[] = [];
+	const closeRun = () => {
+		for (let start = 0; start < run.length; start += STILL_SHOWN_PIECE_WORDS) {
+			const words = run.slice(start, start + STILL_SHOWN_PIECE_WORDS);
+			const piece = words.join(" ");
+			if (words.length >= STILL_SHOWN_PIECE_MIN_WORDS && compactForStillShown(piece).length >= STILL_SHOWN_PIECE_MIN_CHARS) windows.push(piece);
+		}
+		run = [];
+	};
+	for (const word of text.split(/\s+/).filter(Boolean)) {
+		if (/[\[\]{}|`#*_<>¶\\]|https?:/i.test(word) || /^\.[\p{L}_-]/u.test(word) || !/[\p{L}\p{N}]/u.test(word) || /^\d{1,3}[.)]$/.test(word)) closeRun();
+		else run.push(word);
+	}
+	closeRun();
+	if (!windows.length) {
+		if (!shortWhole) return [];
+		const whole = text.replace(/\s+/g, " ").trim();
+		return compactForStillShown(whole).length >= STILL_SHOWN_WHOLE_MIN_CHARS && whole.length <= 200 ? [whole] : [];
+	}
+	if (windows.length <= maxPieces) return [...new Set(windows)];
+	const picked: string[] = [];
+	for (let index = 0; index < maxPieces; index += 1) picked.push(windows[Math.round((index * (windows.length - 1)) / (maxPieces - 1))]);
+	return [...new Set(picked)];
+}
+
+// A saved read holds lines Onhand wrote around the page's text (which tab it
+// was, "Readable body excerpt:", a note that it was cut). They are not on the
+// page, so they are left out before its pieces are looked for. A section with
+// no run of plain words (a heading alone) gives no pieces and is not judged.
+const SAVED_READ_OWN_LINE = /^(?:Readable content from .*|Source frame: .*|Page heading outline with section snippets:|Readable body excerpt(?: \(continuing from block \d+\))?:|\((?:Note:|No readable content) .*)$/i;
+
+function savedReadPieces(text: unknown, maxPieces = 4) {
+	const pageLines = String(text ?? "").split("\n").filter((line) => !SAVED_READ_OWN_LINE.test(line.trim()));
+	return stillShownPieces(pageLines.join("\n"), maxPieces, false);
+}
+
+// Highlights of this session on web pages (a PDF in Onhand's viewer keeps its
+// own record of its marks and does not change under its address).
+function earlierWebMarksOnPage(session: RuntimeSession, tab: any): ReplayAnnotation[] {
+	if (session.connector) return [];
+	return buildReplayAnnotationsFromPageActions(collectSessionPageActions(session))
+		.filter((annotation) => compactActionText(annotation.annotationId) && !annotation.pdfAnchor && compactActionText(annotation.matchedText))
+		.filter((annotation) => tabMatchesSavedTarget(tab, String(annotation.url || "").trim(), String(annotation.title || "").trim().toLowerCase()));
+}
+
+// Ids of the highlights a session made inside a frame of a page (a lesson in
+// a course site's frame), going by the calls that made them. The page's own
+// document cannot answer for these; its frames are asked.
+function sessionFrameHighlightIds(session: RuntimeSession) {
+	const ids = new Set<string>();
+	for (const turn of Array.isArray(session.turns) ? session.turns : []) {
+		for (const trace of Array.isArray(turn?.toolTraces) ? turn.toolTraces : []) {
+			if (trace?.state !== "complete" || trace.toolName !== "browser_highlight_text" || !completedHighlightUsedFrameFallback(trace)) continue;
+			const details: any = trace.resultDetails || {};
+			const id = compactActionText(details?.annotation?.annotationId);
+			if (id) ids.add(id);
+		}
+	}
+	return ids;
+}
+
+// A highlight keeps the id it was made with in its action key when it is put
+// back under a new id, so either id says where it was made.
+function markWasMadeInFrame(mark: ReplayAnnotation, frameHighlightIds: ReadonlySet<string>) {
+	if (!frameHighlightIds.size) return false;
+	if (frameHighlightIds.has(compactActionText(mark.annotationId))) return true;
+	return (mark.actionKeys || []).some((key) => frameHighlightIds.has(String(key || "").replace(/^highlight:/, "")));
+}
+
+// "changedSinceLastUse": what the session last read or highlighted on this
+// page is gone, so the question that comes now is the first one since the
+// page moved on, and the model is told. Once a later answer has read or
+// marked the page as it is now, older highlights that are gone are only left
+// out of the list: said again with every question, the notice pulled a plain
+// "and this one?" back to the exercise before.
+// "earlierContent": what that last use read and the page no longer shows. A
+// follow-up is often about it (the exercise that was showing a moment ago),
+// so it stays with the question, under words that say the page has moved on.
+type EarlierPageCheck = { goneAnnotationIds: Set<string>; goneSections: Set<string>; earlierContent: string[]; changedSinceLastUse: boolean };
+
+function nothingGoneFromEarlierPage(): EarlierPageCheck {
+	return { goneAnnotationIds: new Set(), goneSections: new Set(), earlierContent: [], changedSinceLastUse: false };
+}
+
+// The last answer that read or highlighted the page in front (by its
+// address): the sections of its read (what a follow-up is given as "already
+// read"), the read's body text without the lines Onhand wrote around it, and
+// the ids of the highlights it made there.
+function lastUseOfPage(session: RuntimeSession, activeTab: any): { sections: string[]; body: string; markIds: string[] } {
+	const none = { sections: [], body: "", markIds: [] };
+	const activeUrl = normalizeUrlForPriorPageContext(activeTab?.url);
+	const turns = Array.isArray(session.turns) ? session.turns : [];
+	if (!activeUrl || session.connector) return none;
+	for (let turnIndex = turns.length - 1; turnIndex >= 0; turnIndex -= 1) {
+		const turn = turns[turnIndex];
+		if (!turn || turn.pending) continue;
+		const markIds = buildReplayAnnotationsFromPageActions(Array.isArray(turn.pageActions) ? turn.pageActions : [])
+			.filter((annotation) => compactActionText(annotation.annotationId) && !annotation.pdfAnchor && compactActionText(annotation.matchedText))
+			.filter((annotation) => tabMatchesSavedTarget(activeTab, String(annotation.url || "").trim(), String(annotation.title || "").trim().toLowerCase()))
+			.map((annotation) => compactActionText(annotation.annotationId));
+		const traces = !turn.error && Array.isArray(turn.toolTraces) ? turn.toolTraces : [];
+		for (let traceIndex = traces.length - 1; traceIndex >= 0; traceIndex -= 1) {
+			const trace = traces[traceIndex];
+			if (trace?.toolName !== "browser_extract_content" || trace.state !== "complete") continue;
+			const details: any = trace.resultDetails || {};
+			if (normalizeUrlForPriorPageContext(details?.tab?.url || details?.content?.url) !== activeUrl) continue;
+			const summary = String(trace.resultSummary || "").trim();
+			if (!summary) continue;
+			const lines = summary.split("\n");
+			const bodyStart = lines.findIndex((line) => /^Readable body excerpt(?: \(continuing from block \d+\))?:$/i.test(line.trim()));
+			return {
+				sections: splitPriorExtractSections(summary)
+					.map((section) => truncateStructuredText(section, PRIOR_PAGE_CONTEXT_SECTION_MAX_CHARS))
+					.slice(0, EARLIER_PAGE_LATEST_READ_SECTIONS),
+				body: bodyStart < 0 ? "" : lines.slice(bodyStart + 1).filter((line) => !SAVED_READ_OWN_LINE.test(line.trim())).join("\n").trim(),
+				markIds,
+			};
+		}
+		if (markIds.length) return { ...none, markIds };
+	}
+	return none;
+}
+
+// What to ask the page in front: this session's highlights on it, the
+// sections read at its address that the question would be given, and the
+// sections of the read its last use made.
+function earlierPageCheckItems(session: RuntimeSession, activeTab: any, prompt: string) {
+	const marks = earlierWebMarksOnPage(session, activeTab).slice(-EARLIER_PAGE_CHECK_MARK_LIMIT);
+	const sections = collectPriorExtractSections(session, activeTab, prompt).filter((entry) => entry.activeMatch).slice(0, PRIOR_PAGE_CONTEXT_MAX_SECTIONS * 2);
+	const lastUse = lastUseOfPage(session, activeTab);
+	const latestSections = lastUse.sections;
+	const sectionTexts = [...new Set([...sections.map((entry) => entry.text), ...latestSections])];
+	const frameHighlightIds = sessionFrameHighlightIds(session);
+	return {
+		marks,
+		sectionTexts,
+		latestSections,
+		latestBody: lastUse.body,
+		lastMarkIds: lastUse.markIds,
+		items: [
+			...marks.map((mark) => ({
+				key: `mark:${compactActionText(mark.annotationId)}`,
+				annotationId: compactActionText(mark.annotationId),
+				pieces: stillShownPieces(mark.matchedText, 3),
+				...(markWasMadeInFrame(mark, frameHighlightIds) ? { frame: true } : {}),
+			})),
+			// A read does not always say that its text came from a frame, so
+			// the frames are asked about any section the page's own document
+			// lacks.
+			...sectionTexts.map((text, index) => ({ key: `section:${index}`, pieces: savedReadPieces(text), frame: true })).filter((item) => item.pieces.length),
+		],
+	};
+}
+
+// A highlight is gone when the page has neither the mark nor any piece of its
+// words to put it back on. A section read earlier is gone when the page holds
+// none of its pieces and there were at least two to look for: a read and the
+// page it was made from differ here and there (a heading's edit link, a
+// caption's order, a box of links), so one piece that is not found says too
+// little, and a page that has moved on to other content holds none of them.
+// An item the page was "unsure" of (a frame of it gave no answer) is never
+// gone.
+function readEarlierPageCheck(asked: ReturnType<typeof earlierPageCheckItems>, answer: any): EarlierPageCheck {
+	const result = nothingGoneFromEarlierPage();
+	if (answer?.known !== true || !Array.isArray(answer.items)) return result;
+	const byKey = new Map<string, any>(answer.items.map((item: any) => [String(item?.key ?? ""), item]));
+	for (const mark of asked.marks) {
+		const id = compactActionText(mark.annotationId);
+		const item = byKey.get(`mark:${id}`);
+		if (item && item.unsure !== true && item.marked !== true && Number(item.pieces) > 0 && Number(item.found) === 0) result.goneAnnotationIds.add(id);
+	}
+	asked.sectionTexts.forEach((text, index) => {
+		const item = byKey.get(`section:${index}`);
+		if (item && item.unsure !== true && Number(item.pieces) >= STILL_SHOWN_SECTION_MIN_PIECES && Number(item.found) === 0) result.goneSections.add(text);
+	});
+	// Of the last use's read: when at least half of what could be judged is
+	// gone, the page has moved on from that read, and its body says what was
+	// there (an exercise as it was put); otherwise only the sections that went.
+	const judged = asked.latestSections.filter((text) => {
+		const item = byKey.get(`section:${asked.sectionTexts.indexOf(text)}`);
+		return Boolean(item) && item.unsure !== true && Number(item.pieces) >= STILL_SHOWN_SECTION_MIN_PIECES;
+	});
+	const goneLatest = judged.filter((text) => result.goneSections.has(text));
+	result.earlierContent = goneLatest.length && asked.latestBody && goneLatest.length * 2 >= judged.length ? [asked.latestBody] : goneLatest;
+	result.changedSinceLastUse = goneLatest.length > 0 || asked.lastMarkIds.some((id) => result.goneAnnotationIds.has(id));
+	return result;
+}
+
+async function findEarlierPageContentThatIsGone(requestHost: RuntimeHost, session: RuntimeSession, details: any, prompt: string): Promise<EarlierPageCheck> {
+	try {
+		const activeTab = details?.activeTab;
+		if (!activeTab?.id || !/^(?:https?|file):/i.test(String(activeTab.url || ""))) return nothingGoneFromEarlierPage();
+		if (browserContextLooksLikePdf(details) || isGoogleDocsDocumentUrlForContext(activeTab.url)) return nothingGoneFromEarlierPage();
+		const asked = earlierPageCheckItems(session, activeTab, prompt);
+		if (!asked.items.length) return nothingGoneFromEarlierPage();
+		const answer = await withToolCommandTimeout("check_still_shown", EARLIER_PAGE_CHECK_TIMEOUT_MS, () => requestHost.runCommand("check_still_shown", { tabId: activeTab.id, items: asked.items }));
+		return readEarlierPageCheck(asked, answer);
+	} catch {
+		return nothingGoneFromEarlierPage();
+	}
+}
+
+// Said in the first follow-up after the page has moved on (see
+// "changedSinceLastUse"). The question may still be
+// about what the page showed before (the exercise answered a moment ago), so
+// the model is told what has happened and left to decide which it is: told
+// only to keep to the page as it is now, it answered about the wrong exercise.
+// An answer about the earlier content leaves the page unmarked. Told only that
+// the earlier passage could not be highlighted, the model followed the rules
+// that ask every answer for a source highlight and put one, with a note, on
+// the exercise now showing (3 of 3 real runs, 2026-12-13).
+function buildPageChangedNotice(check: EarlierPageCheck) {
+	if (!check.changedSinceLastUse) return "";
+	const marks = check.goneAnnotationIds.size;
+	return [
+		"The page in front has changed since earlier in this session: it has the same address, but it no longer shows what was read or highlighted on it before.",
+		marks ? `${marks} earlier highlight${marks === 1 ? " is" : "s are"} no longer on it and ${marks === 1 ? "is" : "are"} not listed.` : "",
+		"Decide from the question and the conversation which content the question is about.",
+		"If it is about the earlier content (a follow-up on an earlier answer), answer it from the conversation and from the earlier text when it is given below, and tell the reader in a few words that the page no longer shows that passage. Place no highlight and no note for that answer, and do not scroll to earlier highlights: the earlier passage is gone, and what the page shows now is not what the answer rests on, so the rules below that ask for a source highlight do not apply to it.",
+		"If it is about what the page shows now, mark and quote only what the page shows now.",
+	].filter(Boolean).join(" ");
+}
+
+// What the last use of this page read and the page no longer shows.
+function buildEarlierPageContent(check: EarlierPageCheck) {
+	if (!check.changedSinceLastUse || !check.earlierContent.length) return "";
+	return [
+		"Read earlier in this session at this page's address, and no longer shown on the page (for a question about it; it cannot be highlighted):",
+		truncateStructuredText(check.earlierContent.slice(0, EARLIER_PAGE_CONTENT_MAX_SECTIONS).join("\n\n"), EARLIER_PAGE_CONTENT_MAX_CHARS),
+	].join("\n");
+}
+
+// Whether a passage is text this session read or highlighted in an earlier
+// answer, going by pieces of it: on the page a tab shows (by address), or on
+// any page when no tab is given.
+function sessionHeldPassage(session: RuntimeSession, pieces: string[], tab: any = null) {
+	if (!pieces.length || session.connector) return false;
+	const tabUrl = tab ? normalizeUrlForPriorPageContext(tab?.url) : "";
+	if (tab && !tabUrl) return false;
+	const held: string[] = [];
+	for (const annotation of buildReplayAnnotationsFromPageActions(collectSessionPageActions(session))) {
+		if (annotation.pdfAnchor) continue;
+		if (tab && !tabMatchesSavedTarget(tab, String(annotation.url || "").trim(), String(annotation.title || "").trim().toLowerCase())) continue;
+		held.push(String(annotation.matchedText || ""));
+	}
+	for (const turn of Array.isArray(session.turns) ? session.turns : []) {
+		if (!turn || turn.pending || !Array.isArray(turn.toolTraces)) continue;
+		for (const trace of turn.toolTraces) {
+			if (trace?.state !== "complete" || !/^browser_(?:extract_content|get_visible_text)$/.test(String(trace?.toolName || ""))) continue;
+			const details: any = trace.resultDetails || {};
+			if (tab && normalizeUrlForPriorPageContext(details?.tab?.url || details?.content?.url) !== tabUrl) continue;
+			held.push(String(trace.resultSummary || ""));
+		}
+	}
+	const text = compactForStillShown(held.join("\n"));
+	return Boolean(text) && pieces.every((piece) => text.includes(compactForStillShown(piece)));
+}
+
+// Joins the turn's policy line in a question that got the notice above. The
+// policy names the only cases in which an answer may go without a highlight,
+// and the notice alone did not outweigh it: the model still tried once to
+// highlight the earlier passage, and failed (a real run, 2026-12-13).
+const PAGE_CHANGED_POLICY =
+	"One more case without highlights: an answer about content this page no longer shows (see the notice above that the page in front has changed). Give that answer in chat only, with no browser_highlight_text, browser_show_note or browser_scroll_to_annotation call, and say the page has moved on.";
+
+function goneHighlightMissMessage(quote: unknown) {
+	return [
+		`No visible text matched: ${compactActionText(quote)}`,
+		"That passage was on this page earlier in this session, but the page no longer shows it: its content has changed under the same address.",
+		"Do not try other wordings of it. Quote only text the page shows now (read the page again if you have not this turn), or answer without that highlight.",
+	].join("\n");
+}
+
+// "gone" holds the ids of highlights the page in front no longer has and could
+// not be given back (findEarlierPageContentThatIsGone): they are left out,
+// since a model told they are available scrolls to them and fails.
+function buildExistingAnchorContext(session: RuntimeSession, maxAnchors = 8, gone: ReadonlySet<string> | null = null) {
 	if (session.connector) return "";
-	const annotations = buildReplayAnnotationsFromPageActions(collectSessionPageActions(session));
+	const annotations = buildReplayAnnotationsFromPageActions(collectSessionPageActions(session))
+		.filter((annotation) => !gone?.size || !gone.has(compactActionText(annotation.annotationId)));
 	if (!annotations.length) return "";
 	const lines = annotations.slice(-maxAnchors).map((annotation, index) => {
 		const annotationId = compactActionText(annotation.annotationId);
@@ -5660,6 +5988,11 @@ function structuredListMarkFloor(request: any, draftText: unknown) {
 function shouldRequirePageSourceMarkerRetry(request: any, draftText: unknown = "") {
 	if (!request || request.aborted || request.pageSourceMarkerRetry || request.pdfAnchorRetry) return false;
 	if (!isFinalizeGateEligibleRequest(request)) return false;
+	// The first question after a page moved on under its address may be about
+	// what the page showed before, and such an answer is told to leave the page
+	// unmarked (buildPageChangedNotice). Sent back for a marker, it could only
+	// put one on the passage now showing, which the answer does not rest on.
+	if (request.pageChangedNoticeGiven && !completedSourceHighlightCount(request) && !completedReusedAnchorCount(request)) return false;
 	const crossTab = promptAsksForCrossTabComparison(request.displayPrompt);
 	// A completed PDF read hands single-source anchoring to the PDF anchor
 	// retry — but a cross-tab comparison still needs a marker in each source
@@ -7408,11 +7741,48 @@ function protectFencedCodeBlocks(value: string) {
 	};
 }
 
-function sanitizeAssistantVisibleReply(value: unknown, _request: any = null) {
+// The only marker a reply may hold is [[cite:...]]. A model now and then makes
+// up a tag of its own in that shape: on 2026-12-13 a reply showed "[[geral]]"
+// after a sentence it took for general knowledge. A short double-bracket tag
+// of words that is not a citation is removed. It is kept when the turn's own
+// question or pages hold double brackets (wiki links, Lua strings, shell
+// tests), since the reply may then be quoting them, and inside inline code.
+const MADE_UP_MARKER_BODY = "\\[\\[(?!\\s*cite\\s*:)\\s*\\p{L}[\\p{L}\\p{M}\\p{N} _\\-:'’.]{0,39}\\s*\\]\\]";
+const MADE_UP_MARKER_AT_LINE_START = new RegExp(`(^|\\n)${MADE_UP_MARKER_BODY}[ \\t]*`, "gu");
+const MADE_UP_MARKER_PATTERN = new RegExp(`[ \\t]*${MADE_UP_MARKER_BODY}`, "gu");
+const OWN_DOUBLE_BRACKET_PATTERN = /\[\[(?!\s*cite\s*:)/i;
+
+function turnHoldsDoubleBrackets(request: any) {
+	// Not known: nothing is removed.
+	if (!request) return true;
+	const held = [request.displayPrompt, request.prompt, request.initialBrowserContextText, request.initialSelection];
+	for (const trace of Array.isArray(request.toolTraces) ? request.toolTraces : []) held.push(trace?.resultSummary, trace?.args);
+	return held.some((value) => {
+		if (!value) return false;
+		let text = "";
+		try {
+			text = typeof value === "string" ? value : JSON.stringify(value);
+		} catch {
+			return true;
+		}
+		return OWN_DOUBLE_BRACKET_PATTERN.test(text);
+	});
+}
+
+function stripMadeUpMarkers(text: string, request: any) {
+	if (!text.includes("[[") || !OWN_DOUBLE_BRACKET_PATTERN.test(text) || turnHoldsDoubleBrackets(request)) return text;
+	return text
+		.split(/(`[^`\n]*`)/)
+		.map((part, index) => (index % 2 ? part : part.replace(MADE_UP_MARKER_AT_LINE_START, "$1").replace(MADE_UP_MARKER_PATTERN, "")))
+		.join("")
+		.replace(/[ \t]+(\n|$)/g, "$1");
+}
+
+function sanitizeAssistantVisibleReply(value: unknown, request: any = null) {
 	const original = String(value || "").replace(/\r\n?/g, "\n").trim();
 	if (!original) return "";
 	const code = protectFencedCodeBlocks(original);
-	const sanitized = sanitizeAssistantVisibleProse(code.text, original);
+	const sanitized = sanitizeAssistantVisibleProse(stripMadeUpMarkers(code.text, request), original);
 	return code.restore(sanitized);
 }
 
@@ -8014,13 +8384,19 @@ function splitPriorExtractSections(summary: string) {
 	return sections.length ? sections : [truncateStructuredText(source, PRIOR_PAGE_CONTEXT_SECTION_MAX_CHARS)];
 }
 
-function buildPriorExtractedPageContext(session: RuntimeSession, activeTab: any, prompt: string) {
-	if (promptNeedsExactReadableContext(prompt)) return "";
+type PriorExtractSection = { score: number; createdAt: string; text: string; summaryLength: number; title: string; url: string; activeMatch: boolean };
+
+// Sections of pages read earlier in the session that bear on the question,
+// best first. "activeMatch" means the section was read at the address the
+// page in front has now, which does not make it that page's text any more:
+// see findEarlierPageContentThatIsGone.
+function collectPriorExtractSections(session: RuntimeSession, activeTab: any, prompt: string): PriorExtractSection[] {
+	if (promptNeedsExactReadableContext(prompt)) return [];
 	const activeUrl = normalizeUrlForPriorPageContext(activeTab?.url);
 	const referencesPriorPage = promptReferencesPriorPageContext(prompt);
-	if (!activeUrl && !referencesPriorPage) return "";
+	if (!activeUrl && !referencesPriorPage) return [];
 	const keywords = promptKeywordsForPriorPageContext(prompt);
-	const candidates: Array<{ score: number; createdAt: string; text: string; summaryLength: number; title: string; url: string; activeMatch: boolean }> = [];
+	const candidates: PriorExtractSection[] = [];
 	for (const turn of Array.isArray(session.turns) ? session.turns : []) {
 		if (!turn || turn.pending || turn.error || !Array.isArray(turn.toolTraces)) continue;
 		for (const trace of turn.toolTraces) {
@@ -8047,13 +8423,32 @@ function buildPriorExtractedPageContext(session: RuntimeSession, activeTab: any,
 			}
 		}
 	}
-	if (!candidates.length) return "";
-	const selected = candidates
-		.sort((left, right) => right.score - left.score || String(right.createdAt).localeCompare(String(left.createdAt)))
+	return candidates.sort((left, right) => right.score - left.score || String(right.createdAt).localeCompare(String(left.createdAt)));
+}
+
+// "goneSections" are sections the page in front no longer shows; "freshRead"
+// is the read of that page this request already carries, so a section it
+// holds is not repeated.
+function buildPriorExtractedPageContext(
+	session: RuntimeSession,
+	activeTab: any,
+	prompt: string,
+	options: { goneSections?: ReadonlySet<string> | null; freshRead?: string } = {},
+) {
+	const freshRead = options.freshRead ? compactForStillShown(options.freshRead) : "";
+	const selected = collectPriorExtractSections(session, activeTab, prompt)
+		.filter((entry) => !(entry.activeMatch && options.goneSections?.has(entry.text)))
+		.filter((entry) => {
+			if (!freshRead || !entry.activeMatch) return true;
+			const pieces = savedReadPieces(entry.text);
+			return !pieces.length || pieces.some((piece) => !freshRead.includes(compactForStillShown(piece)));
+		})
 		.slice(0, PRIOR_PAGE_CONTEXT_MAX_SECTIONS);
+	if (!selected.length) return "";
 	const body = selected.map((entry) => entry.text).join("\n\n");
 	if (!body.trim()) return "";
 	const source = selected[0];
+	const activeUrl = normalizeUrlForPriorPageContext(activeTab?.url);
 	return [
 		`Session page context already read from ${source.activeMatch ? "the active page" : "a prior page in this session"}:`,
 		`Source: ${source.title || activeTab?.title || "(untitled)"} - ${source.url || activeUrl}`,
@@ -14004,6 +14399,16 @@ export const __browserRuntimeTest = {
 	getReplayHighlightCandidates,
 	getPublicActivities,
 	buildPriorExtractedPageContextForTest: buildPriorExtractedPageContext,
+	buildExistingAnchorContextForTest: buildExistingAnchorContext,
+	stillShownPiecesForTest: stillShownPieces,
+	savedReadPiecesForTest: savedReadPieces,
+	earlierPageCheckItemsForTest: earlierPageCheckItems,
+	readEarlierPageCheckForTest: readEarlierPageCheck,
+	findEarlierPageContentThatIsGoneForTest: findEarlierPageContentThatIsGone,
+	buildPageChangedNoticeForTest: buildPageChangedNotice,
+	pageChangedPolicyForTest: PAGE_CHANGED_POLICY,
+	buildEarlierPageContentForTest: buildEarlierPageContent,
+	sessionHeldPassageForTest: sessionHeldPassage,
 	finalizePublicActivitiesForTest: finalizePublicActivities,
 	queueBlankReplyRetryForTest: queueBlankReplyRetry,
 	summarizeToolReliabilityForTest: summarizeToolReliability,
@@ -14573,6 +14978,9 @@ function createTools(
 	} = { begin() {}, end() {}, credit() {} },
 	// What a read's result should end with for this question (pdfReadingNote).
 	readingNote: (toolName: string, result: any) => string = () => "",
+	// The message for a missed quote that the session read on this page earlier
+	// and the page no longer shows, or "" for any other miss.
+	goneHighlightMiss: (effectiveParams: Record<string, unknown>, lastError: unknown) => Promise<string> = async () => "",
 ): AgentTool[] {
 	// A note passed with a highlight is added as soon as the highlight lands, in
 	// the same tool call: no extra model round trip for the annotationId, and no
@@ -14775,7 +15183,11 @@ function createTools(
 							lastError = preferredHighlightMissError(lastError, fallbackError);
 						}
 					}
-					if (!result) throw lastError;
+					if (!result) {
+						const missParams = prepareCommandParams(params, commandName) as Record<string, unknown>;
+						const gone = (missParams as any)?.__onhandUntrustedTabId != null ? "" : await goneHighlightMiss(missParams, lastError).catch(() => "");
+						throw gone ? new Error(gone) : lastError;
+					}
 				}
 				if (commandName === "highlight_text" && isLooseHighlightLanding((params as any)?.text, result)) result = { ...result, looseLanding: true };
 				// Kept on the result, so the recorded summary shows it too.
@@ -18704,6 +19116,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				undefined,
 				carriedCallRecorder(session),
 				(toolName, result) => pdfReadingNote(activeRequest, prompt, toolName, result),
+				(effectiveParams, lastError) => goneHighlightMissFor(session, effectiveParams, lastError),
 			),
 			prompt,
 			attachments,
@@ -20953,6 +21366,46 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 	// and its page is reopened behind the current tab when no tab does.
 	// Returns null when the id is not this session's or the text is gone, and
 	// throws a miss that says where the mark lives when its page can't be shown.
+	// A highlight that missed: when its quote is text an earlier answer read or
+	// highlighted on this page, and the page no longer holds any of it, the
+	// model is told that the page changed (and not to try other wordings).
+	// Any other miss, and any doubt, keeps the page's own message.
+	async function goneHighlightMissFor(session: RuntimeSession, effectiveParams: Record<string, unknown>, lastError: unknown) {
+		const quote = compactActionText((effectiveParams as any)?.text);
+		if (!quote || (effectiveParams as any)?.pdfAnchor) return "";
+		if (!/no visible text matched|closest text only shares part/i.test(String((lastError as any)?.message || lastError || ""))) return "";
+		const pieces = stillShownPieces(quote, 3);
+		if (!sessionHeldPassage(session, pieces)) return "";
+		const state = await host.snapshotState();
+		const requestedTabId = Number((effectiveParams as any)?.tabId || 0);
+		const tab = requestedTabId > 0
+			? flattenTabs(state).find((candidate: any) => Number(candidate?.id) === requestedTabId)
+			: pickActiveTab(state, activeRequest?.targetWindowId);
+		if (!tab?.id || !/^(?:https?|file):/i.test(String(tab.url || ""))) return "";
+		if (highlightTargetIsOnhandPdfViewer(activeRequest, Number(tab.id)) || isGoogleDocsDocumentUrlForContext(tab.url)) return "";
+		if (!sessionHeldPassage(session, pieces, tab)) return "";
+		// The session may have read this passage inside a frame of the page,
+		// so the frames are asked too.
+		return (await pageHoldsNoneOf(tab, quote, true)) ? goneHighlightMissMessage(quote) : "";
+	}
+
+	// Whether a web page, asked now, holds none of a passage ("inFrame": the
+	// passage may sit in one of the page's frames). False whenever the page
+	// cannot be asked or is unsure, so a doubt never reads as "gone".
+	async function pageHoldsNoneOf(tab: any, passage: unknown, inFrame = false) {
+		const pieces = stillShownPieces(passage, 3);
+		if (!pieces.length || !tab?.id || !/^(?:https?|file):/i.test(String(tab.url || "")) || isGoogleDocsDocumentUrlForContext(tab.url)) return false;
+		try {
+			const answer: any = await withToolCommandTimeout("check_still_shown", EARLIER_PAGE_CHECK_TIMEOUT_MS, () =>
+				host.runCommand("check_still_shown", { tabId: tab.id, items: [{ key: "passage", pieces, ...(inFrame ? { frame: true } : {}) }] }),
+			);
+			const item = answer?.known === true && Array.isArray(answer.items) ? answer.items.find((entry: any) => entry?.key === "passage") : null;
+			return Boolean(item) && item.unsure !== true && Number(item.pieces) > 0 && Number(item.found) === 0;
+		} catch {
+			return false;
+		}
+	}
+
 	async function restoreMissingSessionAnnotation(session: RuntimeSession, params: any = {}) {
 		const staleAnnotationId = compactActionText(params?.annotationId);
 		if (!staleAnnotationId) return null;
@@ -21007,13 +21460,25 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 				return { ...scrolled, restoredAnnotation: { previousAnnotationId: staleAnnotationId, annotationId: staleAnnotationId, movedTo } };
 			} catch {}
 		}
-		const highlighted = await highlightTextWithReplayCandidates(tab.id, annotation.matchedText, {
-			scrollIntoView: false,
-			pdfAnchor: annotation.pdfAnchor,
-			anchor: annotation.anchor,
-			scanPage: true,
-			scanDeadline: Date.now() + HIGHLIGHT_SCAN_DEADLINE_MS,
-		});
+		let highlighted: any;
+		try {
+			highlighted = await highlightTextWithReplayCandidates(tab.id, annotation.matchedText, {
+				scrollIntoView: false,
+				pdfAnchor: annotation.pdfAnchor,
+				anchor: annotation.anchor,
+				scanPage: true,
+				scanDeadline: Date.now() + HIGHLIGHT_SCAN_DEADLINE_MS,
+			});
+		} catch (error) {
+			// The tab still shows the page the highlight was made on, by its
+			// address, and none of the highlight's words are there: the page
+			// changed under that address. Said plainly, so the model stops
+			// reaching for it.
+			if (!movedTo && !annotation.pdfAnchor && (await pageHoldsNoneOf(tab, annotation.matchedText, markWasMadeInFrame(annotation, sessionFrameHighlightIds(session))))) {
+				throw new Error(missingAnnotationGoneMessage(staleAnnotationId));
+			}
+			throw error;
+		}
 		const annotationId = compactActionText(highlighted?.annotation?.annotationId);
 		if (!annotationId) return null;
 		updateSessionReplayActionTargets(session, annotation, tab, highlighted.annotation);
@@ -22105,6 +22570,10 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 					if (request?.entry === "web-search") reasoningProfile.promptPolicy = `${reasoningProfile.promptPolicy} ${WEB_SEARCH_BUTTON_POLICY}`;
 					// The tab did not load, so the reads below would each wait on it and fail.
 					const unloadedPdfTabContext = pdfHandoff ? "" : buildUnloadedPdfTabContext(activeRequest.pdfHandoffFailure);
+					// Asked now, so the answer is there by the time the reads below end.
+					const earlierPageCheckPromise = pdfHandoff || unloadedPdfTabContext
+						? Promise.resolve(nothingGoneFromEarlierPage())
+						: findEarlierPageContentThatIsGone(preparationHost, session, browserContextDetails, prompt);
 					const pdfVisualCapture = unloadedPdfTabContext ? null : await runPdfVisualCapturePreflight(prompt, browserContextDetails, targetWindowId, pdfHandoff, preparationHost);
 					requestContext.abortController.signal.throwIfAborted();
 					const readablePage = pdfHandoff || unloadedPdfTabContext ? "" : await runReadablePagePreflight(prompt, browserContextDetails, targetWindowId, preparationHost);
@@ -22125,13 +22594,21 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 						? `Onhand already opened this PDF in its viewer (tabId ${pdfHandoffTabId}). Do not call browser_open_pdf_in_onhand_viewer again; use browser_pdf_search, browser_pdf_read_pages, and browser_highlight_text with tabId ${pdfHandoffTabId}.`
 						: "";
 					const browserContext = [browserContextDetails.text, pageInjectionNotice(browserContextDetails.text), pdfHandoffContext, unloadedPdfTabContext, pdfVisualCaptureContext, readablePageContext, pdfPagesContext].filter(Boolean).join("\n\n");
-					const priorPageContext = buildPriorExtractedPageContext(session, browserContextDetails.activeTab, prompt);
-					const existingAnchorContext = buildExistingAnchorContext(session);
+					const earlierPageCheck = await earlierPageCheckPromise;
+					requestContext.abortController.signal.throwIfAborted();
+					const pageChangedNotice = [buildPageChangedNotice(earlierPageCheck), buildEarlierPageContent(earlierPageCheck)].filter(Boolean).join("\n\n");
+					activeRequest.pageChangedNoticeGiven = Boolean(pageChangedNotice);
+					if (pageChangedNotice) reasoningProfile.promptPolicy = `${reasoningProfile.promptPolicy} ${PAGE_CHANGED_POLICY}`;
+					const priorPageContext = buildPriorExtractedPageContext(session, browserContextDetails.activeTab, prompt, {
+						goneSections: earlierPageCheck.goneSections,
+						freshRead: readablePage,
+					});
+					const existingAnchorContext = buildExistingAnchorContext(session, 8, earlierPageCheck.goneAnnotationIds);
 					const liveVoiceContext = rawSource === "live-voice"
 						? "This answer will also be spoken. Ground it exactly as you would a typed answer: the same reading, highlights, notes and inline citations. Speech changes only how the reply opens. Start with a self-contained paragraph of at most 45 words, including essential qualifications, and write any math or symbols in that paragraph as spoken words (\"x squared\", \"a over b\"), never LaTeX. In Learning Mode, put the single learning question or evaluation first without revealing an unrequested solution. Citation markers are removed from speech, so cite the opening paragraph as usual; further detail can follow in the sidebar.\nLive conversation reference data (fragments may be incomplete; apply the latest correction and keep speaker roles distinct):\n"
 							+ JSON.stringify((Array.isArray(request.voiceContext) ? request.voiceContext : []).slice(-40).map((entry: any) => ({ role: entry.role === "assistant" ? "assistant" : "user", text: String(entry.text || "").slice(0, 350) })))
 						: "";
-					const sessionContext = [recentConversation, priorPageContext, liveVoiceContext].filter(Boolean).join("\n\n");
+					const sessionContext = [recentConversation, pageChangedNotice, priorPageContext, liveVoiceContext].filter(Boolean).join("\n\n");
 					activeRequest.initialSelection = browserContextDetails.selection;
 					activeRequest.initialActiveTab = browserContextDetails.activeTab || null;
 					activeRequest.initialActiveUrl = String(browserContextDetails.activeTab?.url || "");
@@ -22219,6 +22696,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 								: highlightResultHint(activeRequest, toolCallId, annotationId),
 							carriedCallRecorder(session),
 							(toolName, result) => pdfReadingNote(activeRequest, prompt, toolName, result),
+							(effectiveParams, lastError) => goneHighlightMissFor(session, effectiveParams, lastError),
 						),
 						prompt,
 						attachments,

@@ -16,6 +16,7 @@ import { runHighlightRefusalRegressions } from "./lib/highlight-refusal-regressi
 import { runStalledTurnRegressions } from "./lib/stalled-turn-regressions.mjs";
 import { runTurnLengthRegressions } from "./lib/turn-length-regressions.mjs";
 import { runStaleHighlightRegressions } from "./lib/stale-highlight-regressions.mjs";
+import { runChangedPageRegressions } from "./lib/changed-page-regressions.mjs";
 import assert from "node:assert/strict";
 import { getModels } from "@earendil-works/pi-ai/compat";
 import { startFixtureServer } from "./serve-browser-runtime-fixture.mjs";
@@ -5649,6 +5650,27 @@ async function assertConstitutionPromptContract() {
 			`Point one. [[cite:${citedId}]]\nPoint two. [[cite:${orphanId}]]`,
 			"the final reply rewrites look-alike markers to the canonical form",
 		);
+		// A tag the model made up in the marker's shape: a real reply read
+		// "... não 2,0 atm. [[geral]] A justificativa estava ..." (2026-12-13).
+		{
+			const turn = { displayPrompt: "Por que não é a alternativa b?", initialBrowserContextText: "Questão 2\nUma barra de cobre", toolTraces: [{ toolName: "browser_extract_content", state: "complete", resultSummary: "Readable content: Questão 2" }] };
+			const clean = (reply, request = turn) => sanitizeAssistantVisibleReplyForTest(reply, request);
+			assert.equal(clean("A pressão cai para 1,0 atm, não 2,0 atm. [[geral]] A justificativa estava no enunciado anterior."), "A pressão cai para 1,0 atm, não 2,0 atm. A justificativa estava no enunciado anterior.");
+			assert.equal(clean("Boyle's law holds at constant temperature [[general knowledge]]."), "Boyle's law holds at constant temperature.");
+			assert.equal(clean("[[general]] Boyle's law holds.\n- It is an ideal-gas law [[source: memory]]"), "Boyle's law holds.\n- It is an ideal-gas law");
+			assert.equal(clean(`The page says so. [[cite:${citedId}]] The rest is known. [[conhecimento geral]]`), `The page says so. [[cite:${citedId}]] The rest is known.`, "a citation next to it stays");
+			assert.equal(clean("一般的な知識です [[一般知識]]。"), "一般的な知識です。", "in any script");
+			assert.equal(clean("Write `[[Paris]]` to link the page."), "Write `[[Paris]]` to link the page.", "inline code is left alone");
+			assert.equal(clean("Use:\n\n```lua\nlocal s = [[long string]]\n```"), "Use:\n\n```lua\nlocal s = [[long string]]\n```", "and so is a code block");
+			assert.equal(clean("The array is [[1, 2], [3, 4]] and its first row [[1 2]]."), "The array is [[1, 2], [3, 4]] and its first row [[1 2]].", "nested lists of numbers are not tags");
+			// Double brackets that are the turn's own subject are kept: the reply may be quoting them.
+			const kept = "Write [[Paris]] to link the page.";
+			assert.equal(clean(kept, { ...turn, displayPrompt: "What does [[Paris]] do in this wiki?" }), kept, "the question holds them");
+			assert.equal(clean(kept, { ...turn, initialBrowserContextText: "Links are written [[Page name]]." }), kept, "the page holds them");
+			assert.equal(clean(kept, { ...turn, toolTraces: [{ toolName: "browser_extract_content", state: "complete", resultSummary: "Readable content: a link is [[Page name]]" }] }), kept, "a read holds them");
+			assert.equal(clean("Known. [[general]]", { ...turn, toolTraces: [{ toolName: "browser_highlight_text", state: "complete", resultSummary: "Highlighted. Cite it as [[cite:onhand-1-a]]." }] }), "Known.", "a citation marker in a tool result is not the page's own");
+			assert.equal(sanitizeAssistantVisibleReplyForTest(kept), kept, "with no turn to look at, nothing is removed");
+		}
 		assert.deepEqual(
 			collectUncitedTurnMarkRemovalsForTest(sweepRequest, "Done — I marked the passage for you."),
 			[],
@@ -15729,6 +15751,7 @@ async function main() {
 	await runTurnLengthRegressions({ installChromeStorageStub });
 	await runStalledTurnRegressions({ installChromeStorageStub });
 	await runStaleHighlightRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion, getStoredStore });
+	await runChangedPageRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion, getStoredStore });
 	await assertPreparationCanBeStoppedWithoutLateContinuation();
 	await assertColdSubmissionAndSessionTransitionsAreExclusive();
 	await assertStorageFailuresDoNotWedgeRequests();

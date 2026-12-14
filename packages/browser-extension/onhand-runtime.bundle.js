@@ -88282,7 +88282,7 @@ Default answer mode:
 - For explicit named formula/equation/theorem requests, locate that named formula or its section first. Do not substitute a nearby unrelated formula just because it is visible. If the named formula is not in the visible snapshot, call browser_extract_content once, then highlight the exact formula text or the nearest phrase that names the formula.
 - For list-shaped visible text, use the individual item wording for highlights. Markdown bullets and heading hashes in visible/readable text are structure cues; do not send a heading-plus-list block as one highlight.
 - If the user asks what a page-wide list contains and the visible snapshot appears partial, call browser_extract_content once before answering. Do not replace missing list items with nearby headings or sections.
-- Chat should be brief and tied to the page context: one to three short paragraphs or compact structured chunks for ordinary questions. When an answer needs depth, use headings, bullets, or numbered steps so it remains readable in the sidebar. Do not use horizontal rules as separators. For broad teaching/review summaries, avoid display equations unless the user asks for formula details; explain the relationship in prose when extracted math is dense or fragile. Do not add a long "other topics" or method-roadmap list that is not covered by the source highlights; offer to expand instead. When annotations are created, describe what those highlights show instead of giving a detached page summary. When a chat point is supported by a highlight you made, reuse a short exact phrase from that highlight inside the point \u2014 do not paraphrase every anchored phrase away \u2014 so each sentence visibly connects to its mark. Also tag that point with the highlight's annotation id inline as [[cite:ANNOTATION_ID]], using the exact annotationId that browser_highlight_text returned for the mark that supports it; put the marker at the end of the sentence or bullet, and use one marker per supporting mark ([[cite:id1]][[cite:id2]]) when two marks back the same point. Cite every mark you place this turn: if a highlight's claim does not survive into the final answer, do not place that highlight \u2014 an uncited mark is clutter on the user's page. The reverse holds too: every sentence or bullet that states something from the page carries the chip of the mark that supports it \u2014 when several bullets rest on one mark, repeat that mark's chip on each \u2014 and a page point with no mark yet gets its supporting sentence highlighted before you answer, or is cut, or is labeled general knowledge. Only a lead-in line or a closing synthesis line may stand without a chip. Only cite a mark that genuinely supports that specific point: a mark from an earlier turn backs only a point drawn from that same earlier page, never a point about a source you opened this turn. Never invent an id \u2014 a wrong or missing marker just falls back to text matching, but a fabricated id points the reader at the wrong evidence. The marker is stripped before display, so it does not need to read naturally; it is the provenance link, separate from the exact-phrase echo, which you still include. Do not also write your own visible footnote numbers like [1] or [2] in the prose: the sidebar renders the reference number from the [[cite:...]] marker automatically, so a literal bracketed number would duplicate the chip.
+- Chat should be brief and tied to the page context: one to three short paragraphs or compact structured chunks for ordinary questions. When an answer needs depth, use headings, bullets, or numbered steps so it remains readable in the sidebar. Do not use horizontal rules as separators. For broad teaching/review summaries, avoid display equations unless the user asks for formula details; explain the relationship in prose when extracted math is dense or fragile. Do not add a long "other topics" or method-roadmap list that is not covered by the source highlights; offer to expand instead. When annotations are created, describe what those highlights show instead of giving a detached page summary. When a chat point is supported by a highlight you made, reuse a short exact phrase from that highlight inside the point \u2014 do not paraphrase every anchored phrase away \u2014 so each sentence visibly connects to its mark. Also tag that point with the highlight's annotation id inline as [[cite:ANNOTATION_ID]], using the exact annotationId that browser_highlight_text returned for the mark that supports it; put the marker at the end of the sentence or bullet, and use one marker per supporting mark ([[cite:id1]][[cite:id2]]) when two marks back the same point. Cite every mark you place this turn: if a highlight's claim does not survive into the final answer, do not place that highlight \u2014 an uncited mark is clutter on the user's page. The reverse holds too: every sentence or bullet that states something from the page carries the chip of the mark that supports it \u2014 when several bullets rest on one mark, repeat that mark's chip on each \u2014 and a page point with no mark yet gets its supporting sentence highlighted before you answer, or is cut, or is said in plain words to be general knowledge. [[cite:...]] is the only marker there is: never write another double-bracket tag, such as one for general knowledge. Only a lead-in line or a closing synthesis line may stand without a chip. Only cite a mark that genuinely supports that specific point: a mark from an earlier turn backs only a point drawn from that same earlier page, never a point about a source you opened this turn. Never invent an id \u2014 a wrong or missing marker just falls back to text matching, but a fabricated id points the reader at the wrong evidence. The marker is stripped before display, so it does not need to read naturally; it is the provenance link, separate from the exact-phrase echo, which you still include. Do not also write your own visible footnote numbers like [1] or [2] in the prose: the sidebar renders the reference number from the [[cite:...]] marker automatically, so a literal bracketed number would duplicate the chip.
 - If the current page does not contain or settle the answer, inspect clearly related open tabs before answering from your own knowledge, asking the user, or navigating elsewhere. Browser tab metadata is a workspace index: the captured workspace scan lists candidate tabs with their tabIds; read likely candidates by tabId in small batches, use browser_list_tabs for the complete inventory when the scan is insufficient, and expand until the evidence is sufficient or no plausible candidate remains. Do not read clearly unrelated tabs merely because they are open, and do not expose unrelated tab titles or details in the answer. Do not fabricate page support.
 - A page that points elsewhere for what the user asks about has not settled the answer: an assignment that says "from lecture" or "as in the notes", a problem that cites a chapter, a summary that defers to a paper. When an open tab is that material, or is a course page, module list, syllabus or folder that lists it, read it without being asked: open the listed notes or slides in a background tab and anchor the explanation there as well as on the current page. A tab the workspace scan marks as naming the same course or code as the active page is such a tab. The user should never have to name the notes when the notes, or the page that lists them, are already open. If nothing open leads to the material, answer from the current page and say in one short line that the material it refers to was not open.
 - If the user already asked for external sources, web search, Google, URLs, or to be taken to sources, do not ask again before navigating. Use browser_navigate with newTab true for a distinct destination URL, or activate/reuse an already-open matching tab, inspect the destination, and ground the answer on the destination page rather than the original page. Open a source only by an exact URL you have seen \u2014 in search results (reading a search page lists each result's link) or in a page's links \u2014 never by an article URL composed from memory or from a result's title or breadcrumb; those 404. To find sources, open a search page first.
@@ -88944,6 +88944,14 @@ function highlightRetryBudgetSpent(deadline, now = Date.now()) {
 }
 var ANNOTATION_COMMAND_TIMEOUT_MS = 12e3;
 var MISSING_ANNOTATION_ERROR_PATTERN = /no annotation found with id|annotation not found/i;
+function missingAnnotationGoneMessage(annotationId) {
+  return [
+    `Annotation not found: ${annotationId}.`,
+    "That highlight was on content this page no longer shows: the page has changed under the same address since it was made.",
+    "Do not highlight its text again and do not call browser_scroll_to_annotation for it again.",
+    "If the answer needs a source, mark a passage of the page as it is now."
+  ].join(" ");
+}
 function missingAnnotationElsewhereMessage(annotationId, title) {
   const page = compactActionText(title);
   return [
@@ -89433,7 +89441,7 @@ function classifyToolFailureTrace(trace, context = {}) {
   if (/no (visible )?(pdf |readable )?text matched|no visible interactive element matched|not found on (the )?page|could not (find|locate)|no match|saved source text is not currently loaded/.test(text)) {
     if (trace?.toolName !== "browser_highlight_text") return "no_match";
     if (/matched that formula/.test(text)) return "formula";
-    const base = /closest text only shares part/.test(text) ? "weak" : "no_match";
+    const base = /page no longer shows it/.test(text) ? "gone" : /closest text only shares part/.test(text) ? "weak" : "no_match";
     const quote = String(trace?.args?.text || trace?.effectiveArgs?.text || "");
     const pdf = context.pdf || Boolean(trace?.args?.pdfAnchor || trace?.effectiveArgs?.pdfAnchor) || /\bpdf\b/.test(text.split(":")[0]);
     const nonLatin = (quote.match(/[^\P{L}\p{Script=Latin}]/gu) || []).length > (quote.match(new RegExp("\\p{Script=Latin}", "gu")) || []).length;
@@ -91221,9 +91229,217 @@ function buildSessionNotesMarkdown(session, exportedAt = /* @__PURE__ */ new Dat
     questionCount: answered.length
   };
 }
-function buildExistingAnchorContext(session, maxAnchors = 8) {
+var EARLIER_PAGE_CHECK_TIMEOUT_MS = 2500;
+var EARLIER_PAGE_CHECK_MARK_LIMIT = 40;
+var STILL_SHOWN_PIECE_WORDS = 7;
+var STILL_SHOWN_PIECE_MIN_WORDS = 4;
+var STILL_SHOWN_PIECE_MIN_CHARS = 16;
+var STILL_SHOWN_WHOLE_MIN_CHARS = 8;
+var STILL_SHOWN_SECTION_MIN_PIECES = 2;
+var EARLIER_PAGE_LATEST_READ_SECTIONS = 8;
+var EARLIER_PAGE_CONTENT_MAX_SECTIONS = 3;
+var EARLIER_PAGE_CONTENT_MAX_CHARS = 2400;
+function compactForStillShown(value) {
+  return String(value ?? "").normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}\p{M}]+/gu, "");
+}
+function stillShownPieces(value, maxPieces = 4, shortWhole = true) {
+  const text = stripReplayCitationMarkers(String(value ?? "")).replace(/…|\.{3,}/g, " ");
+  const windows = [];
+  let run = [];
+  const closeRun = () => {
+    for (let start = 0; start < run.length; start += STILL_SHOWN_PIECE_WORDS) {
+      const words = run.slice(start, start + STILL_SHOWN_PIECE_WORDS);
+      const piece = words.join(" ");
+      if (words.length >= STILL_SHOWN_PIECE_MIN_WORDS && compactForStillShown(piece).length >= STILL_SHOWN_PIECE_MIN_CHARS) windows.push(piece);
+    }
+    run = [];
+  };
+  for (const word of text.split(/\s+/).filter(Boolean)) {
+    if (/[\[\]{}|`#*_<>¶\\]|https?:/i.test(word) || /^\.[\p{L}_-]/u.test(word) || !/[\p{L}\p{N}]/u.test(word) || /^\d{1,3}[.)]$/.test(word)) closeRun();
+    else run.push(word);
+  }
+  closeRun();
+  if (!windows.length) {
+    if (!shortWhole) return [];
+    const whole = text.replace(/\s+/g, " ").trim();
+    return compactForStillShown(whole).length >= STILL_SHOWN_WHOLE_MIN_CHARS && whole.length <= 200 ? [whole] : [];
+  }
+  if (windows.length <= maxPieces) return [...new Set(windows)];
+  const picked = [];
+  for (let index = 0; index < maxPieces; index += 1) picked.push(windows[Math.round(index * (windows.length - 1) / (maxPieces - 1))]);
+  return [...new Set(picked)];
+}
+var SAVED_READ_OWN_LINE = /^(?:Readable content from .*|Source frame: .*|Page heading outline with section snippets:|Readable body excerpt(?: \(continuing from block \d+\))?:|\((?:Note:|No readable content) .*)$/i;
+function savedReadPieces(text, maxPieces = 4) {
+  const pageLines = String(text ?? "").split("\n").filter((line) => !SAVED_READ_OWN_LINE.test(line.trim()));
+  return stillShownPieces(pageLines.join("\n"), maxPieces, false);
+}
+function earlierWebMarksOnPage(session, tab) {
+  if (session.connector) return [];
+  return buildReplayAnnotationsFromPageActions(collectSessionPageActions(session)).filter((annotation) => compactActionText(annotation.annotationId) && !annotation.pdfAnchor && compactActionText(annotation.matchedText)).filter((annotation) => tabMatchesSavedTarget(tab, String(annotation.url || "").trim(), String(annotation.title || "").trim().toLowerCase()));
+}
+function sessionFrameHighlightIds(session) {
+  const ids = /* @__PURE__ */ new Set();
+  for (const turn of Array.isArray(session.turns) ? session.turns : []) {
+    for (const trace of Array.isArray(turn?.toolTraces) ? turn.toolTraces : []) {
+      if (trace?.state !== "complete" || trace.toolName !== "browser_highlight_text" || !completedHighlightUsedFrameFallback(trace)) continue;
+      const details = trace.resultDetails || {};
+      const id = compactActionText(details?.annotation?.annotationId);
+      if (id) ids.add(id);
+    }
+  }
+  return ids;
+}
+function markWasMadeInFrame(mark, frameHighlightIds) {
+  if (!frameHighlightIds.size) return false;
+  if (frameHighlightIds.has(compactActionText(mark.annotationId))) return true;
+  return (mark.actionKeys || []).some((key) => frameHighlightIds.has(String(key || "").replace(/^highlight:/, "")));
+}
+function nothingGoneFromEarlierPage() {
+  return { goneAnnotationIds: /* @__PURE__ */ new Set(), goneSections: /* @__PURE__ */ new Set(), earlierContent: [], changedSinceLastUse: false };
+}
+function lastUseOfPage(session, activeTab) {
+  const none = { sections: [], body: "", markIds: [] };
+  const activeUrl = normalizeUrlForPriorPageContext(activeTab?.url);
+  const turns = Array.isArray(session.turns) ? session.turns : [];
+  if (!activeUrl || session.connector) return none;
+  for (let turnIndex = turns.length - 1; turnIndex >= 0; turnIndex -= 1) {
+    const turn = turns[turnIndex];
+    if (!turn || turn.pending) continue;
+    const markIds = buildReplayAnnotationsFromPageActions(Array.isArray(turn.pageActions) ? turn.pageActions : []).filter((annotation) => compactActionText(annotation.annotationId) && !annotation.pdfAnchor && compactActionText(annotation.matchedText)).filter((annotation) => tabMatchesSavedTarget(activeTab, String(annotation.url || "").trim(), String(annotation.title || "").trim().toLowerCase())).map((annotation) => compactActionText(annotation.annotationId));
+    const traces = !turn.error && Array.isArray(turn.toolTraces) ? turn.toolTraces : [];
+    for (let traceIndex = traces.length - 1; traceIndex >= 0; traceIndex -= 1) {
+      const trace = traces[traceIndex];
+      if (trace?.toolName !== "browser_extract_content" || trace.state !== "complete") continue;
+      const details = trace.resultDetails || {};
+      if (normalizeUrlForPriorPageContext(details?.tab?.url || details?.content?.url) !== activeUrl) continue;
+      const summary = String(trace.resultSummary || "").trim();
+      if (!summary) continue;
+      const lines = summary.split("\n");
+      const bodyStart = lines.findIndex((line) => /^Readable body excerpt(?: \(continuing from block \d+\))?:$/i.test(line.trim()));
+      return {
+        sections: splitPriorExtractSections(summary).map((section) => truncateStructuredText(section, PRIOR_PAGE_CONTEXT_SECTION_MAX_CHARS)).slice(0, EARLIER_PAGE_LATEST_READ_SECTIONS),
+        body: bodyStart < 0 ? "" : lines.slice(bodyStart + 1).filter((line) => !SAVED_READ_OWN_LINE.test(line.trim())).join("\n").trim(),
+        markIds
+      };
+    }
+    if (markIds.length) return { ...none, markIds };
+  }
+  return none;
+}
+function earlierPageCheckItems(session, activeTab, prompt) {
+  const marks = earlierWebMarksOnPage(session, activeTab).slice(-EARLIER_PAGE_CHECK_MARK_LIMIT);
+  const sections = collectPriorExtractSections(session, activeTab, prompt).filter((entry) => entry.activeMatch).slice(0, PRIOR_PAGE_CONTEXT_MAX_SECTIONS * 2);
+  const lastUse = lastUseOfPage(session, activeTab);
+  const latestSections = lastUse.sections;
+  const sectionTexts = [.../* @__PURE__ */ new Set([...sections.map((entry) => entry.text), ...latestSections])];
+  const frameHighlightIds = sessionFrameHighlightIds(session);
+  return {
+    marks,
+    sectionTexts,
+    latestSections,
+    latestBody: lastUse.body,
+    lastMarkIds: lastUse.markIds,
+    items: [
+      ...marks.map((mark) => ({
+        key: `mark:${compactActionText(mark.annotationId)}`,
+        annotationId: compactActionText(mark.annotationId),
+        pieces: stillShownPieces(mark.matchedText, 3),
+        ...markWasMadeInFrame(mark, frameHighlightIds) ? { frame: true } : {}
+      })),
+      // A read does not always say that its text came from a frame, so
+      // the frames are asked about any section the page's own document
+      // lacks.
+      ...sectionTexts.map((text, index) => ({ key: `section:${index}`, pieces: savedReadPieces(text), frame: true })).filter((item) => item.pieces.length)
+    ]
+  };
+}
+function readEarlierPageCheck(asked, answer) {
+  const result = nothingGoneFromEarlierPage();
+  if (answer?.known !== true || !Array.isArray(answer.items)) return result;
+  const byKey = new Map(answer.items.map((item) => [String(item?.key ?? ""), item]));
+  for (const mark of asked.marks) {
+    const id = compactActionText(mark.annotationId);
+    const item = byKey.get(`mark:${id}`);
+    if (item && item.unsure !== true && item.marked !== true && Number(item.pieces) > 0 && Number(item.found) === 0) result.goneAnnotationIds.add(id);
+  }
+  asked.sectionTexts.forEach((text, index) => {
+    const item = byKey.get(`section:${index}`);
+    if (item && item.unsure !== true && Number(item.pieces) >= STILL_SHOWN_SECTION_MIN_PIECES && Number(item.found) === 0) result.goneSections.add(text);
+  });
+  const judged = asked.latestSections.filter((text) => {
+    const item = byKey.get(`section:${asked.sectionTexts.indexOf(text)}`);
+    return Boolean(item) && item.unsure !== true && Number(item.pieces) >= STILL_SHOWN_SECTION_MIN_PIECES;
+  });
+  const goneLatest = judged.filter((text) => result.goneSections.has(text));
+  result.earlierContent = goneLatest.length && asked.latestBody && goneLatest.length * 2 >= judged.length ? [asked.latestBody] : goneLatest;
+  result.changedSinceLastUse = goneLatest.length > 0 || asked.lastMarkIds.some((id) => result.goneAnnotationIds.has(id));
+  return result;
+}
+async function findEarlierPageContentThatIsGone(requestHost, session, details, prompt) {
+  try {
+    const activeTab = details?.activeTab;
+    if (!activeTab?.id || !/^(?:https?|file):/i.test(String(activeTab.url || ""))) return nothingGoneFromEarlierPage();
+    if (browserContextLooksLikePdf(details) || isGoogleDocsDocumentUrlForContext(activeTab.url)) return nothingGoneFromEarlierPage();
+    const asked = earlierPageCheckItems(session, activeTab, prompt);
+    if (!asked.items.length) return nothingGoneFromEarlierPage();
+    const answer = await withToolCommandTimeout("check_still_shown", EARLIER_PAGE_CHECK_TIMEOUT_MS, () => requestHost.runCommand("check_still_shown", { tabId: activeTab.id, items: asked.items }));
+    return readEarlierPageCheck(asked, answer);
+  } catch {
+    return nothingGoneFromEarlierPage();
+  }
+}
+function buildPageChangedNotice(check) {
+  if (!check.changedSinceLastUse) return "";
+  const marks = check.goneAnnotationIds.size;
+  return [
+    "The page in front has changed since earlier in this session: it has the same address, but it no longer shows what was read or highlighted on it before.",
+    marks ? `${marks} earlier highlight${marks === 1 ? " is" : "s are"} no longer on it and ${marks === 1 ? "is" : "are"} not listed.` : "",
+    "Decide from the question and the conversation which content the question is about.",
+    "If it is about the earlier content (a follow-up on an earlier answer), answer it from the conversation and from the earlier text when it is given below, and tell the reader in a few words that the page no longer shows that passage. Place no highlight and no note for that answer, and do not scroll to earlier highlights: the earlier passage is gone, and what the page shows now is not what the answer rests on, so the rules below that ask for a source highlight do not apply to it.",
+    "If it is about what the page shows now, mark and quote only what the page shows now."
+  ].filter(Boolean).join(" ");
+}
+function buildEarlierPageContent(check) {
+  if (!check.changedSinceLastUse || !check.earlierContent.length) return "";
+  return [
+    "Read earlier in this session at this page's address, and no longer shown on the page (for a question about it; it cannot be highlighted):",
+    truncateStructuredText(check.earlierContent.slice(0, EARLIER_PAGE_CONTENT_MAX_SECTIONS).join("\n\n"), EARLIER_PAGE_CONTENT_MAX_CHARS)
+  ].join("\n");
+}
+function sessionHeldPassage(session, pieces, tab = null) {
+  if (!pieces.length || session.connector) return false;
+  const tabUrl = tab ? normalizeUrlForPriorPageContext(tab?.url) : "";
+  if (tab && !tabUrl) return false;
+  const held = [];
+  for (const annotation of buildReplayAnnotationsFromPageActions(collectSessionPageActions(session))) {
+    if (annotation.pdfAnchor) continue;
+    if (tab && !tabMatchesSavedTarget(tab, String(annotation.url || "").trim(), String(annotation.title || "").trim().toLowerCase())) continue;
+    held.push(String(annotation.matchedText || ""));
+  }
+  for (const turn of Array.isArray(session.turns) ? session.turns : []) {
+    if (!turn || turn.pending || !Array.isArray(turn.toolTraces)) continue;
+    for (const trace of turn.toolTraces) {
+      if (trace?.state !== "complete" || !/^browser_(?:extract_content|get_visible_text)$/.test(String(trace?.toolName || ""))) continue;
+      const details = trace.resultDetails || {};
+      if (tab && normalizeUrlForPriorPageContext(details?.tab?.url || details?.content?.url) !== tabUrl) continue;
+      held.push(String(trace.resultSummary || ""));
+    }
+  }
+  const text = compactForStillShown(held.join("\n"));
+  return Boolean(text) && pieces.every((piece) => text.includes(compactForStillShown(piece)));
+}
+var PAGE_CHANGED_POLICY = "One more case without highlights: an answer about content this page no longer shows (see the notice above that the page in front has changed). Give that answer in chat only, with no browser_highlight_text, browser_show_note or browser_scroll_to_annotation call, and say the page has moved on.";
+function goneHighlightMissMessage(quote) {
+  return [
+    `No visible text matched: ${compactActionText(quote)}`,
+    "That passage was on this page earlier in this session, but the page no longer shows it: its content has changed under the same address.",
+    "Do not try other wordings of it. Quote only text the page shows now (read the page again if you have not this turn), or answer without that highlight."
+  ].join("\n");
+}
+function buildExistingAnchorContext(session, maxAnchors = 8, gone = null) {
   if (session.connector) return "";
-  const annotations = buildReplayAnnotationsFromPageActions(collectSessionPageActions(session));
+  const annotations = buildReplayAnnotationsFromPageActions(collectSessionPageActions(session)).filter((annotation) => !gone?.size || !gone.has(compactActionText(annotation.annotationId)));
   if (!annotations.length) return "";
   const lines = annotations.slice(-maxAnchors).map((annotation, index) => {
     const annotationId = compactActionText(annotation.annotationId);
@@ -92134,6 +92350,7 @@ function structuredListMarkFloor(request2, draftText) {
 function shouldRequirePageSourceMarkerRetry(request2, draftText = "") {
   if (!request2 || request2.aborted || request2.pageSourceMarkerRetry || request2.pdfAnchorRetry) return false;
   if (!isFinalizeGateEligibleRequest(request2)) return false;
+  if (request2.pageChangedNoticeGiven && !completedSourceHighlightCount(request2) && !completedReusedAnchorCount(request2)) return false;
   const crossTab = promptAsksForCrossTabComparison(request2.displayPrompt);
   if (hasCompletedToolTrace(request2, "browser_pdf_read_pages") && !crossTab) return false;
   const baselineRequiredHighlights = promptAsksForStructuredPageSourceMarker(request2.displayPrompt) || promptAsksForSinglePageComparison(request2.displayPrompt) || crossTab ? 2 : 1;
@@ -92514,6 +92731,11 @@ function completedSourceHighlightCitations(request2) {
   const actionText = (Array.isArray(request2?.pageActions) ? request2.pageActions : []).filter((action) => String(action?.key || "").startsWith("highlight:") || action?.label === "Highlighted text" || action?.type === "highlight" || action?.type === "annotation").map((action) => String(action?.citationText || action?.detail || "")).filter(Boolean);
   return Array.from(new Set([...actionText, ...traceText].map((text) => text.trim()).filter(Boolean)));
 }
+function completedHighlightUsedFrameFallback(trace) {
+  const details = trace?.resultDetails || trace?.details || {};
+  const fallback = details?.annotation?.pageToolkitFrameFallback;
+  return Boolean(fallback && typeof fallback === "object" && fallback.attempted === true);
+}
 var GENERIC_ENTITY_STOPWORDS = /* @__PURE__ */ new Set([
   "a",
   "an",
@@ -92664,11 +92886,34 @@ function protectFencedCodeBlocks(value) {
     restore: (text) => text.replace(/@@ONHAND_CODE_BLOCK_(\d+)@@/g, (_match, index) => blocks[Number(index)] ?? "")
   };
 }
-function sanitizeAssistantVisibleReply(value, _request = null) {
+var MADE_UP_MARKER_BODY = "\\[\\[(?!\\s*cite\\s*:)\\s*\\p{L}[\\p{L}\\p{M}\\p{N} _\\-:'\u2019.]{0,39}\\s*\\]\\]";
+var MADE_UP_MARKER_AT_LINE_START = new RegExp(`(^|\\n)${MADE_UP_MARKER_BODY}[ \\t]*`, "gu");
+var MADE_UP_MARKER_PATTERN = new RegExp(`[ \\t]*${MADE_UP_MARKER_BODY}`, "gu");
+var OWN_DOUBLE_BRACKET_PATTERN = /\[\[(?!\s*cite\s*:)/i;
+function turnHoldsDoubleBrackets(request2) {
+  if (!request2) return true;
+  const held = [request2.displayPrompt, request2.prompt, request2.initialBrowserContextText, request2.initialSelection];
+  for (const trace of Array.isArray(request2.toolTraces) ? request2.toolTraces : []) held.push(trace?.resultSummary, trace?.args);
+  return held.some((value) => {
+    if (!value) return false;
+    let text = "";
+    try {
+      text = typeof value === "string" ? value : JSON.stringify(value);
+    } catch {
+      return true;
+    }
+    return OWN_DOUBLE_BRACKET_PATTERN.test(text);
+  });
+}
+function stripMadeUpMarkers(text, request2) {
+  if (!text.includes("[[") || !OWN_DOUBLE_BRACKET_PATTERN.test(text) || turnHoldsDoubleBrackets(request2)) return text;
+  return text.split(/(`[^`\n]*`)/).map((part, index) => index % 2 ? part : part.replace(MADE_UP_MARKER_AT_LINE_START, "$1").replace(MADE_UP_MARKER_PATTERN, "")).join("").replace(/[ \t]+(\n|$)/g, "$1");
+}
+function sanitizeAssistantVisibleReply(value, request2 = null) {
   const original = String(value || "").replace(/\r\n?/g, "\n").trim();
   if (!original) return "";
   const code = protectFencedCodeBlocks(original);
-  const sanitized = sanitizeAssistantVisibleProse(code.text, original);
+  const sanitized = sanitizeAssistantVisibleProse(stripMadeUpMarkers(code.text, request2), original);
   return code.restore(sanitized);
 }
 function sanitizeAssistantVisibleProse(value, original) {
@@ -93127,11 +93372,11 @@ function splitPriorExtractSections(summary) {
   if (current) sections.push(current.trim());
   return sections.length ? sections : [truncateStructuredText(source, PRIOR_PAGE_CONTEXT_SECTION_MAX_CHARS)];
 }
-function buildPriorExtractedPageContext(session, activeTab, prompt) {
-  if (promptNeedsExactReadableContext(prompt)) return "";
+function collectPriorExtractSections(session, activeTab, prompt) {
+  if (promptNeedsExactReadableContext(prompt)) return [];
   const activeUrl = normalizeUrlForPriorPageContext(activeTab?.url);
   const referencesPriorPage = promptReferencesPriorPageContext(prompt);
-  if (!activeUrl && !referencesPriorPage) return "";
+  if (!activeUrl && !referencesPriorPage) return [];
   const keywords = promptKeywordsForPriorPageContext(prompt);
   const candidates = [];
   for (const turn of Array.isArray(session.turns) ? session.turns : []) {
@@ -93160,11 +93405,20 @@ function buildPriorExtractedPageContext(session, activeTab, prompt) {
       }
     }
   }
-  if (!candidates.length) return "";
-  const selected = candidates.sort((left, right) => right.score - left.score || String(right.createdAt).localeCompare(String(left.createdAt))).slice(0, PRIOR_PAGE_CONTEXT_MAX_SECTIONS);
+  return candidates.sort((left, right) => right.score - left.score || String(right.createdAt).localeCompare(String(left.createdAt)));
+}
+function buildPriorExtractedPageContext(session, activeTab, prompt, options = {}) {
+  const freshRead = options.freshRead ? compactForStillShown(options.freshRead) : "";
+  const selected = collectPriorExtractSections(session, activeTab, prompt).filter((entry) => !(entry.activeMatch && options.goneSections?.has(entry.text))).filter((entry) => {
+    if (!freshRead || !entry.activeMatch) return true;
+    const pieces = savedReadPieces(entry.text);
+    return !pieces.length || pieces.some((piece) => !freshRead.includes(compactForStillShown(piece)));
+  }).slice(0, PRIOR_PAGE_CONTEXT_MAX_SECTIONS);
+  if (!selected.length) return "";
   const body = selected.map((entry) => entry.text).join("\n\n");
   if (!body.trim()) return "";
   const source = selected[0];
+  const activeUrl = normalizeUrlForPriorPageContext(activeTab?.url);
   return [
     `Session page context already read from ${source.activeMatch ? "the active page" : "a prior page in this session"}:`,
     `Source: ${source.title || activeTab?.title || "(untitled)"} - ${source.url || activeUrl}`,
@@ -97745,6 +97999,16 @@ var __browserRuntimeTest = {
   getReplayHighlightCandidates,
   getPublicActivities,
   buildPriorExtractedPageContextForTest: buildPriorExtractedPageContext,
+  buildExistingAnchorContextForTest: buildExistingAnchorContext,
+  stillShownPiecesForTest: stillShownPieces,
+  savedReadPiecesForTest: savedReadPieces,
+  earlierPageCheckItemsForTest: earlierPageCheckItems,
+  readEarlierPageCheckForTest: readEarlierPageCheck,
+  findEarlierPageContentThatIsGoneForTest: findEarlierPageContentThatIsGone,
+  buildPageChangedNoticeForTest: buildPageChangedNotice,
+  pageChangedPolicyForTest: PAGE_CHANGED_POLICY,
+  buildEarlierPageContentForTest: buildEarlierPageContent,
+  sessionHeldPassageForTest: sessionHeldPassage,
   finalizePublicActivitiesForTest: finalizePublicActivities,
   queueBlankReplyRetryForTest: queueBlankReplyRetry,
   summarizeToolReliabilityForTest: summarizeToolReliability,
@@ -98177,7 +98441,7 @@ function createTools(host, artifactHooks, prepareCommandParams = (params) => par
 }, restoreMissingAnnotation = async () => null, highlightFollowUpHint = () => "", carriedCalls = { begin() {
 }, end() {
 }, credit() {
-} }, readingNote = () => "") {
+} }, readingNote = () => "", goneHighlightMiss = async () => "") {
   const addCompanionNote = async (highlightCallId, params, highlighted) => {
     const note = String(params?.note || "").trim();
     const annotationId = compactActionText(highlighted?.annotation?.annotationId);
@@ -98347,7 +98611,11 @@ function createTools(host, artifactHooks, prepareCommandParams = (params) => par
                 lastError = preferredHighlightMissError(lastError, fallbackError);
               }
             }
-            if (!result) throw lastError;
+            if (!result) {
+              const missParams = prepareCommandParams(params, commandName);
+              const gone = missParams?.__onhandUntrustedTabId != null ? "" : await goneHighlightMiss(missParams, lastError).catch(() => "");
+              throw gone ? new Error(gone) : lastError;
+            }
           }
           if (commandName === "highlight_text" && isLooseHighlightLanding(params?.text, result)) result = { ...result, looseLanding: true };
           const note = commandName === "pdf_read_pages" && result && typeof result === "object" && !result.guardrail ? readingNote(name, result) : "";
@@ -101742,7 +102010,8 @@ ${notice}` : text;
         (effectiveParams) => restoreMissingSessionAnnotation(session, effectiveParams),
         void 0,
         carriedCallRecorder(session),
-        (toolName2, result) => pdfReadingNote(activeRequest, prompt, toolName2, result)
+        (toolName2, result) => pdfReadingNote(activeRequest, prompt, toolName2, result),
+        (effectiveParams, lastError) => goneHighlightMissFor(session, effectiveParams, lastError)
       ),
       prompt,
       attachments,
@@ -103726,6 +103995,35 @@ ${notice}` : text;
     }
     return restored;
   }
+  async function goneHighlightMissFor(session, effectiveParams, lastError) {
+    const quote = compactActionText(effectiveParams?.text);
+    if (!quote || effectiveParams?.pdfAnchor) return "";
+    if (!/no visible text matched|closest text only shares part/i.test(String(lastError?.message || lastError || ""))) return "";
+    const pieces = stillShownPieces(quote, 3);
+    if (!sessionHeldPassage(session, pieces)) return "";
+    const state2 = await host.snapshotState();
+    const requestedTabId = Number(effectiveParams?.tabId || 0);
+    const tab = requestedTabId > 0 ? flattenTabs(state2).find((candidate) => Number(candidate?.id) === requestedTabId) : pickActiveTab(state2, activeRequest?.targetWindowId);
+    if (!tab?.id || !/^(?:https?|file):/i.test(String(tab.url || ""))) return "";
+    if (highlightTargetIsOnhandPdfViewer(activeRequest, Number(tab.id)) || isGoogleDocsDocumentUrlForContext(tab.url)) return "";
+    if (!sessionHeldPassage(session, pieces, tab)) return "";
+    return await pageHoldsNoneOf(tab, quote, true) ? goneHighlightMissMessage(quote) : "";
+  }
+  async function pageHoldsNoneOf(tab, passage, inFrame = false) {
+    const pieces = stillShownPieces(passage, 3);
+    if (!pieces.length || !tab?.id || !/^(?:https?|file):/i.test(String(tab.url || "")) || isGoogleDocsDocumentUrlForContext(tab.url)) return false;
+    try {
+      const answer = await withToolCommandTimeout(
+        "check_still_shown",
+        EARLIER_PAGE_CHECK_TIMEOUT_MS,
+        () => host.runCommand("check_still_shown", { tabId: tab.id, items: [{ key: "passage", pieces, ...inFrame ? { frame: true } : {} }] })
+      );
+      const item = answer?.known === true && Array.isArray(answer.items) ? answer.items.find((entry) => entry?.key === "passage") : null;
+      return Boolean(item) && item.unsure !== true && Number(item.pieces) > 0 && Number(item.found) === 0;
+    } catch {
+      return false;
+    }
+  }
   async function restoreMissingSessionAnnotation(session, params = {}) {
     const staleAnnotationId = compactActionText(params?.annotationId);
     if (!staleAnnotationId) return null;
@@ -103773,13 +104071,21 @@ ${notice}` : text;
       } catch {
       }
     }
-    const highlighted = await highlightTextWithReplayCandidates(tab.id, annotation.matchedText, {
-      scrollIntoView: false,
-      pdfAnchor: annotation.pdfAnchor,
-      anchor: annotation.anchor,
-      scanPage: true,
-      scanDeadline: Date.now() + HIGHLIGHT_SCAN_DEADLINE_MS
-    });
+    let highlighted;
+    try {
+      highlighted = await highlightTextWithReplayCandidates(tab.id, annotation.matchedText, {
+        scrollIntoView: false,
+        pdfAnchor: annotation.pdfAnchor,
+        anchor: annotation.anchor,
+        scanPage: true,
+        scanDeadline: Date.now() + HIGHLIGHT_SCAN_DEADLINE_MS
+      });
+    } catch (error2) {
+      if (!movedTo && !annotation.pdfAnchor && await pageHoldsNoneOf(tab, annotation.matchedText, markWasMadeInFrame(annotation, sessionFrameHighlightIds(session)))) {
+        throw new Error(missingAnnotationGoneMessage(staleAnnotationId));
+      }
+      throw error2;
+    }
     const annotationId = compactActionText(highlighted?.annotation?.annotationId);
     if (!annotationId) return null;
     updateSessionReplayActionTargets(session, annotation, tab, highlighted.annotation);
@@ -104759,6 +105065,7 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
           const reasoningProfile = buildReasoningProfile(requestSettings, prompt, attachments, learningMode, { followsEarlierTurn });
           if (request2?.entry === "web-search") reasoningProfile.promptPolicy = `${reasoningProfile.promptPolicy} ${WEB_SEARCH_BUTTON_POLICY}`;
           const unloadedPdfTabContext = pdfHandoff ? "" : buildUnloadedPdfTabContext(activeRequest.pdfHandoffFailure);
+          const earlierPageCheckPromise = pdfHandoff || unloadedPdfTabContext ? Promise.resolve(nothingGoneFromEarlierPage()) : findEarlierPageContentThatIsGone(preparationHost, session, browserContextDetails, prompt);
           const pdfVisualCapture = unloadedPdfTabContext ? null : await runPdfVisualCapturePreflight(prompt, browserContextDetails, targetWindowId, pdfHandoff, preparationHost);
           requestContext.abortController.signal.throwIfAborted();
           const readablePage = pdfHandoff || unloadedPdfTabContext ? "" : await runReadablePagePreflight(prompt, browserContextDetails, targetWindowId, preparationHost);
@@ -104773,10 +105080,18 @@ Mark and answer from this text. Call browser_extract_content again only to conti
           const pdfHandoffTabId = Number(pdfHandoff?.tab?.id || 0);
           const pdfHandoffContext = pdfHandoffTabId > 0 ? `Onhand already opened this PDF in its viewer (tabId ${pdfHandoffTabId}). Do not call browser_open_pdf_in_onhand_viewer again; use browser_pdf_search, browser_pdf_read_pages, and browser_highlight_text with tabId ${pdfHandoffTabId}.` : "";
           const browserContext = [browserContextDetails.text, pageInjectionNotice(browserContextDetails.text), pdfHandoffContext, unloadedPdfTabContext, pdfVisualCaptureContext, readablePageContext, pdfPagesContext].filter(Boolean).join("\n\n");
-          const priorPageContext = buildPriorExtractedPageContext(session, browserContextDetails.activeTab, prompt);
-          const existingAnchorContext = buildExistingAnchorContext(session);
+          const earlierPageCheck = await earlierPageCheckPromise;
+          requestContext.abortController.signal.throwIfAborted();
+          const pageChangedNotice = [buildPageChangedNotice(earlierPageCheck), buildEarlierPageContent(earlierPageCheck)].filter(Boolean).join("\n\n");
+          activeRequest.pageChangedNoticeGiven = Boolean(pageChangedNotice);
+          if (pageChangedNotice) reasoningProfile.promptPolicy = `${reasoningProfile.promptPolicy} ${PAGE_CHANGED_POLICY}`;
+          const priorPageContext = buildPriorExtractedPageContext(session, browserContextDetails.activeTab, prompt, {
+            goneSections: earlierPageCheck.goneSections,
+            freshRead: readablePage
+          });
+          const existingAnchorContext = buildExistingAnchorContext(session, 8, earlierPageCheck.goneAnnotationIds);
           const liveVoiceContext = rawSource === "live-voice" ? 'This answer will also be spoken. Ground it exactly as you would a typed answer: the same reading, highlights, notes and inline citations. Speech changes only how the reply opens. Start with a self-contained paragraph of at most 45 words, including essential qualifications, and write any math or symbols in that paragraph as spoken words ("x squared", "a over b"), never LaTeX. In Learning Mode, put the single learning question or evaluation first without revealing an unrequested solution. Citation markers are removed from speech, so cite the opening paragraph as usual; further detail can follow in the sidebar.\nLive conversation reference data (fragments may be incomplete; apply the latest correction and keep speaker roles distinct):\n' + JSON.stringify((Array.isArray(request2.voiceContext) ? request2.voiceContext : []).slice(-40).map((entry) => ({ role: entry.role === "assistant" ? "assistant" : "user", text: String(entry.text || "").slice(0, 350) }))) : "";
-          const sessionContext = [recentConversation, priorPageContext, liveVoiceContext].filter(Boolean).join("\n\n");
+          const sessionContext = [recentConversation, pageChangedNotice, priorPageContext, liveVoiceContext].filter(Boolean).join("\n\n");
           activeRequest.initialSelection = browserContextDetails.selection;
           activeRequest.initialActiveTab = browserContextDetails.activeTab || null;
           activeRequest.initialActiveUrl = String(browserContextDetails.activeTab?.url || "");
@@ -104829,7 +105144,8 @@ Mark and answer from this text. Call browser_extract_content again only to conti
               (effectiveParams) => restoreMissingSessionAnnotation(session, effectiveParams),
               (toolCallId, annotationId, commandName) => commandName === "scroll_to_annotation" ? ownHighlightScrollHint(activeRequest, annotationId) : highlightResultHint(activeRequest, toolCallId, annotationId),
               carriedCallRecorder(session),
-              (toolName2, result) => pdfReadingNote(activeRequest, prompt, toolName2, result)
+              (toolName2, result) => pdfReadingNote(activeRequest, prompt, toolName2, result),
+              (effectiveParams, lastError) => goneHighlightMissFor(session, effectiveParams, lastError)
             ),
             prompt,
             attachments,

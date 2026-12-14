@@ -5247,6 +5247,22 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 			}
 		}
 
+		// An answer option quoted with its letter or number ("b. 2,0 atmosferas",
+		// "(c) ...", "2) ..."): pages often keep the letter in a box of its own
+		// beside the answer's text (Moodle's quiz answers), or draw it without
+		// any text at all, and a quote cannot run across the two. Before giving
+		// up, look for the quote without it.
+		if (!options.droppedEnumerator) {
+			const withoutEnumerator = rawQuery.replace(/^\s*(?:[-*•]\s+)?(?:\([\p{L}\p{N}]{1,2}\)|[\p{L}\p{N}]{1,2}[.)])\s+/u, "");
+			if (withoutEnumerator !== rawQuery && (withoutEnumerator.match(/[\p{L}\p{N}]/gu) || []).length >= 3) {
+				try {
+					return await highlightText(withoutEnumerator, { ...options, droppedEnumerator: true });
+				} catch {
+					// Not there either: the miss below is reported for the quote as given.
+				}
+			}
+		}
+
 		// The words may be in the page but not showing (a collapsed section, an
 		// inactive tab panel). Say so: asking again for the same passage can't
 		// work, and each retry costs the reader a model round.
@@ -5608,6 +5624,61 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 	const findAnnotationElementOrNull = (annotationId) => {
 		const element = document.querySelector(annotationSelector(annotationId));
 		return element instanceof Element ? element : null;
+	};
+
+	// Whether this document still holds what an earlier answer used.
+	//
+	// A session remembers the highlights it made and the text it read, by the
+	// page's address. A page can change under its address: an exercise page
+	// swaps each question in place, an app redraws its view. What the session
+	// remembers is then no longer there, and a model told otherwise quotes
+	// text that is gone and jumps to highlights that are gone, question after
+	// question through a long session.
+	//
+	// Each item is a highlight's id, pieces of a passage, or both. The answer
+	// says whether the highlight is here and how many of the pieces are. Only
+	// letters and digits are compared, without their case: a saved read and
+	// the page differ in spaces, brackets and punctuation (a heading read as
+	// "History edit" is "History[edit]" in the page). Text in scripts and
+	// styles is not the page's text (apps keep their other views' words there),
+	// and Onhand's own notes are not either. Text that is in the document but
+	// not showing still counts as here: only what is gone is reported gone.
+	const STILL_SHOWN_ITEM_LIMIT = 60;
+	const STILL_SHOWN_PIECE_LIMIT = 8;
+	const checkStillShown = (items = []) => {
+		const compactForPresence = (value) => String(value ?? "").normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}\p{M}]+/gu, "");
+		let pageText = null;
+		const readPageText = () => {
+			if (pageText !== null) return pageText;
+			const parts = [];
+			const root = document.body || document.documentElement;
+			if (root) {
+				const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+				for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+					const parent = node.parentElement;
+					if (!parent) continue;
+					const tag = parent.tagName.toLowerCase();
+					if (tag === "script" || tag === "style" || tag === "noscript" || tag === "template") continue;
+					if (parent.closest("[data-onhand-note-kind], [data-onhand-note-part]")) continue;
+					parts.push(node.nodeValue || "");
+				}
+			}
+			pageText = compactForPresence(parts.join(""));
+			return pageText;
+		};
+		return {
+			url: location.href,
+			items: (Array.isArray(items) ? items : []).slice(0, STILL_SHOWN_ITEM_LIMIT).map((item) => {
+				const annotationId = String(item?.annotationId || "").trim();
+				const pieces = (Array.isArray(item?.pieces) ? item.pieces : []).map(compactForPresence).filter(Boolean).slice(0, STILL_SHOWN_PIECE_LIMIT);
+				return {
+					key: String(item?.key ?? ""),
+					marked: Boolean(annotationId && findAnnotationElementOrNull(annotationId)),
+					found: pieces.filter((piece) => readPageText().includes(piece)).length,
+					pieces: pieces.length,
+				};
+			}),
+		};
 	};
 
 	const PDF_PAGE_NAVIGATION_CONTROL_SELECTORS = [
@@ -6262,6 +6333,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		showNote,
 		drawNoteInFrame,
 		captureState,
+		checkStillShown,
 		clearAnnotations,
 		removeAnnotations,
 		syncAnnotationTheme,
