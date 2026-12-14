@@ -290,10 +290,40 @@ export async function runChangedPageRegressions({ installChromeStorageStub, crea
 	assert.match(notice, /^The page in front has changed since earlier in this session: it has the same address, but it no longer shows what was read or highlighted on it before\./);
 	assert.match(notice, /3 earlier highlights are no longer on it and are not listed\./);
 	assert.match(notice, /Decide from the question and the conversation which content the question is about\./, "a follow-up may be about the exercise that was showing before: the model decides");
-	assert.match(notice, /answer it from the conversation and from the earlier text when it is given below, tell the reader in a few words that the page no longer shows that passage, and do not try to highlight it or scroll to its highlights: both would fail\./);
+	assert.match(notice, /answer it from the conversation and from the earlier text when it is given below, and tell the reader in a few words that the page no longer shows that passage\./);
+	// Told only that the earlier passage could not be highlighted, the model
+	// followed the rules that ask every answer for a source highlight and put
+	// one on the exercise now showing.
+	assert.match(notice, /Place no highlight and no note for that answer, and do not scroll to earlier highlights: the earlier passage is gone, and what the page shows now is not what the answer rests on, so the rules below that ask for a source highlight do not apply to it\./);
+	{
+		// The turn's policy line names the only answers that may go without a
+		// highlight. On such a turn it names this one too: the notice alone did
+		// not outweigh it, and the model tried to highlight the earlier passage.
+		assert.match(test.pageChangedPolicyForTest, /^One more case without highlights: an answer about content this page no longer shows \(see the notice above that the page in front has changed\)\. Give that answer in chat only, with no browser_highlight_text, browser_show_note or browser_scroll_to_annotation call, and say the page has moved on\.$/);
+		const { readFile } = await import("node:fs/promises");
+		const runtimeSource = await readFile(new URL("../../packages/browser-extension/src/browser-runtime.ts", import.meta.url), "utf8");
+		assert.match(runtimeSource, /activeRequest\.pageChangedNoticeGiven = Boolean\(pageChangedNotice\);\n\s*if \(pageChangedNotice\) reasoningProfile\.promptPolicy = `\$\{reasoningProfile\.promptPolicy\} \$\{PAGE_CHANGED_POLICY\}`;/, "and only on a turn that got the notice");
+	}
+	{
+		// The rule that sends an answer back for a missing highlight stands down
+		// for such an answer: sent back, it could only mark the passage now showing.
+		const asksForEvidence = { displayPrompt: "Why is it not option b? Show me where the page says so.", toolTraces: [] };
+		assert.equal(test.shouldRequirePageSourceMarkerRetryForTest(asksForEvidence, "Because the pressure falls to 1.0 atm."), true, "an answer with no highlight is sent back as before");
+		assert.equal(test.shouldRequirePageSourceMarkerRetryForTest({ ...asksForEvidence, pageChangedNoticeGiven: true }, "Because the pressure falls to 1.0 atm. The page no longer shows that question."), false, "but not in the first question after the page moved on");
+		const structured = {
+			displayPrompt: "Compare the two methods on this page and highlight the evidence for each.",
+			pageChangedNoticeGiven: true,
+			toolTraces: [{ toolName: "browser_highlight_text", state: "complete", args: { text: "Method one heats the bar." }, resultSummary: "Highlighted \"Method one heats the bar.\" on Lesson [tabId 4]. annotationId: onhand-1-a." }],
+		};
+		assert.equal(
+			test.shouldRequirePageSourceMarkerRetryForTest(structured, "Method one heats the bar; method two cools it."),
+			test.shouldRequirePageSourceMarkerRetryForTest({ ...structured, pageChangedNoticeGiven: false }, "Method one heats the bar; method two cools it."),
+			"an answer that did mark the page as it is now is held to the usual count",
+		);
+	}
 	assert.match(notice, /If it is about what the page shows now, mark and quote only what the page shows now\.$/);
 	assert.match(test.buildPageChangedNoticeForTest({ goneAnnotationIds: new Set(["a"]), goneSections: new Set(), earlierContent: [], changedSinceLastUse: true }), /1 earlier highlight is no longer on it and is not listed\./);
-	assert.doesNotMatch(test.buildPageChangedNoticeForTest({ goneAnnotationIds: new Set(), goneSections: new Set(["s"]), earlierContent: [], changedSinceLastUse: true }), /earlier highlight/);
+	assert.doesNotMatch(test.buildPageChangedNoticeForTest({ goneAnnotationIds: new Set(), goneSections: new Set(["s"]), earlierContent: [], changedSinceLastUse: true }), /earlier highlights? (?:is|are) no longer on it/);
 	assert.equal(movedOn.changedSinceLastUse, true);
 
 	// Said in the first question after the change, not in every one after it.

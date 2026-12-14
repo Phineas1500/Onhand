@@ -5247,6 +5247,22 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 			}
 		}
 
+		// An answer option quoted with its letter or number ("b. 2,0 atmosferas",
+		// "(c) ...", "2) ..."): pages often keep the letter in a box of its own
+		// beside the answer's text (Moodle's quiz answers), or draw it without
+		// any text at all, and a quote cannot run across the two. Before giving
+		// up, look for the quote without it.
+		if (!options.droppedEnumerator) {
+			const withoutEnumerator = rawQuery.replace(/^\s*(?:[-*•]\s+)?(?:\([\p{L}\p{N}]{1,2}\)|[\p{L}\p{N}]{1,2}[.)])\s+/u, "");
+			if (withoutEnumerator !== rawQuery && (withoutEnumerator.match(/[\p{L}\p{N}]/gu) || []).length >= 3) {
+				try {
+					return await highlightText(withoutEnumerator, { ...options, droppedEnumerator: true });
+				} catch {
+					// Not there either: the miss below is reported for the quote as given.
+				}
+			}
+		}
+
 		// The words may be in the page but not showing (a collapsed section, an
 		// inactive tab panel). Say so: asking again for the same passage can't
 		// work, and each retry costs the reader a model round.

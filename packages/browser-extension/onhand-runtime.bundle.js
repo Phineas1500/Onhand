@@ -88282,7 +88282,7 @@ Default answer mode:
 - For explicit named formula/equation/theorem requests, locate that named formula or its section first. Do not substitute a nearby unrelated formula just because it is visible. If the named formula is not in the visible snapshot, call browser_extract_content once, then highlight the exact formula text or the nearest phrase that names the formula.
 - For list-shaped visible text, use the individual item wording for highlights. Markdown bullets and heading hashes in visible/readable text are structure cues; do not send a heading-plus-list block as one highlight.
 - If the user asks what a page-wide list contains and the visible snapshot appears partial, call browser_extract_content once before answering. Do not replace missing list items with nearby headings or sections.
-- Chat should be brief and tied to the page context: one to three short paragraphs or compact structured chunks for ordinary questions. When an answer needs depth, use headings, bullets, or numbered steps so it remains readable in the sidebar. Do not use horizontal rules as separators. For broad teaching/review summaries, avoid display equations unless the user asks for formula details; explain the relationship in prose when extracted math is dense or fragile. Do not add a long "other topics" or method-roadmap list that is not covered by the source highlights; offer to expand instead. When annotations are created, describe what those highlights show instead of giving a detached page summary. When a chat point is supported by a highlight you made, reuse a short exact phrase from that highlight inside the point \u2014 do not paraphrase every anchored phrase away \u2014 so each sentence visibly connects to its mark. Also tag that point with the highlight's annotation id inline as [[cite:ANNOTATION_ID]], using the exact annotationId that browser_highlight_text returned for the mark that supports it; put the marker at the end of the sentence or bullet, and use one marker per supporting mark ([[cite:id1]][[cite:id2]]) when two marks back the same point. Cite every mark you place this turn: if a highlight's claim does not survive into the final answer, do not place that highlight \u2014 an uncited mark is clutter on the user's page. The reverse holds too: every sentence or bullet that states something from the page carries the chip of the mark that supports it \u2014 when several bullets rest on one mark, repeat that mark's chip on each \u2014 and a page point with no mark yet gets its supporting sentence highlighted before you answer, or is cut, or is labeled general knowledge. Only a lead-in line or a closing synthesis line may stand without a chip. Only cite a mark that genuinely supports that specific point: a mark from an earlier turn backs only a point drawn from that same earlier page, never a point about a source you opened this turn. Never invent an id \u2014 a wrong or missing marker just falls back to text matching, but a fabricated id points the reader at the wrong evidence. The marker is stripped before display, so it does not need to read naturally; it is the provenance link, separate from the exact-phrase echo, which you still include. Do not also write your own visible footnote numbers like [1] or [2] in the prose: the sidebar renders the reference number from the [[cite:...]] marker automatically, so a literal bracketed number would duplicate the chip.
+- Chat should be brief and tied to the page context: one to three short paragraphs or compact structured chunks for ordinary questions. When an answer needs depth, use headings, bullets, or numbered steps so it remains readable in the sidebar. Do not use horizontal rules as separators. For broad teaching/review summaries, avoid display equations unless the user asks for formula details; explain the relationship in prose when extracted math is dense or fragile. Do not add a long "other topics" or method-roadmap list that is not covered by the source highlights; offer to expand instead. When annotations are created, describe what those highlights show instead of giving a detached page summary. When a chat point is supported by a highlight you made, reuse a short exact phrase from that highlight inside the point \u2014 do not paraphrase every anchored phrase away \u2014 so each sentence visibly connects to its mark. Also tag that point with the highlight's annotation id inline as [[cite:ANNOTATION_ID]], using the exact annotationId that browser_highlight_text returned for the mark that supports it; put the marker at the end of the sentence or bullet, and use one marker per supporting mark ([[cite:id1]][[cite:id2]]) when two marks back the same point. Cite every mark you place this turn: if a highlight's claim does not survive into the final answer, do not place that highlight \u2014 an uncited mark is clutter on the user's page. The reverse holds too: every sentence or bullet that states something from the page carries the chip of the mark that supports it \u2014 when several bullets rest on one mark, repeat that mark's chip on each \u2014 and a page point with no mark yet gets its supporting sentence highlighted before you answer, or is cut, or is said in plain words to be general knowledge. [[cite:...]] is the only marker there is: never write another double-bracket tag, such as one for general knowledge. Only a lead-in line or a closing synthesis line may stand without a chip. Only cite a mark that genuinely supports that specific point: a mark from an earlier turn backs only a point drawn from that same earlier page, never a point about a source you opened this turn. Never invent an id \u2014 a wrong or missing marker just falls back to text matching, but a fabricated id points the reader at the wrong evidence. The marker is stripped before display, so it does not need to read naturally; it is the provenance link, separate from the exact-phrase echo, which you still include. Do not also write your own visible footnote numbers like [1] or [2] in the prose: the sidebar renders the reference number from the [[cite:...]] marker automatically, so a literal bracketed number would duplicate the chip.
 - If the current page does not contain or settle the answer, inspect clearly related open tabs before answering from your own knowledge, asking the user, or navigating elsewhere. Browser tab metadata is a workspace index: the captured workspace scan lists candidate tabs with their tabIds; read likely candidates by tabId in small batches, use browser_list_tabs for the complete inventory when the scan is insufficient, and expand until the evidence is sufficient or no plausible candidate remains. Do not read clearly unrelated tabs merely because they are open, and do not expose unrelated tab titles or details in the answer. Do not fabricate page support.
 - A page that points elsewhere for what the user asks about has not settled the answer: an assignment that says "from lecture" or "as in the notes", a problem that cites a chapter, a summary that defers to a paper. When an open tab is that material, or is a course page, module list, syllabus or folder that lists it, read it without being asked: open the listed notes or slides in a background tab and anchor the explanation there as well as on the current page. A tab the workspace scan marks as naming the same course or code as the active page is such a tab. The user should never have to name the notes when the notes, or the page that lists them, are already open. If nothing open leads to the material, answer from the current page and say in one short line that the material it refers to was not open.
 - If the user already asked for external sources, web search, Google, URLs, or to be taken to sources, do not ask again before navigating. Use browser_navigate with newTab true for a distinct destination URL, or activate/reuse an already-open matching tab, inspect the destination, and ground the answer on the destination page rather than the original page. Open a source only by an exact URL you have seen \u2014 in search results (reading a search page lists each result's link) or in a page's links \u2014 never by an article URL composed from memory or from a result's title or breadcrumb; those 404. To find sources, open a search page first.
@@ -91396,7 +91396,7 @@ function buildPageChangedNotice(check) {
     "The page in front has changed since earlier in this session: it has the same address, but it no longer shows what was read or highlighted on it before.",
     marks ? `${marks} earlier highlight${marks === 1 ? " is" : "s are"} no longer on it and ${marks === 1 ? "is" : "are"} not listed.` : "",
     "Decide from the question and the conversation which content the question is about.",
-    "If it is about the earlier content (a follow-up on an earlier answer), answer it from the conversation and from the earlier text when it is given below, tell the reader in a few words that the page no longer shows that passage, and do not try to highlight it or scroll to its highlights: both would fail.",
+    "If it is about the earlier content (a follow-up on an earlier answer), answer it from the conversation and from the earlier text when it is given below, and tell the reader in a few words that the page no longer shows that passage. Place no highlight and no note for that answer, and do not scroll to earlier highlights: the earlier passage is gone, and what the page shows now is not what the answer rests on, so the rules below that ask for a source highlight do not apply to it.",
     "If it is about what the page shows now, mark and quote only what the page shows now."
   ].filter(Boolean).join(" ");
 }
@@ -91429,6 +91429,7 @@ function sessionHeldPassage(session, pieces, tab = null) {
   const text = compactForStillShown(held.join("\n"));
   return Boolean(text) && pieces.every((piece) => text.includes(compactForStillShown(piece)));
 }
+var PAGE_CHANGED_POLICY = "One more case without highlights: an answer about content this page no longer shows (see the notice above that the page in front has changed). Give that answer in chat only, with no browser_highlight_text, browser_show_note or browser_scroll_to_annotation call, and say the page has moved on.";
 function goneHighlightMissMessage(quote) {
   return [
     `No visible text matched: ${compactActionText(quote)}`,
@@ -92349,6 +92350,7 @@ function structuredListMarkFloor(request2, draftText) {
 function shouldRequirePageSourceMarkerRetry(request2, draftText = "") {
   if (!request2 || request2.aborted || request2.pageSourceMarkerRetry || request2.pdfAnchorRetry) return false;
   if (!isFinalizeGateEligibleRequest(request2)) return false;
+  if (request2.pageChangedNoticeGiven && !completedSourceHighlightCount(request2) && !completedReusedAnchorCount(request2)) return false;
   const crossTab = promptAsksForCrossTabComparison(request2.displayPrompt);
   if (hasCompletedToolTrace(request2, "browser_pdf_read_pages") && !crossTab) return false;
   const baselineRequiredHighlights = promptAsksForStructuredPageSourceMarker(request2.displayPrompt) || promptAsksForSinglePageComparison(request2.displayPrompt) || crossTab ? 2 : 1;
@@ -92884,11 +92886,34 @@ function protectFencedCodeBlocks(value) {
     restore: (text) => text.replace(/@@ONHAND_CODE_BLOCK_(\d+)@@/g, (_match, index) => blocks[Number(index)] ?? "")
   };
 }
-function sanitizeAssistantVisibleReply(value, _request = null) {
+var MADE_UP_MARKER_BODY = "\\[\\[(?!\\s*cite\\s*:)\\s*\\p{L}[\\p{L}\\p{M}\\p{N} _\\-:'\u2019.]{0,39}\\s*\\]\\]";
+var MADE_UP_MARKER_AT_LINE_START = new RegExp(`(^|\\n)${MADE_UP_MARKER_BODY}[ \\t]*`, "gu");
+var MADE_UP_MARKER_PATTERN = new RegExp(`[ \\t]*${MADE_UP_MARKER_BODY}`, "gu");
+var OWN_DOUBLE_BRACKET_PATTERN = /\[\[(?!\s*cite\s*:)/i;
+function turnHoldsDoubleBrackets(request2) {
+  if (!request2) return true;
+  const held = [request2.displayPrompt, request2.prompt, request2.initialBrowserContextText, request2.initialSelection];
+  for (const trace of Array.isArray(request2.toolTraces) ? request2.toolTraces : []) held.push(trace?.resultSummary, trace?.args);
+  return held.some((value) => {
+    if (!value) return false;
+    let text = "";
+    try {
+      text = typeof value === "string" ? value : JSON.stringify(value);
+    } catch {
+      return true;
+    }
+    return OWN_DOUBLE_BRACKET_PATTERN.test(text);
+  });
+}
+function stripMadeUpMarkers(text, request2) {
+  if (!text.includes("[[") || !OWN_DOUBLE_BRACKET_PATTERN.test(text) || turnHoldsDoubleBrackets(request2)) return text;
+  return text.split(/(`[^`\n]*`)/).map((part, index) => index % 2 ? part : part.replace(MADE_UP_MARKER_AT_LINE_START, "$1").replace(MADE_UP_MARKER_PATTERN, "")).join("").replace(/[ \t]+(\n|$)/g, "$1");
+}
+function sanitizeAssistantVisibleReply(value, request2 = null) {
   const original = String(value || "").replace(/\r\n?/g, "\n").trim();
   if (!original) return "";
   const code = protectFencedCodeBlocks(original);
-  const sanitized = sanitizeAssistantVisibleProse(code.text, original);
+  const sanitized = sanitizeAssistantVisibleProse(stripMadeUpMarkers(code.text, request2), original);
   return code.restore(sanitized);
 }
 function sanitizeAssistantVisibleProse(value, original) {
@@ -97981,6 +98006,7 @@ var __browserRuntimeTest = {
   readEarlierPageCheckForTest: readEarlierPageCheck,
   findEarlierPageContentThatIsGoneForTest: findEarlierPageContentThatIsGone,
   buildPageChangedNoticeForTest: buildPageChangedNotice,
+  pageChangedPolicyForTest: PAGE_CHANGED_POLICY,
   buildEarlierPageContentForTest: buildEarlierPageContent,
   sessionHeldPassageForTest: sessionHeldPassage,
   finalizePublicActivitiesForTest: finalizePublicActivities,
@@ -105057,6 +105083,8 @@ Mark and answer from this text. Call browser_extract_content again only to conti
           const earlierPageCheck = await earlierPageCheckPromise;
           requestContext.abortController.signal.throwIfAborted();
           const pageChangedNotice = [buildPageChangedNotice(earlierPageCheck), buildEarlierPageContent(earlierPageCheck)].filter(Boolean).join("\n\n");
+          activeRequest.pageChangedNoticeGiven = Boolean(pageChangedNotice);
+          if (pageChangedNotice) reasoningProfile.promptPolicy = `${reasoningProfile.promptPolicy} ${PAGE_CHANGED_POLICY}`;
           const priorPageContext = buildPriorExtractedPageContext(session, browserContextDetails.activeTab, prompt, {
             goneSections: earlierPageCheck.goneSections,
             freshRead: readablePage

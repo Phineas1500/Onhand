@@ -10026,6 +10026,22 @@ const createPageToolkit = (options = {}) => {
 			}
 		}
 
+		// An answer option quoted with its letter or number ("b. 2,0 atmosferas",
+		// "(c) ...", "2) ..."): pages often keep the letter in a box of its own
+		// beside the answer's text (Moodle's quiz answers), or draw it without
+		// any text at all, and a quote cannot run across the two. Before giving
+		// up, look for the quote without it.
+		if (!options.droppedEnumerator) {
+			const withoutEnumerator = rawQuery.replace(/^\s*(?:[-*•]\s+)?(?:\([\p{L}\p{N}]{1,2}\)|[\p{L}\p{N}]{1,2}[.)])\s+/u, "");
+			if (withoutEnumerator !== rawQuery && (withoutEnumerator.match(/[\p{L}\p{N}]/gu) || []).length >= 3) {
+				try {
+					return await highlightText(withoutEnumerator, { ...options, droppedEnumerator: true });
+				} catch {
+					// Not there either: the miss below is reported for the quote as given.
+				}
+			}
+		}
+
 		// The words may be in the page but not showing (a collapsed section, an
 		// inactive tab panel). Say so: asking again for the same passage can't
 		// work, and each retry costs the reader a model round.
@@ -15091,12 +15107,37 @@ async function extractReadableContentInPage(options = {}) {
 	// closed dialogs) that the page never renders inside the block, so copied
 	// text containing them could never be highlighted.
 	const hiddenBlockDescendantSelector = '[hidden], [aria-hidden="true"], [role="tooltip"], tool-tip, template, dialog';
+	// A drop-down list holds every choice as text, so a sentence with one in it
+	// (a gap to fill in) read "We sometimes readreads books." A list of a few
+	// choices reads as those choices, "(read / reads)"; a longer one reads as
+	// the choice it shows.
+	const SELECT_CHOICES_MAX = 6;
+	const SELECT_CHOICES_MAX_CHARS = 120;
+	const selectText = (select) => {
+		const choices = [...new Set(Array.from(select.options || []).map((option) => normalize(option.textContent || "")).filter(Boolean))];
+		const listed = choices.join(" / ");
+		if (choices.length >= 2 && choices.length <= SELECT_CHOICES_MAX && listed.length <= SELECT_CHOICES_MAX_CHARS) return ` (${listed}) `;
+		const shown = normalize(select.selectedOptions?.[0]?.textContent || "");
+		return shown ? ` ${shown} ` : " ";
+	};
+	// A copy of an element for reading its text: without what the selector
+	// names, and with each drop-down list left in it as text. Null when the
+	// element's own text is right as it stands.
+	const cloneForText = (element, selector) => {
+		const selects = Array.from(element.querySelectorAll("select"));
+		if (!selects.length && !(selector && element.querySelector(selector))) return null;
+		const clone = element.cloneNode(true);
+		const copies = Array.from(clone.querySelectorAll("select"));
+		if (selector) for (const node of Array.from(clone.querySelectorAll(selector))) node.remove();
+		copies.forEach((copy, index) => {
+			if (clone.contains(copy) && selects[index]) copy.replaceWith(selectText(selects[index]));
+		});
+		return clone;
+	};
 	const withoutRemoved = (element, selector) => {
 		if (!(element instanceof Element)) return "";
-		if (!element.querySelector(selector)) return element.textContent || "";
-		const clone = element.cloneNode(true);
-		for (const node of Array.from(clone.querySelectorAll(selector))) node.remove();
-		return clone.textContent || "";
+		const clone = cloneForText(element, selector);
+		return (clone || element).textContent || "";
 	};
 	// Old-school pages (paulgraham.com) hold a whole essay in one <p> and
 	// separate paragraphs with <br><br>. textContent drops the breaks, gluing
@@ -15104,8 +15145,7 @@ async function extractReadableContentInPage(options = {}) {
 	// double breaks; a single break reads as a space. Null when no <br>.
 	const lineBreakParagraphs = (element) => {
 		if (!(element instanceof Element) || !element.querySelector("br")) return null;
-		const clone = element.cloneNode(true);
-		for (const node of Array.from(clone.querySelectorAll(hiddenBlockDescendantSelector))) node.remove();
+		const clone = cloneForText(element, hiddenBlockDescendantSelector) || element.cloneNode(true);
 		for (const br of Array.from(clone.querySelectorAll("br"))) br.replaceWith("\u2029");
 		return String(clone.textContent || "")
 			.split(/\u2029\s*\u2029\s*/)
@@ -15193,16 +15233,23 @@ async function extractReadableContentInPage(options = {}) {
 	// letter or a number in front of each, say).
 	const CHOICE_OPTION_GAP_CHARS = 24;
 	const READ_AS_BLOCK_SELECTOR = "h1, h2, h3, h4, h5, h6, p, li, blockquote, pre, figcaption, caption, table";
-	const choiceOptionText = (element) => {
+	const choiceOptionText = (element, named = false) => {
 		if (!(element instanceof Element) || element.tagName.toLowerCase() === "input") return "";
-		if (element.tagName.toLowerCase() === "label") {
+		if (named) {
+			// Named as its option's text by the control itself (aria-labelledby).
+		} else if (element.tagName.toLowerCase() === "label") {
 			const control = element.control || (element.htmlFor ? document.getElementById(element.htmlFor) : null);
 			const choice = `${CHOICE_RADIO_SELECTOR}, ${CHOICE_CHECKBOX_SELECTOR}`;
 			if (!(control instanceof Element && control.matches(choice)) && !element.querySelector(choice)) return "";
 		} else if (element.closest("label")) {
 			return "";
 		}
-		if (element.parentElement?.closest(READ_AS_BLOCK_SELECTOR) || element.querySelector(READ_AS_BLOCK_SELECTOR)) return "";
+		if (element.parentElement?.closest(READ_AS_BLOCK_SELECTOR)) return "";
+		// An option whose text an editor wrapped in one paragraph is still one
+		// option (and keeps the letter that stands beside the paragraph). With
+		// more blocks than that inside it, the blocks are read as they are.
+		const held = Array.from(element.querySelectorAll(READ_AS_BLOCK_SELECTOR));
+		if (held.length > 1 || (held.length && held[0].tagName.toLowerCase() !== "p")) return "";
 		return normalize(withoutRemoved(element, `input, select, textarea, button, script, style, svg, ${hiddenBlockDescendantSelector}`));
 	};
 	// Docs sites append self-link anchors ("¶", "#", "§") to headings; they are
@@ -15365,17 +15412,44 @@ async function extractReadableContentInPage(options = {}) {
 	const choiceOptions = new Map();
 	const choiceBlocks = new Set();
 	const optionCandidates = [];
-	const optionControlText = (element) => normalize(withoutRemoved(element, `input, select, textarea, button, script, style, svg, ${hiddenBlockDescendantSelector}`));
-	for (const element of root.querySelectorAll(CHOICE_OPTION_SELECTOR)) {
-		if (!(element instanceof Element) || !isVisible(element) || isInsideIgnored(element)) continue;
+	const CHOICE_CONTROL_SELECTOR = `${CHOICE_RADIO_SELECTOR}, ${CHOICE_CHECKBOX_SELECTOR}`;
+	const NOT_OPTION_TEXT_SELECTOR = `input, select, textarea, button, script, style, svg, ${hiddenBlockDescendantSelector}`;
+	const optionControlText = (element) => normalize(withoutRemoved(element, NOT_OPTION_TEXT_SELECTOR));
+	// Text kept for screen readers only (clipped to a pixel) is on the page but
+	// cannot be seen, so a highlight on it would show nothing.
+	const shownToSightedReader = (element) => {
+		if (!isVisible(element)) return false;
+		if (!pageLayoutAvailable) return true;
+		const rect = element.getBoundingClientRect();
+		return rect.width > 2 && rect.height > 2;
+	};
+	const inPageOrder = (elements) => elements.sort((first, second) => (first === second ? 0 : first.compareDocumentPosition(second) & 4 ? -1 : 1));
+	// An option's text can stand in an element that is no label: the control
+	// names it with aria-labelledby (Moodle's quiz answers are built this way).
+	// A control that has a label too gives one option, its label: a switch on
+	// arXiv's abstract pages has a label for screen readers and names the
+	// visible text beside it as well, and the two read as a pair of options.
+	const namedOptions = new Set();
+	for (const control of root.querySelectorAll("[aria-labelledby]")) {
+		if (!(control instanceof Element) || !control.matches(CHOICE_CONTROL_SELECTOR)) continue;
+		if (control.labels?.length || control.closest("label")) continue;
+		const named = document.getElementById(String(control.getAttribute("aria-labelledby") || "").trim().split(/\s+/)[0] || "");
+		if (!named || named === control || !root.contains(named) || named.contains(control)) continue;
+		if (named.matches(CHOICE_OPTION_SELECTOR) || named.closest("label")) continue;
+		namedOptions.add(named);
+	}
+	const optionElements = Array.from(root.querySelectorAll(CHOICE_OPTION_SELECTOR));
+	for (const element of namedOptions.size ? inPageOrder([...optionElements, ...namedOptions]) : optionElements) {
+		if (!(element instanceof Element) || !shownToSightedReader(element) || isInsideIgnored(element)) continue;
+		const named = namedOptions.has(element);
 		const item = element.closest("li, p");
 		if (item && root.contains(item)) {
 			const ownText = optionControlText(element);
 			const itemText = normalize(item.tagName.toLowerCase() === "li" ? listItemOwnText(item) : visibleBlockText(item));
-			if (ownText && itemText === ownText && element.querySelector(`${CHOICE_RADIO_SELECTOR}, ${CHOICE_CHECKBOX_SELECTOR}`)) choiceBlocks.add(item);
+			if (ownText && itemText === ownText && (named || element.querySelector(CHOICE_CONTROL_SELECTOR))) choiceBlocks.add(item);
 			continue;
 		}
-		const text = choiceOptionText(element);
+		const text = choiceOptionText(element, named);
 		if (text) optionCandidates.push({ element, text });
 	}
 	const optionsStandTogether = (first, second) => {
@@ -15386,11 +15460,103 @@ async function extractReadableContentInPage(options = {}) {
 		return !between.cloneContents().querySelector(READ_AS_BLOCK_SELECTOR);
 	};
 	const togetherWithNext = optionCandidates.map((candidate, index) => index + 1 < optionCandidates.length && optionsStandTogether(candidate.element, optionCandidates[index + 1].element));
+	// The paragraph inside an option that is read as that option.
+	const optionParagraphs = new Set();
 	optionCandidates.forEach((candidate, index) => {
-		if (togetherWithNext[index] || (index > 0 && togetherWithNext[index - 1])) choiceOptions.set(candidate.element, candidate.text);
+		if (!(togetherWithNext[index] || (index > 0 && togetherWithNext[index - 1]))) return;
+		choiceOptions.set(candidate.element, candidate.text);
+		for (const paragraph of candidate.element.querySelectorAll("p")) optionParagraphs.add(paragraph);
 	});
 
-	for (const element of root.querySelectorAll(`${READ_AS_BLOCK_SELECTOR}, ${DISPLAY_MATH_SELECTOR}, ${CODE_VIEWER_ROOT_SELECTOR}, ${CHOICE_OPTION_SELECTOR}`)) {
+	// A group's own question, when it stands where the read does not look: the
+	// legend of the group's fieldset, the element the group is labelled or
+	// described by, or else the words that stand right in front of the first
+	// option and would go unread ("Was this helpful?" above its yes and no, a
+	// question kept in a plain box). It is read with the options. Without it
+	// they follow whatever was read last, and read as answers to that. A
+	// question in a paragraph or heading is read already and is not repeated;
+	// a letter in front of the first option is not a question.
+	const CHOICE_PROMPT_MAX_CHARS = 300;
+	const CHOICE_PROMPT_MAX_CLIMB = 3;
+	const choicePrompts = new Map();
+	const candidateElements = new Set(optionCandidates.map((candidate) => candidate.element));
+	const insideOptionCandidate = (element) => {
+		for (let current = element; current && current !== root; current = current.parentElement) {
+			if (candidateElements.has(current)) return true;
+		}
+		return false;
+	};
+	const promptTextOf = (element) => {
+		if (!(element instanceof Element) || !root.contains(element) || !shownToSightedReader(element) || isInsideIgnored(element)) return "";
+		if (element.closest(READ_AS_BLOCK_SELECTOR) || element.querySelector(READ_AS_BLOCK_SELECTOR)) return "";
+		if (insideOptionCandidate(element) || element.querySelector(CHOICE_CONTROL_SELECTOR)) return "";
+		const text = optionControlText(element);
+		return text.length <= CHOICE_PROMPT_MAX_CHARS ? text : "";
+	};
+	const isLettering = (text) => (String(text).match(/[\p{L}\p{N}]/gu) || []).length <= 3;
+	// The text inside "scope" that stands in front of "node", back to the last
+	// thing the read takes anyway (a paragraph, a heading, another option).
+	const unreadTextBefore = (node, scope) => {
+		const parts = [];
+		let holder = null;
+		let length = 0;
+		const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+		walker.currentNode = node;
+		for (let text = walker.previousNode(); text; text = walker.previousNode()) {
+			const parent = text.parentElement;
+			if (!parent || !normalize(text.nodeValue)) continue;
+			if (parent.closest(NOT_OPTION_TEXT_SELECTOR) || !shownToSightedReader(parent) || isInsideIgnored(parent)) continue;
+			if (parent.closest(READ_AS_BLOCK_SELECTOR) || insideOptionCandidate(parent)) return { text: normalize(parts.join(" ")), holder, reachedRead: true };
+			parts.unshift(text.nodeValue);
+			holder = parent;
+			length += text.nodeValue.length;
+			if (length > CHOICE_PROMPT_MAX_CHARS * 2) return { text: "", holder: null, reachedRead: true };
+		}
+		return { text: normalize(parts.join(" ")), holder, reachedRead: false };
+	};
+	const choicePromptsFor = (first, last) => {
+		const span = document.createRange();
+		span.setStartBefore(first);
+		span.setEndAfter(last);
+		let box = span.commonAncestorContainer;
+		if (!(box instanceof Element)) box = box.parentElement;
+		if (!box || !root.contains(box)) return [];
+		const found = [];
+		const group = box.closest('fieldset, [role="radiogroup"], [role="group"]');
+		if (group && root.contains(group)) {
+			const legend = group.tagName.toLowerCase() === "fieldset" ? Array.from(group.children).find((child) => child.tagName.toLowerCase() === "legend") : null;
+			const named = ["aria-labelledby", "aria-describedby"].flatMap((name) => String(group.getAttribute(name) || "").split(/\s+/).filter(Boolean).map((id) => document.getElementById(id)));
+			for (const element of [legend, ...named]) {
+				const text = promptTextOf(element);
+				if (text && !isLettering(text) && !found.some((prompt) => prompt.element === element)) found.push({ text, element });
+			}
+		}
+		if (found.length) return inPageOrder(found.map((prompt) => prompt.element)).map((element) => found.find((prompt) => prompt.element === element));
+		let node = first;
+		let scope = box;
+		for (let climbed = 0; climbed <= CHOICE_PROMPT_MAX_CLIMB; climbed += 1) {
+			const before = unreadTextBefore(node, scope);
+			if (before.text && !isLettering(before.text)) return before.text.length <= CHOICE_PROMPT_MAX_CHARS && before.holder ? [{ text: before.text, element: before.holder }] : [];
+			if (before.reachedRead || scope === root || !scope.parentElement || !root.contains(scope.parentElement)) return [];
+			node = scope;
+			scope = scope.parentElement;
+		}
+		return [];
+	};
+	for (let index = 0; index < optionCandidates.length; index += 1) {
+		if (!choiceOptions.has(optionCandidates[index].element)) continue;
+		let end = index;
+		while (togetherWithNext[end]) end += 1;
+		const prompts = choicePromptsFor(optionCandidates[index].element, optionCandidates[end].element);
+		if (prompts.length) choicePrompts.set(optionCandidates[index].element, prompts);
+		index = end;
+	}
+
+	const readSelector = `${READ_AS_BLOCK_SELECTOR}, ${DISPLAY_MATH_SELECTOR}, ${CODE_VIEWER_ROOT_SELECTOR}, ${CHOICE_OPTION_SELECTOR}`;
+	let readOrder = Array.from(root.querySelectorAll(readSelector));
+	const namedOptionsKept = [...namedOptions].filter((element) => choiceOptions.has(element) && !element.matches(readSelector));
+	if (namedOptionsKept.length) readOrder = inPageOrder([...readOrder, ...namedOptionsKept]);
+	for (const element of readOrder) {
 		if (usedChars >= maxChars) break;
 		// Checked before isVisible: GitHub's rendered code layer is aria-hidden
 		// even though it is exactly what a sighted reader sees.
@@ -15402,9 +15568,11 @@ async function extractReadableContentInPage(options = {}) {
 		if (!(element instanceof Element) || !isVisible(element)) continue;
 		if (isInsideIgnored(element) && !["pre"].includes(element.tagName.toLowerCase())) continue;
 		if (choiceOptions.has(element)) {
+			for (const prompt of choicePrompts.get(element) || []) pushBlock("p", prompt.text, prompt.element);
 			pushBlock("option", choiceOptions.get(element), element, true);
 			continue;
 		}
+		if (optionParagraphs.has(element)) continue;
 		// A label or a role element that is no answer option is not a block.
 		if (!element.matches(`${READ_AS_BLOCK_SELECTOR}, ${DISPLAY_MATH_SELECTOR}`)) continue;
 		if (element.matches(DISPLAY_MATH_SELECTOR)) {

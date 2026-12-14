@@ -1850,6 +1850,18 @@ async function assertReadableContentKeepsAnswerOptions() {
 		assert.doesNotMatch(chrome.markdown, left, `${left} is not a question's option`);
 	}
 
+	// A switch with a label for screen readers that names the visible text
+	// beside it as well (arXiv's abstract pages) is one control with one
+	// label, not a pair of options.
+	{
+		const labs = await read(
+			`<main><h1>Lista</h1>${intro}<div class="labs">${["Connected Papers", "Litmaps", "scite Smart Citations"]
+				.map((name, index) => `<div class="row"><div><label class="switch"><input type="checkbox" aria-labelledby="lab${index}"><span class="slider"></span><span class="is-sr-only">${name} Toggle</span></label></div><div><span id="lab${index}">${name}</span> <em>(<a href="#about">What is ${name}?</a>)</em></div></div>`)
+				.join("")}</div></main>`,
+		);
+		assert.doesNotMatch(labs.markdown, /Toggle|Connected Papers|Litmaps|scite/);
+	}
+
 	// A test with written answers too is still read: it has several questions
 	// to choose in, which a comment or contact form does not.
 	{
@@ -1873,6 +1885,134 @@ async function assertReadableContentKeepsAnswerOptions() {
 		assert.equal(marked(plain)?.closest("label")?.textContent.trim(), "b) 2,0 atmosferas");
 		const listed = await toolkit.highlightText("- c) 9,0 atmosferas", { scrollIntoView: false });
 		assert.equal(marked(listed)?.closest("label")?.textContent.trim(), "c) 9,0 atmosferas");
+	}
+
+	// Course sites. The markup follows each system's own templates: Moodle's
+	// question/type/multichoice and truefalse renderers, and Canvas's
+	// quizzes/_display_question and _multi_answer views.
+	{
+		// Moodle: an answer's text is no label. The radio button names it with
+		// aria-labelledby, and the question's text is named by the fieldset.
+		const moodleAnswer = (question, index, text) =>
+			`<div class="r${index % 2}"><input type="radio" name="q${question}:1_answer" value="${index}" id="q${question}:1_answer${index}" aria-labelledby="q${question}:1_answer${index}_label">` +
+			`<div class="d-flex w-auto" id="q${question}:1_answer${index}_label" data-region="answer-label"><span class="answernumber">${"abc"[index]}. </span><div class="flex-fill ms-1">${text}</div></div> </div>`;
+		const moodleQuestion = (number, questionHtml, answers) =>
+			`<div id="question-${number}" class="que multichoice deferredfeedback notyetanswered"><div class="info"><h3 class="no">Question <span class="qno">${number}</span></h3><div class="state">Not yet answered</div><div class="grade">Marked out of 1.00</div></div>` +
+			`<div class="content"><div class="formulation clearfix"><div class="qtext" id="q${number}:1_qtext">${questionHtml}</div>` +
+			`<fieldset class="ablock no-overflow visual-scroll-x" aria-describedby="q${number}:1_qtext"><legend class="prompt h6 fw-normal">Select one:</legend><div class="answer">${answers.map((text, index) => moodleAnswer(number, index, text)).join("\n")}</div></fieldset></div></div></div>`;
+		const moodleTrueFalse =
+			`<div id="question-3" class="que truefalse"><div class="content"><div class="formulation clearfix"><div class="qtext"><p>O calor flui do corpo mais quente para o mais frio.</p></div>` +
+			`<fieldset class="ablock"><legend class="prompt h6 fw-normal">Select one:</legend><div class="answer"><div class="r0"><input type="radio" name="q3:1_answer" value="1" id="q3:1_answertrue"><label for="q3:1_answertrue" class="ms-1">True</label> </div><div class="r1"><input type="radio" name="q3:1_answer" value="0" id="q3:1_answerfalse"><label for="q3:1_answerfalse" class="ms-1">False</label> </div></div></fieldset></div></div></div>`;
+		const moodle = await read(
+			`<div id="page"><div role="main"><h1>Lista</h1>${intro}<form id="responseform" method="post" action="/mod/quiz/processattempt.php"><div>
+				${moodleQuestion(1, "<p>Qual é a pressão final do gás?</p>", options.map((text) => text.slice(3)))}
+				${moodleQuestion(2, "<p>De quanto a barra aumenta de comprimento?</p>", ["<p>0,26 milímetro</p>", "<p>2,55 milímetros</p>", "<p>25,5 milímetros</p>"])}
+				${moodleQuestion(4, "Qual grandeza permanece constante em uma transformação isotérmica?", ["A temperatura", "O volume"])}
+				${moodleTrueFalse}
+				<div class="submitbtns"><input type="submit" name="next" value="Finish attempt ..." class="mod_quiz-next-nav btn btn-primary"></div>
+			</div></form></div></div>`,
+		);
+		assert.match(moodle.markdown, /Qual é a pressão final do gás\?\n\nSelect one:\n\n- a\. 1,0 atmosfera\n\n- b\. 2,0 atmosferas\n\n- c\. 9,0 atmosferas/, "Moodle: a question and its answers, which are named by aria-labelledby");
+		assert.match(moodle.markdown, /De quanto a barra aumenta de comprimento\?\n\n- a\. 0,26 milímetro\n\n- b\. 2,55 milímetros\n\n- c\. 25,5 milímetros/, "Moodle: an answer an editor wrapped in a paragraph is one option, with its letter");
+		for (const text of ["0,26 milímetro", "2,55 milímetros", "25,5 milímetros"]) assert.equal(moodle.markdown.split(text).length - 1, 1, `"${text}" is read once`);
+		assert.match(moodle.markdown, /Qual grandeza permanece constante em uma transformação isotérmica\?\n\n- a\. A temperatura\n\n- b\. O volume/, "Moodle: a question kept in a plain box is read through the fieldset it describes");
+		assert.match(moodle.markdown, /mais frio\.\n\n- True\n\n- False/, "Moodle: true or false");
+		assert.equal(moodle.markdown.split("Select one:").length - 1, 1, "a legend that every question repeats is read once");
+		assert.doesNotMatch(moodle.markdown, /Finish attempt/);
+		assert.deepEqual([...moodle.blocks].filter((block) => block.tag === "option").map((block) => block.text), ["- a. 1,0 atmosfera", "- b. 2,0 atmosferas", "- c. 9,0 atmosferas", "- a. 0,26 milímetro", "- b. 2,55 milímetros", "- c. 25,5 milímetros", "- a. A temperatura", "- b. O volume", "- True", "- False"]);
+
+		// Canvas: the label holds the button and a box with the answer's text.
+		// The legend is for screen readers only; the question is a paragraph.
+		const canvasAnswer = (question, index, text, type = "radio") =>
+			`<div class="answer"><label class="answer_row user_content"><span class="answer_input">${type === "checkbox" ? `<input type="hidden" name="question_${question}_answer_${index}" value="0">` : ""}<input type="${type}" class="question_input" name="question_${question}" value="${index}" id="question_${question}_answer_${index}" aria-labelledby="question_${question}_answer_${index}_label"></span><div class="answer_label" id="question_${question}_answer_${index}_label">${text}</div></label></div>`;
+		const canvasQuestion = (number, type, answers) =>
+			`<div class="display_question question multiple_choice_question" id="question_${number}"><div class="header"><span class="name question_name" role="heading" aria-level="2">Question ${number}</span><span class="question_points_holder">1 pts</span></div>` +
+			`<div class="text"><div id="question_${number}_question_text" class="question_text user_content"><p>${number === 1 ? "Qual é a pressão final do gás?" : "Quais grandezas são constantes em uma transformação isotérmica?"}</p></div>` +
+			`<div class="answers"><fieldset><legend class="screenreader-only" hidden>Group of answer choices</legend>${answers.map((text, index) => canvasAnswer(number, index, text, type)).join("")}</fieldset></div></div></div>`;
+		const canvas = await read(
+			`<div id="content" role="main"><h1>Lista</h1>${intro}<form id="submit_quiz_form" method="post"><div id="questions" class="assessing">
+				${canvasQuestion(1, "radio", options.map((text) => text.slice(3)))}
+				${canvasQuestion(2, "checkbox", ["A temperatura", "O volume", "A energia interna"])}
+			</div><div class="form-actions"><button type="submit" id="submit_quiz_button">Submit Quiz</button></div></form></div>`,
+		);
+		assert.match(canvas.markdown, /Qual é a pressão final do gás\?\n\n- 1,0 atmosfera\n\n- 2,0 atmosferas\n\n- 9,0 atmosferas/, "Canvas: one answer to choose");
+		assert.match(canvas.markdown, /isotérmica\?\n\n- A temperatura\n\n- O volume\n\n- A energia interna/, "Canvas: several answers to tick");
+		assert.doesNotMatch(canvas.markdown, /Group of answer choices|Submit Quiz/);
+		// An answer of several paragraphs is read as those paragraphs.
+		const longAnswers = await read(`<main><h1>Lista</h1>${intro}${question}<div>${["Primeira", "Segunda"].map((word) => `<label><input type="radio" name="q"><p>${word} resposta, primeira parte.</p><p>${word} resposta, segunda parte.</p></label>`).join("")}</div></main>`);
+		assert.match(longAnswers.markdown, /Primeira resposta, primeira parte\.\n\nPrimeira resposta, segunda parte\.\n\nSegunda resposta, primeira parte\./);
+	}
+
+	// A group's own question is read with it when it stands where the read
+	// does not look. Without it the options follow whatever was read last.
+	{
+		const article = `<main><h1>Lista</h1>${intro}${question}<p>Resposta: a pressão final é de 1,0 atmosfera.</p>`;
+		// A helpfulness prompt in plain boxes, as a real exercise site has it.
+		const helpful = await read(`${article}<div id="feedback-rating"><div id="rating-title">Este conteúdo foi útil?</div><div class="radio"><input id="yes" type="radio" name="rating"><label for="yes">sim</label></div><div class="radio"><input id="no" type="radio" name="rating"><label for="no">não</label></div></div></main>`);
+		assert.match(helpful.markdown, /1,0 atmosfera\.\n\nEste conteúdo foi útil\?\n\n- sim\n\n- não$/, "the yes and no read under their own question, not as answers to the exercise above them");
+		// A question in the box next to its options' box.
+		const card = await read(`<main><h1>Lista</h1>${intro}<div class="card"><div class="meta">Questão 3 de 10</div><div class="stem">Qual grandeza permanece constante em uma transformação isotérmica?</div><div class="choices">${["A temperatura", "O volume"].map((text) => `<label><input type="radio" name="q"> ${text}</label>`).join("")}</div></div></main>`);
+		assert.match(card.markdown, /Questão 3 de 10 Qual grandeza permanece constante em uma transformação isotérmica\?\n\n- A temperatura\n\n- O volume/);
+		// A fieldset's legend, and a group named by another element.
+		const legend = await read(`<main><h1>Lista</h1>${intro}<fieldset><legend>Qual grandeza permanece constante?</legend><label><input type="radio" name="q"> A temperatura</label><label><input type="radio" name="q"> O volume</label></fieldset></main>`);
+		assert.match(legend.markdown, /Qual grandeza permanece constante\?\n\n- A temperatura\n\n- O volume/);
+		const labelled = await read(`<main><h1>Lista</h1>${intro}<div><span id="stem">Qual grandeza permanece constante?</span></div><div class="spacer"></div><div role="radiogroup" aria-labelledby="stem"><div role="radio" aria-checked="false">A temperatura</div><div role="radio" aria-checked="false">O volume</div></div></main>`);
+		assert.match(labelled.markdown, /Qual grandeza permanece constante\?\n\n- A temperatura\n\n- O volume/);
+		// Two questions in one box: each group gets the words in front of it.
+		const two = await read(`<main><h1>Lista</h1>${intro}<div class="quiz"><div>Qual grandeza permanece constante em uma transformação isotérmica?</div><label><input type="radio" name="q1"> A temperatura</label><label><input type="radio" name="q1"> O volume</label><div>Qual grandeza permanece constante em uma transformação isobárica?</div><label><input type="radio" name="q2"> A pressão</label><label><input type="radio" name="q2"> A massa</label></div></main>`);
+		assert.match(two.markdown, /isotérmica\?\n\n- A temperatura\n\n- O volume\n\nQual grandeza permanece constante em uma transformação isobárica\?\n\n- A pressão\n\n- A massa/);
+		// Not repeated when it is a paragraph or a heading, which is read as it is.
+		const plain = await read(builds["labels in a block"]);
+		assert.equal(plain.markdown.split("Qual é a pressão final do gás?").length - 1, 1);
+		// A letter in front of the first option is not a question, and the
+		// search goes on past it to the box before.
+		const lettered = await read(`<main><h1>Lista</h1>${intro}<div class="stem">Qual grandeza permanece constante?</div><div class="choices">(A) <input type="radio" name="q" id="la"><label for="la">A temperatura</label> (B) <input type="radio" name="q" id="lb"><label for="lb">O volume</label></div></main>`);
+		assert.match(lettered.markdown, /Qual grandeza permanece constante\?\n\n- A temperatura\n\n- O volume/);
+		assert.doesNotMatch(lettered.markdown, /^\(A\)$/m);
+		// Long text in front of the options is not a question to add.
+		const long = await read(`<main><h1>Lista</h1>${intro}<div class="card"><div>${"Este texto de apoio é longo e não é uma pergunta. ".repeat(8)}</div><div class="choices"><label><input type="radio" name="q"> A temperatura</label><label><input type="radio" name="q"> O volume</label></div></div></main>`);
+		assert.doesNotMatch(long.markdown, /texto de apoio/);
+		assert.match(long.markdown, /- A temperatura\n\n- O volume/);
+	}
+
+	// A drop-down list inside a sentence (a gap to fill in) holds every choice
+	// as text: a real grammar test read "We sometimes readreads books."
+	{
+		const gap = (name, choices) => `<select name="${name}" size="1"><option value=""></option>${choices.map((choice) => `<option value="${choice}">${choice}</option>`).join("")}</select>`;
+		const countries = Array.from({ length: 30 }, (_, index) => `<option${index === 4 ? " selected" : ""}>País ${index + 1}</option>`).join("");
+		const gaps = await read(
+			`<main><h1>Test</h1>${intro}<h2>Form of Affirmative Sentences</h2><p>Choose the correct form.</p><ol>
+				<li>We sometimes ${gap("a1", ["read", "reads"])} books.</li>
+				<li>Emily ${gap("a2", ["go", "goes"])} to the disco.</li>
+			</ol><p>Escolha o país <select name="country">${countries}</select> e depois responda.</p><p>Primeira linha<br>com ${gap("a3", ["um", "uma"])} lacuna.</p></main>`,
+		);
+		assert.match(gaps.markdown, /^- We sometimes \(read \/ reads\) books\.$/m);
+		assert.match(gaps.markdown, /^- Emily \(go \/ goes\) to the disco\.$/m);
+		assert.match(gaps.markdown, /^Escolha o país País 5 e depois responda\.$/m, "a long list reads as the choice it shows");
+		assert.match(gaps.markdown, /^Primeira linha com \(um \/ uma\) lacuna\.$/m, "also in a paragraph with line breaks");
+		assert.doesNotMatch(gaps.markdown, /readreads|gogoes|País 1País 2/);
+	}
+
+	// These lines can be marked too, quoted as the read gives them.
+	{
+		const page = (body) => `<!doctype html><html><head><title>Lista</title></head><body><main><h1>Lista</h1>${body}</main></body></html>`;
+		const land = async (body, quote) => {
+			const { dom, toolkit } = await createToolkit(page(body));
+			const result = await toolkit.highlightText(quote, { scrollIntoView: false });
+			return Array.from(dom.window.document.querySelectorAll(`[data-onhand-annotation-id="${result.annotationId}"]`)).map((mark) => mark.textContent).join("");
+		};
+		// Moodle keeps an answer's letter in a box of its own beside the text: a
+		// quote cannot run across the two, so it is looked for without the letter.
+		const moodleAnswers = ["1,0 atmosfera", "2,0 atmosferas"].map((text, index) => `<div class="r${index}"><input type="radio" id="a${index}" aria-labelledby="a${index}_label"><div id="a${index}_label" data-region="answer-label"><span class="answernumber">${"ab"[index]}. </span><div class="flex-fill ms-1">${text}</div></div></div>`).join("");
+		assert.equal(await land(moodleAnswers, "- b. 2,0 atmosferas"), "2,0 atmosferas");
+		assert.equal(await land(moodleAnswers, "b. 2,0 atmosferas"), "2,0 atmosferas");
+		assert.equal(await land(`<p>Alternativas:</p><div>(c) 9,0 atmosferas</div>`, "(c) 9,0 atmosferas"), "(c) 9,0 atmosferas", "a letter that is part of the text is still part of the highlight");
+		await assert.rejects(land(moodleAnswers, "c. 9,0 atmosferas"), /No visible text matched: c\. 9,0 atmosferas/, "a miss is still reported for the quote as given");
+		assert.match(await land(`<ol><li>We sometimes <select name="a1"><option value=""></option><option>read</option><option>reads</option></select> books.</li></ol>`, "We sometimes (read / reads) books."), /^We sometimes/);
+		assert.equal(
+			await land(`<div class="card"><div class="stem">Qual grandeza permanece constante em uma transformação isotérmica?</div><div class="choices"><label><input type="radio" name="q"> A temperatura</label><label><input type="radio" name="q"> O volume</label></div></div>`, "Qual grandeza permanece constante em uma transformação isotérmica?"),
+			"Qual grandeza permanece constante em uma transformação isotérmica?",
+		);
 	}
 }
 
