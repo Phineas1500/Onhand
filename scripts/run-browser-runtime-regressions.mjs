@@ -13250,6 +13250,35 @@ async function assertModelIntentClassifierOverridesPredicates() {
 	assert.ok(paraphraseSlot("model").matches.every((match) => match.url === "https://course.test/text.pdf" && match.pageNumber <= 6), "a slot with strict matches keeps only those");
 	assert.deepEqual(paraphraseSlot("unrelated").matches, [], "no shared words, no candidates");
 
+	// One page word can satisfy several query tokens, even across slots. The
+	// density bonus still counts literal substrings and stops at three.
+	const indexedRanking = rankPdfCorpusTextPages([
+		{ url: "https://course.test/z.pdf", pages: [{ pageNumber: 1, text: "" }, { pageNumber: 2, text: "Trained." }] },
+		{ url: "https://course.test/a.pdf", pages: [
+			{ pageNumber: 4, text: "Trained." },
+			{ pageNumber: 3, text: "Trained." },
+			{ pageNumber: 2, text: "cats, activations, training, REtrained trained." },
+			{ pageNumber: 1, text: "cat, trained retrained TRAINED training TRAINING." },
+		] },
+	], [
+		{ id: "forms", queries: ["train training", "train   training"] },
+		{ id: "short", queries: ["cat"] },
+		{ id: "rare", queries: ["activation unknown unrelated"] },
+		{ id: "empty", queries: ["the and"] },
+	], 4);
+	assert.deepEqual(indexedRanking[0].queries, ["train training"]);
+	assert.deepEqual(indexedRanking[0].matches.map(({ url, pageNumber, score }) => [url, pageNumber, score]), [
+		["https://course.test/a.pdf", 1, 6.65],
+		["https://course.test/a.pdf", 2, 6.5],
+		["https://course.test/a.pdf", 3, 6.05],
+		["https://course.test/a.pdf", 4, 6.05],
+	], "a single form matches both tokens, with ties broken by URL then page before truncation");
+	assert.deepEqual(indexedRanking[1].matches.map((match) => match.pageNumber), [1], "three-letter stems cannot take a suffix");
+	assert.deepEqual(indexedRanking[2].matches.map(({ score, excerpt }) => [score, excerpt]), [
+		[1.946, "cats, activations, training, REtrained trained."],
+	], "fallback frequency includes pages with no hits for this slot");
+	assert.deepEqual(indexedRanking[3].matches, [], "stop words do not inherit matches from another slot");
+
 	const selectionRanked = test.rankOpenTabCandidatesForTest(
 		{ windows: [{ id: 1, focused: true, tabs: [
 			{ id: 1, windowId: 1, index: 0, active: true, title: "hw1.pdf", url: "https://course.test/hw1.pdf" },
