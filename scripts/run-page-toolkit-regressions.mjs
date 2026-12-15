@@ -303,6 +303,305 @@ async function assertWebPageAtPdfAddressIsRecognised() {
 // kept the file, so its copy is used: first the one the tab's own document
 // can reach, without asking the file host, and after a refusal the one only a
 // repeated page load reaches.
+// Chrome refuses script given as text in an extension's own world, on every
+// page, so the page toolkit's own call always failed there and was rescued:
+// highlights by the all-frames route, reads by the debugger. Chrome also
+// refuses the debugger where developer tools are turned off by whoever manages
+// the device (a school Chromebook), and there the reads, a click by its text
+// and, on a site with a strict policy, the full-page read all failed with
+// "Cannot attach to this target."
+async function assertPageStepsRunWithoutTheDebugger() {
+	const backgroundSource = await readSourceFile("packages/browser-extension/background.js");
+	const gestureMethods = /const PAGE_TOOLKIT_METHODS_RUN_WITH_A_GESTURE = new Set\(\[[^\]]*\]\);/.exec(backgroundSource)?.[0];
+	assert.ok(gestureMethods, "the methods that keep the debugger's gesture are listed in one place");
+	const evalRefused = "Evaluating a string as JavaScript violates the following Content Security Policy directive because 'unsafe-eval' is not an allowed source of script";
+	const attachRefused = () => new Error("Cannot attach to this target.");
+
+	// 1. The toolkit's own call. Evaluated text is refused in Chrome's stand-in and works in Firefox's.
+	const scriptingDeclarations = await Promise.all(["pageToolkitMethodLoadsFromFile", "executePageToolkitMethodViaScripting", "injectPageToolkitFactoryFile"].map(loadBackgroundFunction));
+	const makeScripting = ({ firefox = false, fileLoads = true } = {}) => {
+		const seen = { files: [], evaluated: 0 };
+		const page = {};
+		const toolkit = () => ({ getVisibleText: async () => ({ text: "On screen" }), clickByText: async (text) => ({ clicked: text }) });
+		const run = new Function("chrome", "executeScriptInTab", "createPageToolkit", "IS_FIREFOX", `${gestureMethods}\n${scriptingDeclarations.join("\n")}\nreturn executePageToolkitMethodViaScripting;`)(
+			{
+				scripting: {
+					executeScript: async ({ files }) => {
+						if (!fileLoads) throw new Error("Could not load file: 'page-toolkit-content.js'.");
+						seen.files.push(...files);
+						page.factory = toolkit;
+					},
+				},
+			},
+			async (tabId, func, args) => {
+				const realEval = globalThis.eval;
+				globalThis.__onhandPageToolkitFactory = page.factory;
+				globalThis.eval = () => {
+					seen.evaluated += 1;
+					if (!firefox) throw new EvalError(evalRefused);
+					return toolkit;
+				};
+				try {
+					return await func(...args);
+				} finally {
+					globalThis.eval = realEval;
+					delete globalThis.__onhandPageToolkitFactory;
+				}
+			},
+			toolkit,
+			firefox,
+		);
+		return { run, seen };
+	};
+	const chromeRead = makeScripting();
+	assert.deepEqual(await chromeRead.run(7, "getVisibleText", [], {}), { text: "On screen" }, "Chrome reads what is on screen from the prebuilt toolkit file");
+	assert.deepEqual(chromeRead.seen, { files: ["page-toolkit-content.js"], evaluated: 0 }, "and does not try to evaluate the toolkit's source");
+	const chromeClick = makeScripting();
+	await assert.rejects(chromeClick.run(7, "clickByText", ["Next"], {}), /unsafe-eval/, "a click keeps its present order in Chrome, so the debugger's gesture comes with it");
+	assert.deepEqual(chromeClick.seen, { files: [], evaluated: 1 });
+	const chromeClickFromFile = makeScripting();
+	assert.deepEqual(await chromeClickFromFile.run(7, "clickByText", ["Next"], {}, true), { clicked: "Next" }, "asked to, the click runs from the prebuilt file");
+	assert.deepEqual(chromeClickFromFile.seen, { files: ["page-toolkit-content.js"], evaluated: 0 });
+	const firefoxClick = makeScripting({ firefox: true });
+	assert.deepEqual(await firefoxClick.run(7, "clickByText", ["Next"], {}), { clicked: "Next" });
+	assert.deepEqual(firefoxClick.seen, { files: ["page-toolkit-content.js"], evaluated: 0 }, "Firefox loads the file for every method, as before");
+	const noFile = makeScripting({ fileLoads: false });
+	await assert.rejects(noFile.run(7, "getVisibleText", [], {}), /unsafe-eval/, "a file that does not load leaves the evaluated route, whose error goes on to the other routes");
+	assert.deepEqual(noFile.seen, { files: [], evaluated: 1 });
+
+	// 2. One of Onhand's own page functions (the full-page read, a click by selector).
+	const pageFunctionsFile = /const PAGE_FUNCTIONS_FILE = "([^"]+)";/.exec(backgroundSource)?.[1];
+	assert.equal(pageFunctionsFile, "page-functions-content.js");
+	const evaluateDeclarations = await Promise.all(
+		["isRestrictedScriptingError", "isDebuggerUnavailableError", "isEvaluationRefusedByPage", "clampNumber", "normalizeExecuteScriptValue", "normalizeRemoteObject", "runPageFunctionInExtensionWorld", "pageFunctionCall", "evaluateInTab"].map(loadBackgroundFunction),
+	);
+	const MAIN_WORLD = Symbol("main world");
+	const EXTENSION_WORLD = Symbol("extension world");
+	const makeEvaluate = ({ mainWorld, debuggerOutcome, hasDebugger = true, pageFunctions = {} }) => {
+		const seen = { files: [], debugger: 0, evaluatedInExtensionWorld: 0, ranFromFile: [] };
+		const executeInExtensionWorld = async (tabId, func, args) => {
+			seen.ranFromFile.push(args[0]);
+			globalThis.__onhandPageFunctions = pageFunctions;
+			try {
+				return await func(...args);
+			} finally {
+				delete globalThis.__onhandPageFunctions;
+			}
+		};
+		executeInExtensionWorld.world = EXTENSION_WORLD;
+		const api = new Function(
+			"chrome", "evaluateExpressionViaScripting", "executeScriptInTabMainWorld", "executeScriptInTab", "withOperationTimeout", "withDebugger", "SCRIPT_EXECUTION_TIMEOUT_MS", "PAGE_FUNCTIONS_FILE",
+			`${evaluateDeclarations.join("\n")}\nreturn { evaluateInTab, pageFunctionCall };`,
+		)(
+			{ debugger: hasDebugger ? {} : undefined, scripting: { executeScript: async ({ files }) => void seen.files.push(...files) } },
+			async (executeScript, tabId, expression) => {
+				if (executeScript === MAIN_WORLD) return await mainWorld(expression);
+				seen.evaluatedInExtensionWorld += 1;
+				return "read in the extension's world";
+			},
+			MAIN_WORLD,
+			executeInExtensionWorld,
+			(promise) => promise,
+			async (tabId, fn) => {
+				seen.debugger += 1;
+				if (debuggerOutcome instanceof Error) throw debuggerOutcome;
+				return await fn({ send: async () => debuggerOutcome });
+			},
+			15000,
+			pageFunctionsFile,
+		);
+		return { ...api, seen };
+	};
+	const clickElementInPage = async ({ selector }) => ({ selector });
+	const pageRefusesText = async () => {
+		throw new Error(evalRefused);
+	};
+
+	// A strict site on a managed Chromebook: the function runs from its prebuilt file.
+	const strict = makeEvaluate({ mainWorld: pageRefusesText, debuggerOutcome: attachRefused(), pageFunctions: { clickElementInPage: async ({ selector }) => ({ selector, tag: "button" }) } });
+	const strictCall = strict.pageFunctionCall(clickElementInPage, { selector: "#go", unused: undefined });
+	assert.deepEqual(strictCall.options, { pageFunction: { name: "clickElementInPage", argument: { selector: "#go" } } }, "the call names the function and carries the same argument the text does");
+	assert.deepEqual(await strict.evaluateInTab(7, strictCall.expression, strictCall.options), { selector: "#go", tag: "button" });
+	assert.deepEqual(strict.seen, { files: ["page-functions-content.js"], debugger: 1, evaluatedInExtensionWorld: 0, ranFromFile: ["clickElementInPage"] });
+
+	// What the function throws there is the error. (Chrome drops an error thrown by a function it is handed directly.)
+	const strictMiss = makeEvaluate({
+		mainWorld: pageRefusesText,
+		debuggerOutcome: attachRefused(),
+		pageFunctions: {
+			clickElementInPage: async ({ selector }) => {
+				throw new Error(`No element matches selector: ${selector}`);
+			},
+		},
+	});
+	await assert.rejects(strictMiss.evaluateInTab(7, strictCall.expression, strictCall.options), (error) => error.message === "No element matches selector: #go");
+	const notBuilt = makeEvaluate({ mainWorld: pageRefusesText, debuggerOutcome: attachRefused() });
+	await assert.rejects(notBuilt.evaluateInTab(7, strictCall.expression, strictCall.options), /not loaded: clickElementInPage/, "a function missing from the file is an error, not an empty result");
+
+	// Another debugger already holds the tab (the reader's own developer tools): the same.
+	const toolsOpen = makeEvaluate({ mainWorld: pageRefusesText, debuggerOutcome: new Error("Another debugger is already attached to the tab with id: 7."), pageFunctions: { clickElementInPage } });
+	assert.deepEqual(await toolsOpen.evaluateInTab(7, strictCall.expression, strictCall.options), { selector: "#go" });
+
+	// The reader's own expression has no route left: what the page answered is reported, not the debugger's refusal.
+	const ownExpression = makeEvaluate({ mainWorld: pageRefusesText, debuggerOutcome: attachRefused() });
+	await assert.rejects(ownExpression.evaluateInTab(7, "document.title"), (error) => /unsafe-eval/.test(error.message) && !/attach/i.test(error.message));
+	assert.deepEqual(ownExpression.seen.files, []);
+
+	// The function ran in the page and failed there: its error stands, and it is not run a second time.
+	const ranAndMissed = makeEvaluate({
+		mainWorld: async () => {
+			throw new Error("No element matches selector: #go");
+		},
+		debuggerOutcome: attachRefused(),
+		pageFunctions: { clickElementInPage },
+	});
+	await assert.rejects(ranAndMissed.evaluateInTab(7, strictCall.expression, strictCall.options), (error) => error.message === "No element matches selector: #go");
+	assert.deepEqual(ranAndMissed.seen.ranFromFile, [], "a step that already ran in the page is not repeated from the file");
+
+	// Where the debugger attaches nothing changes: it answers, and what the page throws inside it is the error.
+	const attached = makeEvaluate({ mainWorld: pageRefusesText, debuggerOutcome: { result: { value: { selector: "#go", via: "debugger" } } }, pageFunctions: { clickElementInPage } });
+	assert.deepEqual(await attached.evaluateInTab(7, strictCall.expression, strictCall.options), { selector: "#go", via: "debugger" });
+	assert.deepEqual(attached.seen, { files: [], debugger: 1, evaluatedInExtensionWorld: 0, ranFromFile: [] });
+	const attachedMiss = makeEvaluate({ mainWorld: pageRefusesText, debuggerOutcome: { exceptionDetails: { exception: { description: "Error: No element matches selector: #go" } } }, pageFunctions: { clickElementInPage } });
+	await assert.rejects(attachedMiss.evaluateInTab(7, strictCall.expression, strictCall.options), /^Error: Error: No element matches selector: #go$/);
+	assert.deepEqual(attachedMiss.seen.ranFromFile, []);
+
+	// Firefox has no debugger and takes the text in the extension's world, as before.
+	const firefox = makeEvaluate({ mainWorld: pageRefusesText, debuggerOutcome: attachRefused(), hasDebugger: false, pageFunctions: { clickElementInPage } });
+	assert.equal(await firefox.evaluateInTab(7, strictCall.expression, strictCall.options), "read in the extension's world");
+	assert.deepEqual(firefox.seen, { files: [], debugger: 0, evaluatedInExtensionWorld: 1, ranFromFile: [] });
+
+	// 3. The prebuilt file holds each function as background.js has it, and every call names one it holds.
+	const buildSource = await readSourceFile("scripts/build-page-toolkit-content.mjs");
+	const built = JSON.parse(/const PAGE_FUNCTION_NAMES = (\[[^\]]*\]);/.exec(buildSource)?.[1] || "[]");
+	const called = [...backgroundSource.matchAll(/(?<!function )pageFunctionCall\((\w+),/g)].map((match) => match[1]);
+	assert.deepEqual([...new Set(called)].sort(), [...built].sort(), "the build lists exactly the functions that are called this way");
+	assert.equal(built.length, 5);
+	const pageFunctionsSource = await readSourceFile("packages/browser-extension/page-functions-content.js");
+	for (const name of built) {
+		const declaredAt = [`\nasync function ${name}(`, `\nconst ${name} = `].map((text) => backgroundSource.indexOf(text)).find((at) => at >= 0);
+		assert.ok(declaredAt >= 0, `${name} is declared in background.js`);
+		const isConst = backgroundSource.startsWith("\nconst ", declaredAt);
+		const from = isConst ? declaredAt + `\nconst ${name} = `.length : declaredAt + 1;
+		const closing = isConst ? "\n};" : "\n}";
+		const text = backgroundSource.slice(from, backgroundSource.indexOf(closing, from) + closing.length).replace(/;$/, "");
+		assert.ok(pageFunctionsSource.includes(`\t${name}: ${text},`), `page-functions-content.js holds ${name} as background.js has it (run npm run build:browser-runtime)`);
+	}
+	const loaded = {};
+	new Function("globalThis", pageFunctionsSource)(loaded);
+	assert.deepEqual(Object.keys(loaded.__onhandPageFunctions).sort(), [...built].sort());
+	assert.ok(Object.values(loaded.__onhandPageFunctions).every((value) => typeof value === "function"));
+
+	// 4. The whole toolkit call, with everything around the routes stood in.
+	const genericMethods = /const GENERIC_WEB_FRAME_PAGE_TOOLKIT_METHODS = new Set\(\[[\s\S]*?\]\);/.exec(backgroundSource)?.[0];
+	assert.ok(genericMethods);
+	const toolkitDeclarations = await Promise.all(
+		["shouldTryGenericWebFramePageToolkit", "shouldAggregateGenericWebFramePageToolkit", "isDebuggerUnavailableError", "isRestrictedScriptingError", "pageToolkitMethodLoadsFromFile", "runPageToolkitMethod"].map(loadBackgroundFunction),
+	);
+	const makeToolkit = ({ scripting, fromFile, frames, debuggerFrames, debuggerRoute, hasDebugger = true, firefox = false }) => {
+		const calls = [];
+		const settle = async (outcome) => {
+			const value = typeof outcome === "function" ? outcome() : outcome;
+			if (value instanceof Error) throw value;
+			return value;
+		};
+		const never = (name) => async () => {
+			throw new Error(`${name} is not expected here`);
+		};
+		const deps = {
+			chrome: { tabs: { get: async (id) => ({ id, url: "https://course.example.test/week-1" }) }, debugger: hasDebugger ? {} : undefined },
+			IS_FIREFOX: firefox,
+			isChromeWebStoreUrl: () => false,
+			UNSUPPORTED_TAB_READ_METHODS: [],
+			unsupportedTabToolkitPayload: () => null,
+			createUnreadableTabError: (tab, error) => error,
+			canRunPageToolkitOnTab: () => true,
+			describeTabForError: () => "the tab",
+			getPageToolkitOptions: async () => ({}),
+			pageToolkitExecutionTimeoutMs: () => 1000,
+			PDF_READER_FRAME_EXECUTION_TIMEOUT_MS: 1000,
+			withOperationTimeout: (promise) => promise,
+			executePageToolkitMethodViaScripting: async (tabId, methodName, args, options, loadFromFile) => {
+				calls.push(loadFromFile === true ? "scripting, from the file" : "scripting");
+				return await settle(loadFromFile === true ? fromFile : scripting);
+			},
+			executePageToolkitMethodViaScriptingFrames: async () => {
+				calls.push("frames");
+				return await settle(frames);
+			},
+			executePageToolkitMethodViaGenericWebFrames: async () => {
+				calls.push("debugger, frames");
+				return await settle(debuggerFrames);
+			},
+			executePageToolkitMethodViaGenericWebFrame: async () => {
+				calls.push("debugger, a frame");
+				return await settle(debuggerFrames);
+			},
+			evaluateInTab: async (tabId, expression, options) => {
+				assert.equal(options.skipScripting, true);
+				calls.push("debugger");
+				return await settle(debuggerRoute);
+			},
+			shouldPreferTextbookFramePageToolkit: () => false,
+			pageToolkitPayloadLooksLikeReaderSearchUi: () => false,
+			log: () => {},
+			shouldTryOnhandPdfViewerFrameForTab: () => false,
+			executePageToolkitMethodViaOnhandPdfViewerFrame: never("the PDF viewer frame"),
+			isMissingOnhandPdfViewerFrameError: () => false,
+			annotateOnhandPdfViewerFrameFallbackFailure: (payload) => payload,
+			shouldTryGoogleScholarReaderFrameForTab: () => false,
+			shouldRetryGoogleScholarReaderFrame: () => false,
+			executePageToolkitMethodViaGoogleScholarReaderFrame: never("the Scholar reader frame"),
+			annotateGoogleScholarReaderFrameFallbackFailure: (payload) => payload,
+			annotateGoogleScholarReaderFrameFallbackFailureIfRelevant: (methodName, payload) => payload,
+			mergeClearAnnotationResults: (first, second) => ({ clearedTotal: Number(first?.clearedTotal || 0) + Number(second?.clearedTotal || 0), pageToolkitFrameFallback: second?.pageToolkitFrameFallback }),
+			normalizePageToolkitPayloadText: () => "x".repeat(5000),
+			EMBEDDED_CONTENT_SHELL_TOP_TEXT_MAX_CHARS: 400,
+			tabHasCrossOriginContentSubframe: async () => false,
+			getFrameViewportAreasForTab: async () => new Map(),
+			getAllFramesForTab: async () => [],
+			frameAreaIsDominant: () => false,
+			isUnreadableTabError: () => false,
+			isOwnExtensionPdfViewerUrl: () => false,
+			createPageToolkit: () => ({}),
+		};
+		const run = new Function("deps", `with (deps) {\n${gestureMethods}\n${genericMethods}\n${toolkitDeclarations.join("\n")}\nreturn runPageToolkitMethod;\n}`)(deps);
+		return { run, calls };
+	};
+
+	// Clearing: once the page's frames have answered, the debugger is not attached to go over them again.
+	const cleared = makeToolkit({ scripting: { clearedTotal: 2 }, frames: { clearedTotal: 0, pageToolkitFrameFallback: { frameCount: 1 } }, debuggerFrames: new Error("not wanted") });
+	assert.deepEqual(await cleared.run(7, "clearAnnotations"), { clearedTotal: 2, pageToolkitFrameFallback: { frameCount: 1 } });
+	assert.deepEqual(cleared.calls, ["scripting", "frames"]);
+	const clearedNoFrames = makeToolkit({ scripting: { clearedTotal: 2 }, frames: { clearedTotal: 0, pageToolkitFrameFallback: { frameCount: 0 } }, debuggerFrames: { clearedTotal: 1 } });
+	assert.equal((await clearedNoFrames.run(7, "clearAnnotations")).clearedTotal, 3);
+	assert.deepEqual(clearedNoFrames.calls, ["scripting", "frames", "debugger, frames"], "frames that did not answer are still asked through the debugger");
+
+	// A step that ran and failed, where the debugger is refused: its own error is the one reported.
+	const missed = () => new Error("No visible element matched text: Next");
+	const refusedRead = makeToolkit({ scripting: missed, debuggerRoute: attachRefused });
+	await assert.rejects(refusedRead.run(7, "findElementsByText", "Next"), (error) => error.message === "No visible element matched text: Next");
+	assert.deepEqual(refusedRead.calls, ["scripting", "debugger"]);
+	const attachedRead = makeToolkit({ scripting: missed, debuggerRoute: () => new Error("Error: No visible element matched text: Next (page world)") });
+	await assert.rejects(attachedRead.run(7, "findElementsByText", "Next"), /page world/, "where the debugger attaches, what it found is still the answer");
+
+	// A click by its text: through the debugger where it attaches, from the prebuilt file where it does not.
+	const refusedText = () => new Error(evalRefused);
+	const click = makeToolkit({ scripting: refusedText, debuggerRoute: { element: "Next", via: "debugger" }, fromFile: new Error("not wanted") });
+	assert.deepEqual(await click.run(7, "clickByText", "Next"), { element: "Next", via: "debugger" });
+	assert.deepEqual(click.calls, ["scripting", "debugger"]);
+	const clickRefused = makeToolkit({ scripting: refusedText, debuggerRoute: attachRefused, fromFile: { element: "Next", via: "file" } });
+	assert.deepEqual(await clickRefused.run(7, "clickByText", "Next"), { element: "Next", via: "file" });
+	assert.deepEqual(clickRefused.calls, ["scripting", "debugger", "scripting, from the file"]);
+	const clickRefusedMiss = makeToolkit({ scripting: refusedText, debuggerRoute: attachRefused, fromFile: () => new Error("No visible interactive element matched text: Next") });
+	await assert.rejects(clickRefusedMiss.run(7, "clickByText", "Next"), (error) => error.message === "No visible interactive element matched text: Next");
+
+	// Firefox already ran the click from the file: a miss there is reported once and nothing is run again.
+	const firefoxMiss = makeToolkit({ scripting: () => new Error("No visible interactive element matched text: Next"), debuggerRoute: () => new Error("This browser doesn't support the debugger API."), fromFile: new Error("not wanted"), hasDebugger: false, firefox: true });
+	await assert.rejects(firefoxMiss.run(7, "clickByText", "Next"), (error) => error.message === "No visible interactive element matched text: Next");
+	assert.deepEqual(firefoxMiss.calls, ["scripting", "debugger"]);
+}
+
 async function assertProtectedPdfLoadsWhenDebuggerIsRefused() {
 	const names = ["isHttpLikeUrl", "isFileUrl", "isLikelyPdfResourceUrl", "normalizePdfUrlCandidate", "isRestrictedScriptingError", "isOwnExtensionPdfViewerUrl",
 		"isOnhandPdfViewerLikeUrl", "extractPdfSourceUrlFromViewerLikeUrl", "stripUrlHash", "pdfUrlForAuthorizedViewerTab",
@@ -2223,7 +2522,7 @@ async function assertReadableContentQuerySnippetsCoverDistantTerms() {
 async function assertTextbookReaderSearchUsesGenericSearchUi() {
 	const source = await readFile(join(PROJECT_ROOT, "packages/browser-extension/background.js"), "utf8");
 	assert.match(source, /const evaluationTimeoutMs = searchTimeoutMs \+ readyTimeoutMs \+ 2500/, "textbook_search should allow no-result reader searches to outlive the default script timeout");
-	assert.match(source, /evaluateInTab\([\s\S]*\{\s*timeoutMs:\s*evaluationTimeoutMs\s*\}/, "textbook_search should pass a custom page-evaluation timeout");
+	assert.match(source, /evaluateInTab\(targetTab\.id, searchCall\.expression, \{[^{}]*\btimeoutMs:\s*evaluationTimeoutMs\s*\}\)/, "textbook_search should pass a custom page-evaluation timeout");
 	const declaration = await loadBackgroundFunction("searchTextbookReaderInPage");
 	const dom = new JSDOM(
 		`
@@ -6569,6 +6868,7 @@ async function main() {
 	await assertWebPageAtPdfAddressIsRecognised();
 	await assertCollapsedSectionLinksAreReported();
 	await assertProtectedPdfLoadsWhenDebuggerIsRefused();
+	await assertPageStepsRunWithoutTheDebugger();
 	await assertDownloadLinksOpenInOnhandViewer();
 	await assertDownloadLinkViewerTakesTheFileName();
 	await assertPdfToolsOnAWebPageSayWhy();
