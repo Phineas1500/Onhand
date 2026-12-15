@@ -629,6 +629,23 @@ function isDebuggerAttachConflict(error) {
 	return /another debugger|already attached/i.test(error?.message || String(error));
 }
 
+// The debugger could not be used at all, which is not the same as a step
+// failing inside it. Chrome answers "Cannot attach to this target." on every
+// tab when developer tools are turned off by whoever manages the device (a
+// school Chromebook), another debugger can already hold the tab, and Firefox
+// has no debugger. A step that ends here is treated as it is where the
+// debugger is absent: another route runs it, or the error of the route that
+// did run is the one reported.
+function isDebuggerUnavailableError(error) {
+	return /Cannot attach to this target|doesn't support the debugger API|another debugger|already attached/i.test(error?.message || String(error));
+}
+
+// A page's own policy refused script given as text ("unsafe-eval" missing
+// from its Content-Security-Policy, or Trusted Types required).
+function isEvaluationRefusedByPage(error) {
+	return /unsafe-eval|Content Security Policy|Trusted ?(?:Type|Script)|call to eval\(\) blocked/i.test(error?.message || String(error));
+}
+
 function isRestrictedScriptingError(error) {
 	return /Cannot access contents of url|chrome-error:\/\/chromewebdata|Cannot access a chrome:\/\/ URL|Cannot access a chrome-extension:\/\/ URL|Cannot access a file:\/\/ URL|The extensions gallery cannot be scripted|Missing host permission/i.test(
 		error?.message || String(error),
@@ -11157,27 +11174,44 @@ async function evaluateInTab(tabId, expression, options = {}) {
 			// blocks eval in the page's own world can still be read from the
 			// extension's isolated world, which can't see the page's JS globals.
 			if (!chrome.debugger) return await evaluateExpressionViaScripting(executeScriptInTab, tabId, expression, timeoutMs);
-			return await withOperationTimeout(
-				withDebugger(tabId, async ({ send }) => {
-					const response = await send("Runtime.evaluate", {
-						expression,
-						awaitPromise: true,
-						returnByValue: true,
-						userGesture: true,
-					});
-					if (response.exceptionDetails) {
-						throw new Error(
-							response.exceptionDetails.exception?.description ||
-								response.exceptionDetails.text ||
-								scriptError?.message ||
-								"Runtime.evaluate failed",
-						);
-					}
-					return normalizeRemoteObject(response.result);
-				}),
-				timeoutMs,
-				"Debugger evaluation timed out",
-			);
+			try {
+				return await withOperationTimeout(
+					withDebugger(tabId, async ({ send }) => {
+						const response = await send("Runtime.evaluate", {
+							expression,
+							awaitPromise: true,
+							returnByValue: true,
+							userGesture: true,
+						});
+						if (response.exceptionDetails) {
+							throw new Error(
+								response.exceptionDetails.exception?.description ||
+									response.exceptionDetails.text ||
+									scriptError?.message ||
+									"Runtime.evaluate failed",
+							);
+						}
+						return normalizeRemoteObject(response.result);
+					}),
+					timeoutMs,
+					"Debugger evaluation timed out",
+				);
+			} catch (debuggerError) {
+				if (!isDebuggerUnavailableError(debuggerError)) throw debuggerError;
+				// Chrome has a debugger and would not attach it. The page refused
+				// the expression as text, and Chrome refuses text in the
+				// extension's own world too, on every page. One of Onhand's own
+				// page functions can still be loaded from its prebuilt file,
+				// which neither policy stops; it then runs in the extension's
+				// world, where the page's document is the same and its scripts'
+				// own variables are out of sight. Anything else (the reader's
+				// own expression) has no route left, and what the page answered
+				// says more than the debugger's refusal.
+				if (options.pageFunction && isEvaluationRefusedByPage(scriptError)) {
+					return await runPageFunctionInExtensionWorld(tabId, options.pageFunction, timeoutMs);
+				}
+				throw scriptError;
+			}
 		}
 	}
 	return await withOperationTimeout(
@@ -11200,6 +11234,52 @@ async function evaluateInTab(tabId, expression, options = {}) {
 		timeoutMs,
 		"Debugger evaluation timed out",
 	);
+}
+
+// Runs one of Onhand's own page functions from its prebuilt file, in the
+// extension's world of the tab: { name, argument }. Same result and errors as
+// the evaluated expression. The function is called through a wrapper and not
+// handed to chrome.scripting itself, because Chrome drops an error an injected
+// function throws: a click that found nothing would come back as done.
+const PAGE_FUNCTIONS_FILE = "page-functions-content.js";
+
+async function runPageFunctionInExtensionWorld(tabId, pageFunction, timeoutMs) {
+	const payload = await withOperationTimeout(
+		(async () => {
+			await chrome.scripting.executeScript({ target: { tabId }, files: [PAGE_FUNCTIONS_FILE] });
+			return await executeScriptInTab(
+				tabId,
+				async (name, argument) => {
+					try {
+						const run = globalThis.__onhandPageFunctions?.[name];
+						if (typeof run !== "function") return { ok: false, error: `Onhand page function is not loaded: ${name}` };
+						const value = await run(argument);
+						if (value == null || ["string", "number", "boolean"].includes(typeof value)) return { ok: true, value };
+						try {
+							return { ok: true, value: JSON.parse(JSON.stringify(value)) };
+						} catch {
+							return { ok: true, value: String(value) };
+						}
+					} catch (error) {
+						return { ok: false, error: error?.message || String(error) };
+					}
+				},
+				[pageFunction.name, pageFunction.argument],
+			);
+		})(),
+		timeoutMs,
+		"Script evaluation timed out",
+	);
+	if (!payload?.ok) throw new Error(payload?.error || "Script evaluation failed");
+	return normalizeExecuteScriptValue(payload.value);
+}
+
+// The expression that calls one of Onhand's own page functions, with its name
+// for a browser that will not take it as text. scripts/
+// build-page-toolkit-content.mjs lists the functions the prebuilt file holds.
+function pageFunctionCall(func, argument) {
+	const text = JSON.stringify(argument);
+	return { expression: `(${func.toString()})(${text})`, options: { pageFunction: { name: func.name, argument: JSON.parse(text) } } };
 }
 
 async function getPageToolkitOptions(tab = null) {
@@ -11283,10 +11363,29 @@ async function fillFramedNoteText(page) {
 	return page;
 }
 
-async function executePageToolkitMethodViaScripting(tabId, methodName, args = [], toolkitOptions = {}) {
-	// Evaluating the toolkit source is slow in Firefox on long pages and can hit
-	// the script timeout, so load the prebuilt toolkit file into the page first.
-	const useToolkitFile = IS_FIREFOX && (await injectPageToolkitFactoryFile(tabId));
+// What a reader would do with their hands. Chrome runs these through the
+// debugger, whose evaluation counts as the reader's own gesture: without one a
+// page's button may not open a window, start a download or play sound. They
+// keep that route where the debugger can be used, and run from the prebuilt
+// toolkit file where it cannot.
+const PAGE_TOOLKIT_METHODS_RUN_WITH_A_GESTURE = new Set(["clickByText", "typeByLabel"]);
+
+function pageToolkitMethodLoadsFromFile(methodName) {
+	return IS_FIREFOX || !PAGE_TOOLKIT_METHODS_RUN_WITH_A_GESTURE.has(methodName);
+}
+
+async function executePageToolkitMethodViaScripting(tabId, methodName, args = [], toolkitOptions = {}, fromFile = pageToolkitMethodLoadsFromFile(methodName)) {
+	// The toolkit is loaded into the page from its prebuilt file, not
+	// evaluated from its source. In Chrome evaluating never worked: an
+	// extension's own world refuses script given as text, on every page, so
+	// each call failed here and another route had to rescue it. For highlights
+	// and notes that was the all-frames route below; for reads it was the
+	// debugger, which Chrome refuses where developer tools are turned off by
+	// whoever manages the device (a school Chromebook), and there reading what
+	// is on screen, the headings in view, the scroll position, the reader's
+	// selection and a search for a button all failed. In Firefox evaluating
+	// works but is slow enough on long pages to hit the script timeout.
+	const useToolkitFile = fromFile && (await injectPageToolkitFactoryFile(tabId));
 	const payload = await executeScriptInTab(
 		tabId,
 		async (toolkitSource, targetMethodName, targetArgs, targetToolkitOptions, preferToolkitFile) => {
@@ -12388,7 +12487,10 @@ async function runPageToolkitMethod(tabId, methodName, ...args) {
 				);
 				const frameCount = Number(framePayload?.pageToolkitFrameFallback?.frameCount || 0);
 				if (frameCount > 0 || Number(framePayload?.clearedTotal || 0) > 0) {
-					clearedPayload = mergeClearAnnotationResults(clearedPayload, framePayload);
+					// The page's frames answered. The debugger is not attached
+					// to go over the same frames again (it is not when the
+					// main frame's own call fails either, below).
+					return mergeClearAnnotationResults(clearedPayload, framePayload);
 				}
 			} catch (error) {
 				scriptingFrameError = error;
@@ -12635,9 +12737,23 @@ async function runPageToolkitMethod(tabId, methodName, ...args) {
 			if (onhandFrameFallbackError && !isMissingOnhandPdfViewerFrameError(onhandFrameFallbackError)) {
 				throw onhandFrameFallbackError;
 			}
-			// Without a debugger (Firefox) the fallback can't run, so the
-			// scripting error is the one that explains the failure.
-			if (!chrome.debugger) throw scriptError;
+			// Without a debugger (Firefox), or with one Chrome would not
+			// attach, the fallback can't run. A click or typing that was
+			// waiting for the debugger's gesture runs from the prebuilt file
+			// instead. For everything else the scripting error is the one
+			// that explains the failure ("No visible text matched", not
+			// "Cannot attach to this target.").
+			if (!chrome.debugger || isDebuggerUnavailableError(debuggerFallbackError)) {
+				if (!pageToolkitMethodLoadsFromFile(methodName)) {
+					const fromFile = true;
+					return await withOperationTimeout(
+						executePageToolkitMethodViaScripting(tabId, methodName, args, toolkitOptions, fromFile),
+						pageToolkitTimeoutMs,
+						`Page toolkit scripting timed out: ${methodName}`,
+					);
+				}
+				throw scriptError;
+			}
 			throw debuggerFallbackError;
 		}
 		return annotateGoogleScholarReaderFrameFallbackFailureIfRelevant(methodName, payload, readerFrameFallbackError);
@@ -16764,9 +16880,10 @@ async function handleCommandInner(name, args = {}) {
 			return await withTabCommand(tab.id, async () => {
 				let content;
 				try {
+					const read = pageFunctionCall(extractReadableContentInPage, { maxChars: args.maxChars, query: args.query, startBlock: args.startBlock });
 					content =
 						(await extractGoogleDocsTextExportForTab(tab, { maxChars: args.maxChars })) ||
-						(await evaluateInTab(tab.id, `(${extractReadableContentInPage.toString()})(${JSON.stringify({ maxChars: args.maxChars, query: args.query, startBlock: args.startBlock })})`));
+						(await evaluateInTab(tab.id, read.expression, read.options));
 					content = await maybeGetDebuggerFrameReadableContent(tab, content, {
 						maxChars: args.maxChars,
 						query: args.query,
@@ -16802,18 +16919,15 @@ async function handleCommandInner(name, args = {}) {
 					const searchTimeoutMs = clampNumber(args.timeoutMs, 3500, { min: 800, max: 8000 });
 					const readyTimeoutMs = clampNumber(args.readyTimeoutMs, 10000, { min: 0, max: 20000 });
 					const evaluationTimeoutMs = searchTimeoutMs + readyTimeoutMs + 2500;
-					search = await evaluateInTab(
-						targetTab.id,
-						`(${searchTextbookReaderInPage.toString()})(${JSON.stringify({
-							query: args.query,
-							maxResults: args.maxResults,
-							openResult: args.openResult,
-							resultIndex: args.resultIndex,
-							timeoutMs: searchTimeoutMs,
-							readyTimeoutMs,
-						})})`,
-						{ timeoutMs: evaluationTimeoutMs },
-					);
+					const searchCall = pageFunctionCall(searchTextbookReaderInPage, {
+						query: args.query,
+						maxResults: args.maxResults,
+						openResult: args.openResult,
+						resultIndex: args.resultIndex,
+						timeoutMs: searchTimeoutMs,
+						readyTimeoutMs,
+					});
+					search = await evaluateInTab(targetTab.id, searchCall.expression, { ...searchCall.options, timeoutMs: evaluationTimeoutMs });
 				} catch (error) {
 					if (isUnreadableTabError(tab, error)) throw createUnreadableTabError(tab, error);
 					throw error;
@@ -17344,7 +17458,8 @@ async function handleCommandInner(name, args = {}) {
 			}
 			const tab = await resolveTargetTab(args);
 			return await withTabCommand(tab.id, async () => {
-				const element = await evaluateInTab(tab.id, `(${clickElementInPage.toString()})(${JSON.stringify({ selector: args.selector })})`);
+				const clickCall = pageFunctionCall(clickElementInPage, { selector: args.selector });
+				const element = await evaluateInTab(tab.id, clickCall.expression, clickCall.options);
 				return {
 					tab: simplifyTab(tab),
 					element,
@@ -17360,15 +17475,13 @@ async function handleCommandInner(name, args = {}) {
 			}
 			const tab = await resolveTargetTab(args);
 			return await withTabCommand(tab.id, async () => {
-				const element = await evaluateInTab(
-					tab.id,
-					`(${typeIntoElementInPage.toString()})(${JSON.stringify({
-						selector: args.selector,
-						text: args.text,
-						clear: args.clear,
-						submit: args.submit,
-					})})`,
-				);
+				const typeCall = pageFunctionCall(typeIntoElementInPage, {
+					selector: args.selector,
+					text: args.text,
+					clear: args.clear,
+					submit: args.submit,
+				});
+				const element = await evaluateInTab(tab.id, typeCall.expression, typeCall.options);
 				return {
 					tab: simplifyTab(tab),
 					element,
@@ -17381,14 +17494,12 @@ async function handleCommandInner(name, args = {}) {
 			}
 			const tab = await resolveTargetTab(args);
 			return await withTabCommand(tab.id, async () => {
-				const element = await evaluateInTab(
-					tab.id,
-					`(${waitForSelectorInPage.toString()})(${JSON.stringify({
-						selector: args.selector,
-						timeoutMs: args.timeoutMs,
-						visible: args.visible,
-					})})`,
-				);
+				const waitCall = pageFunctionCall(waitForSelectorInPage, {
+					selector: args.selector,
+					timeoutMs: args.timeoutMs,
+					visible: args.visible,
+				});
+				const element = await evaluateInTab(tab.id, waitCall.expression, waitCall.options);
 				return {
 					tab: simplifyTab(tab),
 					element,
