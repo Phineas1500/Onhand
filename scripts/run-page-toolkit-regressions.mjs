@@ -289,6 +289,14 @@ async function assertWebPageAtPdfAddressIsRecognised() {
 // PDF reader, a password manager), and the viewer showed that refusal instead
 // of the PDF. The tab's own document makes the request then.
 //
+// The same goes for every other way the debugger itself fails. Where
+// developer tools are turned off by whoever manages the device (a school
+// Chromebook), Chrome answers "Cannot attach to this target." on every tab,
+// and a reader on Onhand 0.5.3 saw those words where the PDF should be;
+// Firefox has no debugger, and a reader there saw "This browser doesn't
+// support the debugger API." three times in their first minute. Onhand's own
+// viewer tab has no page to ask, so there the reader is told what works.
+//
 // A download link from a course site (a signed Gradescope link, a Canvas file
 // link) stops working after a while, though the tab still shows the PDF, and
 // the viewer showed "could not load the PDF (HTTP 403)" over it. The browser
@@ -299,11 +307,14 @@ async function assertProtectedPdfLoadsWhenDebuggerIsRefused() {
 	const names = ["isHttpLikeUrl", "isFileUrl", "isLikelyPdfResourceUrl", "normalizePdfUrlCandidate", "isRestrictedScriptingError", "isOwnExtensionPdfViewerUrl",
 		"isOnhandPdfViewerLikeUrl", "extractPdfSourceUrlFromViewerLikeUrl", "stripUrlHash", "pdfUrlForAuthorizedViewerTab",
 		"looksLikePdfBytes", "encodeBytesAsBase64", "decodeBase64Bytes", "loadAuthorizedPdfBytesFromTab", "loadPdfBytesFromTabDocument",
-		"requestPdfFromTabDocument", "loadSavedPdfCopyFromTabDocument", "isRefusedPdfLoadError", "refusedPdfLinkMessage"];
+		"requestPdfFromTabDocument", "loadSavedPdfCopyFromTabDocument", "isRefusedPdfLoadError", "refusedPdfLinkMessage",
+		"isPdfFileHostAnswer", "signedInPdfOutOfReachMessage"];
 	const declarations = await Promise.all(names.map((name) => loadBackgroundFunction(name)));
 	const backgroundSource = await readSourceFile("packages/browser-extension/background.js");
 	const messageStart = /const REFUSED_PDF_LINK_MESSAGE_START = "([^"]+)";/.exec(backgroundSource)?.[1];
 	assert.ok(messageStart, "the expired-link message has a fixed start the viewer handoff can recognise");
+	const signInStart = /const SIGNED_IN_PDF_OUT_OF_REACH_MESSAGE_START = "([^"]+)";/.exec(backgroundSource)?.[1];
+	assert.ok(signInStart, "the sign-in message has a fixed start usage counts can recognise");
 	const pdfUrl = "https://library.example.test/reserve/chapter-3.pdf";
 	const refused = new Error("Cannot access a chrome-extension:// URL of different extension");
 	const hostRefused = new Error("The authenticated browser tab could not load the PDF (HTTP 403).");
@@ -312,7 +323,7 @@ async function assertProtectedPdfLoadsWhenDebuggerIsRefused() {
 	const asPdf = (bytes) => () => new Response(bytes, { headers: { "content-type": "application/pdf" } });
 	// savedCopy: what the browser kept where the tab's document can reach it.
 	// spareCopy: what a repeated page load in a spare tab gets back.
-	const make = ({ debuggerResult, tabUrl = pdfUrl, response = asPdf(pdfBytes), savedCopy = null, spareCopy = null, documentType = "application/pdf", scriptable = true }) => {
+	const make = ({ debuggerResult, tabUrl = pdfUrl, response = asPdf(pdfBytes), savedCopy = null, spareCopy = null, documentType = "application/pdf", scriptable = true, firefox = false }) => {
 		const requests = [];
 		const scripted = [];
 		const calls = { debugger: 0, spare: 0 };
@@ -320,6 +331,7 @@ async function assertProtectedPdfLoadsWhenDebuggerIsRefused() {
 		const load = new Function(
 			"chrome", "authorizeOnhandPdfViewerCredentialedSource", "loadPdfBytesThroughTabDebugger", "loadSavedPdfCopyThroughSpareTab", "executeScriptInTab", "withOperationTimeout",
 			"ONHAND_AUTHENTICATED_PDF_MAX_BYTES", "ONHAND_AUTHENTICATED_PDF_LOAD_TIMEOUT_MS", "REFUSED_PDF_LINK_MESSAGE_START",
+			"SIGNED_IN_PDF_OUT_OF_REACH_MESSAGE_START", "IS_FIREFOX",
 			`${declarations.join("\n")}\nreturn loadAuthorizedPdfBytesFromTab;`,
 		)(
 			{ tabs: { get: async (id) => ({ id, url: tabUrl }) }, runtime: { getURL: (path) => `chrome-extension://onhand-test/${path}` } },
@@ -357,6 +369,8 @@ async function assertProtectedPdfLoadsWhenDebuggerIsRefused() {
 			24 * 1024 * 1024,
 			10000,
 			messageStart,
+			signInStart,
+			firefox,
 		);
 		return { load: () => load({ tab: { id: 12 } }, pdfUrl), requests, scripted, calls };
 	};
@@ -384,6 +398,34 @@ async function assertProtectedPdfLoadsWhenDebuggerIsRefused() {
 	assert.equal(viaTab.requests[1].url, pdfUrl);
 	assert.equal(viaTab.requests[1].init.credentials, "include", "signed in as the reader is");
 	assert.equal(viaTab.requests[1].init.cache, "force-cache", "a link that downloads once is not asked for twice");
+
+	// Every failure of the debugger itself ends the same way: the tab's own
+	// document asks, once, and the debugger's wording never reaches the reader.
+	const debuggerFailures = [
+		"Cannot attach to this target.",
+		"This browser doesn't support the debugger API.",
+		"Detached while handling command.",
+		"Debugger attach timed out: 12",
+		"Could not resolve the PDF tab's browser frame.",
+		'{"code":-32000,"message":"Frame with the given id was not found."}',
+	];
+	for (const message of debuggerFailures) {
+		const viaTabAgain = make({ debuggerResult: new Error(message) });
+		const result = await viaTabAgain.load();
+		assert.equal(decoded(result).length, pdfBytes.byteLength, `the tab's document loads the PDF after: ${message}`);
+		assert.deepEqual(viaTabAgain.requests.map((request) => request.init.cache), ["only-if-cached", "force-cache"], message);
+		assert.deepEqual(viaTabAgain.calls, { debugger: 1, spare: 0 }, message);
+	}
+	// What the file host answered is not asked for a second time by another route.
+	for (const message of [
+		"The authenticated browser tab could not load the PDF (net::ERR_INTERNET_DISCONNECTED).",
+		"The protected PDF is larger than Onhand's 24 MB browser-context limit.",
+		"Timed out waiting for debugger task on tab 12",
+	]) {
+		const answered = make({ debuggerResult: new Error(message) });
+		await assert.rejects(answered.load(), (error) => error.message === message, message);
+		assert.deepEqual(answered.requests.map((request) => request.init.cache), ["only-if-cached"], message);
+	}
 
 	// The file host refuses (the link expired): the copy a repeated page load reaches is used.
 	const viaSpare = make({ debuggerResult: hostRefused, spareCopy: savedBytes });
@@ -421,8 +463,35 @@ async function assertProtectedPdfLoadsWhenDebuggerIsRefused() {
 	assert.equal(offline.calls.spare + slow.calls.spare, 0);
 	// A viewer tab of Onhand's own is not a web page: it is not scripted and has no copy to find.
 	const viewerUrl = `chrome-extension://onhand-test/pdf-viewer.html?url=${encodeURIComponent(pdfUrl)}`;
-	const standalone = make({ debuggerResult: refused, tabUrl: viewerUrl });
-	await assert.rejects(standalone.load(), /Cannot access a chrome-extension/);
+	// With the debugger out of reach nothing can load the PDF signed in. The
+	// reader is told so, and what to do, in words of their own: not the
+	// debugger's, and without the address.
+	const standaloneScripted = [];
+	for (const message of [refused.message, ...debuggerFailures]) {
+		const standalone = make({ debuggerResult: new Error(message), tabUrl: viewerUrl });
+		await assert.rejects(standalone.load(), (error) => {
+			assert.equal(
+				error.message,
+				`${signInStart}, and Onhand could not use that sign-in from its own viewer tab in this browser. Open the PDF in a tab by itself and ask again from there.`,
+				message,
+			);
+			assert.ok(!/attach|debugger|target|chrome-extension|library\.example\.test/i.test(error.message));
+			return true;
+		});
+		assert.deepEqual(standalone.calls, { debugger: 1, spare: 0 }, message);
+		standaloneScripted.push(...standalone.scripted);
+	}
+	// Firefox's viewer is always its own tab, and takes a file the reader chooses.
+	const standalone = make({ debuggerResult: new Error("This browser doesn't support the debugger API."), tabUrl: viewerUrl, firefox: true });
+	await assert.rejects(standalone.load(), (error) => {
+		assert.equal(
+			error.message,
+			`${signInStart}, and Firefox does not let Onhand load it with that sign-in. Download the PDF and open the downloaded file in Firefox, then ask again.`,
+		);
+		return true;
+	});
+	standaloneScripted.push(...standalone.scripted);
+	assert.deepEqual(standaloneScripted, [], "no page is scripted for a viewer tab");
 	const standaloneRefused = make({ debuggerResult: new Error("The authenticated browser tab could not load the PDF (HTTP 404)."), tabUrl: viewerUrl, spareCopy: savedBytes });
 	await assert.rejects(standaloneRefused.load(), /could not load the PDF \(HTTP 404\)/);
 	assert.deepEqual([...standalone.scripted, ...standaloneRefused.scripted], []);

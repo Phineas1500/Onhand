@@ -2502,6 +2502,10 @@ function classifyToolFailureTrace(trace: any, context: { pdf?: boolean } = {}) {
 		const nonLatin = (quote.match(/[^\P{L}\p{Script=Latin}]/gu) || []).length > (quote.match(/\p{Script=Latin}/gu) || []).length;
 		return `${base}${pdf ? "_pdf" : ""}${nonLatin ? "_nl" : ""}`;
 	}
+	// A PDF behind its site's sign-in, opened in Onhand's own viewer tab where
+	// the browser left no way to load it signed in: no debugger (developer
+	// tools turned off on a managed device, or Firefox) and no page to ask.
+	if (/needs your sign-in to its site/.test(text)) return "signin_pdf";
 	if (/no tab with id|tab (was )?closed|tab not found|invalid tab/.test(text)) return "tab";
 	if (/receiving end does not exist|could not establish connection|frame (was )?removed|context invalidated|no frame/.test(text)) return "unreachable";
 	if (/cannot access|cannot be scripted|chrome:\/\/|chrome-extension:\/\/|restricted|permission|not allowed/.test(text)) return "restricted";
@@ -16605,6 +16609,9 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		// refused PDF download as sign-in failures.
 		const cause = message.replace(/(?:switch to|use) your own api key(?: in options)?/g, "").replace(/authenticated browser tab/g, "browser tab");
 		if (/could not reach|could not load the pdf|non-pdf response|file host (?:answered|sent)/.test(cause)) return "network";
+		// The sign-in is the site's, and the reader has it: the browser gave
+		// Onhand no way to load the PDF with it.
+		if (/needs your sign-in to its site/.test(cause)) return "browser_permission";
 		if (/api key|sign in|oauth|credential|auth/.test(cause)) return "auth";
 		if (/quota|limit|rate|429|free tier/.test(message)) return "quota";
 		if (/network|fetch|connection|offline|reach/.test(message)) return "network";

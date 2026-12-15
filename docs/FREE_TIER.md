@@ -483,7 +483,10 @@ like a PDF and was a web page), `pdf_load` (the viewer could not load or
 read the PDF), `scanned` (the PDF is pictures of pages with no text in it,
 so a read came back empty or a quote had nothing to match), `expired_link`
 (a PDF's download link had stopped working
-and the browser held no copy of the file to open instead) and `download` (an
+and the browser held no copy of the file to open instead), `signin_pdf` (a PDF
+behind its site's sign-in, in Onhand's own viewer tab, where the browser left
+no way to load it signed in: developer tools turned off on a managed device,
+or Firefox) and `download` (an
 address the browser saved as a file instead of opening, where the file was not
 a PDF Onhand could open). Four name a tab that shows something other than the
 page: `error_page` (the browser's own error or warning page, because the site

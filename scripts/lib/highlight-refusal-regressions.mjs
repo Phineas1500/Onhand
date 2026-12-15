@@ -109,6 +109,17 @@ export async function runHighlightRefusalRegressions({ installChromeStorageStub 
 		reasons([failed("browser_open_pdf_in_onhand_viewer", "Onhand PDF viewer failed to load the PDF: This link did not return a PDF (the file host answered HTTP 403). Download links often expire: reload the page that links to it and open the PDF from there.")]),
 		"open_pdf_in_onhand_viewer:expired_link*1",
 	);
+	// A PDF behind its site's sign-in, in Onhand's own viewer tab, on a browser
+	// that left no way to load it signed in (no debugger). Neither wording is
+	// filed under "tab", "restricted" or "bad_args".
+	assert.equal(
+		reasons([failed("browser_open_pdf_in_onhand_viewer", "Onhand PDF viewer failed to load the PDF: This PDF needs your sign-in to its site, and Onhand could not use that sign-in from its own viewer tab in this browser. Open the PDF in a tab by itself and ask again from there.")]),
+		"open_pdf_in_onhand_viewer:signin_pdf*1",
+	);
+	assert.equal(
+		reasons([failed("browser_pdf_read_pages", "This PDF needs your sign-in to its site, and Firefox does not let Onhand load it with that sign-in. Download the PDF and open the downloaded file in Firefox, then ask again.")]),
+		"pdf_read_pages:signin_pdf*1",
+	);
 	// An address the browser saved as a file (a course site's "Download" link):
 	// not a page to read, and not a PDF the viewer could open.
 	assert.equal(

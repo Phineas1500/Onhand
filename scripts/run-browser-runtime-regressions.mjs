@@ -1995,6 +1995,9 @@ async function assertSentryDiagnosticsGateAndScrub() {
 			["sidebar:submit-prompt", "Could not reach the Onhand free tier. Check your connection, or switch to your own API key in options.", "network"],
 			["pdf-viewer:load-authorized-source", "The authenticated browser tab could not load the PDF (HTTP 403).", "network"],
 			["pdf-viewer:load-authorized-source", "The authenticated browser tab returned a non-PDF response.", "network"],
+			// The sign-in is the site's and the reader has it: not a failed sign-in to Onhand.
+			["pdf-viewer:load-authorized-source", "This PDF needs your sign-in to its site, and Onhand could not use that sign-in from its own viewer tab in this browser. Open the PDF in a tab by itself and ask again from there.", "browser_permission"],
+			["pdf-viewer:load-authorized-source", "This PDF needs your sign-in to its site, and Firefox does not let Onhand load it with that sign-in. Download the PDF and open the downloaded file in Firefox, then ask again.", "browser_permission"],
 			["sidebar:submit-prompt", "Onhand free tier registration failed (429). Try again later, or use your own API key.", "quota"],
 		];
 		for (const [messageType, message, expected] of labelCases) {
