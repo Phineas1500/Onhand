@@ -22,45 +22,80 @@ function compactText(value: unknown, maxChars = 1200) {
 	return text.length > maxChars ? `${text.slice(0, maxChars).trimEnd()}…` : text;
 }
 
-function queryTokens(value: unknown) {
-	return Array.from(new Set(String(value || "").toLowerCase().match(/[a-z0-9][a-z0-9'-]{2,}/g) || []))
-		.filter((token) => !STOP_WORDS.has(token));
+const TOKEN_PATTERN = /[a-z0-9][a-z0-9'-]{2,}/g;
+const SUFFIXES = ["ations", "ation", "ments", "ment", "ingly", "edly", "ing", "ized", "izes", "ize", "ed", "es", "s"];
+
+type PreparedQuery = { normalized: string; tokens: string[] };
+type CorpusPage = { source: PdfCorpusSource; page: PdfCorpusPage; matched: Set<string> };
+type ScoredPage = { entry: CorpusPage; score: number };
+
+function prepareQuery(query: string): PreparedQuery {
+	const normalized = query.toLowerCase();
+	const tokens = Array.from(new Set(normalized.match(TOKEN_PATTERN) || [])).filter((token) => !STOP_WORDS.has(token));
+	return { normalized, tokens };
 }
 
-function tokenStems(token: string) {
-	const stems = new Set([token]);
-	for (const suffix of ["ations", "ation", "ments", "ment", "ingly", "edly", "ing", "ized", "izes", "ize", "ed", "es", "s"]) {
-		if (token.endsWith(suffix) && token.length - suffix.length >= 4) stems.add(token.slice(0, -suffix.length));
+// Two words match if they share a stem after removing at most one suffix
+// from each. Invert that rule once for the query words, so a page word costs
+// one lookup across all slots. A form may match several distinct query words.
+function indexQueryForms(tokens: Set<string>) {
+	const index = new Map<string, Set<string>>();
+	for (const token of tokens) {
+		const stems = [token];
+		for (const suffix of SUFFIXES) {
+			if (token.endsWith(suffix) && token.length - suffix.length >= 4) stems.push(token.slice(0, -suffix.length));
+		}
+		for (const stem of stems) {
+			const forms = stem.length >= 4 ? [stem, ...SUFFIXES.map((suffix) => stem + suffix)] : [stem];
+			for (const form of forms) {
+				const matches = index.get(form);
+				if (matches) matches.add(token);
+				else index.set(form, new Set([token]));
+			}
+		}
 	}
-	return stems;
+	return index;
 }
 
-function matchedQueryTokens(text: string, tokens: string[]) {
-	const textTokens = Array.from(new Set(text.match(/[a-z0-9][a-z0-9'-]{2,}/g) || []));
-	const textStems = new Set(textTokens.flatMap((token) => Array.from(tokenStems(token))));
-	return tokens.filter((token) => Array.from(tokenStems(token)).some((stem) => textStems.has(stem)));
+function matchedQueryTokens(text: string, forms: Map<string, Set<string>>) {
+	const matched = new Set<string>();
+	for (const word of text.match(TOKEN_PATTERN) || []) {
+		const tokens = forms.get(word);
+		if (tokens) for (const token of tokens) matched.add(token);
+	}
+	return matched;
 }
 
-function scoreTextForQuery(text: string, query: string) {
-	const normalizedText = text.toLowerCase();
-	const normalizedQuery = compactText(query, 300).toLowerCase();
-	const tokens = queryTokens(normalizedQuery);
-	if (!normalizedQuery || !tokens.length) return 0;
-	const matched = matchedQueryTokens(normalizedText, tokens);
+// Density counts literal, non-overlapping substrings, even within longer
+// words. Stop at the scoring cap instead of splitting the entire page.
+function cappedOccurrences(text: string, token: string) {
+	let start = 0;
+	for (let count = 0; count < 3; count++) {
+		const index = text.indexOf(token, start);
+		if (index < 0) return count;
+		start = index + token.length;
+	}
+	return 3;
+}
+
+function scoreTextForQuery(normalizedText: string, pageMatches: Set<string>, query: PreparedQuery) {
+	const { normalized, tokens } = query;
+	if (!tokens.length) return 0;
+	const matched = tokens.filter((token) => pageMatches.has(token));
 	const coverage = matched.length / tokens.length;
 	if (!matched.length || (tokens.length >= 3 && coverage < 0.34)) return 0;
-	const exactBonus = normalizedText.includes(normalizedQuery) ? 8 : 0;
-	const densityBonus = matched.reduce((sum, token) => sum + Math.min(3, normalizedText.split(token).length - 1), 0) * 0.15;
+	const exactBonus = normalizedText.includes(normalized) ? 8 : 0;
+	const densityBonus = matched.reduce((sum, token) => sum + cappedOccurrences(normalizedText, token), 0) * 0.15;
 	return exactBonus + coverage * 5 + matched.length * 0.45 + densityBonus;
 }
 
-function bestExcerpt(text: string, queries: string[], maxChars = 900) {
+function bestExcerpt(text: string, queries: PreparedQuery[], maxChars = 900) {
 	const normalized = text.toLowerCase();
 	let bestIndex = -1;
 	for (const query of queries) {
-		const exact = normalized.indexOf(compactText(query, 300).toLowerCase());
+		const exact = normalized.indexOf(query.normalized);
 		if (exact >= 0 && (bestIndex < 0 || exact < bestIndex)) bestIndex = exact;
-		for (const token of queryTokens(query)) {
+		for (const token of query.tokens) {
 			const index = normalized.indexOf(token);
 			if (index >= 0 && (bestIndex < 0 || index < bestIndex)) bestIndex = index;
 		}
@@ -70,11 +105,6 @@ function bestExcerpt(text: string, queries: string[], maxChars = 900) {
 	return compactText(`${start > 0 ? "…" : ""}${text.slice(start, start + maxChars)}${start + maxChars < text.length ? "…" : ""}`, maxChars + 2);
 }
 
-function textStemSet(text: string) {
-	const textTokens = Array.from(new Set(text.toLowerCase().match(/[a-z0-9][a-z0-9'-]{2,}/g) || []));
-	return new Set(textTokens.flatMap((token) => Array.from(tokenStems(token))));
-}
-
 // Paraphrase recall. Course slides rarely word a concept the way a homework
 // prompt does ("randomly dropping units" for dropout, "an L0 penalty" for a
 // loss term), and a page sharing under a third of a query's words scored 0,
@@ -82,22 +112,21 @@ function textStemSet(text: string) {
 // candidates. A slot with no such match takes the pages that share its rarer
 // words instead; the reranker judges whether they support the slot. Words on
 // over half the pages ("model", "training" in an ML course) carry no signal.
-function relatedWordRecall(
-	pages: Array<{ source: PdfCorpusSource; page: PdfCorpusPage; stems: Set<string> }>,
-	queries: string[],
-) {
-	const tokens = Array.from(new Set(queries.flatMap((query) => queryTokens(query))));
+function relatedWordRecall(pages: CorpusPage[], queries: PreparedQuery[]): ScoredPage[] {
+	const tokens = new Set(queries.flatMap((query) => query.tokens));
 	const weights = new Map<string, number>();
 	for (const token of tokens) {
-		const stems = Array.from(tokenStems(token));
-		const frequency = pages.filter((entry) => stems.some((stem) => entry.stems.has(stem))).length;
+		const frequency = pages.filter((entry) => entry.matched.has(token)).length;
 		if (!frequency || (pages.length >= 4 && frequency / pages.length > 0.5)) continue;
 		weights.set(token, Math.log(1 + pages.length / frequency));
 	}
-	return pages.map((entry) => ({
-		...entry,
-		score: Array.from(weights).reduce((sum, [token, weight]) => sum + (Array.from(tokenStems(token)).some((stem) => entry.stems.has(stem)) ? weight : 0), 0),
-	})).filter((entry) => entry.score > 0);
+	const matches: ScoredPage[] = [];
+	for (const entry of pages) {
+		let score = 0;
+		for (const [token, weight] of weights) if (entry.matched.has(token)) score += weight;
+		if (score > 0) matches.push({ entry, score });
+	}
+	return matches;
 }
 
 export function rankPdfCorpusTextPages(
@@ -106,40 +135,54 @@ export function rankPdfCorpusTextPages(
 	maxMatchesPerSlot = 3,
 ) {
 	const maxMatches = Math.max(1, Math.min(8, maxMatchesPerSlot));
-	let corpusPages: Array<{ source: PdfCorpusSource; page: PdfCorpusPage; stems: Set<string> }> | null = null;
-	const pageMatch = (source: PdfCorpusSource, page: PdfCorpusPage, score: number, queries: string[]) => ({
-		title: compactText(source.title || source.url, 240),
-		url: source.url,
-		pageNumber: page.pageNumber,
-		score: Number(score.toFixed(3)),
-		excerpt: bestExcerpt(page.text, queries),
-	});
-	const byScore = (a: { score: number; url: string; pageNumber: number }, b: { score: number; url: string; pageNumber: number }) =>
-		b.score - a.score || a.url.localeCompare(b.url) || a.pageNumber - b.pageNumber;
-	return evidenceSlots.map((slot) => {
+	const slots = evidenceSlots.map((slot) => {
 		const queries = Array.from(new Set([
 			...(Array.isArray(slot.queries) ? slot.queries : []),
 			slot.description || "",
 		].map((query) => compactText(query, 300)).filter(Boolean)));
-		let matches = sources.flatMap((source) => source.pages.map((page) => {
-			const queryScores = queries.map((query) => scoreTextForQuery(page.text, query)).filter((score) => score > 0).sort((a, b) => b - a);
-			const score = (queryScores[0] || 0) + queryScores.slice(1).reduce((sum, value) => sum + value * 0.35, 0);
-			return pageMatch(source, page, score, queries);
-		})).filter((match) => match.score > 0)
-			.sort(byScore)
-			.slice(0, maxMatches);
-		if (!matches.length) {
-			corpusPages ||= sources.flatMap((source) => source.pages.map((page) => ({ source, page, stems: textStemSet(page.text) })));
-			matches = relatedWordRecall(corpusPages, queries)
-				.map((entry) => pageMatch(entry.source, entry.page, entry.score, queries))
-				.sort(byScore)
-				.slice(0, maxMatches);
+		const prepared = queries.map(prepareQuery);
+		return { slot, queries, prepared, matches: [] as ScoredPage[] };
+	});
+	const queries = slots.flatMap((slot) => slot.prepared);
+	const forms = indexQueryForms(new Set(queries.flatMap((query) => query.tokens)));
+	const pages: CorpusPage[] = [];
+	// Score all slots while the lowercase page is in hand. Only the matching
+	// query tokens need to survive for the rare-word fallback.
+	for (const source of sources) {
+		if (!forms.size) break;
+		for (const page of source.pages) {
+			const text = page.text.toLowerCase();
+			const matched = matchedQueryTokens(text, forms);
+			const entry = { source, page, matched };
+			pages.push(entry);
+			if (!matched.size) continue;
+			for (const { prepared, matches } of slots) {
+				const scores = prepared.map((query) => scoreTextForQuery(text, matched, query))
+					.filter((score) => score > 0).sort((a, b) => b - a);
+				if (!scores.length) continue;
+				const score = scores[0] + scores.slice(1).reduce((sum, value) => sum + value * 0.35, 0);
+				matches.push({ entry, score });
+			}
 		}
+	}
+	return slots.map(({ slot, queries, prepared, matches }) => {
+		const candidates = matches.length ? matches : relatedWordRecall(pages, prepared);
+		// Ties are decided on rounded scores. Build excerpts only for the winners.
+		for (const candidate of candidates) candidate.score = Number(candidate.score.toFixed(3));
+		candidates.sort((a, b) => b.score - a.score
+			|| a.entry.source.url.localeCompare(b.entry.source.url)
+			|| a.entry.page.pageNumber - b.entry.page.pageNumber);
 		return {
 			id: compactText(slot.id, 80),
 			description: compactText(slot.description, 300),
 			queries,
-			matches,
+			matches: candidates.slice(0, maxMatches).map(({ entry: { source, page }, score }) => ({
+				title: compactText(source.title || source.url, 240),
+				url: source.url,
+				pageNumber: page.pageNumber,
+				score,
+				excerpt: bestExcerpt(page.text, prepared),
+			})),
 		};
 	});
 }
