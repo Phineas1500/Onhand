@@ -89466,6 +89466,7 @@ function classifyToolFailureTrace(trace, context = {}) {
     const nonLatin = (quote.match(/[^\P{L}\p{Script=Latin}]/gu) || []).length > (quote.match(new RegExp("\\p{Script=Latin}", "gu")) || []).length;
     return `${base}${pdf ? "_pdf" : ""}${nonLatin ? "_nl" : ""}`;
   }
+  if (/needs your sign-in to its site/.test(text)) return "signin_pdf";
   if (/no tab with id|tab (was )?closed|tab not found|invalid tab/.test(text)) return "tab";
   if (/receiving end does not exist|could not establish connection|frame (was )?removed|context invalidated|no frame/.test(text)) return "unreachable";
   if (/cannot access|cannot be scripted|chrome:\/\/|chrome-extension:\/\/|restricted|permission|not allowed/.test(text)) return "restricted";
@@ -99905,6 +99906,7 @@ function createOnhandBrowserRuntime(host) {
     if (/already (?:responding|processing)|use steer\(\)|followup\(\)|wait for (?:completion|the current (?:reply|onhand operation))/.test(message)) return "busy";
     const cause = message.replace(/(?:switch to|use) your own api key(?: in options)?/g, "").replace(/authenticated browser tab/g, "browser tab");
     if (/could not reach|could not load the pdf|non-pdf response|file host (?:answered|sent)/.test(cause)) return "network";
+    if (/needs your sign-in to its site/.test(cause)) return "browser_permission";
     if (/api key|sign in|oauth|credential|auth/.test(cause)) return "auth";
     if (/quota|limit|rate|429|free tier/.test(message)) return "quota";
     if (/network|fetch|connection|offline|reach/.test(message)) return "network";

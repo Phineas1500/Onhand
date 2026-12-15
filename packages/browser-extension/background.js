@@ -838,10 +838,17 @@ async function loadAuthorizedPdfBytesFromTab(sender, pdfUrl) {
 			try {
 				bytes = await loadPdfBytesThroughTabDebugger(tabId, pdfUrl);
 			} catch (error) {
-				// Chrome refuses a debugger on a tab that holds another extension's
-				// frame (a PDF reader or a password manager laid over the page). The
-				// page can still ask for its own file, signed in as the reader is.
-				if (!isRestrictedScriptingError(error) || !isHttpLikeUrl(tab.url)) throw error;
+				// What the file host answered stands. Any other failure is the
+				// debugger's own: Chrome would not attach it (developer tools are
+				// turned off by whoever manages the device, as on a school
+				// Chromebook; the tab holds another extension's frame, a PDF reader
+				// or a password manager laid over the page), it was cut off part
+				// way, or the browser has none (Firefox). The reader saw the
+				// debugger's wording ("Cannot attach to this target.") where the PDF
+				// should be. A web page can still ask for its own file, signed in
+				// as the reader is; Onhand's own viewer tab has no such page.
+				if (isPdfFileHostAnswer(error)) throw error;
+				if (!isHttpLikeUrl(tab.url)) throw new Error(signedInPdfOutOfReachMessage());
 				bytes = await loadPdfBytesFromTabDocument(tabId, pdfUrl);
 			}
 			if (!bytes.byteLength || !looksLikePdfBytes(bytes)) {
@@ -859,6 +866,23 @@ async function loadAuthorizedPdfBytesFromTab(sender, pdfUrl) {
 		dataBase64: encodeBytesAsBase64(bytes),
 		byteLength: bytes.byteLength,
 	};
+}
+
+// The request reached the file host: it refused, sent too large a file, or
+// took too long. Asking again another way would get the same answer.
+function isPdfFileHostAnswer(error) {
+	return /could not load the PDF|browser-context limit|Timed out (?:loading the PDF|waiting for debugger task)/.test(String(error?.message || error));
+}
+
+const SIGNED_IN_PDF_OUT_OF_REACH_MESSAGE_START = "This PDF needs your sign-in to its site";
+
+// Said in the viewer and to the model, with the route that is left: laid over
+// the PDF's own tab the viewer has that page to ask, and in Firefox, where the
+// viewer is always its own tab, a file from the disk is one the reader chooses.
+function signedInPdfOutOfReachMessage() {
+	return IS_FIREFOX
+		? `${SIGNED_IN_PDF_OUT_OF_REACH_MESSAGE_START}, and Firefox does not let Onhand load it with that sign-in. Download the PDF and open the downloaded file in Firefox, then ask again.`
+		: `${SIGNED_IN_PDF_OUT_OF_REACH_MESSAGE_START}, and Onhand could not use that sign-in from its own viewer tab in this browser. Open the PDF in a tab by itself and ask again from there.`;
 }
 
 // The file host answered, and the answer was a refusal or not the PDF.
