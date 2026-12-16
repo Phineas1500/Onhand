@@ -8,6 +8,14 @@
 // releases sees the newest few lines.
 globalThis.ONHAND_WHATS_NEW = Object.freeze([
 	{
+		version: "0.5.4",
+		items: [
+			"Chrome and Edge: Onhand reads pages and opens sign-in PDFs where developer tools are turned off, as on many school Chromebooks.",
+			"If a web filter on your network answers in place of Onhand's service, Onhand now says so and what to try, not a technical error.",
+			"Highlights keep up with pages that change in place, such as an exercise page that swaps in each new question.",
+		],
+	},
+	{
 		version: "0.5.3",
 		items: [
 			"The page moves once per answer, and never away from text you have selected or a place you scrolled to after asking.",
