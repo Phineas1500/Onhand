@@ -88753,6 +88753,32 @@ var CONNECTION_RETRY_HUNG_MS = 15e3;
 function describeConnectionError(rawMessage) {
   return isConnectionError2(rawMessage) ? "Onhand lost its connection while answering. Check your internet connection, then ask again." : "";
 }
+var REPLY_NOT_FROM_SERVICE = "The reply did not come from the model service";
+var WEB_PAGE_ERROR_PATTERN = /^([^<{]{0,80})<(?:!doctype\b|html[\s>]|head[\s>]|body[\s>]|title[\s>]|meta\s|!--|\?xml\b)/i;
+var STREAM_ENDED_EARLY_PATTERN = /\bstream ended (?:without|before)\b/i;
+function replyMediaType(contentType) {
+  const type = String(contentType || "").split(";")[0].trim().toLowerCase();
+  return /^[a-z0-9][a-z0-9.+-]{0,40}\/[a-z0-9][a-z0-9.+-]{0,60}$/.test(type) ? type : "";
+}
+function replyNotFromServiceMessage(status, kind) {
+  const code = Number(status);
+  return `${REPLY_NOT_FROM_SERVICE} (${code >= 100 && code <= 599 ? `HTTP ${Math.floor(code)}, ` : ""}${kind || "unknown content"}).`;
+}
+function describeModelReplyFailure(errorMessage2, reply = null) {
+  const raw = String(errorMessage2 || "").trim();
+  if (!raw || raw.startsWith(REPLY_NOT_FROM_SERVICE)) return raw;
+  const page = raw.match(WEB_PAGE_ERROR_PATTERN);
+  if (page) return replyNotFromServiceMessage(page[1].match(/\b([1-5]\d{2})\b/)?.[1] || reply?.status, "web page");
+  const status = Number(reply?.status);
+  const mediaType = replyMediaType(reply?.contentType);
+  if (STREAM_ENDED_EARLY_PATTERN.test(raw) && status >= 200 && status < 300 && mediaType && !/event-?stream/.test(mediaType)) {
+    return replyNotFromServiceMessage(status, mediaType);
+  }
+  return raw;
+}
+function isReplyNotFromService(error2) {
+  return String(error2?.message || error2 || "").trim().startsWith(REPLY_NOT_FROM_SERVICE);
+}
 var MAX_PROVIDER_RETRY_DELAY_MS = 6e4;
 function providerRetryDelayMs(message) {
   const match2 = String(message || "").match(/retry in (?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?/i);
@@ -90188,6 +90214,7 @@ async function registerFreeTierToken() {
     throw new Error(FREE_TIER_UNREACHABLE_MESSAGE);
   }
   const data = await response.json().catch(() => null);
+  if (!data || typeof data !== "object") throw new Error(replyNotFromServiceMessage(response.status, replyMediaType(response.headers.get("content-type"))));
   if (!response.ok) {
     const serverMessage = String(data?.error?.message || "").trim();
     const error2 = new Error(serverMessage || `Onhand free tier registration failed (${response.status}). Try again later, or use your own API key.`);
@@ -92983,6 +93010,20 @@ function describeRejectedApiKey(rawMessage, settings2) {
   const name = provider2.name.replace(/\s+API$/i, "");
   return `${name} didn't accept your API key. Check that you copied the whole key and that it's still active in your ${name} account, then paste it again in Onhand's options.`;
 }
+function describeReplyNotFromService(rawMessage, settings2) {
+  if (!isReplyNotFromService(rawMessage)) return "";
+  const status = Number(String(rawMessage).match(/\(HTTP (\d{3})\b/)?.[1] || 0);
+  const free = settings2?.aiProvider === ONHAND_FREE_PROVIDER;
+  const provider2 = getSupportedApiProvider(String(settings2?.aiProvider || ""));
+  const name = settings2?.authMode === "oauth" ? "ChatGPT" : String(provider2?.name || "").replace(/\s+API$/i, "").replace(/\s*\(beta\)$/i, "");
+  const service = free ? "Onhand's service" : name || "The model service";
+  if (status >= 500 || status === 429) return `${service} had a problem answering (HTTP ${status}). Ask again in a moment.`;
+  const address = free ? "api.useonhand.com" : name ? `${name}'s address` : "the model service's address";
+  return `${service} did not get this question: something else answered in its place. A web filter or security tool on this network usually does this. Try another network, or ask whoever manages this one to allow ${address}.`;
+}
+function describeStreamCutOff(rawMessage) {
+  return STREAM_ENDED_EARLY_PATTERN.test(String(rawMessage || "")) ? "The answer was cut off before it finished. Ask again." : "";
+}
 function describeGeminiQuotaError(message) {
   if (!/exceeded your current quota/i.test(message) || !/generativelanguage\.googleapis\.com/i.test(message)) return "";
   const limit3 = message.match(/\blimit: (\d+)/)?.[1];
@@ -93122,7 +93163,7 @@ function buildFinalAssistantReply(assistantText, finalError, request2 = null) {
 Voice ended before this answer was completed.` : "Voice ended before an answer was completed. Ask the complete question again to continue.";
   }
   if (!finalError) return ensurePdfAbsenceReviewScope(text, request2) || "(No reply generated.)";
-  const errorReply = `Error: ${describeRejectedApiKey(finalError.message, request2?.settings) || describeConnectionError(finalError.message) || humanizeProviderErrorMessage(finalError.message) || "Prompt failed."}`;
+  const errorReply = `Error: ${describeRejectedApiKey(finalError.message, request2?.settings) || describeReplyNotFromService(finalError.message, request2?.settings) || describeConnectionError(finalError.message) || describeStreamCutOff(finalError.message) || humanizeProviderErrorMessage(finalError.message) || "Prompt failed."}`;
   const automatedRetryFailedBeforeFreshText = Boolean(request2?.pdfAnchorRetry || request2?.pageSourceMarkerRetry || request2?.blankReplyRetry) && !String(request2?.reply || "").trim();
   if (automatedRetryFailedBeforeFreshText) return errorReply;
   if (!text) return errorReply;
@@ -97820,6 +97861,9 @@ var __browserRuntimeTest = {
   collectResearchScaffoldingTabIdsForTest: collectResearchScaffoldingTabIds,
   collectUncitedTurnMarkRemovalsForTest: collectUncitedTurnMarkRemovals,
   humanizeProviderErrorMessageForTest: humanizeProviderErrorMessage,
+  describeModelReplyFailureForTest: describeModelReplyFailure,
+  describeReplyNotFromServiceForTest: describeReplyNotFromService,
+  describeStreamCutOffForTest: describeStreamCutOff,
   describeRejectedApiKeyForTest: describeRejectedApiKey,
   streamOnhandProviderForTest: streamOnhandProvider,
   codexServiceTierForTest: codexServiceTier,
@@ -98221,9 +98265,11 @@ function withModelStreamIdleTimeout(model2, options, startStream, idleTimeoutMs 
   const output = createAssistantMessageEventStream();
   let timer;
   let finished = false;
-  const fail2 = (errorMessage2) => {
+  let reply = null;
+  const fail2 = (rawMessage) => {
     if (finished) return;
     finished = true;
+    const errorMessage2 = describeModelReplyFailure(rawMessage, reply);
     output.push({
       type: "error",
       reason: "error",
@@ -98254,11 +98300,16 @@ function withModelStreamIdleTimeout(model2, options, startStream, idleTimeoutMs 
     }, idleTimeoutMs);
   };
   const onProviderStreamEvent = options?.onProviderStreamEvent;
+  const onResponse = options?.onResponse;
   let input;
   try {
     input = startStream({
       ...options,
       signal: controller.signal,
+      onResponse: (response, eventModel) => {
+        reply = { status: Number(response?.status) || 0, contentType: String(response?.headers?.["content-type"] || "") };
+        return onResponse?.(response, eventModel);
+      },
       // Raw provider events (e.g. reasoning progress) prove the call is alive
       // even while no normalized event has been emitted yet.
       onProviderStreamEvent: (data, eventModel) => {
@@ -98276,7 +98327,8 @@ function withModelStreamIdleTimeout(model2, options, startStream, idleTimeoutMs 
       for await (const event of input) {
         if (finished) break;
         resetTimer();
-        output.push(event);
+        const described = event?.type === "error" && event.error ? describeModelReplyFailure(event.error.errorMessage, reply) : "";
+        output.push(described && described !== event.error.errorMessage ? { ...event, error: { ...event.error, errorMessage: described } } : event);
         if (event?.type === "done" || event?.type === "error") finished = true;
       }
       if (!finished) fail2("The model stream ended without a final response.");
@@ -99904,6 +99956,7 @@ function createOnhandBrowserRuntime(host) {
     const message = compactTelemetryValue(error2?.message || error2, 240).toLowerCase();
     if (!message) return "";
     if (/already (?:responding|processing)|use steer\(\)|followup\(\)|wait for (?:completion|the current (?:reply|onhand operation))/.test(message)) return "busy";
+    if (isReplyNotFromService(error2) || /something else answered in place of/.test(message)) return "reply_not_from_service";
     const cause = message.replace(/(?:switch to|use) your own api key(?: in options)?/g, "").replace(/authenticated browser tab/g, "browser tab");
     if (/could not reach|could not load the pdf|non-pdf response|file host (?:answered|sent)/.test(cause)) return "network";
     if (/needs your sign-in to its site/.test(cause)) return "browser_permission";
@@ -104349,6 +104402,10 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
         body: JSON.stringify({ report })
       });
       const body = await response.json().catch(() => null);
+      if (!body || typeof body !== "object") {
+        const mediaType = replyMediaType(response.headers.get("content-type"));
+        throw new Error(`Could not send error report: something else answered in place of Onhand's service (HTTP ${response.status}${mediaType ? `, ${mediaType}` : ""}).`);
+      }
       if (!response.ok || !body?.accepted || !body?.report_id) {
         throw new Error(body?.reason ? `Could not send error report: ${body.reason}` : "Could not send error report.");
       }

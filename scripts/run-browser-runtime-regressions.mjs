@@ -5460,8 +5460,161 @@ async function assertConstitutionPromptContract() {
 			);
 			assert.match(
 				runtimeSourceForHighlightPolicy,
-				/describeRejectedApiKey\(finalError\.message, request\?\.settings\) \|\| describeConnectionError\(finalError\.message\) \|\| humanizeProviderErrorMessage/,
+				/describeRejectedApiKey\(finalError\.message, request\?\.settings\) \|\| describeReplyNotFromService\(finalError\.message, request\?\.settings\) \|\| describeConnectionError\(finalError\.message\) \|\| describeStreamCutOff\(finalError\.message\) \|\| humanizeProviderErrorMessage/,
 				"a connection that stayed down is worded for the reader",
+			);
+		}
+		{
+			// Something between a reader and the model service can answer in its
+			// place (a web filter's page for an address it blocks). On 2026-12-15 a
+			// school Chromebook's questions ended as "Error: Stream ended without
+			// finish_reason"; with a refusal status the reader was shown the page's
+			// HTML and that text was kept for reports (ONH-72).
+			const { describeModelReplyFailureForTest: describeFailure, describeReplyNotFromServiceForTest: describeForReader, describeStreamCutOffForTest: describeCutOff } = __browserRuntimeTest;
+			const freeSettings = { authMode: "api-key", aiProvider: "onhand-free" };
+			const blockPage = `<!DOCTYPE html><html><head><title>Web Page Blocked</title></head><body><h1>Web Page Blocked</h1><table><tr><td>User name</td><td>pat.example</td></tr><tr><td>Client IP</td><td>10.20.30.44</td></tr></table></body></html>`;
+			const endedEarly = [
+				"Stream ended without finish_reason",
+				"OpenAI Responses stream ended before a terminal response event",
+				"OpenAI Responses stream ended without a stop reason",
+				"Anthropic stream ended before message_stop",
+				"Codex stream ended without a stop reason",
+				"Google stream ended without a finish reason",
+				"The model stream ended without a final response.",
+			];
+			for (const message of endedEarly) {
+				assert.equal(
+					describeFailure(message, { status: 200, contentType: "text/html; charset=utf-8" }),
+					"The reply did not come from the model service (HTTP 200, text/html).",
+					`${message}: a page that came back with a success status is named as one`,
+				);
+				assert.equal(describeFailure(message, { status: 200, contentType: "text/event-stream; charset=utf-8" }), message, `${message}: the service's own stream, cut off, keeps its message`);
+				assert.equal(describeFailure(message, null), message, `${message}: with nothing known about the reply the message is kept`);
+				assert.equal(describeFailure(message, { status: 200, contentType: "" }), message, `${message}: a reply with no content type is not called something else's`);
+				assert.equal(describeCutOff(message), "The answer was cut off before it finished. Ask again.");
+			}
+			assert.equal(describeFailure("Stream ended without finish_reason", { status: 200, contentType: "application/json" }), "The reply did not come from the model service (HTTP 200, application/json).");
+			assert.equal(describeFailure("Stream ended without finish_reason", { status: 200, contentType: "text/plain" }), "The reply did not come from the model service (HTTP 200, text/plain).");
+			assert.equal(describeFailure("Stream ended without finish_reason", { status: 200, contentType: "application/vnd.amazon.eventstream" }), "Stream ended without finish_reason");
+			assert.equal(
+				describeFailure("Stream ended without finish_reason", { status: 200, contentType: "text/html pat.example <b>10.20.30.44</b>" }),
+				"Stream ended without finish_reason",
+				"a content type that is not a plain media type is never repeated",
+			);
+			// A refusal or gateway page: the status is kept, none of the page is.
+			for (const [raw, expected] of [
+				[`403 ${blockPage}`, "The reply did not come from the model service (HTTP 403, web page)."],
+				[`403: ${blockPage}`, "The reply did not come from the model service (HTTP 403, web page)."],
+				[`Codex error (403): <html><head><title>Just a moment...</title></head></html>`, "The reply did not come from the model service (HTTP 403, web page)."],
+				[`502 <html>\r\n<head><title>502 Bad Gateway</title></head>\r\n<body><center><h1>502 Bad Gateway</h1></center></body></html>`, "The reply did not come from the model service (HTTP 502, web page)."],
+				[blockPage, "The reply did not come from the model service (web page)."],
+			]) {
+				const described = describeFailure(raw, null);
+				assert.equal(described, expected);
+				assert.doesNotMatch(described, /pat\.example|10\.20\.30|Blocked|Gateway|moment|</, "nothing of the page is in the message");
+				assert.equal(describeFailure(described, null), described, "a described failure is left as it is");
+			}
+			// A provider's own error is not a page, even when it mentions a tag.
+			for (const raw of [
+				'429: {"error":{"message":"You\u2019ve reached today\u2019s Onhand Free limit. It resets tomorrow."}}',
+				'400: {"error":{"message":"Invalid content: the <html> tag is not closed."}}',
+				'400 {"error":{"message":"Unsupported value: <body>"}}',
+				"Connection error.",
+				"401 Incorrect API key provided",
+				"The model stopped responding: no data for 90s, so the request timed out.",
+				"",
+			]) {
+				assert.equal(describeFailure(raw, { status: 200, contentType: "text/event-stream" }), raw, `${raw || "(empty)"} is left alone`);
+				assert.equal(describeForReader(raw, freeSettings), "");
+			}
+			assert.equal(isTransientProviderErrorForTest(new Error("The reply did not come from the model service (HTTP 502, web page).")), true, "a gateway's error page earns the one quiet retry");
+			assert.equal(isTransientProviderErrorForTest(new Error("The reply did not come from the model service (HTTP 200, text/html).")), false, "a filter's page is not retried: it answers the same way again");
+			assert.equal(isTransientProviderErrorForTest(new Error("The reply did not come from the model service (HTTP 403, web page).")), false);
+			assert.equal(__browserRuntimeTest.isConnectionErrorForTest(new Error("The reply did not come from the model service (HTTP 200, text/html).")), false);
+			// What the reader is told.
+			assert.equal(
+				describeForReader("The reply did not come from the model service (HTTP 200, text/html).", freeSettings),
+				"Onhand's service did not get this question: something else answered in its place. A web filter or security tool on this network usually does this. Try another network, or ask whoever manages this one to allow api.useonhand.com.",
+			);
+			assert.equal(
+				describeForReader("The reply did not come from the model service (HTTP 403, web page).", { authMode: "api-key", aiProvider: "openai" }),
+				"OpenAI did not get this question: something else answered in its place. A web filter or security tool on this network usually does this. Try another network, or ask whoever manages this one to allow OpenAI's address.",
+			);
+			assert.match(describeForReader("The reply did not come from the model service (HTTP 403, web page).", { authMode: "oauth", aiProvider: "openai-codex" }), /^ChatGPT did not get this question: .* allow ChatGPT's address\.$/);
+			assert.match(describeForReader("The reply did not come from the model service (web page).", { authMode: "api-key", aiProvider: "anthropic" }), /^Anthropic did not get this question: /);
+			assert.equal(describeForReader("The reply did not come from the model service (HTTP 502, web page).", freeSettings), "Onhand's service had a problem answering (HTTP 502). Ask again in a moment.");
+			assert.equal(describeForReader("The reply did not come from the model service (HTTP 429, web page).", { authMode: "api-key", aiProvider: "openrouter" }), "OpenRouter had a problem answering (HTTP 429). Ask again in a moment.");
+			assert.equal(
+				buildFinalAssistantReplyForTest("", new Error("The reply did not come from the model service (HTTP 200, text/html)."), { settings: freeSettings }),
+				"Error: Onhand's service did not get this question: something else answered in its place. A web filter or security tool on this network usually does this. Try another network, or ask whoever manages this one to allow api.useonhand.com.",
+			);
+			assert.equal(
+				buildFinalAssistantReplyForTest("Heat is the first", new Error("Stream ended without finish_reason"), { settings: freeSettings }),
+				"Heat is the first\n\nError: The answer was cut off before it finished. Ask again.",
+				"an answer the service started keeps what arrived",
+			);
+			// The stream wrapper every model call goes through: it notes what
+			// answered and rewrites the failure, whichever way the failure arrives.
+			const model = { api: "openai-completions", provider: "onhand-free", id: "gpt-6-luna" };
+			const collect = async (stream) => {
+				const events = [];
+				for await (const event of stream) events.push(event);
+				return events;
+			};
+			const failed = (errorMessage) => ({ type: "error", reason: "error", error: { role: "assistant", content: [{ type: "text", text: "partial" }], stopReason: "error", errorMessage } });
+			let heard = null;
+			const filtered = withModelStreamIdleTimeoutForTest(model, { onResponse: (response) => { heard = response.status; } }, (options) =>
+				(async function* () {
+					await options.onResponse?.({ status: 200, headers: { "content-type": "text/html; charset=utf-8" } }, model);
+					yield failed("Stream ended without finish_reason");
+				})(), 500);
+			const filteredEvents = await collect(filtered);
+			assert.equal(filteredEvents.at(-1).error.errorMessage, "The reply did not come from the model service (HTTP 200, text/html).");
+			assert.deepEqual(filteredEvents.at(-1).error.content, [{ type: "text", text: "partial" }], "the rest of the failed message is kept");
+			assert.equal((await filtered.result()).errorMessage, "The reply did not come from the model service (HTTP 200, text/html).", "the stream's result carries the same message");
+			assert.equal(heard, 200, "a caller's own response hook still hears the response");
+			const cutOff = withModelStreamIdleTimeoutForTest(model, {}, (options) =>
+				(async function* () {
+					await options.onResponse?.({ status: 200, headers: { "content-type": "text/event-stream" } }, model);
+					yield failed("Stream ended without finish_reason");
+				})(), 500);
+			assert.equal((await collect(cutOff)).at(-1).error.errorMessage, "Stream ended without finish_reason");
+			const refused = withModelStreamIdleTimeoutForTest(model, {}, () =>
+				(async function* () {
+					yield failed(`403 ${blockPage}`);
+				})(), 500);
+			assert.equal((await collect(refused)).at(-1).error.errorMessage, "The reply did not come from the model service (HTTP 403, web page).");
+			const thrown = withModelStreamIdleTimeoutForTest(model, {}, () =>
+				(async function* () {
+					throw new Error(`403 ${blockPage}`);
+				})(), 500);
+			assert.equal((await collect(thrown)).at(-1).error.errorMessage, "The reply did not come from the model service (HTTP 403, web page).", "a failure that is thrown is described too");
+			const endedSilently = withModelStreamIdleTimeoutForTest(model, {}, (options) =>
+				(async function* () {
+					await options.onResponse?.({ status: 200, headers: { "content-type": "text/html" } }, model);
+				})(), 500);
+			assert.equal((await collect(endedSilently)).at(-1).error.errorMessage, "The reply did not come from the model service (HTTP 200, text/html).", "a stream that just stops is described too");
+			const answered = withModelStreamIdleTimeoutForTest(model, {}, (options) =>
+				(async function* () {
+					await options.onResponse?.({ status: 200, headers: { "content-type": "application/json" } }, model);
+					yield { type: "done", reason: "stop", message: { role: "assistant", content: [], stopReason: "stop" } };
+				})(), 500);
+			assert.deepEqual((await collect(answered)).map((event) => event.type), ["done"], "an answer is never rewritten, whatever its content type");
+			// Registration and error reports get the Worker's JSON or nothing of its.
+			assert.match(
+				runtimeSourceForHighlightPolicy,
+				/const data = await response\.json\(\)\.catch\(\(\) => null\);[\s\S]{0,260}if \(!data \|\| typeof data !== "object"\) throw new Error\(replyNotFromServiceMessage\(response\.status, replyMediaType\(response\.headers\.get\("content-type"\)\)\)\);/,
+				"a registration answered by something else says so",
+			);
+			assert.match(
+				runtimeSourceForHighlightPolicy,
+				/if \(!body \|\| typeof body !== "object"\) \{[\s\S]{0,200}Could not send error report: something else answered in place of Onhand's service \(HTTP \$\{response\.status\}/,
+				"an error report answered by something else says so",
+			);
+			assert.match(
+				runtimeSourceForHighlightPolicy,
+				/if \(isReplyNotFromService\(error\) \|\| \/something else answered in place of\/\.test\(message\)\) return "reply_not_from_service";/,
+				"usage events count it under its own kind",
 			);
 		}
 		{

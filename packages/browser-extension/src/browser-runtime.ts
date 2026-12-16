@@ -1550,6 +1550,63 @@ function describeConnectionError(rawMessage: unknown) {
 	return isConnectionError(rawMessage) ? "Onhand lost its connection while answering. Check your internet connection, then ask again." : "";
 }
 
+// Something between a reader and the model service can answer in the service's
+// place: a school's or a company's web filter does, for an address it blocks.
+// On 2026-12-15 a school Chromebook's four questions each failed in half a
+// second with the client library's "Stream ended without finish_reason"; none
+// reached Onhand's service, and their queued events arrived that evening from
+// another network (ONH-72). The filter's page had come back with a success
+// status and was read as an answer stream with nothing in it. With a refusal
+// status the reader was shown the page's HTML, which can name the person and
+// their device, and that text was kept as the error for reports.
+//
+// A failed call's message is replaced with one that says only what kind of
+// reply came back: a status and a media type, never any of the reply's text.
+const REPLY_NOT_FROM_SERVICE = "The reply did not come from the model service";
+// An error whose body is a page: markup opens it, after at most the status the
+// client library puts in front ("403 <!DOCTYPE html>", "502: <html>"). A
+// provider's own JSON error that mentions a tag further in is not one.
+const WEB_PAGE_ERROR_PATTERN = /^([^<{]{0,80})<(?:!doctype\b|html[\s>]|head[\s>]|body[\s>]|title[\s>]|meta\s|!--|\?xml\b)/i;
+// The client library's words for a stream that closed with no end: one per
+// API ("Stream ended without finish_reason", "Anthropic stream ended before
+// message_stop", "Codex stream ended without a stop reason", ...).
+const STREAM_ENDED_EARLY_PATTERN = /\bstream ended (?:without|before)\b/i;
+
+// "text/html; charset=utf-8" as "text/html". Anything that is not a plain
+// media type is dropped: the header is whatever answered's to write.
+function replyMediaType(contentType: unknown) {
+	const type = String(contentType || "").split(";")[0].trim().toLowerCase();
+	return /^[a-z0-9][a-z0-9.+-]{0,40}\/[a-z0-9][a-z0-9.+-]{0,60}$/.test(type) ? type : "";
+}
+
+function replyNotFromServiceMessage(status: unknown, kind: string) {
+	const code = Number(status);
+	return `${REPLY_NOT_FROM_SERVICE} (${code >= 100 && code <= 599 ? `HTTP ${Math.floor(code)}, ` : ""}${kind || "unknown content"}).`;
+}
+
+// The message a failed model call should carry, given what answered it
+// (`reply`: the status and content type of the response, when there was one).
+// A web page in the error is a page, whatever its status. A stream that ended
+// with no end is something else's reply only when a success status came with
+// a content type that is not a stream's; with a stream's own content type it
+// was the service's answer, cut off, and the message is left as it is.
+function describeModelReplyFailure(errorMessage: unknown, reply: { status?: number; contentType?: string } | null = null) {
+	const raw = String(errorMessage || "").trim();
+	if (!raw || raw.startsWith(REPLY_NOT_FROM_SERVICE)) return raw;
+	const page = raw.match(WEB_PAGE_ERROR_PATTERN);
+	if (page) return replyNotFromServiceMessage(page[1].match(/\b([1-5]\d{2})\b/)?.[1] || reply?.status, "web page");
+	const status = Number(reply?.status);
+	const mediaType = replyMediaType(reply?.contentType);
+	if (STREAM_ENDED_EARLY_PATTERN.test(raw) && status >= 200 && status < 300 && mediaType && !/event-?stream/.test(mediaType)) {
+		return replyNotFromServiceMessage(status, mediaType);
+	}
+	return raw;
+}
+
+function isReplyNotFromService(error: unknown) {
+	return String((error as any)?.message || error || "").trim().startsWith(REPLY_NOT_FROM_SERVICE);
+}
+
 // Waiting longer than this inside a turn is a used-up quota, not a blip.
 const MAX_PROVIDER_RETRY_DELAY_MS = 60_000;
 
@@ -3391,6 +3448,9 @@ async function registerFreeTierToken(): Promise<string> {
 		throw new Error(FREE_TIER_UNREACHABLE_MESSAGE);
 	}
 	const data = await response.json().catch(() => null);
+	// Every answer the Worker gives is a JSON object. Anything else came from
+	// something in between (describeModelReplyFailure).
+	if (!data || typeof data !== "object") throw new Error(replyNotFromServiceMessage(response.status, replyMediaType(response.headers.get("content-type"))));
 	if (!response.ok) {
 		// The Worker's refusals (a region it doesn't serve, too many
 		// registrations from one network) carry copy written for the user.
@@ -7872,6 +7932,29 @@ function describeRejectedApiKey(rawMessage: unknown, settings: any) {
 	return `${name} didn't accept your API key. Check that you copied the whole key and that it's still active in your ${name} account, then paste it again in Onhand's options.`;
 }
 
+// What the reader is told when something other than the model service
+// answered (describeModelReplyFailure). A filter's page says nothing they can
+// act on from the side panel, and "Stream ended without finish_reason" less.
+// A 5xx or 429 page is the service's own gateway failing or holding requests
+// back, which passes.
+function describeReplyNotFromService(rawMessage: unknown, settings: any) {
+	if (!isReplyNotFromService(rawMessage)) return "";
+	const status = Number(String(rawMessage).match(/\(HTTP (\d{3})\b/)?.[1] || 0);
+	const free = settings?.aiProvider === ONHAND_FREE_PROVIDER;
+	const provider = getSupportedApiProvider(String(settings?.aiProvider || ""));
+	const name = settings?.authMode === "oauth" ? "ChatGPT" : String(provider?.name || "").replace(/\s+API$/i, "").replace(/\s*\(beta\)$/i, "");
+	const service = free ? "Onhand's service" : name || "The model service";
+	if (status >= 500 || status === 429) return `${service} had a problem answering (HTTP ${status}). Ask again in a moment.`;
+	const address = free ? "api.useonhand.com" : name ? `${name}'s address` : "the model service's address";
+	return `${service} did not get this question: something else answered in its place. A web filter or security tool on this network usually does this. Try another network, or ask whoever manages this one to allow ${address}.`;
+}
+
+// A stream the service started and that closed with no end: the answer so
+// far is kept above this line, and asking again usually works.
+function describeStreamCutOff(rawMessage: unknown) {
+	return STREAM_ENDED_EARLY_PATTERN.test(String(rawMessage || "")) ? "The answer was cut off before it finished. Ask again." : "";
+}
+
 // Gemini's quota errors run to a paragraph of metric names and links. Most
 // personal Gemini keys are on the free tier (no billing on the key's project):
 // 5 requests a minute and 20 a day per model for gemini-3.6-flash, and an
@@ -8043,7 +8126,7 @@ function buildFinalAssistantReply(assistantText: string, finalError: Error | nul
 		return text ? `${text}\n\nVoice ended before this answer was completed.` : "Voice ended before an answer was completed. Ask the complete question again to continue.";
 	}
 	if (!finalError) return ensurePdfAbsenceReviewScope(text, request) || "(No reply generated.)";
-	const errorReply = `Error: ${describeRejectedApiKey(finalError.message, request?.settings) || describeConnectionError(finalError.message) || humanizeProviderErrorMessage(finalError.message) || "Prompt failed."}`;
+	const errorReply = `Error: ${describeRejectedApiKey(finalError.message, request?.settings) || describeReplyNotFromService(finalError.message, request?.settings) || describeConnectionError(finalError.message) || describeStreamCutOff(finalError.message) || humanizeProviderErrorMessage(finalError.message) || "Prompt failed."}`;
 	const automatedRetryFailedBeforeFreshText =
 		Boolean(request?.pdfAnchorRetry || request?.pageSourceMarkerRetry || request?.blankReplyRetry) && !String(request?.reply || "").trim();
 	if (automatedRetryFailedBeforeFreshText) return errorReply;
@@ -14223,6 +14306,9 @@ export const __browserRuntimeTest = {
 	collectResearchScaffoldingTabIdsForTest: collectResearchScaffoldingTabIds,
 	collectUncitedTurnMarkRemovalsForTest: collectUncitedTurnMarkRemovals,
 	humanizeProviderErrorMessageForTest: humanizeProviderErrorMessage,
+	describeModelReplyFailureForTest: describeModelReplyFailure,
+	describeReplyNotFromServiceForTest: describeReplyNotFromService,
+	describeStreamCutOffForTest: describeStreamCutOff,
 	describeRejectedApiKeyForTest: describeRejectedApiKey,
 	streamOnhandProviderForTest: streamOnhandProvider,
 	codexServiceTierForTest: codexServiceTier,
@@ -14649,9 +14735,13 @@ function withModelStreamIdleTimeout(model: any, options: any, startStream: (opti
 	const output = createAssistantMessageEventStream();
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let finished = false;
-	const fail = (errorMessage: string) => {
+	// What answered the call, for a failure's message (describeModelReplyFailure):
+	// its status and content type, nothing of its body.
+	let reply: { status: number; contentType: string } | null = null;
+	const fail = (rawMessage: string) => {
 		if (finished) return;
 		finished = true;
+		const errorMessage = describeModelReplyFailure(rawMessage, reply);
 		output.push({
 			type: "error",
 			reason: "error",
@@ -14682,11 +14772,16 @@ function withModelStreamIdleTimeout(model: any, options: any, startStream: (opti
 		}, idleTimeoutMs);
 	};
 	const onProviderStreamEvent = options?.onProviderStreamEvent;
+	const onResponse = options?.onResponse;
 	let input: any;
 	try {
 		input = startStream({
 			...options,
 			signal: controller.signal,
+			onResponse: (response: any, eventModel: any) => {
+				reply = { status: Number(response?.status) || 0, contentType: String(response?.headers?.["content-type"] || "") };
+				return onResponse?.(response, eventModel);
+			},
 			// Raw provider events (e.g. reasoning progress) prove the call is alive
 			// even while no normalized event has been emitted yet.
 			onProviderStreamEvent: (data: unknown, eventModel: any) => {
@@ -14705,7 +14800,8 @@ function withModelStreamIdleTimeout(model: any, options: any, startStream: (opti
 			for await (const event of input) {
 				if (finished) break;
 				resetTimer();
-				output.push(event);
+				const described = event?.type === "error" && event.error ? describeModelReplyFailure(event.error.errorMessage, reply) : "";
+				output.push(described && described !== event.error.errorMessage ? { ...event, error: { ...event.error, errorMessage: described } } : event);
 				if (event?.type === "done" || event?.type === "error") finished = true;
 			}
 			if (!finished) fail("The model stream ended without a final response.");
@@ -16603,6 +16699,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		const message = compactTelemetryValue((error as any)?.message || error, 240).toLowerCase();
 		if (!message) return "";
 		if (/already (?:responding|processing)|use steer\(\)|followup\(\)|wait for (?:completion|the current (?:reply|onhand operation))/.test(message)) return "busy";
+		// Something other than the model service answered (describeModelReplyFailure).
+		if (isReplyNotFromService(error) || /something else answered in place of/.test(message)) return "reply_not_from_service";
 		// Advice a message ends with ("…or switch to your own API key in options")
 		// and the PDF loader's name ("the authenticated browser tab") are not the
 		// cause. Both used to label an unreachable free tier, a usage cap and a
@@ -21788,6 +21886,12 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 				body: JSON.stringify({ report }),
 			});
 			const body = await response.json().catch(() => null);
+			// Not the Worker's answer: what answers in place of the service for a
+			// question (describeModelReplyFailure) does the same for its report.
+			if (!body || typeof body !== "object") {
+				const mediaType = replyMediaType(response.headers.get("content-type"));
+				throw new Error(`Could not send error report: something else answered in place of Onhand's service (HTTP ${response.status}${mediaType ? `, ${mediaType}` : ""}).`);
+			}
 			if (!response.ok || !body?.accepted || !body?.report_id) {
 				throw new Error(body?.reason ? `Could not send error report: ${body.reason}` : "Could not send error report.");
 			}
