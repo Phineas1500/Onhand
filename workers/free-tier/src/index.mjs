@@ -352,7 +352,9 @@ function analyticsDataPoint(eventName, fields, context) {
 			// Free chat events carry the upstream model here; extension prompt
 			// events carry their coarse tool-failure reasons instead.
 			compactString(fields.upstreamModel || fields.toolFailureReasons || "", 160),
-			compactIdentifier(fields.providerRequestId || "", 120),
+			// Free chat events carry the provider's request id here; extension
+			// prompt events carry why model calls were asked again instead.
+			compactIdentifier(fields.providerRequestId || "", 120) || compactString(fields.modelRetryReasons || "", 80),
 		],
 		doubles: [
 			Date.now(),
@@ -361,9 +363,13 @@ function analyticsDataPoint(eventName, fields, context) {
 			finiteNumber(fields.bodyBytes),
 			finiteNumber(fields.current),
 			finiteNumber(fields.cap),
-			finiteNumber(fields.promptTokens),
-			finiteNumber(fields.completionTokens),
-			finiteNumber(fields.totalTokens),
+			// Free chat events carry a call's tokens in the next three. An
+			// extension prompt event has none, and carries the turn's model
+			// calls as the browser saw them instead: how many, the time in
+			// them, and the time lost to calls that failed and were asked again.
+			finiteNumber(fields.promptTokens || fields.modelCallCount),
+			finiteNumber(fields.completionTokens || fields.modelDurationMs),
+			finiteNumber(fields.totalTokens || fields.modelRetryWaitMs),
 			finiteNumber(fields.cost),
 			finiteNumber(fields.actionCount),
 			finiteNumber(fields.artifactCount),
@@ -1180,6 +1186,10 @@ function telemetryData(payload) {
 		toolFailureReasons: compactToolFailureReasons(data.tool_failure_reasons),
 		toolDurationMs: finiteNumber(data.tool_duration_ms),
 		failedToolDurationMs: finiteNumber(data.failed_tool_duration_ms),
+		modelCallCount: countNumber(data.model_call_count),
+		modelDurationMs: countNumber(data.model_duration_ms),
+		modelRetryWaitMs: countNumber(data.model_retry_wait_ms),
+		modelRetryReasons: compactModelRetryReasons(data.model_retry_reasons),
 		devBuild: payload.dev_build === true ? 1 : 0,
 		deliveryAttempt: Math.min(9, Math.max(0, Math.floor(finiteNumber(payload.attempt)))),
 	};
@@ -1209,6 +1219,20 @@ function compactToolFailureReasons(value) {
 		.split(",")
 		.filter((entry) => /^[a-z0-9_]{1,48}:[a-z_]{1,16}\*\d{1,3}$/.test(entry))
 		.join(",");
+}
+
+// Why model calls were asked again: only "kind*count" entries of lower-case
+// words pass, as with tool-failure reasons.
+function compactModelRetryReasons(value) {
+	return compactString(value, 80)
+		.split(",")
+		.filter((entry) => /^[a-z_]{1,16}\*\d{1,3}$/.test(entry))
+		.join(",");
+}
+
+// A count or a duration: never negative, never a fraction.
+function countNumber(value) {
+	return Math.max(0, Math.round(finiteNumber(value)));
 }
 
 function telemetrySource(data) {

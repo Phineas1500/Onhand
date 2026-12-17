@@ -97858,6 +97858,9 @@ var __browserRuntimeTest = {
   buildPdfNoTextContextForTest: pdfNoTextPreflightContext,
   providerRetryDelayMsForTest: providerRetryDelayMs,
   withModelStreamIdleTimeoutForTest: withModelStreamIdleTimeout,
+  recordModelCallForTest: recordModelCall,
+  noteModelRetryForTest: noteModelRetry,
+  summarizeModelCallsForTest: summarizeModelCalls,
   collectResearchScaffoldingTabIdsForTest: collectResearchScaffoldingTabIds,
   collectUncitedTurnMarkRemovalsForTest: collectUncitedTurnMarkRemovals,
   humanizeProviderErrorMessageForTest: humanizeProviderErrorMessage,
@@ -98252,6 +98255,43 @@ var __browserRuntimeTest = {
 function reasoningEffortForModel(model2, effort) {
   return effort === "none" && model2?.thinkingLevelMap?.off === null ? "low" : effort;
 }
+function modelCallTiming(request2) {
+  return request2.modelCallTiming ||= { calls: 0, durationMs: 0, retryWaitMs: 0, retryKinds: {}, last: null };
+}
+function recordModelCall(request2, call) {
+  if (!request2 || !call) return;
+  const timing = modelCallTiming(request2);
+  timing.calls += 1;
+  timing.durationMs += Math.max(0, Number(call.durationMs) || 0);
+  timing.last = call;
+}
+function modelRetryKind(error2, lastCall) {
+  const message = String(error2?.message || error2 || "");
+  if (/content_filter/i.test(message)) return "filter";
+  if (isConnectionError2(error2)) return "connection";
+  if (lastCall?.outcome === "error" && lastCall.silent) return lastCall.replied ? "timeout" : "no_reply";
+  return /stopped responding|timed out|timeout/i.test(message) ? "timeout" : "busy";
+}
+function noteModelRetry(request2, error2, pauseMs = 0) {
+  if (!request2) return;
+  const timing = modelCallTiming(request2);
+  const last = timing.last;
+  const kind = modelRetryKind(error2, last);
+  timing.retryWaitMs += (last?.outcome === "error" ? Math.max(0, Number(last.durationMs) || 0) : 0) + Math.max(0, Number(pauseMs) || 0);
+  timing.retryKinds[kind] = (timing.retryKinds[kind] || 0) + 1;
+  timing.last = null;
+}
+var MODEL_RETRY_KINDS = ["connection", "no_reply", "timeout", "busy", "filter"];
+function summarizeModelCalls(request2) {
+  const timing = request2?.modelCallTiming;
+  const whole = (value) => Math.max(0, Math.round(Number(value) || 0));
+  return {
+    model_call_count: whole(timing?.calls),
+    model_duration_ms: whole(timing?.durationMs),
+    model_retry_wait_ms: whole(timing?.retryWaitMs),
+    model_retry_reasons: MODEL_RETRY_KINDS.filter((kind) => timing?.retryKinds?.[kind] > 0).map((kind) => `${kind}*${Math.min(999, whole(timing.retryKinds[kind]))}`).join(",")
+  };
+}
 var MODEL_STREAM_IDLE_TIMEOUT_MS = 9e4;
 function emptyAssistantUsage() {
   return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
@@ -98266,9 +98306,28 @@ function withModelStreamIdleTimeout(model2, options, startStream, idleTimeoutMs 
   let timer;
   let finished = false;
   let reply = null;
+  const startedAt = Date.now();
+  const onModelCall = options?.onhandModelCall;
+  let heard = false;
+  let wentSilent = false;
+  let told = false;
+  const tell = (failed) => {
+    if (told) return;
+    told = true;
+    try {
+      onModelCall?.({
+        durationMs: Math.max(0, Date.now() - startedAt),
+        outcome: !failed ? "ok" : outerSignal?.aborted ? "stopped" : "error",
+        silent: wentSilent,
+        replied: heard || Boolean(reply)
+      });
+    } catch {
+    }
+  };
   const fail2 = (rawMessage) => {
     if (finished) return;
     finished = true;
+    tell(true);
     const errorMessage2 = describeModelReplyFailure(rawMessage, reply);
     output.push({
       type: "error",
@@ -98295,6 +98354,7 @@ function withModelStreamIdleTimeout(model2, options, startStream, idleTimeoutMs 
     if (finished) return;
     clearTimeout(timer);
     timer = setTimeout(() => {
+      wentSilent = true;
       controller.abort(new Error("model stream idle timeout"));
       fail2(`The model stopped responding: no data for ${Math.round(idleTimeoutMs / 1e3)}s, so the request timed out.`);
     }, idleTimeoutMs);
@@ -98313,6 +98373,7 @@ function withModelStreamIdleTimeout(model2, options, startStream, idleTimeoutMs 
       // Raw provider events (e.g. reasoning progress) prove the call is alive
       // even while no normalized event has been emitted yet.
       onProviderStreamEvent: (data, eventModel) => {
+        heard = true;
         resetTimer();
         return onProviderStreamEvent?.(data, eventModel);
       }
@@ -98326,10 +98387,14 @@ function withModelStreamIdleTimeout(model2, options, startStream, idleTimeoutMs 
     try {
       for await (const event of input) {
         if (finished) break;
+        heard = true;
         resetTimer();
         const described = event?.type === "error" && event.error ? describeModelReplyFailure(event.error.errorMessage, reply) : "";
         output.push(described && described !== event.error.errorMessage ? { ...event, error: { ...event.error, errorMessage: described } } : event);
-        if (event?.type === "done" || event?.type === "error") finished = true;
+        if (event?.type === "done" || event?.type === "error") {
+          finished = true;
+          tell(event.type === "error");
+        }
       }
       if (!finished) fail2("The model stream ended without a final response.");
     } catch (error2) {
@@ -98346,7 +98411,7 @@ function streamOnhandFast(model2, context, options = {}) {
   return withModelStreamIdleTimeout(model2, options, (streamOptions) => streamOnhandProvider(model2, transcriptContext, streamOptions));
 }
 function streamOnhandProvider(model2, context, options = {}) {
-  const { onhandReasoningProfile, onhandTelemetry, onhandCodexSpeed, ...streamOptions } = options || {};
+  const { onhandReasoningProfile, onhandTelemetry, onhandCodexSpeed, onhandModelCall: _onhandModelCall, ...streamOptions } = options || {};
   const effectiveModel = model2?.provider === ONHAND_FREE_PROVIDER && contextContainsImage(context) ? {
     ...model2,
     input: Array.from(/* @__PURE__ */ new Set([...Array.isArray(model2.input) ? model2.input : ["text"], "image"])),
@@ -99949,6 +100014,10 @@ function createOnhandBrowserRuntime(host) {
       tool_failure_reasons: compactTelemetryValue(data.tool_failure_reasons, 160),
       tool_duration_ms: finiteTelemetryNumber(data.tool_duration_ms),
       failed_tool_duration_ms: finiteTelemetryNumber(data.failed_tool_duration_ms),
+      model_call_count: finiteTelemetryNumber(data.model_call_count),
+      model_duration_ms: finiteTelemetryNumber(data.model_duration_ms),
+      model_retry_wait_ms: finiteTelemetryNumber(data.model_retry_wait_ms),
+      model_retry_reasons: compactTelemetryValue(data.model_retry_reasons, 80),
       error_kind: compactTelemetryValue(data.error_kind ?? data.errorKind, 80)
     };
   }
@@ -101459,6 +101528,7 @@ function createOnhandBrowserRuntime(host) {
       streamFn: (streamModel, streamContext, streamOptions = {}) => streamOnhandFast(streamModel, streamContext, {
         ...streamOptions,
         onhandTelemetry: telemetry,
+        onhandModelCall: (call) => recordModelCall(request2, call),
         onhandReasoningProfile: {
           mode: "grounded",
           reason: "Internal structured planning call.",
@@ -102134,6 +102204,7 @@ ${notice}` : text;
       });
       await sleepUnlessAborted(retryDelayMs, activeRequest.abortController?.signal);
       if (!activeRequest.aborted) {
+        noteModelRetry(activeRequest, finalError, retryDelayMs);
         if (connectionLost) activeRequest.connectionRetryStartedAt = Date.now();
         queueBlankReplyRetry(activeAgent, connectionLost ? "The previous model call was cut off by a lost connection. Continue now and answer the user's question." : "The previous model call failed with a temporary provider error. Continue now and answer the user's question.", (retryError) => {
           void finalizeRequest(session, requestId, retryError);
@@ -102148,6 +102219,7 @@ ${notice}` : text;
       resetAssistantDraftText(activeRequest);
       blankSupersededAssistantDraft(requestId);
       await publishState({ status: "Continuing after a provider filter..." });
+      noteModelRetry(activeRequest, finalError);
       queueBlankReplyRetry(activeAgent, buildContentFilterRetryPrompt(activeRequest), (retryError) => {
         void finalizeRequest(session, requestId, retryError);
       }, activeRequest.abortController?.signal);
@@ -102429,6 +102501,7 @@ ${notice}` : text;
       action_count: activeRequest.pageActions?.length || 0,
       artifact_count: activeRequest.artifactIds?.length || 0,
       ...toolReliability,
+      ...summarizeModelCalls(activeRequest),
       error_kind: finalError ? classifyTelemetryError(finalError) : ""
     }).catch(() => {
     });
@@ -105244,6 +105317,7 @@ Mark and answer from this text. Call browser_extract_content again only to conti
             transformContext: (messages) => transformFreeTierContextForModel(model2, messages, launcherPromptParts),
             getApiKey: (provider2) => resolveApiKey3(provider2),
             streamFn: (streamModel, streamContext, streamOptions = {}) => {
+              const callRequest = activeRequest;
               activeRequest.modelCallCount = Number(activeRequest.modelCallCount || 0) + 1;
               if (activeRequest.modelCallCount === 1 && activeRequest.preparationTiming) {
                 activeRequest.preparationTiming.firstModelCallMs = Date.now() - preparationStartedAt;
@@ -105256,6 +105330,7 @@ Mark and answer from this text. Call browser_extract_content again only to conti
                   turnId: requestId,
                   sessionId: session.id
                 },
+                onhandModelCall: (call) => recordModelCall(callRequest, call),
                 onhandReasoningProfile: reasoningProfile,
                 onhandCodexSpeed: requestSettings.codexSpeed
               });

@@ -14303,6 +14303,9 @@ export const __browserRuntimeTest = {
 	buildPdfNoTextContextForTest: pdfNoTextPreflightContext,
 	providerRetryDelayMsForTest: providerRetryDelayMs,
 	withModelStreamIdleTimeoutForTest: withModelStreamIdleTimeout,
+	recordModelCallForTest: recordModelCall,
+	noteModelRetryForTest: noteModelRetry,
+	summarizeModelCallsForTest: summarizeModelCalls,
 	collectResearchScaffoldingTabIdsForTest: collectResearchScaffoldingTabIds,
 	collectUncitedTurnMarkRemovalsForTest: collectUncitedTurnMarkRemovals,
 	humanizeProviderErrorMessageForTest: humanizeProviderErrorMessage,
@@ -14715,6 +14718,74 @@ function reasoningEffortForModel(model: any, effort: string) {
 	return effort === "none" && model?.thinkingLevelMap?.off === null ? "low" : effort;
 }
 
+// A turn's model calls as the browser saw them: how many it made, how long they
+// ran in all, and the ones that failed and were asked again with the time that
+// cost. The Free service counts only the calls that reach it and a retried
+// call left no record anywhere: on 2026-12-16 an answer on a phone took 197
+// seconds with 110 of them in one stretch that neither its seven recorded
+// model calls nor its tools accounted for (ONH-74).
+type ModelCallRecord = {
+	durationMs: number;
+	// "stopped" is the reader's stop, not a failure.
+	outcome: "ok" | "error" | "stopped";
+	// The call ended because nothing arrived for MODEL_STREAM_IDLE_TIMEOUT_MS,
+	// and whether anything at all had arrived before that.
+	silent: boolean;
+	replied: boolean;
+};
+
+function modelCallTiming(request: any) {
+	return (request.modelCallTiming ||= { calls: 0, durationMs: 0, retryWaitMs: 0, retryKinds: {} as Record<string, number>, last: null as ModelCallRecord | null });
+}
+
+function recordModelCall(request: any, call: ModelCallRecord) {
+	if (!request || !call) return;
+	const timing = modelCallTiming(request);
+	timing.calls += 1;
+	timing.durationMs += Math.max(0, Number(call.durationMs) || 0);
+	timing.last = call;
+}
+
+// Why a model call is being asked again, in one fixed word: "connection" (the
+// network dropped), "no_reply" (nothing came back before the silent-call
+// limit), "timeout" (a reply began and went silent), "busy" (the provider said
+// to try again) or "filter" (the provider's content filter cut the reply off).
+function modelRetryKind(error: unknown, lastCall?: ModelCallRecord | null) {
+	const message = String((error as any)?.message || error || "");
+	if (/content_filter/i.test(message)) return "filter";
+	if (isConnectionError(error)) return "connection";
+	if (lastCall?.outcome === "error" && lastCall.silent) return lastCall.replied ? "timeout" : "no_reply";
+	return /stopped responding|timed out|timeout/i.test(message) ? "timeout" : "busy";
+}
+
+// Called when a failed model call is about to be asked again. Its wait is the
+// time the failed call took plus the pause before the next one.
+function noteModelRetry(request: any, error: unknown, pauseMs = 0) {
+	if (!request) return;
+	const timing = modelCallTiming(request);
+	const last: ModelCallRecord | null = timing.last;
+	const kind = modelRetryKind(error, last);
+	timing.retryWaitMs += (last?.outcome === "error" ? Math.max(0, Number(last.durationMs) || 0) : 0) + Math.max(0, Number(pauseMs) || 0);
+	timing.retryKinds[kind] = (timing.retryKinds[kind] || 0) + 1;
+	// One failed call is one retry's wait, whatever is asked after it.
+	timing.last = null;
+}
+
+const MODEL_RETRY_KINDS = ["connection", "no_reply", "timeout", "busy", "filter"];
+
+// The usage event's fields. The retried calls are "kind*count" entries of fixed
+// words, so their number is the sum of the counts.
+function summarizeModelCalls(request: any) {
+	const timing = request?.modelCallTiming;
+	const whole = (value: unknown) => Math.max(0, Math.round(Number(value) || 0));
+	return {
+		model_call_count: whole(timing?.calls),
+		model_duration_ms: whole(timing?.durationMs),
+		model_retry_wait_ms: whole(timing?.retryWaitMs),
+		model_retry_reasons: MODEL_RETRY_KINDS.filter((kind) => timing?.retryKinds?.[kind] > 0).map((kind) => `${kind}*${Math.min(999, whole(timing.retryKinds[kind]))}`).join(","),
+	};
+}
+
 // A provider stream that stops sending anything (observed: a GPT-6.1 Sol Codex
 // call went silent for 4.7 minutes mid-turn) would hang the turn until the user
 // stopped it. Onhand only requests none/low reasoning effort, so this long
@@ -14738,9 +14809,28 @@ function withModelStreamIdleTimeout(model: any, options: any, startStream: (opti
 	// What answered the call, for a failure's message (describeModelReplyFailure):
 	// its status and content type, nothing of its body.
 	let reply: { status: number; contentType: string } | null = null;
+	// What the call cost in time, told once to whoever asked (recordModelCall).
+	const startedAt = Date.now();
+	const onModelCall: ((call: ModelCallRecord) => void) | undefined = options?.onhandModelCall;
+	let heard = false;
+	let wentSilent = false;
+	let told = false;
+	const tell = (failed: boolean) => {
+		if (told) return;
+		told = true;
+		try {
+			onModelCall?.({
+				durationMs: Math.max(0, Date.now() - startedAt),
+				outcome: !failed ? "ok" : outerSignal?.aborted ? "stopped" : "error",
+				silent: wentSilent,
+				replied: heard || Boolean(reply),
+			});
+		} catch {}
+	};
 	const fail = (rawMessage: string) => {
 		if (finished) return;
 		finished = true;
+		tell(true);
 		const errorMessage = describeModelReplyFailure(rawMessage, reply);
 		output.push({
 			type: "error",
@@ -14767,6 +14857,7 @@ function withModelStreamIdleTimeout(model: any, options: any, startStream: (opti
 		if (finished) return;
 		clearTimeout(timer);
 		timer = setTimeout(() => {
+			wentSilent = true;
 			controller.abort(new Error("model stream idle timeout"));
 			fail(`The model stopped responding: no data for ${Math.round(idleTimeoutMs / 1000)}s, so the request timed out.`);
 		}, idleTimeoutMs);
@@ -14785,6 +14876,7 @@ function withModelStreamIdleTimeout(model: any, options: any, startStream: (opti
 			// Raw provider events (e.g. reasoning progress) prove the call is alive
 			// even while no normalized event has been emitted yet.
 			onProviderStreamEvent: (data: unknown, eventModel: any) => {
+				heard = true;
 				resetTimer();
 				return onProviderStreamEvent?.(data, eventModel);
 			},
@@ -14799,10 +14891,14 @@ function withModelStreamIdleTimeout(model: any, options: any, startStream: (opti
 		try {
 			for await (const event of input) {
 				if (finished) break;
+				heard = true;
 				resetTimer();
 				const described = event?.type === "error" && event.error ? describeModelReplyFailure(event.error.errorMessage, reply) : "";
 				output.push(described && described !== event.error.errorMessage ? { ...event, error: { ...event.error, errorMessage: described } } : event);
-				if (event?.type === "done" || event?.type === "error") finished = true;
+				if (event?.type === "done" || event?.type === "error") {
+					finished = true;
+					tell(event.type === "error");
+				}
 			}
 			if (!finished) fail("The model stream ended without a final response.");
 		} catch (error) {
@@ -14826,7 +14922,7 @@ function streamOnhandFast(model: any, context: any, options: any = {}) {
 }
 
 function streamOnhandProvider(model: any, context: any, options: any = {}) {
-	const { onhandReasoningProfile, onhandTelemetry, onhandCodexSpeed, ...streamOptions } = options || {};
+	const { onhandReasoningProfile, onhandTelemetry, onhandCodexSpeed, onhandModelCall: _onhandModelCall, ...streamOptions } = options || {};
 	const effectiveModel =
 		model?.provider === ONHAND_FREE_PROVIDER && contextContainsImage(context)
 			? {
@@ -16691,6 +16787,10 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			tool_failure_reasons: compactTelemetryValue((data as any).tool_failure_reasons, 160),
 			tool_duration_ms: finiteTelemetryNumber((data as any).tool_duration_ms),
 			failed_tool_duration_ms: finiteTelemetryNumber((data as any).failed_tool_duration_ms),
+			model_call_count: finiteTelemetryNumber((data as any).model_call_count),
+			model_duration_ms: finiteTelemetryNumber((data as any).model_duration_ms),
+			model_retry_wait_ms: finiteTelemetryNumber((data as any).model_retry_wait_ms),
+			model_retry_reasons: compactTelemetryValue((data as any).model_retry_reasons, 80),
 			error_kind: compactTelemetryValue((data as any).error_kind ?? (data as any).errorKind, 80),
 		};
 	}
@@ -18484,6 +18584,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				streamOnhandFast(streamModel, streamContext, {
 					...streamOptions,
 					onhandTelemetry: telemetry,
+					onhandModelCall: (call: ModelCallRecord) => recordModelCall(request, call),
 					onhandReasoningProfile: {
 						mode: "grounded",
 						reason: "Internal structured planning call.",
@@ -19307,6 +19408,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					});
 					await sleepUnlessAborted(retryDelayMs, activeRequest.abortController?.signal);
 					if (!activeRequest.aborted) {
+					noteModelRetry(activeRequest, finalError, retryDelayMs);
 					if (connectionLost) activeRequest.connectionRetryStartedAt = Date.now();
 					queueBlankReplyRetry(activeAgent, connectionLost
 						? "The previous model call was cut off by a lost connection. Continue now and answer the user's question."
@@ -19328,6 +19430,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					resetAssistantDraftText(activeRequest);
 					blankSupersededAssistantDraft(requestId);
 					await publishState({ status: "Continuing after a provider filter..." });
+					noteModelRetry(activeRequest, finalError);
 					queueBlankReplyRetry(activeAgent, buildContentFilterRetryPrompt(activeRequest), (retryError) => {
 						void finalizeRequest(session, requestId, retryError);
 					}, activeRequest.abortController?.signal);
@@ -19633,6 +19736,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			action_count: activeRequest.pageActions?.length || 0,
 			artifact_count: activeRequest.artifactIds?.length || 0,
 			...toolReliability,
+			...summarizeModelCalls(activeRequest),
 			error_kind: finalError ? classifyTelemetryError(finalError) : "",
 		}).catch(() => {});
 		try {
@@ -22849,6 +22953,9 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 						transformContext: (messages) => transformFreeTierContextForModel(model, messages, launcherPromptParts),
 						getApiKey: (provider) => resolveApiKey(provider),
 						streamFn: (streamModel: any, streamContext: any, streamOptions: any = {}) => {
+							// The turn this call belongs to, for when it ends: a call the
+							// reader stopped can end after the next question has begun.
+							const callRequest = activeRequest;
 							activeRequest.modelCallCount = Number(activeRequest.modelCallCount || 0) + 1;
 							if (activeRequest.modelCallCount === 1 && activeRequest.preparationTiming) {
 								activeRequest.preparationTiming.firstModelCallMs = Date.now() - preparationStartedAt;
@@ -22861,6 +22968,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 									turnId: requestId,
 									sessionId: session.id,
 								},
+								onhandModelCall: (call: ModelCallRecord) => recordModelCall(callRequest, call),
 								onhandReasoningProfile: reasoningProfile,
 								onhandCodexSpeed: requestSettings.codexSpeed,
 							});
