@@ -5643,9 +5643,14 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 	// styles is not the page's text (apps keep their other views' words there),
 	// and Onhand's own notes are not either. Text that is in the document but
 	// not showing still counts as here: only what is gone is reported gone.
+	//
+	// Asked with an answer's "pageMove", it also says whether a mark placed now
+	// for that answer could move this page (decidePageMove). A search that
+	// would scroll the page to find a quote asks first: where a mark may not
+	// move the page, looking for one may not either.
 	const STILL_SHOWN_ITEM_LIMIT = 60;
 	const STILL_SHOWN_PIECE_LIMIT = 8;
-	const checkStillShown = (items = []) => {
+	const checkStillShown = (items = [], checkOptions = {}) => {
 		const compactForPresence = (value) => String(value ?? "").normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}\p{M}]+/gu, "");
 		let pageText = null;
 		const readPageText = () => {
@@ -5666,6 +5671,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 			pageText = compactForPresence(parts.join(""));
 			return pageText;
 		};
+		const pageMove = checkOptions?.pageMove?.turn ? decidePageMove({ pageMove: checkOptions.pageMove }) : null;
 		return {
 			url: location.href,
 			items: (Array.isArray(items) ? items : []).slice(0, STILL_SHOWN_ITEM_LIMIT).map((item) => {
@@ -5678,6 +5684,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 					pieces: pieces.length,
 				};
 			}),
+			...(pageMove ? { pageMove: pageMoveResult(pageMove) } : {}),
 		};
 	};
 

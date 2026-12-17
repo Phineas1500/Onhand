@@ -10463,9 +10463,14 @@ const createPageToolkit = (options = {}) => {
 	// styles is not the page's text (apps keep their other views' words there),
 	// and Onhand's own notes are not either. Text that is in the document but
 	// not showing still counts as here: only what is gone is reported gone.
+	//
+	// Asked with an answer's "pageMove", it also says whether a mark placed now
+	// for that answer could move this page (decidePageMove). A search that
+	// would scroll the page to find a quote asks first: where a mark may not
+	// move the page, looking for one may not either.
 	const STILL_SHOWN_ITEM_LIMIT = 60;
 	const STILL_SHOWN_PIECE_LIMIT = 8;
-	const checkStillShown = (items = []) => {
+	const checkStillShown = (items = [], checkOptions = {}) => {
 		const compactForPresence = (value) => String(value ?? "").normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}\p{M}]+/gu, "");
 		let pageText = null;
 		const readPageText = () => {
@@ -10486,6 +10491,7 @@ const createPageToolkit = (options = {}) => {
 			pageText = compactForPresence(parts.join(""));
 			return pageText;
 		};
+		const pageMove = checkOptions?.pageMove?.turn ? decidePageMove({ pageMove: checkOptions.pageMove }) : null;
 		return {
 			url: location.href,
 			items: (Array.isArray(items) ? items : []).slice(0, STILL_SHOWN_ITEM_LIMIT).map((item) => {
@@ -10498,6 +10504,7 @@ const createPageToolkit = (options = {}) => {
 					pieces: pieces.length,
 				};
 			}),
+			...(pageMove ? { pageMove: pageMoveResult(pageMove) } : {}),
 		};
 	};
 
@@ -12408,6 +12415,26 @@ async function runPdfViewerToolkitMethod(tab, methodName, ...args) {
 	}
 }
 
+// The debugger reports a page function's own error with the call stack of the
+// script Onhand put into the page ("Error: No visible text matched: …" and
+// then "at highlightText (<anonymous>:5289:9)" lines). The model was given all
+// of it as the reason a highlight missed. Only the message says anything.
+function withoutInjectedScriptStack(error) {
+	const text = String(error?.message || error || "");
+	const stackStart = text.search(/\n\s*at\s/);
+	if (stackStart < 0) return error;
+	const message = text.slice(0, stackStart).replace(/^Error:\s*/, "").trim();
+	if (!message) return error;
+	// The same error where it is one, so what else it carries stays on it.
+	if (error instanceof Error) {
+		try {
+			error.message = message;
+			return error;
+		} catch {}
+	}
+	return new Error(message);
+}
+
 async function runPageToolkitMethod(tabId, methodName, ...args) {
 	const tab = await chrome.tabs.get(tabId);
 	if (isChromeWebStoreUrl(tab?.url)) {
@@ -12754,7 +12781,7 @@ async function runPageToolkitMethod(tabId, methodName, ...args) {
 				}
 				throw scriptError;
 			}
-			throw debuggerFallbackError;
+			throw withoutInjectedScriptStack(debuggerFallbackError);
 		}
 		return annotateGoogleScholarReaderFrameFallbackFailureIfRelevant(methodName, payload, readerFrameFallbackError);
 	}
@@ -17360,7 +17387,9 @@ async function handleCommandInner(name, args = {}) {
 		}
 		// Which of a session's earlier highlights and passages this tab still
 		// holds (see checkStillShown in the page toolkit). "known: false" means
-		// the page could not be asked; the caller then changes nothing.
+		// the page could not be asked; the caller then changes nothing. With an
+		// answer's "pageMove" the page also says whether a mark placed now could
+		// move it ("pageMove": { pageMoved, pageHeld }).
 		//
 		// The page's own document answers first. An item marked "frame" may
 		// have been read or highlighted inside one of the page's frames (a
@@ -17383,9 +17412,12 @@ async function handleCommandInner(name, args = {}) {
 						// By the route every page tool takes. A bare scripting call
 						// builds the toolkit with eval, which Chromium refuses to an
 						// extension's page scripts: every answer was then "unknown".
-						const top = await runPageToolkitMethod(tab.id, "checkStillShown", items);
+						const top = await runPageToolkitMethod(tab.id, "checkStillShown", items, pageMoveForTab(args.pageMove, tab));
 						const answers = new Map((Array.isArray(top?.items) ? top.items : []).map((item) => [String(item?.key ?? ""), item]));
 						if (!answers.size) return unknown;
+						// The reader's place is the page's own document's: its
+						// frames are not asked whether the page may move.
+						const pageMove = top?.pageMove && typeof top.pageMove === "object" ? { pageMove: { pageMoved: top.pageMove.pageMoved === true, ...(top.pageMove.pageHeld ? { pageHeld: String(top.pageMove.pageHeld).slice(0, 20) } : {}) } } : {};
 						// Only what the page's own document holds nothing of: the
 						// caller calls nothing else gone.
 						const mayBeGone = (item) => !item || (item.marked !== true && Number(item.found) === 0);
@@ -17403,7 +17435,7 @@ async function handleCommandInner(name, args = {}) {
 								);
 							}
 						}
-						return { tab: simplifyTab(tab), known: true, items: [...answers.values()] };
+						return { tab: simplifyTab(tab), known: true, items: [...answers.values()], ...pageMove };
 					})(),
 					STILL_SHOWN_COMMAND_TIMEOUT_MS,
 					"Timed out asking the page what it still shows",

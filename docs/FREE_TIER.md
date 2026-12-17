@@ -473,8 +473,10 @@ reason one of `guard`, `timeout`, `no_match`, `tab`, `unreachable`,
 highlight says more: `no_match`, `weak` (the closest passage shares only part
 of the quote), `gone` (the quote is text an earlier answer in the session read
 on that page, and the page no longer holds it: its content changed under the
-same address), `hidden` or `formula`, with `_pdf` when asked on a PDF and
-`_nl` when the quote is not in Latin script. Refusals that never reach a
+same address), `unread` (the page's text holds none of the quote and no read
+of the page gave it to the model: words from a picture of the page, from
+another tab, or the model's own), `hidden` or `formula`, with `_pdf` when
+asked on a PDF and `_nl` when the quote is not in Latin script. Refusals that never reach a
 matcher have their own names: `pdf_surface` (a PDF shown where Onhand cannot
 mark it, such as a viewer without a text layer or an embed inside a web
 page), `tab_kind` (a tab that is not a web page), `region` (a region

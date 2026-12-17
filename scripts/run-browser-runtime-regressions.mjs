@@ -18,6 +18,7 @@ import { runTurnLengthRegressions } from "./lib/turn-length-regressions.mjs";
 import { runModelCallTimingRegressions } from "./lib/model-call-timing-regressions.mjs";
 import { runStaleHighlightRegressions } from "./lib/stale-highlight-regressions.mjs";
 import { runChangedPageRegressions } from "./lib/changed-page-regressions.mjs";
+import { runMissedQuoteRegressions } from "./lib/missed-quote-regressions.mjs";
 import assert from "node:assert/strict";
 import { getModels } from "@earendil-works/pi-ai/compat";
 import { startFixtureServer } from "./serve-browser-runtime-fixture.mjs";
@@ -8707,7 +8708,8 @@ async function assertSessionReplayRestore() {
 // A quote that isn't on a long page used to keep the page scan scrolling and
 // retrying until the 12 s tool cap fired. The timeout then read as a stalled
 // page and blocked every later highlight on the tab, so the miss has to come
-// back as a miss, before the cap.
+// back as a miss, before the cap. (The page is scrolled only for a quote it
+// was read to hold and no longer does: see lib/missed-quote-regressions.mjs.)
 async function assertHighlightMissOnLongPageReturnsBeforeTimeout() {
 	installChromeStorageStub();
 	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
@@ -8724,6 +8726,11 @@ async function assertHighlightMissOnLongPageReturnsBeforeTimeout() {
 	const runCommand = host.runCommand.bind(host);
 	host.runCommand = async (name, args) => {
 		if (name === "highlight_text" || name === "run_js") await new Promise((resolve) => setTimeout(resolve, 400));
+		// The page was read to hold the quote and holds none of it when asked
+		// first (the question that carries the answer's pageMove). At each
+		// place of the scan it says it holds some, so every wording is tried
+		// at every place, as slowly as this page answers.
+		if (name === "check_still_shown") return { known: true, items: args.items.map((item) => ({ key: item.key, marked: false, found: args.pageMove ? 0 : item.pieces.length, pieces: item.pieces.length })), pageMove: { pageMoved: true } };
 		return await runCommand(name, args);
 	};
 	const runtime = createOnhandBrowserRuntime(host);
@@ -15943,6 +15950,7 @@ async function main() {
 	await runStalledTurnRegressions({ installChromeStorageStub });
 	await runStaleHighlightRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion, getStoredStore });
 	await runChangedPageRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion, getStoredStore });
+	await runMissedQuoteRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
 	await assertPreparationCanBeStoppedWithoutLateContinuation();
 	await assertColdSubmissionAndSessionTransitionsAreExclusive();
 	await assertStorageFailuresDoNotWedgeRequests();
