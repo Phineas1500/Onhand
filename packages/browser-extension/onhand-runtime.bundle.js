@@ -89486,7 +89486,7 @@ function classifyToolFailureTrace(trace, context = {}) {
   if (/no (visible )?(pdf |readable )?text matched|no visible interactive element matched|not found on (the )?page|could not (find|locate)|no match|saved source text is not currently loaded/.test(text)) {
     if (trace?.toolName !== "browser_highlight_text") return "no_match";
     if (/matched that formula/.test(text)) return "formula";
-    const base = /page no longer shows it/.test(text) ? "gone" : /closest text only shares part/.test(text) ? "weak" : "no_match";
+    const base = /page no longer shows it/.test(text) ? "gone" : /does not hold these words/.test(text) ? "unread" : /closest text only shares part/.test(text) ? "weak" : "no_match";
     const quote = String(trace?.args?.text || trace?.effectiveArgs?.text || "");
     const pdf = context.pdf || Boolean(trace?.args?.pdfAnchor || trace?.effectiveArgs?.pdfAnchor) || /\bpdf\b/.test(text.split(":")[0]);
     const nonLatin = (quote.match(/[^\P{L}\p{Script=Latin}]/gu) || []).length > (quote.match(new RegExp("\\p{Script=Latin}", "gu")) || []).length;
@@ -91454,10 +91454,10 @@ function buildEarlierPageContent(check) {
     truncateStructuredText(check.earlierContent.slice(0, EARLIER_PAGE_CONTENT_MAX_SECTIONS).join("\n\n"), EARLIER_PAGE_CONTENT_MAX_CHARS)
   ].join("\n");
 }
-function sessionHeldPassage(session, pieces, tab = null) {
-  if (!pieces.length || session.connector) return false;
+function sessionHeldText(session, tab = null) {
+  if (session.connector) return "";
   const tabUrl = tab ? normalizeUrlForPriorPageContext(tab?.url) : "";
-  if (tab && !tabUrl) return false;
+  if (tab && !tabUrl) return "";
   const held = [];
   for (const annotation of buildReplayAnnotationsFromPageActions(collectSessionPageActions(session))) {
     if (annotation.pdfAnchor) continue;
@@ -91473,8 +91473,51 @@ function sessionHeldPassage(session, pieces, tab = null) {
       held.push(String(trace.resultSummary || ""));
     }
   }
-  const text = compactForStillShown(held.join("\n"));
+  return compactForStillShown(held.join("\n"));
+}
+function sessionHeldPassage(session, pieces, tab = null) {
+  if (!pieces.length) return false;
+  const text = sessionHeldText(session, tab);
   return Boolean(text) && pieces.every((piece) => text.includes(compactForStillShown(piece)));
+}
+function requestHeldText(request2, tab) {
+  const tabId = Number(tab?.id || 0);
+  if (!request2 || !(tabId > 0)) return "";
+  const tabUrl = normalizeUrlForPriorPageContext(tab?.url);
+  const held = [];
+  for (const trace of [...request2.priorManagedTurn?.toolTraces || [], ...request2.toolTraces || []]) {
+    if (trace?.state !== "complete") continue;
+    const details = trace.resultDetails || {};
+    const sameTab = Number(details?.tab?.id || 0) === tabId;
+    const sameAddress = Boolean(tabUrl) && normalizeUrlForPriorPageContext(details?.tab?.url || details?.content?.url) === tabUrl;
+    if (sameTab || sameAddress) held.push(String(trace.resultSummary || ""));
+  }
+  if (Number(request2.initialActiveTab?.id || 0) === tabId) held.push(String(request2.initialBrowserContextText || ""), getSelectionText(request2.initialSelection));
+  return compactForStillShown(held.join("\n"));
+}
+var MISSED_QUOTE_VERDICT_KEPT_MS = 1e4;
+function missedQuoteVerdictKey(tab, quote) {
+  return `${Number(tab?.id || 0)}
+${compactForStillShown(quote)}`;
+}
+function readMissedQuoteVerdict(answer, pieces, heldText) {
+  const item = answer?.known === true && Array.isArray(answer.items) ? answer.items.find((entry) => entry?.key === "passage") : null;
+  if (!item || item.unsure === true || !(Number(item.pieces) > 0)) return null;
+  return {
+    pageHoldsNone: Number(item.found) === 0,
+    held: pieces.some((piece) => {
+      const compact = compactForStillShown(piece);
+      return Boolean(compact) && heldText.includes(compact);
+    }),
+    mayMove: answer?.pageMove?.pageMoved !== false
+  };
+}
+function unreadHighlightMissMessage(quote) {
+  return [
+    `No visible text matched: ${compactActionText(quote)}`,
+    "The text of this page does not hold these words, and no read of this page gave them. Words taken from a picture of the page, from a document or video shown inside it, or put in your own wording cannot be highlighted; words from another tab are highlighted with that tab's tabId.",
+    "Do not try other wordings of it. Quote text exactly as a read of this page gave it, or answer without that highlight."
+  ].join("\n");
 }
 var PAGE_CHANGED_POLICY = "One more case without highlights: an answer about content this page no longer shows (see the notice above that the page in front has changed). Give that answer in chat only, with no browser_highlight_text, browser_show_note or browser_scroll_to_annotation call, and say the page has moved on.";
 function goneHighlightMissMessage(quote) {
@@ -98076,6 +98119,9 @@ var __browserRuntimeTest = {
   pageChangedPolicyForTest: PAGE_CHANGED_POLICY,
   buildEarlierPageContentForTest: buildEarlierPageContent,
   sessionHeldPassageForTest: sessionHeldPassage,
+  requestHeldTextForTest: requestHeldText,
+  readMissedQuoteVerdictForTest: readMissedQuoteVerdict,
+  unreadHighlightMissMessageForTest: unreadHighlightMissMessage,
   finalizePublicActivitiesForTest: finalizePublicActivities,
   queueBlankReplyRetryForTest: queueBlankReplyRetry,
   summarizeToolReliabilityForTest: summarizeToolReliability,
@@ -98673,11 +98719,14 @@ function createTools(host, artifactHooks, prepareCommandParams = (params) => par
             }
           };
           let lastHighlightError = null;
+          let scanFallbackTried = false;
           const tryHighlightScanFallback = async (requestedParams, lastError) => {
             if (commandName !== "highlight_text") return null;
             const effectiveParams = prepareCommandParams(requestedParams, commandName);
             if (!effectiveParams?.scanPage) return null;
             if (effectiveParams?.__onhandUntrustedTabId != null) return null;
+            if (scanFallbackTried) return null;
+            scanFallbackTried = true;
             recordEffectiveCommandParams(name, String(_toolCallId || name), requestedParams, effectiveParams, commandName);
             return await runHighlightScanFallback({ ...effectiveParams, scanDeadline }, lastError);
           };
@@ -102131,25 +102180,7 @@ ${notice}` : text;
         ),
         (toolName2, toolCallId, _requestedParams, effectiveParams) => recordToolTraceEffectiveArgs(toolName2, toolCallId, effectiveParams),
         (toolName2, commandName, effectiveParams) => buildUntrustedTabTargetGuardResult(toolName2, commandName, effectiveParams) || buildNoPageChangesGuardResult(toolName2, commandName, prompt) || buildHighlightTimeoutTabGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildRepeatedHighlightFailureGuardResult(toolName2, commandName, activeRequest) || buildPostHighlightFailureAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildRepeatedToolFailureAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildClosedTabGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildTurnLengthAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildNoProgressAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildRepeatedViewportReadGuardResult(toolName2, commandName, activeRequest) || buildReferredMaterialFirstGuardResult(toolName2, commandName, prompt, activeRequest) || buildVisiblePdfSelectionFirstPassGuardResult(toolName2, commandName, prompt, firstPassPdfSelectionQuestion, activeRequest?.toolTraces || []) || buildTextbookContextReadyGuardResult(toolName2, commandName, effectiveParams, activeRequest?.toolTraces || []) || buildEmptyHighlightTextGuardResult(toolName2, commandName, effectiveParams) || buildDuplicateTabNavigationGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildFruitlessSearchGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildReviewExtractionFirstGuardResult(toolName2, commandName, prompt, activeRequest) || buildWeakStructuredHighlightTextGuardResult(toolName2, commandName, effectiveParams, prompt) || buildWeakCompactTeachingHighlightGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildNamedFormulaHighlightGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildConceptLocationHighlightGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildSurplusReviewNoteGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusTeachingNoteGuardResult(toolName2, commandName, prompt, activeRequest) || buildCompactTeachingNoteFailureGuardResult(toolName2, commandName, prompt, activeRequest) || buildStructuredNoteBudgetGuardResult(toolName2, commandName, prompt, activeRequest) || buildOptionalFrameFallbackNoteGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildCompactTeachingHighlightBudgetGuardResult(toolName2, commandName, prompt, activeRequest) || buildStructuredHighlightBudgetGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusReviewHighlightGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusTeachingHighlightGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusHighlightGuardResult(toolName2, commandName, prompt, activeRequest),
-        async (effectiveParams) => {
-          if (!effectiveParams?.scanPage) return null;
-          const text = compactActionText(effectiveParams?.text);
-          if (!text) return null;
-          let tabId = Number(effectiveParams?.tabId || activeRequest?.initialActiveTab?.id || 0);
-          if (!Number.isFinite(tabId) || tabId <= 0) {
-            const state2 = await host.snapshotState();
-            tabId = Number(pickActiveTab(state2, activeRequest?.targetWindowId)?.id || 0);
-          }
-          if (!Number.isFinite(tabId) || tabId <= 0) return null;
-          if (highlightTargetIsOnhandPdfViewer(activeRequest, tabId)) return null;
-          return await highlightTextWithReplayCandidates(tabId, text, {
-            ...effectiveParams || {},
-            scanPage: true,
-            skipInitialAttempt: true,
-            scrollIntoView: effectiveParams?.scrollIntoView !== false,
-            pdfAnchor: effectiveParams?.pdfAnchor
-          });
-        },
+        (effectiveParams) => scanPageForMissedQuote(session, effectiveParams),
         (...call) => recordCompanionToolCall(session, ...call),
         (effectiveParams) => restoreMissingSessionAnnotation(session, effectiveParams),
         void 0,
@@ -103505,6 +103536,70 @@ ${notice}` : text;
       maxY: Number(result.maxY || 0)
     };
   }
+  async function readScrollPlaces(tabId) {
+    try {
+      const response = await host.runCommand("run_js", {
+        tabId,
+        expression: `(() => {
+					const restoreProbe = "scroll-places";
+					${replayScrollRootsScript()}
+					const pathOf = (element) => {
+						const path = [];
+						for (let node = element; node && node !== document.documentElement; node = node.parentElement) {
+							const parent = node.parentElement;
+							if (!parent) return null;
+							path.unshift(Array.prototype.indexOf.call(parent.children, node));
+						}
+						return path;
+					};
+					const places = [];
+					for (const root of collectRestoreScrollRoots()) {
+						if (root.type !== "element" || !root.element) continue;
+						const path = pathOf(root.element);
+						if (path) places.push({ path, top: Number(root.element.scrollTop || 0), left: Number(root.element.scrollLeft || 0) });
+					}
+					return { x: Number(window.scrollX || 0), y: Number(window.scrollY || 0), places };
+				})()`
+      });
+      const result = response?.result;
+      if (!result || typeof result !== "object" || !Number.isFinite(Number(result.y))) return null;
+      return {
+        x: Math.max(0, Number(result.x) || 0),
+        y: Math.max(0, Number(result.y) || 0),
+        places: (Array.isArray(result.places) ? result.places : []).slice(0, 20).map((place) => ({
+          path: (Array.isArray(place?.path) ? place.path : []).slice(0, 60).map((index) => Math.max(0, Math.floor(Number(index) || 0))),
+          top: Math.max(0, Number(place?.top) || 0),
+          left: Math.max(0, Number(place?.left) || 0)
+        }))
+      };
+    } catch {
+      return null;
+    }
+  }
+  async function restoreScrollPlaces(tabId, saved) {
+    try {
+      await host.runCommand("run_js", {
+        tabId,
+        expression: `(() => {
+					const restoreProbe = "scroll-places-restore";
+					const saved = ${JSON.stringify(saved)};
+					const put = (target, left, top) => {
+						try { target.scrollTo({ left, top, behavior: "instant" }); } catch { try { target.scrollTo(left, top); } catch {} }
+					};
+					for (const place of saved.places) {
+						let node = document.documentElement;
+						for (const index of place.path) node = node && node.children ? node.children[index] : null;
+						// Only a part that still scrolls: a page that rebuilt itself
+						// may have something else at that place.
+						if (node && (node.scrollHeight - node.clientHeight > 1 || node.scrollWidth - node.clientWidth > 1)) put(node, place.left, place.top);
+					}
+					put(window, saved.x, saved.y);
+					return { x: Number(window.scrollX || 0), y: Number(window.scrollY || 0) };
+				})()`
+      });
+    } catch {
+    }
+  }
   function replayScrollScanPositions(metrics) {
     const maxY = Math.max(0, Number(metrics.maxY || 0));
     if (!Number.isFinite(maxY) || maxY < 200) return [];
@@ -103740,8 +103835,29 @@ ${notice}` : text;
     } catch (error2) {
       return { result: null, lastError: error2 };
     }
+    const positions = replayScrollScanPositions(metrics);
+    const places = options.keepPlace && positions.length ? await readScrollPlaces(tabId) : null;
+    const found = async (attempt) => {
+      if (places && attempt.result?.annotation?.pageMoved === false) await restoreScrollPlaces(tabId, places);
+      return attempt;
+    };
+    const scanPieces = Array.isArray(options.scanPieces) ? options.scanPieces.filter(Boolean) : [];
+    const holdsSomeHere = async () => {
+      if (!scanPieces.length) return true;
+      try {
+        const answer = await withToolCommandTimeout(
+          "check_still_shown",
+          EARLIER_PAGE_CHECK_TIMEOUT_MS,
+          () => host.runCommand("check_still_shown", { tabId, items: [{ key: "passage", pieces: scanPieces, frame: true }] })
+        );
+        const item = answer?.known === true && Array.isArray(answer.items) ? answer.items.find((entry) => entry?.key === "passage") : null;
+        return !item || item.unsure === true || Number(item.found) > 0;
+      } catch {
+        return true;
+      }
+    };
     let lastError = null;
-    for (const y of replayScrollScanPositions(metrics)) {
+    for (const y of positions) {
       if (replayScanDeadlinePassed(options)) break;
       try {
         await host.runCommand("run_js", {
@@ -103752,15 +103868,17 @@ ${notice}` : text;
         lastError = error2;
         continue;
       }
+      if (!await holdsSomeHere()) continue;
       const attempt = await tryReplayHighlightCandidates(tabId, candidates, options);
-      if (attempt.result) return attempt;
+      if (attempt.result) return await found(attempt);
       lastError = attempt.lastError || lastError;
       if (options.fallbackText) {
         const visibleAttempt = await tryVisibleReplayTextCandidates(tabId, options.fallbackText, options);
-        if (visibleAttempt.result) return visibleAttempt;
+        if (visibleAttempt.result) return await found(visibleAttempt);
         lastError = visibleAttempt.lastError || lastError;
       }
     }
+    if (places) await restoreScrollPlaces(tabId, places);
     return { result: null, lastError };
   }
   async function highlightTextWithReplayCandidates(tabId, text, options = {}) {
@@ -104147,14 +104265,65 @@ ${notice}` : text;
     if (!quote || effectiveParams?.pdfAnchor) return "";
     if (!/no visible text matched|closest text only shares part/i.test(String(lastError?.message || lastError || ""))) return "";
     const pieces = stillShownPieces(quote, 3);
-    if (!sessionHeldPassage(session, pieces)) return "";
+    if (!pieces.length || session.connector) return "";
     const state2 = await host.snapshotState();
     const requestedTabId = Number(effectiveParams?.tabId || 0);
     const tab = requestedTabId > 0 ? flattenTabs(state2).find((candidate) => Number(candidate?.id) === requestedTabId) : pickActiveTab(state2, activeRequest?.targetWindowId);
     if (!tab?.id || !/^(?:https?|file):/i.test(String(tab.url || ""))) return "";
     if (highlightTargetIsOnhandPdfViewer(activeRequest, Number(tab.id)) || isGoogleDocsDocumentUrlForContext(tab.url)) return "";
-    if (!sessionHeldPassage(session, pieces, tab)) return "";
-    return await pageHoldsNoneOf(tab, quote, true) ? goneHighlightMissMessage(quote) : "";
+    if (sessionHeldPassage(session, pieces, tab)) {
+      return await pageHoldsNoneOf(tab, quote, true) ? goneHighlightMissMessage(quote) : "";
+    }
+    if (/closest text only shares part/i.test(String(lastError?.message || lastError || ""))) return "";
+    const verdict = await missedQuoteVerdict(session, tab, quote, effectiveParams?.pageMove);
+    return verdict?.pageHoldsNone && !verdict.held ? unreadHighlightMissMessage(quote) : "";
+  }
+  async function missedQuoteVerdict(session, tab, quote, pageMove) {
+    const pieces = stillShownPieces(quote, 3);
+    if (!pieces.length || !tab?.id || !/^(?:https?|file):/i.test(String(tab.url || "")) || isGoogleDocsDocumentUrlForContext(tab.url)) return null;
+    const request2 = activeRequest;
+    const kept = request2 ? request2.missedQuoteVerdicts ||= /* @__PURE__ */ new Map() : null;
+    const key = missedQuoteVerdictKey(tab, quote);
+    const earlier = kept?.get(key);
+    if (earlier && Date.now() - earlier.at < MISSED_QUOTE_VERDICT_KEPT_MS) return earlier.verdict;
+    let verdict = null;
+    try {
+      const answer = await withToolCommandTimeout(
+        "check_still_shown",
+        EARLIER_PAGE_CHECK_TIMEOUT_MS,
+        () => host.runCommand("check_still_shown", { tabId: tab.id, items: [{ key: "passage", pieces, frame: true }], ...pageMove && typeof pageMove === "object" ? { pageMove } : {} })
+      );
+      verdict = readMissedQuoteVerdict(answer, pieces, `${sessionHeldText(session, tab)}
+${requestHeldText(request2, tab)}`);
+    } catch {
+      verdict = null;
+    }
+    kept?.set(key, { at: Date.now(), verdict });
+    return verdict;
+  }
+  async function scanPageForMissedQuote(session, effectiveParams) {
+    if (!effectiveParams?.scanPage) return null;
+    const text = compactActionText(effectiveParams?.text);
+    if (!text) return null;
+    const state2 = await host.snapshotState();
+    let tabId = Number(effectiveParams?.tabId || activeRequest?.initialActiveTab?.id || 0);
+    if (!Number.isFinite(tabId) || tabId <= 0) tabId = Number(pickActiveTab(state2, activeRequest?.targetWindowId)?.id || 0);
+    if (!Number.isFinite(tabId) || tabId <= 0) return null;
+    if (highlightTargetIsOnhandPdfViewer(activeRequest, tabId)) return null;
+    const options = {
+      ...effectiveParams || {},
+      scanPage: true,
+      skipInitialAttempt: true,
+      scrollIntoView: effectiveParams?.scrollIntoView !== false,
+      pdfAnchor: effectiveParams?.pdfAnchor
+    };
+    const tab = flattenTabs(state2).find((candidate) => Number(candidate?.id) === tabId);
+    const verdict = tab ? await missedQuoteVerdict(session, tab, text, effectiveParams?.pageMove) : null;
+    if (!(verdict?.pageHoldsNone && verdict.held && verdict.mayMove)) {
+      return (await tryVisibleReplayTextCandidates(tabId, text, options)).result || null;
+    }
+    activeRequest?.missedQuoteVerdicts?.delete(missedQuoteVerdictKey(tab, text));
+    return await highlightTextWithReplayCandidates(tabId, text, { ...options, keepPlace: true, scanPieces: stillShownPieces(text, 3) });
   }
   async function pageHoldsNoneOf(tab, passage, inFrame = false) {
     const pieces = stillShownPieces(passage, 3);
@@ -105272,25 +105441,7 @@ Mark and answer from this text. Call browser_extract_content again only to conti
               ),
               (toolName2, toolCallId, _requestedParams, effectiveParams) => recordToolTraceEffectiveArgs(toolName2, toolCallId, effectiveParams),
               (toolName2, commandName, effectiveParams) => buildUntrustedTabTargetGuardResult(toolName2, commandName, effectiveParams) || buildNoPageChangesGuardResult(toolName2, commandName, prompt) || buildHighlightTimeoutTabGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildRepeatedHighlightFailureGuardResult(toolName2, commandName, activeRequest) || buildPostHighlightFailureAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildRepeatedToolFailureAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildClosedTabGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildTurnLengthAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildNoProgressAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildRepeatedViewportReadGuardResult(toolName2, commandName, activeRequest) || buildReferredMaterialFirstGuardResult(toolName2, commandName, prompt, activeRequest) || buildVisiblePdfSelectionFirstPassGuardResult(toolName2, commandName, prompt, firstPassPdfSelectionQuestion, activeRequest?.toolTraces || []) || buildTextbookContextReadyGuardResult(toolName2, commandName, effectiveParams, activeRequest?.toolTraces || []) || buildEmptyHighlightTextGuardResult(toolName2, commandName, effectiveParams) || buildDuplicateTabNavigationGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildFruitlessSearchGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildReviewExtractionFirstGuardResult(toolName2, commandName, prompt, activeRequest) || buildWeakStructuredHighlightTextGuardResult(toolName2, commandName, effectiveParams, prompt) || buildWeakCompactTeachingHighlightGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildNamedFormulaHighlightGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildConceptLocationHighlightGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildSurplusReviewNoteGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusTeachingNoteGuardResult(toolName2, commandName, prompt, activeRequest) || buildCompactTeachingNoteFailureGuardResult(toolName2, commandName, prompt, activeRequest) || buildStructuredNoteBudgetGuardResult(toolName2, commandName, prompt, activeRequest) || buildOptionalFrameFallbackNoteGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildCompactTeachingHighlightBudgetGuardResult(toolName2, commandName, prompt, activeRequest) || buildStructuredHighlightBudgetGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusReviewHighlightGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusTeachingHighlightGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusHighlightGuardResult(toolName2, commandName, prompt, activeRequest),
-              async (effectiveParams) => {
-                if (!effectiveParams?.scanPage) return null;
-                const text = compactActionText(effectiveParams?.text);
-                if (!text) return null;
-                let tabId = Number(effectiveParams?.tabId || activeRequest?.initialActiveTab?.id || 0);
-                if (!Number.isFinite(tabId) || tabId <= 0) {
-                  const state2 = await host.snapshotState();
-                  tabId = Number(pickActiveTab(state2, activeRequest?.targetWindowId)?.id || 0);
-                }
-                if (!Number.isFinite(tabId) || tabId <= 0) return null;
-                if (highlightTargetIsOnhandPdfViewer(activeRequest, tabId)) return null;
-                return await highlightTextWithReplayCandidates(tabId, text, {
-                  ...effectiveParams || {},
-                  scanPage: true,
-                  skipInitialAttempt: true,
-                  scrollIntoView: effectiveParams?.scrollIntoView !== false,
-                  pdfAnchor: effectiveParams?.pdfAnchor
-                });
-              },
+              (effectiveParams) => scanPageForMissedQuote(session, effectiveParams),
               (...call) => recordCompanionToolCall(session, ...call),
               (effectiveParams) => restoreMissingSessionAnnotation(session, effectiveParams),
               (toolCallId, annotationId, commandName) => commandName === "scroll_to_annotation" ? ownHighlightScrollHint(activeRequest, annotationId) : highlightResultHint(activeRequest, toolCallId, annotationId),

@@ -1879,6 +1879,11 @@ const MISSING_ANNOTATION_RESTORE_TIMEOUT_MS = 30000;
 // attempts here and reports the plain miss instead. The retry candidates stop
 // here too: on a slow computer each miss can take seconds, and a page that
 // keeps answering "not here" is slow, not stalled.
+//
+// The scan itself runs only where scrolling could bring the quote into the
+// page (see scanPageForMissedQuote): until 2026-12 every quote that was not on
+// a page taller than two windows cost this whole limit and left the reader's
+// page at its bottom or top.
 const HIGHLIGHT_SCAN_DEADLINE_MS = 8000;
 
 function highlightRetryBudgetSpent(deadline: number, now = Date.now()) {
@@ -2553,7 +2558,10 @@ function classifyToolFailureTrace(trace: any, context: { pdf?: boolean } = {}) {
 		// "_nl" when the quote wasn't in Latin script.
 		// "gone": the quote is text the session read on this page earlier, and
 		// the page no longer shows it (its content changed under one address).
-		const base = /page no longer shows it/.test(text) ? "gone" : /closest text only shares part/.test(text) ? "weak" : "no_match";
+		// "unread": the page's text holds none of the quote and no read of the
+		// page gave it to the model (words from a picture, another tab, or the
+		// model's own).
+		const base = /page no longer shows it/.test(text) ? "gone" : /does not hold these words/.test(text) ? "unread" : /closest text only shares part/.test(text) ? "weak" : "no_match";
 		const quote = String(trace?.args?.text || trace?.effectiveArgs?.text || "");
 		const pdf = context.pdf || Boolean(trace?.args?.pdfAnchor || trace?.effectiveArgs?.pdfAnchor) || /\bpdf\b/.test(text.split(":")[0]);
 		const nonLatin = (quote.match(/[^\P{L}\p{Script=Latin}]/gu) || []).length > (quote.match(/\p{Script=Latin}/gu) || []).length;
@@ -4902,13 +4910,13 @@ function buildEarlierPageContent(check: EarlierPageCheck) {
 	].join("\n");
 }
 
-// Whether a passage is text this session read or highlighted in an earlier
-// answer, going by pieces of it: on the page a tab shows (by address), or on
-// any page when no tab is given.
-function sessionHeldPassage(session: RuntimeSession, pieces: string[], tab: any = null) {
-	if (!pieces.length || session.connector) return false;
+// What this session's finished answers read or highlighted, as letters and
+// digits only: on the page a tab shows (by address), or on any page when no
+// tab is given.
+function sessionHeldText(session: RuntimeSession, tab: any = null) {
+	if (session.connector) return "";
 	const tabUrl = tab ? normalizeUrlForPriorPageContext(tab?.url) : "";
-	if (tab && !tabUrl) return false;
+	if (tab && !tabUrl) return "";
 	const held: string[] = [];
 	for (const annotation of buildReplayAnnotationsFromPageActions(collectSessionPageActions(session))) {
 		if (annotation.pdfAnchor) continue;
@@ -4924,8 +4932,74 @@ function sessionHeldPassage(session: RuntimeSession, pieces: string[], tab: any 
 			held.push(String(trace.resultSummary || ""));
 		}
 	}
-	const text = compactForStillShown(held.join("\n"));
+	return compactForStillShown(held.join("\n"));
+}
+
+// Whether a passage is text this session read or highlighted in an earlier
+// answer, going by pieces of it: on the page a tab shows (by address), or on
+// any page when no tab is given.
+function sessionHeldPassage(session: RuntimeSession, pieces: string[], tab: any = null) {
+	if (!pieces.length) return false;
+	const text = sessionHeldText(session, tab);
 	return Boolean(text) && pieces.every((piece) => text.includes(compactForStillShown(piece)));
+}
+
+// What the answer being written has given the model as text of a tab so far:
+// what its page tools returned for that tab and, for the tab the question was
+// asked on, the page text and the selection sent with the question.
+function requestHeldText(request: any, tab: any) {
+	const tabId = Number(tab?.id || 0);
+	if (!request || !(tabId > 0)) return "";
+	const tabUrl = normalizeUrlForPriorPageContext(tab?.url);
+	const held: string[] = [];
+	for (const trace of [...(request.priorManagedTurn?.toolTraces || []), ...(request.toolTraces || [])]) {
+		if (trace?.state !== "complete") continue;
+		const details: any = trace.resultDetails || {};
+		const sameTab = Number(details?.tab?.id || 0) === tabId;
+		const sameAddress = Boolean(tabUrl) && normalizeUrlForPriorPageContext(details?.tab?.url || details?.content?.url) === tabUrl;
+		if (sameTab || sameAddress) held.push(String(trace.resultSummary || ""));
+	}
+	if (Number(request.initialActiveTab?.id || 0) === tabId) held.push(String(request.initialBrowserContextText || ""), getSelectionText(request.initialSelection));
+	return compactForStillShown(held.join("\n"));
+}
+
+// What is known about a quote the matcher could not find on a web page:
+//   pageHoldsNone  the page's text, asked now, has none of it;
+//   held           the model was given some of it as text of this page, in
+//                  this answer or an earlier one;
+//   mayMove        a mark placed now for this answer could move the page.
+type MissedQuoteVerdict = { pageHoldsNone: boolean; held: boolean; mayMove: boolean };
+// How long one answer of the page is kept: the scan's decision and the miss
+// message of one highlight call ask the same question a moment apart.
+const MISSED_QUOTE_VERDICT_KEPT_MS = 10000;
+
+function missedQuoteVerdictKey(tab: any, quote: string) {
+	return `${Number(tab?.id || 0)}\n${compactForStillShown(quote)}`;
+}
+
+// Read from the page's answer to check_still_shown (asked with the answer's
+// pageMove). Null whenever the page could not say: a doubt changes nothing.
+function readMissedQuoteVerdict(answer: any, pieces: string[], heldText: string): MissedQuoteVerdict | null {
+	const item = answer?.known === true && Array.isArray(answer.items) ? answer.items.find((entry: any) => entry?.key === "passage") : null;
+	if (!item || item.unsure === true || !(Number(item.pieces) > 0)) return null;
+	return {
+		pageHoldsNone: Number(item.found) === 0,
+		held: pieces.some((piece) => { const compact = compactForStillShown(piece); return Boolean(compact) && heldText.includes(compact); }),
+		mayMove: answer?.pageMove?.pageMoved !== false,
+	};
+}
+
+// A quote that is not page text cannot be found by trying other wordings or
+// by looking through the page: the words came from a picture of the page, from
+// something shown inside it, from another tab, or from the model itself. Seen
+// in use (2026-12): answers that sent several such quotes in a row, each one
+// looked for by scrolling the page.
+function unreadHighlightMissMessage(quote: unknown) {
+	return [
+		`No visible text matched: ${compactActionText(quote)}`,
+		"The text of this page does not hold these words, and no read of this page gave them. Words taken from a picture of the page, from a document or video shown inside it, or put in your own wording cannot be highlighted; words from another tab are highlighted with that tab's tabId.",
+		"Do not try other wordings of it. Quote text exactly as a read of this page gave it, or answer without that highlight.",
+	].join("\n");
 }
 
 // Joins the turn's policy line in a question that got the notice above. The
@@ -14521,6 +14595,9 @@ export const __browserRuntimeTest = {
 	pageChangedPolicyForTest: PAGE_CHANGED_POLICY,
 	buildEarlierPageContentForTest: buildEarlierPageContent,
 	sessionHeldPassageForTest: sessionHeldPassage,
+	requestHeldTextForTest: requestHeldText,
+	readMissedQuoteVerdictForTest: readMissedQuoteVerdict,
+	unreadHighlightMissMessageForTest: unreadHighlightMissMessage,
 	finalizePublicActivitiesForTest: finalizePublicActivities,
 	queueBlankReplyRetryForTest: queueBlankReplyRetry,
 	summarizeToolReliabilityForTest: summarizeToolReliability,
@@ -15318,6 +15395,7 @@ function createTools(
 					}
 				};
 				let lastHighlightError: any = null;
+				let scanFallbackTried = false;
 				const tryHighlightScanFallback = async (requestedParams: any, lastError: any) => {
 					if (commandName !== "highlight_text") return null;
 					const effectiveParams = prepareCommandParams(requestedParams, commandName) as Record<string, unknown>;
@@ -15326,6 +15404,11 @@ function createTools(
 					// loud instead of scan-highlighting the active tab as if it were
 					// the requested one.
 					if ((effectiveParams as any)?.__onhandUntrustedTabId != null) return null;
+					// Once a call. A short quote gets this look before the matcher's
+					// own try; a second look after it only repeated the first, and
+					// scrolled the page through again.
+					if (scanFallbackTried) return null;
+					scanFallbackTried = true;
 					recordEffectiveCommandParams(name, String(_toolCallId || name), requestedParams, effectiveParams, commandName);
 					return await runHighlightScanFallback({ ...effectiveParams, scanDeadline }, lastError);
 				};
@@ -19317,25 +19400,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					buildSurplusReviewHighlightGuardResult(toolName, commandName, prompt, activeRequest) ||
 					buildSurplusTeachingHighlightGuardResult(toolName, commandName, prompt, activeRequest) ||
 					buildSurplusHighlightGuardResult(toolName, commandName, prompt, activeRequest),
-				async (effectiveParams) => {
-					if (!(effectiveParams as any)?.scanPage) return null;
-					const text = compactActionText((effectiveParams as any)?.text);
-					if (!text) return null;
-					let tabId = Number((effectiveParams as any)?.tabId || activeRequest?.initialActiveTab?.id || 0);
-					if (!Number.isFinite(tabId) || tabId <= 0) {
-						const state = await host.snapshotState();
-						tabId = Number(pickActiveTab(state, activeRequest?.targetWindowId)?.id || 0);
-					}
-					if (!Number.isFinite(tabId) || tabId <= 0) return null;
-					if (highlightTargetIsOnhandPdfViewer(activeRequest, tabId)) return null;
-					return await highlightTextWithReplayCandidates(tabId, text, {
-						...(effectiveParams || {}),
-						scanPage: true,
-						skipInitialAttempt: true,
-						scrollIntoView: (effectiveParams as any)?.scrollIntoView !== false,
-						pdfAnchor: (effectiveParams as any)?.pdfAnchor,
-					});
-				},
+				(effectiveParams) => scanPageForMissedQuote(session, effectiveParams),
 				(...call) => recordCompanionToolCall(session, ...call),
 				(effectiveParams) => restoreMissingSessionAnnotation(session, effectiveParams),
 				undefined,
@@ -20878,6 +20943,77 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		};
 	}
 
+	// Where the window and each scrolling part of a page stand, so a search
+	// that scrolls them can put them back. A part is named by its place in the
+	// document (child numbers from the root): two scripts cannot share an
+	// element, and a part the page has since rebuilt is left alone.
+	async function readScrollPlaces(tabId: number) {
+		try {
+			const response = await host.runCommand("run_js", {
+				tabId,
+				expression: `(() => {
+					const restoreProbe = "scroll-places";
+					${replayScrollRootsScript()}
+					const pathOf = (element) => {
+						const path = [];
+						for (let node = element; node && node !== document.documentElement; node = node.parentElement) {
+							const parent = node.parentElement;
+							if (!parent) return null;
+							path.unshift(Array.prototype.indexOf.call(parent.children, node));
+						}
+						return path;
+					};
+					const places = [];
+					for (const root of collectRestoreScrollRoots()) {
+						if (root.type !== "element" || !root.element) continue;
+						const path = pathOf(root.element);
+						if (path) places.push({ path, top: Number(root.element.scrollTop || 0), left: Number(root.element.scrollLeft || 0) });
+					}
+					return { x: Number(window.scrollX || 0), y: Number(window.scrollY || 0), places };
+				})()`,
+			});
+			const result = response?.result;
+			if (!result || typeof result !== "object" || !Number.isFinite(Number(result.y))) return null;
+			return {
+				x: Math.max(0, Number(result.x) || 0),
+				y: Math.max(0, Number(result.y) || 0),
+				places: (Array.isArray(result.places) ? result.places : []).slice(0, 20).map((place: any) => ({
+					path: (Array.isArray(place?.path) ? place.path : []).slice(0, 60).map((index: any) => Math.max(0, Math.floor(Number(index) || 0))),
+					top: Math.max(0, Number(place?.top) || 0),
+					left: Math.max(0, Number(place?.left) || 0),
+				})),
+			};
+		} catch {
+			return null;
+		}
+	}
+
+	async function restoreScrollPlaces(tabId: number, saved: NonNullable<Awaited<ReturnType<typeof readScrollPlaces>>>) {
+		try {
+			await host.runCommand("run_js", {
+				tabId,
+				expression: `(() => {
+					const restoreProbe = "scroll-places-restore";
+					const saved = ${JSON.stringify(saved)};
+					const put = (target, left, top) => {
+						try { target.scrollTo({ left, top, behavior: "instant" }); } catch { try { target.scrollTo(left, top); } catch {} }
+					};
+					for (const place of saved.places) {
+						let node = document.documentElement;
+						for (const index of place.path) node = node && node.children ? node.children[index] : null;
+						// Only a part that still scrolls: a page that rebuilt itself
+						// may have something else at that place.
+						if (node && (node.scrollHeight - node.clientHeight > 1 || node.scrollWidth - node.clientWidth > 1)) put(node, place.left, place.top);
+					}
+					put(window, saved.x, saved.y);
+					return { x: Number(window.scrollX || 0), y: Number(window.scrollY || 0) };
+				})()`,
+			});
+		} catch {
+			// The page went away or would not answer: nothing to put back.
+		}
+	}
+
 	function replayScrollScanPositions(metrics: { scrollY?: number; innerHeight?: number; maxY?: number }) {
 		const maxY = Math.max(0, Number(metrics.maxY || 0));
 		if (!Number.isFinite(maxY) || maxY < 200) return [];
@@ -21115,6 +21251,17 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		return deadline > 0 && Date.now() >= deadline;
 	}
 
+	// "keepPlace" (a scan for a quote the model asked for): the page is put
+	// back where the reader had it when the scan finds nothing, and when it
+	// finds the quote but the mark was not allowed to move the page. The scan
+	// used to leave the page at the last place it tried: the bottom for a
+	// reader at the top, the top for a reader further down.
+	//
+	// "scanPieces" (pieces of that quote, which the page held none of when the
+	// scan began): at each place the page is asked first whether it holds any
+	// of them now, and the quote is tried only where it does. Trying every
+	// wording at every place took seconds a place, so the limit ran out after
+	// two or three places and the rest of the page was never looked at.
 	async function scanPageForReplayHighlight(tabId: number, candidates: string[], options: any = {}) {
 		let metrics: Awaited<ReturnType<typeof readReplayScrollMetrics>>;
 		try {
@@ -21122,8 +21269,28 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		} catch (error) {
 			return { result: null, lastError: error };
 		}
+		const positions = replayScrollScanPositions(metrics);
+		const places = options.keepPlace && positions.length ? await readScrollPlaces(tabId) : null;
+		const found = async (attempt: { result: any; lastError: any }) => {
+			if (places && attempt.result?.annotation?.pageMoved === false) await restoreScrollPlaces(tabId, places);
+			return attempt;
+		};
+		const scanPieces: string[] = Array.isArray(options.scanPieces) ? options.scanPieces.filter(Boolean) : [];
+		const holdsSomeHere = async () => {
+			if (!scanPieces.length) return true;
+			try {
+				const answer: any = await withToolCommandTimeout("check_still_shown", EARLIER_PAGE_CHECK_TIMEOUT_MS, () =>
+					host.runCommand("check_still_shown", { tabId, items: [{ key: "passage", pieces: scanPieces, frame: true }] }),
+				);
+				const item = answer?.known === true && Array.isArray(answer.items) ? answer.items.find((entry: any) => entry?.key === "passage") : null;
+				// Any doubt: the quote is tried here, as it always was.
+				return !item || item.unsure === true || Number(item.found) > 0;
+			} catch {
+				return true;
+			}
+		};
 		let lastError: any = null;
-		for (const y of replayScrollScanPositions(metrics)) {
+		for (const y of positions) {
 			if (replayScanDeadlinePassed(options)) break;
 			try {
 				await host.runCommand("run_js", {
@@ -21134,15 +21301,17 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				lastError = error;
 				continue;
 			}
+			if (!(await holdsSomeHere())) continue;
 			const attempt = await tryReplayHighlightCandidates(tabId, candidates, options);
-			if (attempt.result) return attempt;
+			if (attempt.result) return await found(attempt);
 			lastError = attempt.lastError || lastError;
 			if (options.fallbackText) {
 				const visibleAttempt = await tryVisibleReplayTextCandidates(tabId, options.fallbackText, options);
-				if (visibleAttempt.result) return visibleAttempt;
+				if (visibleAttempt.result) return await found(visibleAttempt);
 				lastError = visibleAttempt.lastError || lastError;
 			}
 		}
+		if (places) await restoreScrollPlaces(tabId, places);
 		return { result: null, lastError };
 	}
 
@@ -21598,12 +21767,16 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 	// highlighted on this page, and the page no longer holds any of it, the
 	// model is told that the page changed (and not to try other wordings).
 	// Any other miss, and any doubt, keeps the page's own message.
+	// A quote that no read of the page gave the model, and that the page's text
+	// holds nothing of, gets its own message too: it is not page text (a
+	// picture's words, another tab's, the model's own), and other wordings of it
+	// will miss as well.
 	async function goneHighlightMissFor(session: RuntimeSession, effectiveParams: Record<string, unknown>, lastError: unknown) {
 		const quote = compactActionText((effectiveParams as any)?.text);
 		if (!quote || (effectiveParams as any)?.pdfAnchor) return "";
 		if (!/no visible text matched|closest text only shares part/i.test(String((lastError as any)?.message || lastError || ""))) return "";
 		const pieces = stillShownPieces(quote, 3);
-		if (!sessionHeldPassage(session, pieces)) return "";
+		if (!pieces.length || session.connector) return "";
 		const state = await host.snapshotState();
 		const requestedTabId = Number((effectiveParams as any)?.tabId || 0);
 		const tab = requestedTabId > 0
@@ -21611,10 +21784,89 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			: pickActiveTab(state, activeRequest?.targetWindowId);
 		if (!tab?.id || !/^(?:https?|file):/i.test(String(tab.url || ""))) return "";
 		if (highlightTargetIsOnhandPdfViewer(activeRequest, Number(tab.id)) || isGoogleDocsDocumentUrlForContext(tab.url)) return "";
-		if (!sessionHeldPassage(session, pieces, tab)) return "";
-		// The session may have read this passage inside a frame of the page,
-		// so the frames are asked too.
-		return (await pageHoldsNoneOf(tab, quote, true)) ? goneHighlightMissMessage(quote) : "";
+		if (sessionHeldPassage(session, pieces, tab)) {
+			// The session may have read this passage inside a frame of the page,
+			// so the frames are asked too.
+			return (await pageHoldsNoneOf(tab, quote, true)) ? goneHighlightMissMessage(quote) : "";
+		}
+		// A weak landing names the closest words the page does have: that says
+		// more to the model than "not page text" would.
+		if (/closest text only shares part/i.test(String((lastError as any)?.message || lastError || ""))) return "";
+		const verdict = await missedQuoteVerdict(session, tab, quote, (effectiveParams as any)?.pageMove);
+		return verdict?.pageHoldsNone && !verdict.held ? unreadHighlightMissMessage(quote) : "";
+	}
+
+	// One question to a web page about a quote the matcher did not find on it
+	// (see MissedQuoteVerdict). The page's frames are asked as well: the quote
+	// may have been read inside one. The answer is kept for a few seconds, for
+	// the scan's decision and the miss message of the same call. Null when the
+	// quote is too short to tell a page by or the page cannot say.
+	async function missedQuoteVerdict(session: RuntimeSession, tab: any, quote: string, pageMove: unknown): Promise<MissedQuoteVerdict | null> {
+		const pieces = stillShownPieces(quote, 3);
+		if (!pieces.length || !tab?.id || !/^(?:https?|file):/i.test(String(tab.url || "")) || isGoogleDocsDocumentUrlForContext(tab.url)) return null;
+		const request: any = activeRequest;
+		const kept: Map<string, { at: number; verdict: MissedQuoteVerdict | null }> | null = request ? (request.missedQuoteVerdicts ||= new Map()) : null;
+		const key = missedQuoteVerdictKey(tab, quote);
+		const earlier = kept?.get(key);
+		if (earlier && Date.now() - earlier.at < MISSED_QUOTE_VERDICT_KEPT_MS) return earlier.verdict;
+		let verdict: MissedQuoteVerdict | null = null;
+		try {
+			const answer: any = await withToolCommandTimeout("check_still_shown", EARLIER_PAGE_CHECK_TIMEOUT_MS, () =>
+				host.runCommand("check_still_shown", { tabId: tab.id, items: [{ key: "passage", pieces, frame: true }], ...(pageMove && typeof pageMove === "object" ? { pageMove } : {}) }),
+			);
+			verdict = readMissedQuoteVerdict(answer, pieces, `${sessionHeldText(session, tab)}\n${requestHeldText(request, tab)}`);
+		} catch {
+			verdict = null;
+		}
+		kept?.set(key, { at: Date.now(), verdict });
+		return verdict;
+	}
+
+	// The second look for a quote the model asked to highlight and the matcher
+	// did not find, on a question that asks where the page says something.
+	//
+	// What the window shows is tried in a looser way first. Then the page used
+	// to be scrolled through, place by place, with the quote tried at each, for
+	// up to HIGHLIGHT_SCAN_DEADLINE_MS. The matcher already reads the whole
+	// document, so scrolling finds a quote only where the page puts text in as
+	// it is scrolled. Every other quote that was not there cost the whole limit
+	// and left the reader's page at its bottom or top: a quote from a picture
+	// of the page, from another tab, in the model's own words (ONH-75).
+	//
+	// So the page is scrolled only when it could help and is allowed:
+	//   the page's text holds none of the quote now (what is there, the matcher
+	//     has already missed, and scrolling brings nothing more);
+	//   the model was given the quote as text of this page (so it was there
+	//     once, and may be loaded again);
+	//   a mark for this answer may move the page (the rule for marks,
+	//     decidePageMove: not after a question about selected text, not once
+	//     the reader has used the page since asking, once per answer).
+	// A scan that finds nothing puts the page back where it was.
+	async function scanPageForMissedQuote(session: RuntimeSession, effectiveParams: any) {
+		if (!effectiveParams?.scanPage) return null;
+		const text = compactActionText(effectiveParams?.text);
+		if (!text) return null;
+		const state = await host.snapshotState();
+		let tabId = Number(effectiveParams?.tabId || activeRequest?.initialActiveTab?.id || 0);
+		if (!Number.isFinite(tabId) || tabId <= 0) tabId = Number(pickActiveTab(state, activeRequest?.targetWindowId)?.id || 0);
+		if (!Number.isFinite(tabId) || tabId <= 0) return null;
+		if (highlightTargetIsOnhandPdfViewer(activeRequest, tabId)) return null;
+		const options = {
+			...(effectiveParams || {}),
+			scanPage: true,
+			skipInitialAttempt: true,
+			scrollIntoView: effectiveParams?.scrollIntoView !== false,
+			pdfAnchor: effectiveParams?.pdfAnchor,
+		};
+		const tab = flattenTabs(state).find((candidate: any) => Number(candidate?.id) === tabId);
+		const verdict = tab ? await missedQuoteVerdict(session, tab, text, effectiveParams?.pageMove) : null;
+		if (!(verdict?.pageHoldsNone && verdict.held && verdict.mayMove)) {
+			// Not scrolled. The matcher's own miss stands when this finds nothing.
+			return (await tryVisibleReplayTextCandidates(tabId, text, options)).result || null;
+		}
+		// The scan changes what the page holds: the next question asks it again.
+		(activeRequest as any)?.missedQuoteVerdicts?.delete(missedQuoteVerdictKey(tab, text));
+		return await highlightTextWithReplayCandidates(tabId, text, { ...options, keepPlace: true, scanPieces: stillShownPieces(text, 3) });
 	}
 
 	// Whether a web page, asked now, holds none of a passage ("inFrame": the
@@ -22904,25 +23156,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 								buildSurplusReviewHighlightGuardResult(toolName, commandName, prompt, activeRequest) ||
 								buildSurplusTeachingHighlightGuardResult(toolName, commandName, prompt, activeRequest) ||
 								buildSurplusHighlightGuardResult(toolName, commandName, prompt, activeRequest),
-							async (effectiveParams) => {
-								if (!(effectiveParams as any)?.scanPage) return null;
-								const text = compactActionText((effectiveParams as any)?.text);
-								if (!text) return null;
-								let tabId = Number((effectiveParams as any)?.tabId || activeRequest?.initialActiveTab?.id || 0);
-								if (!Number.isFinite(tabId) || tabId <= 0) {
-									const state = await host.snapshotState();
-									tabId = Number(pickActiveTab(state, activeRequest?.targetWindowId)?.id || 0);
-								}
-								if (!Number.isFinite(tabId) || tabId <= 0) return null;
-								if (highlightTargetIsOnhandPdfViewer(activeRequest, tabId)) return null;
-								return await highlightTextWithReplayCandidates(tabId, text, {
-									...(effectiveParams || {}),
-									scanPage: true,
-									skipInitialAttempt: true,
-									scrollIntoView: (effectiveParams as any)?.scrollIntoView !== false,
-									pdfAnchor: (effectiveParams as any)?.pdfAnchor,
-								});
-							},
+							(effectiveParams) => scanPageForMissedQuote(session, effectiveParams),
 							(...call) => recordCompanionToolCall(session, ...call),
 							(effectiveParams) => restoreMissingSessionAnnotation(session, effectiveParams),
 							(toolCallId, annotationId, commandName) => commandName === "scroll_to_annotation"

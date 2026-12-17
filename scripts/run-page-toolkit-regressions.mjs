@@ -496,7 +496,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	const genericMethods = /const GENERIC_WEB_FRAME_PAGE_TOOLKIT_METHODS = new Set\(\[[\s\S]*?\]\);/.exec(backgroundSource)?.[0];
 	assert.ok(genericMethods);
 	const toolkitDeclarations = await Promise.all(
-		["shouldTryGenericWebFramePageToolkit", "shouldAggregateGenericWebFramePageToolkit", "isDebuggerUnavailableError", "isRestrictedScriptingError", "pageToolkitMethodLoadsFromFile", "runPageToolkitMethod"].map(loadBackgroundFunction),
+		["shouldTryGenericWebFramePageToolkit", "shouldAggregateGenericWebFramePageToolkit", "isDebuggerUnavailableError", "isRestrictedScriptingError", "pageToolkitMethodLoadsFromFile", "withoutInjectedScriptStack", "runPageToolkitMethod"].map(loadBackgroundFunction),
 	);
 	const makeToolkit = ({ scripting, fromFile, frames, debuggerFrames, debuggerRoute, hasDebugger = true, firefox = false }) => {
 		const calls = [];
@@ -584,6 +584,18 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	assert.deepEqual(refusedRead.calls, ["scripting", "debugger"]);
 	const attachedRead = makeToolkit({ scripting: missed, debuggerRoute: () => new Error("Error: No visible element matched text: Next (page world)") });
 	await assert.rejects(attachedRead.run(7, "findElementsByText", "Next"), /page world/, "where the debugger attaches, what it found is still the answer");
+	// What the debugger reports of an error thrown in the page is its message
+	// and the stack of the script that was put in. Only the message is passed on.
+	const withStack = Object.assign(new Error("Error: No visible text matched: the rate doubles\n    at highlightText (<anonymous>:5289:9)\n    at async <anonymous>:7106:21"), { code: "kept" });
+	const stackRead = makeToolkit({ scripting: missed, debuggerRoute: () => withStack });
+	await assert.rejects(stackRead.run(7, "findElementsByText", "Next"), (error) => error.message === "No visible text matched: the rate doubles" && error.code === "kept" && error === withStack);
+	const trim = new Function(`${await loadBackgroundFunction("withoutInjectedScriptStack")}\nreturn withoutInjectedScriptStack;`)();
+	const plain = new Error("No visible text matched: at the start of the trial");
+	assert.equal(trim(plain), plain, "a message without a stack is left as it is");
+	assert.equal(plain.message, "No visible text matched: at the start of the trial", "the words \"at\" in a quote are not a stack");
+	assert.equal(trim("TypeError: x is not a function\n\tat run (<anonymous>:1:1)").message, "TypeError: x is not a function", "another kind of error keeps its name");
+	assert.equal(trim("Error: \n    at <anonymous>:1:1"), "Error: \n    at <anonymous>:1:1", "nothing is made of an empty message");
+	assert.equal(trim(null), null);
 
 	// A click by its text: through the debugger where it attaches, from the prebuilt file where it does not.
 	const refusedText = () => new Error(evalRefused);
@@ -1821,6 +1833,28 @@ async function assertAnswerMovesAWebPageOnceAndNotAgainstTheReader() {
 	const plain = await toolkit().highlightText(passages[2], { scrollIntoView: false, reuseExisting: true });
 	assert.equal(plain.pageMoved, false);
 	assert.equal("pageHeld" in plain, false, "a call that asked for no move is not reported as held");
+
+	// A search that would scroll the page asks first whether a mark for this
+	// answer could move it. Asking places nothing and uses up nothing.
+	const mayMove = (turn, extra = {}) => {
+		const answer = toolkit().checkStillShown([{ key: "passage", pieces: [passages[0]] }], { pageMove: { turn, since: 1000, ...extra } });
+		assert.equal(answer.items[0].found, 1, "what the page holds is answered as before");
+		return { ...answer.pageMove };
+	};
+	state.readerInputAt = 0;
+	before = moves.length;
+	assert.deepEqual(mayMove("answer-7"), { pageMoved: true }, "an answer that has not moved the page yet may");
+	assert.deepEqual(mayMove("answer-7"), { pageMoved: true }, "asking is not a move");
+	assert.equal(moves.length, before, "and moves nothing");
+	assert.equal((await toolkit().scrollToAnnotation(first.annotationId, during("answer-7"))).pageMoved, true);
+	assert.deepEqual(mayMove("answer-7"), { pageMoved: false, pageHeld: "moved" }, "once the answer has taken the page to a mark, a search for another may not move it");
+	assert.deepEqual(mayMove("answer-8"), { pageMoved: true }, "the next answer may");
+	assert.deepEqual(mayMove("answer-8", { still: true }), { pageMoved: false, pageHeld: "selection" }, "not away from the reader's selection");
+	state.readerInputAt = 1500;
+	assert.deepEqual(mayMove("answer-8"), { pageMoved: false, pageHeld: "reader" }, "not once the reader has used the page since asking");
+	state.readerInputAt = 0;
+	assert.equal("pageMove" in toolkit().checkStillShown([{ key: "passage", pieces: [passages[0]] }]), false, "a check that names no answer is answered as it always was");
+	assert.equal("pageMove" in toolkit().checkStillShown([{ key: "passage", pieces: [passages[0]] }], {}), false);
 	dom.window.close();
 }
 
@@ -4289,7 +4323,7 @@ async function assertChangedPageSaysWhatItStillHolds() {
 	// refuses to an extension's page scripts, so the page's own document is
 	// asked by the route every page tool takes.
 	const commandSource = backgroundSource.slice(backgroundSource.indexOf('case "check_still_shown": {'), backgroundSource.indexOf('case "remove_annotations": {'));
-	assert.match(commandSource, /await runPageToolkitMethod\(tab\.id, "checkStillShown", items\)/);
+	assert.match(commandSource, /await runPageToolkitMethod\(tab\.id, "checkStillShown", items, pageMoveForTab\(args\.pageMove, tab\)\)/, "with the answer it is asked for, so the page can say whether a mark may move it");
 	assert.doesNotMatch(commandSource, /executePageToolkitMethodViaScripting\(/);
 
 	// The frames' answer counts only when every web frame gave one.
