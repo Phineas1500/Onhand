@@ -15,6 +15,7 @@ import { runHighlightMissRegressions } from "./lib/highlight-miss-regressions.mj
 import { runHighlightRefusalRegressions } from "./lib/highlight-refusal-regressions.mjs";
 import { runStalledTurnRegressions } from "./lib/stalled-turn-regressions.mjs";
 import { runTurnLengthRegressions } from "./lib/turn-length-regressions.mjs";
+import { runModelCallTimingRegressions } from "./lib/model-call-timing-regressions.mjs";
 import { runStaleHighlightRegressions } from "./lib/stale-highlight-regressions.mjs";
 import { runChangedPageRegressions } from "./lib/changed-page-regressions.mjs";
 import assert from "node:assert/strict";
@@ -4684,7 +4685,7 @@ async function assertConstitutionPromptContract() {
 	);
 	assert.match(
 		runtimeSourceForHighlightPolicy,
-		/transientProviderRetry = true;[\s\S]{0,1000}queueBlankReplyRetry/,
+		/transientProviderRetry = true;[\s\S]{0,1200}queueBlankReplyRetry/,
 		"transient provider failures should retry once before the raw error becomes the visible reply",
 	);
 	assert.match(
@@ -15938,6 +15939,7 @@ async function main() {
 	await runHighlightMissRegressions({ installChromeStorageStub });
 	await runHighlightRefusalRegressions({ installChromeStorageStub });
 	await runTurnLengthRegressions({ installChromeStorageStub });
+	await runModelCallTimingRegressions({ installChromeStorageStub });
 	await runStalledTurnRegressions({ installChromeStorageStub });
 	await runStaleHighlightRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion, getStoredStore });
 	await runChangedPageRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion, getStoredStore });

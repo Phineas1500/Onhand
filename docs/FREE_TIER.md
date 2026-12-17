@@ -519,6 +519,39 @@ failed tool time, unpacked build (1 or 0) and earlier delivery tries
 parallel calls can add up to more than the turn). Analytics Engine takes 20
 strings and 20 numbers per event, and both are now full.
 
+Extension prompt events also say what the turn's model calls cost, as the
+browser saw them. The Worker only sees the calls that reach it, so a call that
+got no reply, and the wait before it was asked again, used to leave no record
+(ONH-74). An extension event has no tokens and no provider request id, so
+three of those columns carry this instead:
+
+- `double7`: model calls the turn made (the answer's own and its internal
+  planning calls; the intent check and the follow-up suggestions are not
+  counted, and a voice call's turns report 0 because the Live service makes
+  their calls). The Worker's `chat_upstream_response` rows for the same turn
+  id count the calls that arrived, plus the follow-up suggestions' call made
+  after the answer (usually one). Fewer rows at the Worker than calls in the
+  browser means calls that never arrived.
+- `double8`: time in those calls, in milliseconds, each from the request
+  until its reply ended or failed.
+- `double9`: time lost to model calls that failed and were asked again: each
+  failed call's own time plus the pause before the next try.
+- `blob20`: why they were asked again, as `kind*count` entries such as
+  `connection*2,no_reply*1`. The kinds are `connection` (the network dropped),
+  `no_reply` (nothing came back within the 90-second limit for a silent
+  call), `timeout` (a reply began and went silent for that long, or the
+  provider reported a timeout), `busy` (the provider said to try again) and
+  `filter` (the provider's content filter cut the reply off). The number of
+  retried calls is the sum of the counts. The Worker drops any entry that is
+  not in that shape.
+
+A turn's duration less its model time, its tool time and the pauses in
+`double9` is time spent on neither: preparing the question, or a browser that
+was not running (a phone that put it to sleep). Queries that sum tokens or
+cost must keep their filter on the Free chat events, as the ones in this
+file and in the ops report do: on `prompt_*` rows `double7` to `double9` are
+not tokens.
+
 For free-tier chat events, `action count` is reused as the model-call count
 inside the current Onhand turn. `chat_turn_quota_denied` stops a runaway turn
 before it can keep making model calls. `chat_cost_quota_denied` stops new model

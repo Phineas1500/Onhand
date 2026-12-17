@@ -707,6 +707,56 @@ try {
 	console.log("Free-tier worker regressions: PASS (tool failure reasons)");
 }
 
+// A prompt event's model calls as the browser saw them: how many, the time in
+// them, the time lost to calls that failed and were asked again, and why they
+// were asked again. They go in columns a Free chat event uses for its tokens
+// and its provider request id, which an extension event leaves empty. Only
+// "kind*count" entries pass, so free text never reaches Analytics Engine.
+{
+	const f = fixture();
+	const send = (data, ip) => worker.fetch(new Request("https://worker.test/v1/telemetry", {
+		method: "POST",
+		headers: { "Content-Type": "application/json", "CF-Connecting-IP": ip },
+		body: JSON.stringify({ event_name: "prompt_succeeded", client_id: "model-call-test-device", extension_version: "0.5.5", data: { source: "extension", result: "ok", ...data } }),
+	}), f.env, f.ctx);
+	assert.equal((await (await send({
+		duration_ms: 196500,
+		model_call_count: 8,
+		model_duration_ms: 126800,
+		model_retry_wait_ms: 91500,
+		model_retry_reasons: "no_reply*1,connection*2,the page said: secret text,Busy*1,timeout*1000",
+	}, "203.0.113.31")).json()).accepted, true);
+	await f.flush();
+	const event = f.events.find((point) => point.indexes[0] === "prompt_succeeded");
+	assert.equal(event.doubles[2], 196500);
+	assert.equal(event.doubles[6], 8, "model calls");
+	assert.equal(event.doubles[7], 126800, "time in model calls");
+	assert.equal(event.doubles[8], 91500, "time lost to retried calls");
+	assert.equal(event.doubles[9], 0, "the cost column stays empty on an extension event");
+	assert.equal(event.blobs[19], "no_reply*1,connection*2");
+	assert.doesNotMatch(JSON.stringify(event), /secret|page said/);
+	// The quota columns still hold the telemetry endpoint's own daily count.
+	assert.ok(event.doubles[4] >= 1 && event.doubles[5] > 0);
+
+	// Odd numbers are made whole and never negative; an older extension sends none.
+	const g = fixture();
+	const sendTo = (fx, data, ip) => worker.fetch(new Request("https://worker.test/v1/telemetry", {
+		method: "POST",
+		headers: { "Content-Type": "application/json", "CF-Connecting-IP": ip },
+		body: JSON.stringify({ event_name: "prompt_failed", client_id: "model-call-test-device-2", extension_version: "0.5.5", data: { source: "extension", result: "error", ...data } }),
+	}), fx.env, fx.ctx);
+	await sendTo(g, { model_call_count: 2.6, model_duration_ms: -400, model_retry_wait_ms: "abc", model_retry_reasons: 17 }, "203.0.113.32");
+	await g.flush();
+	const odd = g.events.find((point) => point.indexes[0] === "prompt_failed");
+	assert.deepEqual([odd.doubles[6], odd.doubles[7], odd.doubles[8], odd.blobs[19]], [3, 0, 0, ""]);
+	const h = fixture();
+	await sendTo(h, {}, "203.0.113.33");
+	await h.flush();
+	const older = h.events.find((point) => point.indexes[0] === "prompt_failed");
+	assert.deepEqual([older.doubles[6], older.doubles[7], older.doubles[8], older.blobs[19]], [0, 0, 0, ""]);
+	console.log("Free-tier worker regressions: PASS (model call timing)");
+}
+
 // A feature_used event names the feature in its result. Only an identifier
 // is written, so text sent there never reaches Analytics Engine.
 {
