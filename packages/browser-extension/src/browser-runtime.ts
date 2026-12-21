@@ -8006,6 +8006,15 @@ function describeRejectedApiKey(rawMessage: unknown, settings: any) {
 	return `${name} didn't accept your API key. Check that you copied the whole key and that it's still active in your ${name} account, then paste it again in Onhand's options.`;
 }
 
+// The model service in the reader's words: "Onhand's service", "ChatGPT", the
+// provider's name without "API".
+function readerModelServiceName(settings: any) {
+	const free = settings?.aiProvider === ONHAND_FREE_PROVIDER;
+	const provider = getSupportedApiProvider(String(settings?.aiProvider || ""));
+	const name = settings?.authMode === "oauth" ? "ChatGPT" : String(provider?.name || "").replace(/\s+API$/i, "").replace(/\s*\(beta\)$/i, "");
+	return { free, name, service: free ? "Onhand's service" : name || "The model service" };
+}
+
 // What the reader is told when something other than the model service
 // answered (describeModelReplyFailure). A filter's page says nothing they can
 // act on from the side panel, and "Stream ended without finish_reason" less.
@@ -8014,13 +8023,24 @@ function describeRejectedApiKey(rawMessage: unknown, settings: any) {
 function describeReplyNotFromService(rawMessage: unknown, settings: any) {
 	if (!isReplyNotFromService(rawMessage)) return "";
 	const status = Number(String(rawMessage).match(/\(HTTP (\d{3})\b/)?.[1] || 0);
-	const free = settings?.aiProvider === ONHAND_FREE_PROVIDER;
-	const provider = getSupportedApiProvider(String(settings?.aiProvider || ""));
-	const name = settings?.authMode === "oauth" ? "ChatGPT" : String(provider?.name || "").replace(/\s+API$/i, "").replace(/\s*\(beta\)$/i, "");
-	const service = free ? "Onhand's service" : name || "The model service";
+	const { free, name, service } = readerModelServiceName(settings);
 	if (status >= 500 || status === 429) return `${service} had a problem answering (HTTP ${status}). Ask again in a moment.`;
 	const address = free ? "api.useonhand.com" : name ? `${name}'s address` : "the model service's address";
 	return `${service} did not get this question: something else answered in its place. A web filter or security tool on this network usually does this. Try another network, or ask whoever manages this one to allow ${address}.`;
+}
+
+// A model call that was sent and heard nothing back before its limit
+// (withModelStreamIdleTimeout), on both tries. Nothing says whether the
+// request left this device; in the cases seen it had not reached the service.
+const NO_MODEL_REPLY = "The model did not reply";
+
+function isNoModelReply(error: unknown) {
+	return String((error as any)?.message || error || "").trim().startsWith(NO_MODEL_REPLY);
+}
+
+function describeNoModelReply(rawMessage: unknown, settings: any) {
+	if (!isNoModelReply(rawMessage)) return "";
+	return `${readerModelServiceName(settings).service} did not reply. Check your internet connection, then ask again.`;
 }
 
 // A stream the service started and that closed with no end: the answer so
@@ -8200,7 +8220,7 @@ function buildFinalAssistantReply(assistantText: string, finalError: Error | nul
 		return text ? `${text}\n\nVoice ended before this answer was completed.` : "Voice ended before an answer was completed. Ask the complete question again to continue.";
 	}
 	if (!finalError) return ensurePdfAbsenceReviewScope(text, request) || "(No reply generated.)";
-	const errorReply = `Error: ${describeRejectedApiKey(finalError.message, request?.settings) || describeReplyNotFromService(finalError.message, request?.settings) || describeConnectionError(finalError.message) || describeStreamCutOff(finalError.message) || humanizeProviderErrorMessage(finalError.message) || "Prompt failed."}`;
+	const errorReply = `Error: ${describeRejectedApiKey(finalError.message, request?.settings) || describeReplyNotFromService(finalError.message, request?.settings) || describeConnectionError(finalError.message) || describeNoModelReply(finalError.message, request?.settings) || describeStreamCutOff(finalError.message) || humanizeProviderErrorMessage(finalError.message) || "Prompt failed."}`;
 	const automatedRetryFailedBeforeFreshText =
 		Boolean(request?.pdfAnchorRetry || request?.pageSourceMarkerRetry || request?.blankReplyRetry) && !String(request?.reply || "").trim();
 	if (automatedRetryFailedBeforeFreshText) return errorReply;
@@ -14379,6 +14399,9 @@ export const __browserRuntimeTest = {
 	withModelStreamIdleTimeoutForTest: withModelStreamIdleTimeout,
 	recordModelCallForTest: recordModelCall,
 	noteModelRetryForTest: noteModelRetry,
+	modelFirstReplyTimeoutMsForTest: modelFirstReplyTimeoutMs,
+	firstReplyLimitForTest: firstReplyLimitFor,
+	modelRequestBytesForTest: modelRequestBytes,
 	summarizeModelCallsForTest: summarizeModelCalls,
 	collectResearchScaffoldingTabIdsForTest: collectResearchScaffoldingTabIds,
 	collectUncitedTurnMarkRemovalsForTest: collectUncitedTurnMarkRemovals,
@@ -14805,8 +14828,9 @@ type ModelCallRecord = {
 	durationMs: number;
 	// "stopped" is the reader's stop, not a failure.
 	outcome: "ok" | "error" | "stopped";
-	// The call ended because nothing arrived for MODEL_STREAM_IDLE_TIMEOUT_MS,
-	// and whether anything at all had arrived before that.
+	// The call ended because nothing arrived within its limit
+	// (MODEL_STREAM_IDLE_TIMEOUT_MS, or the shorter first-reply limit), and
+	// whether anything at all had arrived before that.
 	silent: boolean;
 	replied: boolean;
 };
@@ -14870,11 +14894,56 @@ function summarizeModelCalls(request: any) {
 // error is retried once by finalizeRequest's transient-provider retry.
 const MODEL_STREAM_IDLE_TIMEOUT_MS = 90_000;
 
+// A call that has heard nothing at all (no response, no event) is a different
+// case from a reply that stalls, and waiting 90 seconds for it helps nobody.
+// On 2026-12-20 a reader's two questions each failed after 192 seconds, two
+// such waits and the pause between them, while no request of theirs reached
+// the service (ONH-74). Measured on Onhand Free over 45 days: the slowest
+// answered call got its first reply after 16 seconds, the slowest with a small
+// request after 10, and the slowest connection uploaded about 8 KB a second.
+//
+// So a call there that has heard nothing is given 30 seconds, or longer when
+// its request is large: 15 seconds for everything but the upload, plus the
+// upload at 4 KB a second, half the slowest speed seen. No answered call in
+// those 45 days used more than two fifths of the limit this gives it. Never
+// longer than the stalled-reply limit. The size is the request the client library is about to
+// send (its onPayload hook); a call that does not report one keeps the
+// stalled-reply limit, as do the providers these timings were not measured on.
+const MODEL_FIRST_REPLY_TIMEOUT_MS = 30_000;
+const MODEL_FIRST_REPLY_BESIDES_UPLOAD_MS = 15_000;
+const MODEL_FIRST_REPLY_UPLOAD_BYTES_PER_SECOND = 4_000;
+
+function modelFirstReplyTimeoutMs(requestBytes: number) {
+	const bytes = Math.max(0, Number(requestBytes) || 0);
+	const uploadMs = (bytes / MODEL_FIRST_REPLY_UPLOAD_BYTES_PER_SECOND) * 1000;
+	return Math.round(Math.min(MODEL_STREAM_IDLE_TIMEOUT_MS, Math.max(MODEL_FIRST_REPLY_TIMEOUT_MS, MODEL_FIRST_REPLY_BESIDES_UPLOAD_MS + uploadMs)));
+}
+
+function firstReplyLimitFor(model: any): ((requestBytes: number) => number) | null {
+	return model?.provider === ONHAND_FREE_PROVIDER ? modelFirstReplyTimeoutMs : null;
+}
+
+// The bytes a request will put on the wire, near enough: its JSON as UTF-8.
+// A request that cannot be measured counts as too large to hurry.
+function modelRequestBytes(payload: unknown) {
+	try {
+		return new TextEncoder().encode(JSON.stringify(payload) || "").length;
+	} catch {
+		return Number.POSITIVE_INFINITY;
+	}
+}
+
 function emptyAssistantUsage() {
 	return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 }
 
-function withModelStreamIdleTimeout(model: any, options: any, startStream: (options: any) => any, idleTimeoutMs = MODEL_STREAM_IDLE_TIMEOUT_MS) {
+function withModelStreamIdleTimeout(
+	model: any,
+	options: any,
+	startStream: (options: any) => any,
+	idleTimeoutMs = MODEL_STREAM_IDLE_TIMEOUT_MS,
+	firstReplyLimit: ((requestBytes: number) => number) | null = firstReplyLimitFor(model),
+) {
 	const controller = new AbortController();
 	const outerSignal: AbortSignal | undefined = options?.signal;
 	const forwardAbort = () => controller.abort(outerSignal?.reason);
@@ -14892,6 +14961,8 @@ function withModelStreamIdleTimeout(model: any, options: any, startStream: (opti
 	let heard = false;
 	let wentSilent = false;
 	let told = false;
+	// The limit while nothing has come back, known once the request's size is.
+	let firstReplyMs = 0;
 	const tell = (failed: boolean) => {
 		if (told) return;
 		told = true;
@@ -14933,21 +15004,38 @@ function withModelStreamIdleTimeout(model: any, options: any, startStream: (opti
 	const resetTimer = () => {
 		if (finished) return;
 		clearTimeout(timer);
+		const replied = heard || Boolean(reply);
+		const limitMs = !replied && firstReplyMs > 0 ? Math.min(firstReplyMs, idleTimeoutMs) : idleTimeoutMs;
 		timer = setTimeout(() => {
 			wentSilent = true;
 			controller.abort(new Error("model stream idle timeout"));
-			fail(`The model stopped responding: no data for ${Math.round(idleTimeoutMs / 1000)}s, so the request timed out.`);
-		}, idleTimeoutMs);
+			const seconds = Math.round(limitMs / 1000);
+			fail(replied ? `The model stopped responding: no data for ${seconds}s, so the request timed out.` : `${NO_MODEL_REPLY}: nothing came back for ${seconds}s, so the request timed out.`);
+		}, limitMs);
 	};
 	const onProviderStreamEvent = options?.onProviderStreamEvent;
 	const onResponse = options?.onResponse;
+	const onPayload = options?.onPayload;
 	let input: any;
 	try {
 		input = startStream({
 			...options,
 			signal: controller.signal,
+			// The request as it is about to be sent: its size sets how long
+			// a call that hears nothing is given. What the caller's own hook
+			// returns is passed on as it is.
+			onPayload: async (payload: unknown, eventModel: any) => {
+				const next = await onPayload?.(payload, eventModel);
+				if (firstReplyLimit && !heard && !reply) {
+					firstReplyMs = Math.max(0, Number(firstReplyLimit(modelRequestBytes(next !== undefined ? next : payload))) || 0);
+					resetTimer();
+				}
+				return next;
+			},
 			onResponse: (response: any, eventModel: any) => {
 				reply = { status: Number(response?.status) || 0, contentType: String(response?.headers?.["content-type"] || "") };
+				// Something answered: from here the stalled-reply limit applies.
+				resetTimer();
 				return onResponse?.(response, eventModel);
 			},
 			// Raw provider events (e.g. reasoning progress) prove the call is alive
@@ -19469,6 +19557,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					await publishState({
 						status: connectionLost
 							? "Connection lost — trying again..."
+							: isNoModelReply(finalError) ? "No reply yet — trying again..."
 							: retryDelayMs > 5000 ? `Model provider rate limit — retrying in ${Math.ceil(retryDelayMs / 1000)} s...` : "Model provider is busy — retrying...",
 					});
 					await sleepUnlessAborted(retryDelayMs, activeRequest.abortController?.signal);

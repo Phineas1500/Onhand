@@ -93053,16 +93053,27 @@ function describeRejectedApiKey(rawMessage, settings2) {
   const name = provider2.name.replace(/\s+API$/i, "");
   return `${name} didn't accept your API key. Check that you copied the whole key and that it's still active in your ${name} account, then paste it again in Onhand's options.`;
 }
-function describeReplyNotFromService(rawMessage, settings2) {
-  if (!isReplyNotFromService(rawMessage)) return "";
-  const status = Number(String(rawMessage).match(/\(HTTP (\d{3})\b/)?.[1] || 0);
+function readerModelServiceName(settings2) {
   const free = settings2?.aiProvider === ONHAND_FREE_PROVIDER;
   const provider2 = getSupportedApiProvider(String(settings2?.aiProvider || ""));
   const name = settings2?.authMode === "oauth" ? "ChatGPT" : String(provider2?.name || "").replace(/\s+API$/i, "").replace(/\s*\(beta\)$/i, "");
-  const service = free ? "Onhand's service" : name || "The model service";
+  return { free, name, service: free ? "Onhand's service" : name || "The model service" };
+}
+function describeReplyNotFromService(rawMessage, settings2) {
+  if (!isReplyNotFromService(rawMessage)) return "";
+  const status = Number(String(rawMessage).match(/\(HTTP (\d{3})\b/)?.[1] || 0);
+  const { free, name, service } = readerModelServiceName(settings2);
   if (status >= 500 || status === 429) return `${service} had a problem answering (HTTP ${status}). Ask again in a moment.`;
   const address = free ? "api.useonhand.com" : name ? `${name}'s address` : "the model service's address";
   return `${service} did not get this question: something else answered in its place. A web filter or security tool on this network usually does this. Try another network, or ask whoever manages this one to allow ${address}.`;
+}
+var NO_MODEL_REPLY = "The model did not reply";
+function isNoModelReply(error2) {
+  return String(error2?.message || error2 || "").trim().startsWith(NO_MODEL_REPLY);
+}
+function describeNoModelReply(rawMessage, settings2) {
+  if (!isNoModelReply(rawMessage)) return "";
+  return `${readerModelServiceName(settings2).service} did not reply. Check your internet connection, then ask again.`;
 }
 function describeStreamCutOff(rawMessage) {
   return STREAM_ENDED_EARLY_PATTERN.test(String(rawMessage || "")) ? "The answer was cut off before it finished. Ask again." : "";
@@ -93206,7 +93217,7 @@ function buildFinalAssistantReply(assistantText, finalError, request2 = null) {
 Voice ended before this answer was completed.` : "Voice ended before an answer was completed. Ask the complete question again to continue.";
   }
   if (!finalError) return ensurePdfAbsenceReviewScope(text, request2) || "(No reply generated.)";
-  const errorReply = `Error: ${describeRejectedApiKey(finalError.message, request2?.settings) || describeReplyNotFromService(finalError.message, request2?.settings) || describeConnectionError(finalError.message) || describeStreamCutOff(finalError.message) || humanizeProviderErrorMessage(finalError.message) || "Prompt failed."}`;
+  const errorReply = `Error: ${describeRejectedApiKey(finalError.message, request2?.settings) || describeReplyNotFromService(finalError.message, request2?.settings) || describeConnectionError(finalError.message) || describeNoModelReply(finalError.message, request2?.settings) || describeStreamCutOff(finalError.message) || humanizeProviderErrorMessage(finalError.message) || "Prompt failed."}`;
   const automatedRetryFailedBeforeFreshText = Boolean(request2?.pdfAnchorRetry || request2?.pageSourceMarkerRetry || request2?.blankReplyRetry) && !String(request2?.reply || "").trim();
   if (automatedRetryFailedBeforeFreshText) return errorReply;
   if (!text) return errorReply;
@@ -97903,6 +97914,9 @@ var __browserRuntimeTest = {
   withModelStreamIdleTimeoutForTest: withModelStreamIdleTimeout,
   recordModelCallForTest: recordModelCall,
   noteModelRetryForTest: noteModelRetry,
+  modelFirstReplyTimeoutMsForTest: modelFirstReplyTimeoutMs,
+  firstReplyLimitForTest: firstReplyLimitFor,
+  modelRequestBytesForTest: modelRequestBytes,
   summarizeModelCallsForTest: summarizeModelCalls,
   collectResearchScaffoldingTabIdsForTest: collectResearchScaffoldingTabIds,
   collectUncitedTurnMarkRemovalsForTest: collectUncitedTurnMarkRemovals,
@@ -98339,10 +98353,28 @@ function summarizeModelCalls(request2) {
   };
 }
 var MODEL_STREAM_IDLE_TIMEOUT_MS = 9e4;
+var MODEL_FIRST_REPLY_TIMEOUT_MS = 3e4;
+var MODEL_FIRST_REPLY_BESIDES_UPLOAD_MS = 15e3;
+var MODEL_FIRST_REPLY_UPLOAD_BYTES_PER_SECOND = 4e3;
+function modelFirstReplyTimeoutMs(requestBytes) {
+  const bytes = Math.max(0, Number(requestBytes) || 0);
+  const uploadMs = bytes / MODEL_FIRST_REPLY_UPLOAD_BYTES_PER_SECOND * 1e3;
+  return Math.round(Math.min(MODEL_STREAM_IDLE_TIMEOUT_MS, Math.max(MODEL_FIRST_REPLY_TIMEOUT_MS, MODEL_FIRST_REPLY_BESIDES_UPLOAD_MS + uploadMs)));
+}
+function firstReplyLimitFor(model2) {
+  return model2?.provider === ONHAND_FREE_PROVIDER ? modelFirstReplyTimeoutMs : null;
+}
+function modelRequestBytes(payload) {
+  try {
+    return new TextEncoder().encode(JSON.stringify(payload) || "").length;
+  } catch {
+    return Number.POSITIVE_INFINITY;
+  }
+}
 function emptyAssistantUsage() {
   return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 }
-function withModelStreamIdleTimeout(model2, options, startStream, idleTimeoutMs = MODEL_STREAM_IDLE_TIMEOUT_MS) {
+function withModelStreamIdleTimeout(model2, options, startStream, idleTimeoutMs = MODEL_STREAM_IDLE_TIMEOUT_MS, firstReplyLimit = firstReplyLimitFor(model2)) {
   const controller = new AbortController();
   const outerSignal = options?.signal;
   const forwardAbort = () => controller.abort(outerSignal?.reason);
@@ -98357,6 +98389,7 @@ function withModelStreamIdleTimeout(model2, options, startStream, idleTimeoutMs 
   let heard = false;
   let wentSilent = false;
   let told = false;
+  let firstReplyMs = 0;
   const tell = (failed) => {
     if (told) return;
     told = true;
@@ -98399,21 +98432,37 @@ function withModelStreamIdleTimeout(model2, options, startStream, idleTimeoutMs 
   const resetTimer = () => {
     if (finished) return;
     clearTimeout(timer);
+    const replied = heard || Boolean(reply);
+    const limitMs = !replied && firstReplyMs > 0 ? Math.min(firstReplyMs, idleTimeoutMs) : idleTimeoutMs;
     timer = setTimeout(() => {
       wentSilent = true;
       controller.abort(new Error("model stream idle timeout"));
-      fail2(`The model stopped responding: no data for ${Math.round(idleTimeoutMs / 1e3)}s, so the request timed out.`);
-    }, idleTimeoutMs);
+      const seconds = Math.round(limitMs / 1e3);
+      fail2(replied ? `The model stopped responding: no data for ${seconds}s, so the request timed out.` : `${NO_MODEL_REPLY}: nothing came back for ${seconds}s, so the request timed out.`);
+    }, limitMs);
   };
   const onProviderStreamEvent = options?.onProviderStreamEvent;
   const onResponse = options?.onResponse;
+  const onPayload = options?.onPayload;
   let input;
   try {
     input = startStream({
       ...options,
       signal: controller.signal,
+      // The request as it is about to be sent: its size sets how long
+      // a call that hears nothing is given. What the caller's own hook
+      // returns is passed on as it is.
+      onPayload: async (payload, eventModel) => {
+        const next = await onPayload?.(payload, eventModel);
+        if (firstReplyLimit && !heard && !reply) {
+          firstReplyMs = Math.max(0, Number(firstReplyLimit(modelRequestBytes(next !== void 0 ? next : payload))) || 0);
+          resetTimer();
+        }
+        return next;
+      },
       onResponse: (response, eventModel) => {
         reply = { status: Number(response?.status) || 0, contentType: String(response?.headers?.["content-type"] || "") };
+        resetTimer();
         return onResponse?.(response, eventModel);
       },
       // Raw provider events (e.g. reasoning progress) prove the call is alive
@@ -102231,7 +102280,7 @@ ${notice}` : text;
       const providerDelayMs = providerRetryDelayMs(String(finalError?.message || finalError));
       const retryDelayMs = connectionLost ? CONNECTION_RETRY_DELAYS_MS[connectionRetries] : providerDelayMs !== null ? providerDelayMs + 1e3 : 1500;
       await publishState({
-        status: connectionLost ? "Connection lost \u2014 trying again..." : retryDelayMs > 5e3 ? `Model provider rate limit \u2014 retrying in ${Math.ceil(retryDelayMs / 1e3)} s...` : "Model provider is busy \u2014 retrying..."
+        status: connectionLost ? "Connection lost \u2014 trying again..." : isNoModelReply(finalError) ? "No reply yet \u2014 trying again..." : retryDelayMs > 5e3 ? `Model provider rate limit \u2014 retrying in ${Math.ceil(retryDelayMs / 1e3)} s...` : "Model provider is busy \u2014 retrying..."
       });
       await sleepUnlessAborted(retryDelayMs, activeRequest.abortController?.signal);
       if (!activeRequest.aborted) {
