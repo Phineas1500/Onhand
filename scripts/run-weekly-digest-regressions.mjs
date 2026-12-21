@@ -1,6 +1,7 @@
 // Regressions for the weekly Onhand Free digest (workers/weekly-digest).
 import assert from "node:assert/strict";
 import { buildDigest } from "../workers/weekly-digest/src/digest.mjs";
+import { SIGN_UP_ALERT_STATE_KEY, buildSignUpAlert, checkSignUps, signUpAlertDue, signUpAlertReasons, signUpAlertThresholds, summarizeSignUps } from "../workers/weekly-digest/src/sign-up-alert.mjs";
 
 const now = new Date("2026-10-26T13:00:00Z");
 const row = (fields) => ({ events: "1", auth_mode: "api-key", ai_provider: "onhand-free", ai_model: "unknown", turn_id: "unknown", session_id: "", user_agent: "chrome/chromeos", extension_version: "", country: "US", first_seen: "2026-10-24 15:00:00", last_seen: "2026-10-24 15:05:00", ...fields });
@@ -94,3 +95,113 @@ assert.match(withAnswerFeedback, /- 2026-10-24 {2}highlights were off \(gpt-6-lu
 assert.match(withAnswerFeedback, /- 2026-10-25 {2}wrong or made up\n/);
 assert.doesNotMatch(withAnswerFeedback, /our own test/, "reports from unpacked builds are left out");
 console.log("Weekly digest: counts, ChromeOS split, install list, test exclusion, still-installed installs, feature use, answer feedback and uninstall answers passed");
+
+// --- The hourly look at sign-ups (sign-up-alert.mjs) ------------------------
+{
+	const signUp = (fields) => ({ country: "US", client: "chrome/windows", event: "register_success", code: "", events: "1", ...fields });
+	const use = (fields) => ({ device_hash: "aaaaaaaa11111111", kind: "new", event: "chat_stream_complete", code: "", events: "1", cost: "0.001", ...fields });
+	const thresholds = signUpAlertThresholds({});
+	assert.deepEqual(thresholds, { signUps: 20, otherClients: 3 });
+	assert.deepEqual(signUpAlertThresholds({ SIGN_UP_ALERT_SIGN_UPS: "50", SIGN_UP_ALERT_OTHER_CLIENTS: "0" }), { signUps: 50, otherClients: 0 });
+	assert.deepEqual(signUpAlertThresholds({ SIGN_UP_ALERT_SIGN_UPS: "many", SIGN_UP_ALERT_OTHER_CLIENTS: "" }), { signUps: 20, otherClients: 3 });
+
+	// A usual day: a handful of sign-ups, all from browsers. Nothing to say.
+	const usual = summarizeSignUps([signUp({ events: "4" }), signUp({ country: "IN", client: "firefox/windows", events: "2" })], [use({ events: "30" })]);
+	assert.deepEqual([usual.signUps, usual.otherClientSignUps, usual.newDevices, usual.newDeviceCalls], [6, 0, 1, 30]);
+	assert.deepEqual(signUpAlertReasons(usual, thresholds), []);
+	assert.equal(signUpAlertDue(null, usual, [], 0), false);
+
+	// The day a program signed up devices: mostly one country, not a browser.
+	const burstRows = [
+		signUp({ country: "NL", client: "other", events: "36" }),
+		signUp({ country: "NL", client: "chrome/linux" }),
+		signUp({ events: "8" }),
+		signUp({ country: "NL", client: "other", event: "register_rate_limited", code: "other_clients_cap", events: "40" }),
+		signUp({ country: "DE", client: "firefox/windows", event: "register_rate_limited", code: "network_cap", events: "2" }),
+	];
+	const burstUse = [
+		use({ device_hash: "bbbbbbbb22222222", events: "120", cost: "0.4" }),
+		use({ device_hash: "cccccccc33333333", events: "70", cost: "0.1" }),
+		use({ device_hash: "cccccccc33333333", event: "chat_cost_quota_denied", code: "new_device_cost_cap", events: "9", cost: "0" }),
+		use({ device_hash: "dddddddd44444444", event: "chat_cost_quota_denied", code: "new_device_cost_cap", events: "3", cost: "0" }),
+		// Our own test device: left out.
+		use({ device_hash: "eeeeeeee55555555", events: "500", cost: "2" }),
+	];
+	const burst = summarizeSignUps(burstRows, burstUse, { testDeviceHashes: ["eeeeeeee"] });
+	assert.deepEqual([burst.signUps, burst.otherClientSignUps, burst.refusedOtherClients, burst.refusedNetwork], [45, 36, 40, 2]);
+	assert.deepEqual(burst.byCountry, [["NL", 37], ["US", 8]]);
+	assert.deepEqual([burst.newDevices, burst.newDeviceCalls, burst.refusedNewDevices, burst.refusedNewDeviceCount, burst.refusedDay], [2, 190, 12, 2, 0]);
+	assert.ok(Math.abs(burst.newDeviceCost - 0.5) < 1e-9);
+	const reasons = signUpAlertReasons(burst, thresholds);
+	assert.deepEqual(reasons, ["new_device_budget", "sign_ups", "other_clients"]);
+	const email = buildSignUpAlert(burst, reasons, thresholds);
+	assert.equal(email.subject, "Onhand Free is refusing new installs: their part of today's budget is used up");
+	assert.match(email.text, /Refused for the new devices' part of the budget: 12 model calls from 2 devices\. Devices from before, and signed-in ones, are still answered\./);
+	assert.match(email.text, /Sign-ups: 45 \(an email is sent from 20\)\n {2}from callers that are not a browser: 36 let through, 40 refused\n {2}refused for their network's daily limit: 2\n {2}by country: NL 37, US 8\n {2}by browser: other 36, chrome\/windows 8, chrome\/linux 1\n/);
+	assert.match(email.text, /190 model calls from 2 devices, \$0\.50/);
+	for (const hash of ["bbbbbbbb", "cccccccc", "dddddddd", "eeeeeeee"]) assert.equal(email.text.includes(hash), false, "the email names no device");
+	// Each reason on its own, and the subject the first of them gives.
+	const only = (fields) => ({ ...usual, ...fields });
+	assert.deepEqual(signUpAlertReasons(only({ signUps: 20 }), thresholds), ["sign_ups"]);
+	assert.deepEqual(signUpAlertReasons(only({ signUps: 19 }), thresholds), []);
+	assert.deepEqual(signUpAlertReasons(only({ otherClientSignUps: 1, refusedOtherClients: 2 }), thresholds), ["other_clients"]);
+	assert.deepEqual(signUpAlertReasons(only({ otherClientSignUps: 2 }), thresholds), []);
+	assert.deepEqual(signUpAlertReasons(only({ signUps: 500, otherClientSignUps: 9 }), { signUps: 0, otherClients: 0 }), [], "0 turns a reason off");
+	assert.deepEqual(signUpAlertReasons(only({ refusedDay: 1 }), { signUps: 0, otherClients: 0 }), ["day_budget"], "a refusal for the budget is always said");
+	assert.equal(buildSignUpAlert(only({ signUps: 31 }), ["sign_ups"]).subject, "Onhand Free: 31 sign-ups in the last 24 hours");
+	assert.equal(buildSignUpAlert(only({ otherClientSignUps: 3, refusedOtherClients: 4 }), ["other_clients"]).subject, "Onhand Free: sign-ups from outside a browser (3 let through, 4 refused)");
+	assert.match(buildSignUpAlert(only({ refusedDay: 7, refusedDayDevices: 3 }), ["day_budget"]).text, /Refused for the whole day's budget: 7 model calls from 3 devices\./);
+
+	// When an email is due: once, then daily while it lasts, sooner if it doubles or a new reason joins.
+	const hour = 3_600_000;
+	const sentAt = Date.parse("2026-11-03T03:17:00Z");
+	const last = { at: sentAt, reasons: ["sign_ups"], signUps: 25 };
+	assert.equal(signUpAlertDue(null, burst, reasons, sentAt), true);
+	assert.equal(signUpAlertDue(last, only({ signUps: 30 }), ["sign_ups"], sentAt + hour), false);
+	assert.equal(signUpAlertDue(last, only({ signUps: 50 }), ["sign_ups"], sentAt + hour), true, "doubled since the last email");
+	assert.equal(signUpAlertDue(last, only({ signUps: 30 }), ["sign_ups", "other_clients"], sentAt + hour), true, "a reason the last email did not have");
+	assert.equal(signUpAlertDue(last, only({ signUps: 30 }), ["sign_ups"], sentAt + 24 * hour), true, "still going a day later");
+	assert.equal(signUpAlertDue(last, usual, [], sentAt + 24 * hour), false);
+
+	// One whole check, with stand-ins for the queries, the note and the email.
+	const setUp = ({ signUps = burstRows, usage = burstUse, failUse = false, failSend = false } = {}) => {
+		const state = { sent: [], notes: new Map(), queries: 0 };
+		return { state, args: {
+			env: {}, dataset: "onhand_events", testDeviceHashes: ["eeeeeeee"],
+			query: async (sql) => {
+				state.queries += 1;
+				assert.match(sql, /FROM onhand_events/);
+				if (/register_success/.test(sql)) return signUps;
+				if (failUse) throw new Error("query failed");
+				return usage;
+			},
+			kv: { async get(key, type) { assert.equal(type, "json"); return state.notes.has(key) ? JSON.parse(state.notes.get(key)) : null; }, async put(key, value, options) { assert.ok(options.expirationTtl > 86_400); state.notes.set(key, value); } },
+			send: async (message) => { if (failSend) throw new Error("send failed"); state.sent.push(message); },
+		} };
+	};
+	const first = setUp();
+	const now = new Date(sentAt);
+	assert.deepEqual((await checkSignUps({ ...first.args, now })).sent, true);
+	assert.equal(first.state.sent.length, 1);
+	assert.deepEqual(JSON.parse(first.state.notes.get(SIGN_UP_ALERT_STATE_KEY)), { at: sentAt, reasons: ["new_device_budget", "sign_ups", "other_clients"], signUps: 45 });
+	assert.equal((await checkSignUps({ ...first.args, now: new Date(sentAt + hour) })).sent, false, "the next hour says nothing new");
+	assert.equal((await checkSignUps({ ...first.args, now: new Date(sentAt + 25 * hour) })).sent, true);
+	assert.equal(first.state.sent.length, 2);
+	// A quiet day sends nothing and notes nothing.
+	const quiet = setUp({ signUps: [signUp({ events: "4" })], usage: [use({ events: "30" })] });
+	assert.deepEqual(await checkSignUps({ ...quiet.args, now }).then((result) => [result.sent, result.reasons]), [false, []]);
+	assert.deepEqual([quiet.state.sent.length, quiet.state.notes.size], [0, 0]);
+	// The sign-up count stands when the second query fails.
+	const half = setUp({ failUse: true });
+	const halfResult = await checkSignUps({ ...half.args, now });
+	assert.deepEqual([halfResult.sent, halfResult.reasons], [true, ["sign_ups", "other_clients"]]);
+	// An email that did not go is tried again: nothing is noted.
+	const unsent = setUp({ failSend: true });
+	await assert.rejects(checkSignUps({ ...unsent.args, now }), /send failed/);
+	assert.equal(unsent.state.notes.size, 0);
+	// A note that cannot be read does not stop the email.
+	const unread = setUp();
+	unread.args.kv.get = async () => { throw new Error("kv down"); };
+	assert.equal((await checkSignUps({ ...unread.args, now })).sent, true);
+	console.log("Sign-up alert: counts, reasons, wording, when an email is due, and a whole check passed");
+}

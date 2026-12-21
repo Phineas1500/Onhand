@@ -38,6 +38,16 @@ export class DailyCostLedger {
 		return (await this.storage.get("total")) || 0;
 	}
 
+	// The day's spend, and how much of it is new devices' (admit below), with
+	// what their requests still running have set aside.
+	async spend(day) {
+		await this.initialize(day);
+		return {
+			total: (await this.storage.get("total")) || 0,
+			newDevices: ((await this.storage.get("newTotal")) || 0) + ((await this.storage.get("newReserved")) || 0),
+		};
+	}
+
 	// Where a count is kept in this day's storage. A kind of count added after
 	// the ledger has nothing carried over from KV, and uses this alone.
 	async counterStorageKey(key) {
@@ -81,7 +91,15 @@ export class DailyCostLedger {
 	//
 	// extraKey names how many times the account has added more calls to its
 	// day (addExtra below), each adding extraSize to both of its limits.
-	async admit({ day, id, deviceHash, dailyKey, turnKey, dailyCap, turnCap, costCap, reserve, concurrencyCap, deviceConcurrencyCap, accountKey = "", accountCap = 0, extraKey = "", extraSize = 0 }) {
+	//
+	// newDevice marks a request from a device that signed up a short while ago
+	// and is not signed in to an account. Such requests share the day's budget
+	// with everyone, and are also held to newDeviceCostCap together, a part of
+	// it: however many devices are signed up in a day, the rest of the budget
+	// stays for the devices that were there before and for signed-in ones.
+	// Their spend and their holds are kept beside the day's (newTotal,
+	// newReserved) and move with them in settle and record.
+	async admit({ day, id, deviceHash, dailyKey, turnKey, dailyCap, turnCap, costCap, reserve, concurrencyCap, deviceConcurrencyCap, accountKey = "", accountCap = 0, extraKey = "", extraSize = 0, newDevice = false, newDeviceCostCap = Infinity }) {
 		await this.initialize(day);
 		if (!id || !deviceHash || !(reserve > 0) || !Number.isFinite(reserve)) throw new Error("Invalid admission");
 		const [dailyCounter, turnCounter, accountCounter] = await this.counterSeeds([dailyKey, turnKey, accountKey]);
@@ -99,6 +117,9 @@ export class DailyCostLedger {
 			const turnCurrent = turnKey ? (await txn.get(turnCounter.storageKey)) ?? turnCounter.seed : 0;
 			const accountCurrent = accountKey ? (await txn.get(accountCounter.storageKey)) ?? accountCounter.seed : 0;
 			if (total + reserved + reserve > costCap + 1e-10) return { allowed: false, reason: "daily_cost_cap", current: total + reserved, cap: costCap };
+			const newReserved = newDevice ? (await txn.get("newReserved")) || 0 : 0;
+			const newSpent = newDevice ? ((await txn.get("newTotal")) || 0) + newReserved : 0;
+			if (newDevice && newSpent + reserve > newDeviceCostCap + 1e-10) return { allowed: false, reason: "new_device_cost_cap", current: newSpent, cap: newDeviceCostCap };
 			const added = extraStorageKey ? ((await txn.get(extraStorageKey)) || 0) * extraSize : 0;
 			if (current >= dailyCap + added) return { allowed: false, reason: "daily_request_cap", current, cap: dailyCap + added };
 			if (accountKey && accountCurrent >= accountCap + added) return { allowed: false, reason: "daily_request_cap", current: accountCurrent, cap: accountCap + added };
@@ -107,12 +128,13 @@ export class DailyCostLedger {
 			const expiresAt = Date.now() + REQUEST_LEASE_MS;
 			const admission = { allowed: true, current: current + 1, turnCurrent: turnKey ? turnCurrent + 1 : 0, expiresAt };
 			await txn.put({
-				[`request:${id}`]: { day, id, deviceHash, reserve, active: true, expiresAt, generationId: "", admission },
+				[`request:${id}`]: { day, id, deviceHash, reserve, active: true, expiresAt, generationId: "", admission, ...(newDevice ? { newDevice: true } : {}) },
 				[`lease:${id}`]: expiresAt,
 				[dailyCounter.storageKey]: current + 1,
 				...(turnKey ? { [turnCounter.storageKey]: turnCurrent + 1 } : {}),
 				...(accountKey ? { [accountCounter.storageKey]: accountCurrent + 1 } : {}),
 				reserved: reserved + reserve, active: active + 1, [`active:${deviceHash}`]: deviceActive + 1,
+				...(newDevice ? { newReserved: newReserved + reserve } : {}),
 			});
 			const alarm = await txn.getAlarm();
 			if (alarm == null || alarm > expiresAt) await txn.setAlarm(expiresAt);
@@ -200,6 +222,7 @@ export class DailyCostLedger {
 			const delta = amount - previous - provisional;
 			const total = ((await txn.get("total")) || 0) + delta;
 			await txn.put({ [`charge:${chargeId}`]: amount, total });
+			if (row.newDevice && delta) await txn.put("newTotal", Math.max(0, ((await txn.get("newTotal")) || 0) + delta));
 			if (provisional) await txn.delete(`charge:${id}`);
 			row.resolved ||= resolved || noCharge;
 			// A known partial charge replaces only that much of the hold. Uncertain
@@ -207,6 +230,7 @@ export class DailyCostLedger {
 			const remaining = row.resolved ? 0 : Math.max(0, row.reserve - amount);
 			const oldHold = row.hold ?? row.reserve;
 			await txn.put("reserved", Math.max(0, ((await txn.get("reserved")) || 0) + remaining - oldHold));
+			if (row.newDevice) await txn.put("newReserved", Math.max(0, ((await txn.get("newReserved")) || 0) + remaining - oldHold));
 			row.hold = remaining;
 			await txn.put(`request:${id}`, row);
 			if (!row.resolved && row.generationId) {
@@ -226,7 +250,9 @@ export class DailyCostLedger {
 		});
 	}
 
-	async record({ day, id, generationId = "", cost, reconcile = false, adjustmentPoint = null }) {
+	// newDevice: the charge is a new device's (admit above), for spend that
+	// does not go through an admission.
+	async record({ day, id, generationId = "", cost, reconcile = false, adjustmentPoint = null, newDevice = false }) {
 		await this.initialize(day);
 		if (!id || typeof id !== "string" || id.length > 160) throw new Error("Invalid accounting id");
 		const amount = typeof cost === "number" && Number.isFinite(cost) && cost >= 0 ? cost : 0;
@@ -239,11 +265,12 @@ export class DailyCostLedger {
 			const delta = Math.max(0, amount - previous);
 			const total = current + delta;
 			await txn.put({ [key]: Math.max(previous, amount), total });
+			if (newDevice && delta) await txn.put("newTotal", ((await txn.get("newTotal")) || 0) + delta);
 			const pendingKey = `pending:${id}`;
 			if (reconcile && generationId) {
 				const pending = await txn.get(pendingKey);
 				if (!pending) {
-					await txn.put(pendingKey, { day, id, generationId, attempts: 0, adjustmentPoint });
+					await txn.put(pendingKey, { day, id, generationId, attempts: 0, adjustmentPoint, ...(newDevice ? { newDevice: true } : {}) });
 				}
 				const alarm = await txn.getAlarm();
 				const next = Date.now() + RECONCILIATION_DELAY_MS;

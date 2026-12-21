@@ -1,9 +1,14 @@
-// Weekly email digest of real Onhand Free usage, and the usage dashboard (see
-// docs/FREE_TIER_OPS.md).
+// Weekly email digest of real Onhand Free usage, the usage dashboard, and an
+// hourly check that emails when sign-ups jump (see docs/FREE_TIER_OPS.md).
 import { EmailMessage } from "cloudflare:email";
 import { handleDashboardRequest } from "./dashboard.mjs";
 import { buildDigest, digestSql, featureDigestSql } from "./digest.mjs";
 import { listFeedback } from "./feedback.mjs";
+import { checkSignUps } from "./sign-up-alert.mjs";
+
+// The hourly trigger in wrangler.toml, as written there. Any other trigger
+// is the weekly digest's.
+const SIGN_UP_CHECK_CRON = "17 * * * *";
 
 async function queryUsage(env, sql) {
 	const response = await fetch(`https://api.cloudflare.com/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/analytics_engine/sql`, {
@@ -17,9 +22,9 @@ async function queryUsage(env, sql) {
 	return Array.isArray(parsed.data) ? parsed.data : [];
 }
 
-function mimeMessage({ from, to, subject, text }) {
+function mimeMessage({ from, to, subject, text, name = "Onhand digest" }) {
 	return [
-		`From: Onhand digest <${from}>`,
+		`From: ${name} <${from}>`,
 		`To: ${to}`,
 		`Subject: ${subject}`,
 		`Date: ${new Date().toUTCString()}`,
@@ -49,16 +54,33 @@ async function sendDigest(env) {
 	return subject;
 }
 
+// Looks at the last day's sign-ups and emails if they call for it (see
+// sign-up-alert.mjs). Answers what it found, in counts.
+async function checkSignUpsNow(env) {
+	return await checkSignUps({
+		env,
+		dataset: env.ANALYTICS_DATASET || "onhand_events",
+		query: (sql) => queryUsage(env, sql),
+		kv: env.FREE_TIER_KV,
+		testDeviceHashes: String(env.TEST_DEVICE_HASHES || "").split(",").map((hash) => hash.trim()).filter(Boolean),
+		send: ({ subject, text }) => env.DIGEST_EMAIL.send(new EmailMessage(env.DIGEST_FROM, env.DIGEST_TO, mimeMessage({ from: env.DIGEST_FROM, to: env.DIGEST_TO, subject, text, name: "Onhand alert" }))),
+	});
+}
+
 export default {
 	async scheduled(event, env, ctx) {
-		ctx.waitUntil(sendDigest(env));
+		ctx.waitUntil(event.cron === SIGN_UP_CHECK_CRON
+			? checkSignUpsNow(env).catch((error) => { console.error("sign_up_check_failed", String(error?.message || error).slice(0, 200)); })
+			: sendDigest(env));
 	},
-	// Sends a digest now, for testing: POST with the trigger secret. Anything
-	// else is the usage dashboard on its own host, or nothing at all.
+	// Sends a digest now, for testing: POST with the trigger secret. The same
+	// to /check-sign-ups runs the hourly check now. Anything else is the usage
+	// dashboard on its own host, or nothing at all.
 	async fetch(request, env) {
 		const authorized = request.method === "POST" && env.DIGEST_TRIGGER_SECRET && request.headers.get("Authorization") === `Bearer ${env.DIGEST_TRIGGER_SECRET}`;
 		if (!authorized) return (await handleDashboardRequest(request, env)) || new Response("Not found", { status: 404 });
 		try {
+			if (new URL(request.url).pathname === "/check-sign-ups") return Response.json({ ok: true, ...(await checkSignUpsNow(env)) });
 			return Response.json({ ok: true, subject: await sendDigest(env) });
 		} catch (error) {
 			return Response.json({ ok: false, error: String(error?.message || error) }, { status: 500 });

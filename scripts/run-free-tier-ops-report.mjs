@@ -38,6 +38,10 @@ const DEFAULT_THRESHOLDS = {
 	maxBrowserRunJsFailures: 0,
 	maxBrowserRunJsEvents: 10,
 	maxHeavyTurns: 5,
+	// Sign-ups in one UTC day, and sign-ups by a caller that is not a browser,
+	// which no install makes.
+	maxSignUpsPerDay: 20,
+	maxOtherClientSignUps: 0,
 };
 
 function parseArgs(argv) {
@@ -153,6 +157,14 @@ function parseArgs(argv) {
 			args.thresholds.maxBrowserRunJsEvents = parseNonNegativeNumber(value, "--max-browser-run-js-events=");
 			continue;
 		}
+		if (value.startsWith("--max-sign-ups-per-day=")) {
+			args.thresholds.maxSignUpsPerDay = parseNonNegativeNumber(value, "--max-sign-ups-per-day=");
+			continue;
+		}
+		if (value.startsWith("--max-other-client-sign-ups=")) {
+			args.thresholds.maxOtherClientSignUps = parseNonNegativeNumber(value, "--max-other-client-sign-ups=");
+			continue;
+		}
 		if (value.startsWith("--max-heavy-turns=")) {
 			args.thresholds.maxHeavyTurns = parseNonNegativeNumber(value, "--max-heavy-turns=");
 			continue;
@@ -207,6 +219,9 @@ Threshold options:
   --max-browser-run-js-events=<n>
                                   Default ${DEFAULT_THRESHOLDS.maxBrowserRunJsEvents}
   --max-heavy-turns=<n>          Default ${DEFAULT_THRESHOLDS.maxHeavyTurns}
+  --max-sign-ups-per-day=<n>     Default ${DEFAULT_THRESHOLDS.maxSignUpsPerDay}
+  --max-other-client-sign-ups=<n>
+                                 Default ${DEFAULT_THRESHOLDS.maxOtherClientSignUps}
 
 Threshold env overrides:
   FREE_TIER_HEALTH_SOURCES
@@ -236,6 +251,8 @@ function buildDefaultThresholds() {
 		maxBrowserRunJsFailures: readThresholdEnv("FREE_TIER_ALERT_MAX_BROWSER_RUN_JS_FAILURES", DEFAULT_THRESHOLDS.maxBrowserRunJsFailures),
 		maxBrowserRunJsEvents: readThresholdEnv("FREE_TIER_ALERT_MAX_BROWSER_RUN_JS_EVENTS", DEFAULT_THRESHOLDS.maxBrowserRunJsEvents),
 		maxHeavyTurns: readThresholdEnv("FREE_TIER_ALERT_MAX_HEAVY_TURNS", DEFAULT_THRESHOLDS.maxHeavyTurns),
+		maxSignUpsPerDay: readThresholdEnv("FREE_TIER_ALERT_MAX_SIGN_UPS_PER_DAY", DEFAULT_THRESHOLDS.maxSignUpsPerDay),
+		maxOtherClientSignUps: readThresholdEnv("FREE_TIER_ALERT_MAX_OTHER_CLIENT_SIGN_UPS", DEFAULT_THRESHOLDS.maxOtherClientSignUps),
 	};
 }
 
@@ -590,6 +607,24 @@ ORDER BY final_tool_failures DESC, recovered_tool_failures DESC, prompts DESC
 LIMIT ${limit}`,
 		},
 		{
+			name: "sign_ups",
+			description: "Onhand Free sign-ups and refused sign-ups by UTC day, country and kind of browser ('other' and 'unknown' are not browsers).",
+			sql: `
+SELECT
+  toDate(timestamp) AS day,
+  blob6 AS country,
+  blob8 AS user_agent,
+  blob1 AS event,
+  blob15 AS error_code,
+  SUM(_sample_interval) AS events
+FROM ${dataset}
+WHERE ${where}
+  AND blob1 IN ('register_success', 'register_rate_limited', 'register_denied')
+GROUP BY day, country, user_agent, event, error_code
+ORDER BY day DESC, events DESC
+LIMIT ${limit}`,
+		},
+		{
 			name: "event_delivery",
 			description: "Extension diagnostics events by how many tries it took to deliver them (Onhand 0.5.0 and later; unpacked builds left out).",
 			sql: `
@@ -656,6 +691,7 @@ async function runReport(args) {
 	sections.error_classification = classifyErrorRows(sections.top_errors, likelyTestDeviceHashes);
 	sections.tool_reliability_classification = classifyToolReliabilityRows(sections.tool_reliability);
 	sections.usage_summary = summarizeUsageDevices(sections.usage_devices, testDeviceHashes, args.days);
+	sections.sign_up_days = summarizeSignUpDays(sections.sign_ups);
 
 	const report = { plan, sections };
 	if (checksEnabled) report.checks = evaluateChecks(report, args.thresholds);
@@ -779,6 +815,9 @@ function evaluateChecks(report, thresholds) {
 	const browserRunJsFailures = sumRows(browserRunJs, "events", (row) => row.event === "browser_run_js_failed");
 	const browserRunJsEvents = sumRows(browserRunJs, "events", (row) => row.event === "browser_run_js_started");
 	const heavyTurns = sumRows(guardrailEvents, "events", (row) => row.event === "free_tier_heavy_turn");
+	const signUpDays = sections.sign_up_days || summarizeSignUpDays(sections.sign_ups);
+	const mostSignUpsInADay = Math.max(0, ...signUpDays.map((row) => row.sign_ups));
+	const otherClientSignUps = sumRows(signUpDays, "other_client_sign_ups");
 
 	addThresholdCheck(checks, {
 		metric: "avg_daily_cost_usd",
@@ -856,6 +895,20 @@ function evaluateChecks(report, thresholds) {
 		limit: thresholds.maxHeavyTurns,
 		severity: "warn",
 		message: "Warning-only heavy-turn guardrail events.",
+	});
+	addThresholdCheck(checks, {
+		metric: "most_sign_ups_in_a_day",
+		actual: mostSignUpsInADay,
+		limit: thresholds.maxSignUpsPerDay,
+		severity: "warn",
+		message: "The most Onhand Free sign-ups in one UTC day of the range. A jump can be a program signing up devices: see the Sign-ups By Day table.",
+	});
+	addThresholdCheck(checks, {
+		metric: "other_client_sign_ups",
+		actual: otherClientSignUps,
+		limit: thresholds.maxOtherClientSignUps,
+		severity: "warn",
+		message: "Sign-ups let through from callers that are not a browser. The extension never makes one.",
 	});
 
 	return checks;
@@ -995,6 +1048,8 @@ function renderMarkdown(report) {
 	addTable(lines, "Model Provider Health", report.sections.model_provider_health, ["source", "event", "model", "provider", "result", "events", "cost", "total_tokens", "avg_ms", "p95_ms"]);
 	addTable(lines, "Upstream Retries", report.sections.upstream_retries, ["source", "model", "provider", "error_code", "turn_id", "session_id", "device_hash", "events", "last_seen"]);
 	addTable(lines, "Turn Costs", report.sections.turn_costs, ["source", "turn_id", "session_id", "model", "provider", "model_calls", "cost", "total_tokens", "prompt_tokens", "completion_tokens", "total_ms", "last_seen"]);
+	addTable(lines, "Sign-ups By Day", report.sections.sign_up_days, ["day", "sign_ups", "other_client_sign_ups", "refused_other_clients", "refused_network", "refused_region", "top_country", "top_country_sign_ups"]);
+	addTable(lines, "Sign-ups", report.sections.sign_ups, ["day", "country", "user_agent", "event", "error_code", "events"]);
 	addTable(lines, "Quota Classification", report.sections.quota_classification, ["source", "event", "classification", "error_code", "turn_id", "session_id", "device_hash", "events", "max_current", "cap", "last_seen"]);
 	addTable(lines, "Quota And Rejections", report.sections.quota_and_rejections, ["source", "event", "error_code", "turn_id", "session_id", "device_hash", "events", "max_current", "cap", "last_seen"]);
 	addTable(lines, "Guardrail Events", report.sections.guardrail_events, ["source", "event", "result", "reason", "model", "provider", "events", "max_current", "cap", "cost", "total_tokens", "max_turn_model_calls"]);
@@ -1076,6 +1131,32 @@ function isUnattributedExtensionError(row) {
 function isProviderErrorRow(row) {
 	const event = String(row?.event || "");
 	return event === "chat_stream_error" || event === "chat_upstream_response" || event === "chat_request_rejected";
+}
+
+// One row a UTC day: sign-ups, how many of them were not from a browser, the
+// sign-ups refused and why, and the country with the most.
+function summarizeSignUpDays(rows) {
+	const days = new Map();
+	for (const row of Array.isArray(rows) ? rows : []) {
+		const day = String(row.day || "").slice(0, 10);
+		if (!day) continue;
+		if (!days.has(day)) days.set(day, { day, sign_ups: 0, other_client_sign_ups: 0, refused_other_clients: 0, refused_network: 0, refused_region: 0, countries: new Map() });
+		const entry = days.get(day);
+		const events = numberValue(row.events);
+		const notABrowser = row.user_agent === "other" || row.user_agent === "unknown";
+		if (row.event === "register_success") {
+			entry.sign_ups += events;
+			if (notABrowser) entry.other_client_sign_ups += events;
+			entry.countries.set(row.country || "unknown", (entry.countries.get(row.country || "unknown") || 0) + events);
+		} else if (row.event === "register_rate_limited") {
+			if (row.error_code === "other_clients_cap") entry.refused_other_clients += events;
+			else entry.refused_network += events;
+		} else if (row.event === "register_denied") entry.refused_region += events;
+	}
+	return [...days.values()].sort((a, b) => b.day.localeCompare(a.day)).map(({ countries, ...entry }) => {
+		const [topCountry = "", topCount = 0] = [...countries].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0] || [];
+		return { ...entry, top_country: topCountry, top_country_sign_ups: topCount };
+	});
 }
 
 function classifyQuotaRows(rows, testDeviceHashes = []) {
@@ -1291,7 +1372,7 @@ function maskAccountId(value) {
 	return text.length <= 8 ? "set" : `${text.slice(0, 4)}...${text.slice(-4)}`;
 }
 
-export { classifyQuotaRows, findLikelyTestDevices, summarizeUsageDevices };
+export { classifyQuotaRows, evaluateChecks, findLikelyTestDevices, summarizeSignUpDays, summarizeUsageDevices };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
 	try {
