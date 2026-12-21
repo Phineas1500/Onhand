@@ -8,6 +8,14 @@
 // releases sees the newest few lines.
 globalThis.ONHAND_WHATS_NEW = Object.freeze([
 	{
+		version: "0.5.5",
+		items: [
+			"Highlights land on the right row in tables, logs and lists whose rows read almost the same.",
+			"Far less scrolling through your page when a passage or an earlier highlight is no longer on it.",
+			"Onhand Free: when no reply comes, Onhand asks again sooner. If that fails too, it tells you to check your connection.",
+		],
+	},
+	{
 		version: "0.5.4",
 		items: [
 			"Chrome and Edge: Onhand reads pages and opens sign-in PDFs where developer tools are turned off, as on many school Chromebooks.",
