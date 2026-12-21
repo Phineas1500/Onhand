@@ -88975,6 +88975,7 @@ function trimHighlightCandidateBeforeFormulaNoise(value) {
   if (colonFormula?.[1]) return colonFormula[1].trim();
   return text;
 }
+var FORMULA_NOISE_PATTERN = /[=∫∏∑√≈≤≥<>|∣\\{}_^]/u;
 var HIGHLIGHT_RETRY_MAX_CANDIDATES = 5;
 var HIGHLIGHT_RETRY_MAX_CHARS = 180;
 var HIGHLIGHT_FAILURE_ABORT_LIMIT = 4;
@@ -88982,6 +88983,7 @@ var COMPACT_TEACHING_HIGHLIGHT_FAILURE_ABORT_LIMIT = 3;
 var HIGHLIGHT_SKIP_ORIGINAL_OVER_CHARS = 320;
 var HIGHLIGHT_COMMAND_TIMEOUT_MS = 6e3;
 var HIGHLIGHT_TOOL_CALL_TIMEOUT_MS = 12e3;
+var MARK_PARTS_RESERVED_MS = 2e3;
 var MISSING_ANNOTATION_RESTORE_TIMEOUT_MS = 3e4;
 var HIGHLIGHT_SCAN_DEADLINE_MS = 8e3;
 function highlightRetryBudgetSpent(deadline, now = Date.now()) {
@@ -89135,7 +89137,7 @@ function buildHighlightRetryCandidates(value) {
   if (!raw) return [];
   const hasListShape = /(?:^|\n)\s*(?:[-*•]|\d+[.)])\s+\S/u.test(raw);
   const hasMultipleLines = raw.split(/\r?\n/).filter((line) => line.trim()).length > 1;
-  const hasFormulaNoise = /[=∫∏∑√≈≤≥<>|∣\\{}_^]/u.test(raw);
+  const hasFormulaNoise = FORMULA_NOISE_PATTERN.test(raw);
   const retryLimit = hasFormulaNoise ? 2 : HIGHLIGHT_RETRY_MAX_CANDIDATES;
   const candidates = [];
   const addCandidate = (candidate) => {
@@ -91505,6 +91507,7 @@ function readMissedQuoteVerdict(answer, pieces, heldText) {
   if (!item || item.unsure === true || !(Number(item.pieces) > 0)) return null;
   return {
     pageHoldsNone: Number(item.found) === 0,
+    pageHoldsAll: Number(item.found) >= Number(item.pieces),
     held: pieces.some((piece) => {
       const compact = compactForStillShown(piece);
       return Boolean(compact) && heldText.includes(compact);
@@ -97488,6 +97491,13 @@ function orderedSignificantWordOverlap(proposed, candidate) {
   }
   return previous[right.length] / left.length;
 }
+function keepsNumbersOf(passage, wording) {
+  const numbersIn = (value) => normalizeEntityText(normalizeHighlightRetryCandidate(value).replace(/\[\d{1,3}\]/g, " ")).split(" ").filter((word) => new RegExp("\\p{N}", "u").test(word));
+  const wanted = numbersIn(passage);
+  let next = 0;
+  for (const number of numbersIn(wording)) if (next < wanted.length && number === wanted[next]) next += 1;
+  return next === wanted.length;
+}
 function findRecentReadableExactPhrase(request2, proposed) {
   const blocks = recentReadableTraceBlocks(request2);
   const proposedText = String(proposed || "").trim();
@@ -97499,6 +97509,12 @@ function findRecentReadableExactPhrase(request2, proposed) {
       if (looseHighlightMatchText(candidate) === proposedLoose) return candidate !== proposedText ? candidate : "";
     }
   }
+  const readLoose = blocks.map(looseHighlightMatchText).join(" ");
+  const timesRead = (loose) => readLoose.split(loose).length - 1;
+  const heldAsQuoted = readLoose.includes(proposedLoose);
+  const hasFormula = FORMULA_NOISE_PATTERN.test(proposedText);
+  const mayBeCut = hasFormula || !blocks.join(" ").toLowerCase().includes(proposedText.replace(/\s+/g, " ").toLowerCase());
+  let nearest = { text: "", loose: "", score: 0, tied: false };
   for (const block of blocks) {
     for (const candidate of splitReadablePhraseCandidates(block)) {
       const candidateLoose = looseHighlightMatchText(candidate);
@@ -97509,15 +97525,23 @@ function findRecentReadableExactPhrase(request2, proposed) {
         continue;
       }
       if (candidateLoose.includes(proposedLoose)) {
-        if (!looksLikeCompleteSentence(proposedText)) return candidate;
+        if (!looksLikeCompleteSentence(proposedText) && keepsNumbersOf(proposedText, candidate)) return candidate;
         continue;
       }
-      if (proposedLoose.includes(candidateLoose) && canRewriteToContainedReadablePhrase(candidate, proposedText)) return candidate;
+      if (proposedLoose.includes(candidateLoose) && canRewriteToContainedReadablePhrase(candidate, proposedText)) {
+        if (heldAsQuoted ? mayBeCut && timesRead(candidateLoose) <= timesRead(proposedLoose) : hasFormula || keepsNumbersOf(proposedText, candidate)) return candidate;
+        continue;
+      }
+      if (heldAsQuoted || !keepsNumbersOf(proposedText, candidate)) continue;
       if (looksLikeCompleteSentence(proposedText) && entityWords(candidate).length > entityWords(proposedText).length + 3) continue;
-      if (significantWordOverlap(proposedText, candidate) >= 0.82 && orderedSignificantWordOverlap(proposedText, candidate) >= 0.82) return candidate;
+      const ordered = orderedSignificantWordOverlap(proposedText, candidate);
+      if (significantWordOverlap(proposedText, candidate) < 0.82 || ordered < 0.82) continue;
+      const score = ordered + orderedSignificantWordOverlap(candidate, proposedText);
+      if (score > nearest.score) nearest = { text: candidate, loose: candidateLoose, score, tied: false };
+      else if (score === nearest.score && candidateLoose !== nearest.loose) nearest.tied = true;
     }
   }
-  return "";
+  return nearest.tied ? "" : nearest.text;
 }
 function stripDisplayMathDelimiters(value) {
   const match2 = String(value || "").trim().match(/^\$\$\s*([\s\S]+?)\s*\$\$$/);
@@ -98135,6 +98159,7 @@ var __browserRuntimeTest = {
   sessionHeldPassageForTest: sessionHeldPassage,
   requestHeldTextForTest: requestHeldText,
   readMissedQuoteVerdictForTest: readMissedQuoteVerdict,
+  keepsNumbersOfForTest: keepsNumbersOf,
   unreadHighlightMissMessageForTest: unreadHighlightMissMessage,
   finalizePublicActivitiesForTest: finalizePublicActivities,
   queueBlankReplyRetryForTest: queueBlankReplyRetry,
@@ -103823,8 +103848,9 @@ ${notice}` : text;
     for (const candidate of rawCandidates) {
       addReplayExactCandidate(candidates, compactActionText(candidate));
     }
-    if (!candidates.length) return { result: null, lastError: null };
-    return await tryReplayHighlightCandidates(tabId, candidates, options);
+    const usable = options.keepNumbers ? candidates.filter((candidate) => keepsNumbersOf(text, candidate)) : candidates;
+    if (!usable.length) return { result: null, lastError: null };
+    return await tryReplayHighlightCandidates(tabId, usable, options);
   }
   function replaySourcePresenceExpression(text) {
     const query = JSON.stringify(stripReplayCitationMarkers(compactActionText(text)));
@@ -103900,7 +103926,7 @@ ${notice}` : text;
           () => host.runCommand("check_still_shown", { tabId, items: [{ key: "passage", pieces: scanPieces, frame: true }] })
         );
         const item = answer?.known === true && Array.isArray(answer.items) ? answer.items.find((entry) => entry?.key === "passage") : null;
-        return !item || item.unsure === true || Number(item.found) > 0;
+        return !item || item.unsure === true || Number(item.found) >= (options.scanNeedsAll ? scanPieces.length : 1);
       } catch {
         return true;
       }
@@ -103951,7 +103977,8 @@ ${notice}` : text;
     }
     const candidates = [];
     addReplayExactCandidate(candidates, compactActionText(text));
-    for (const candidate of getReplayHighlightCandidates(text)) {
+    for (const candidate of options.wholeOnly ? [] : getReplayHighlightCandidates(text)) {
+      if (options.keepNumbers && !keepsNumbersOf(text, candidate)) continue;
       if (!candidates.includes(candidate)) candidates.push(candidate);
     }
     if (!options.skipInitialAttempt) {
@@ -103965,7 +103992,7 @@ ${notice}` : text;
         if (visibleAttempt.result) return visibleAttempt.result;
         lastError = visibleAttempt.lastError || lastError;
       }
-      const scannedAttempt = await scanPageForReplayHighlight(tabId, candidates, { ...options, fallbackText: text });
+      const scannedAttempt = await scanPageForReplayHighlight(tabId, candidates, { ...options, fallbackText: options.wholeOnly ? "" : text });
       if (scannedAttempt.result) return scannedAttempt.result;
       lastError = scannedAttempt.lastError || lastError;
       const missingSourceError = await replayMissingSourceError(tabId, text);
@@ -104443,7 +104470,9 @@ ${requestHeldText(request2, tab)}`);
       scrollIntoView: false,
       pdfAnchor: annotation.pdfAnchor,
       anchor: annotation.anchor,
-      scanDeadline: Date.now() + HIGHLIGHT_SCAN_DEADLINE_MS
+      scanDeadline: Date.now() + HIGHLIGHT_SCAN_DEADLINE_MS,
+      // A PDF's mark goes by its own anchor.
+      keepNumbers: !annotation.pdfAnchor
     };
     const inFront = !movedTo && !annotation.pdfAnchor;
     const verdict = inFront && String(tab.status || "") !== "loading" ? await missedQuoteVerdict(session, tab, annotation.matchedText, params?.pageMove) : null;
@@ -104451,7 +104480,25 @@ ${requestHeldText(request2, tab)}`);
       if (!verdict) {
         highlighted = await highlightTextWithReplayCandidates(tab.id, annotation.matchedText, { ...restoreOptions, scanPage: true, ...inFront ? { keepPlace: true, stayWhereFound: true } : {} });
       } else if (!verdict.pageHoldsNone) {
-        highlighted = await highlightTextWithReplayCandidates(tab.id, annotation.matchedText, restoreOptions);
+        if (!verdict.pageHoldsAll && verdict.mayMove) {
+          highlighted = await highlightTextWithReplayCandidates(tab.id, annotation.matchedText, {
+            ...restoreOptions,
+            scanDeadline: restoreOptions.scanDeadline - MARK_PARTS_RESERVED_MS,
+            wholeOnly: true,
+            scanPage: true,
+            visibleFirst: false,
+            keepPlace: true,
+            stayWhereFound: true,
+            scanPieces: stillShownPieces(annotation.matchedText, 3),
+            scanNeedsAll: true
+          }).catch(() => null);
+        }
+        if (!highlighted) {
+          highlighted = await highlightTextWithReplayCandidates(tab.id, annotation.matchedText, {
+            ...restoreOptions,
+            scanDeadline: Math.max(restoreOptions.scanDeadline, Date.now() + MARK_PARTS_RESERVED_MS)
+          });
+        }
       } else if (verdict.mayMove) {
         activeRequest?.missedQuoteVerdicts?.delete(missedQuoteVerdictKey(tab, annotation.matchedText));
         highlighted = await highlightTextWithReplayCandidates(tab.id, annotation.matchedText, {

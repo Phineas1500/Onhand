@@ -29,6 +29,7 @@ export async function runMissingMarkRegressions({ installChromeStorageStub, crea
 	const isPassage = (call) => call.name === "check_still_shown" && call.args.items?.[0]?.key === "passage";
 	const SAVED = { x: 0, y: 640, places: [{ path: [1, 0, 3], top: 120, left: 0 }] };
 	const PUT_BACK = "put-back-highlight";
+	const clock = { ahead: 0 };
 
 	// The first answer marks a passage; the page then loses the mark; the
 	// follow-up jumps to it. "pageAnswers(args, ask)" is the page's answer to a
@@ -38,7 +39,7 @@ export async function runMissingMarkRegressions({ installChromeStorageStub, crea
 	// "landsAfterScrolls": the mark's text can be marked again once the page
 	// has been scrolled that many times (0: on the page as it is; null: never).
 	// A mark placed without moving the page says so, as the page's own do.
-	const runJump = async ({ pageAnswers, landsAfterScrolls = null, tabMore = {} }) => {
+	const runJump = async ({ pageAnswers, landsAfterScrolls = null, tabMore = {}, markedText = "", scrollTakesMs = 0 }) => {
 		installChromeStorageStub();
 		const tab = { id: 7, windowId: 3, active: true, title: "Replay smoke page", url: "https://example.test/replay-smoke", ...tabMore };
 		const page = { lost: false, lostAt: 0, putBack: false, places: 0 };
@@ -74,7 +75,10 @@ export async function runMissingMarkRegressions({ installChromeStorageStub, crea
 				if (kind === "place") page.places += 1;
 				return await pageAnswers(args, { kind, place: page.places, all });
 			}
+			// A slow page, without the wait: the clock moves on with each scroll.
+			if (page.lost && scrollTakesMs && isScroll({ name, args })) clock.ahead += scrollTakesMs;
 			const result = await runCommand(name, args);
+			if (!page.lost && markedText && name === "highlight_text") return { ...result, annotation: { ...result.annotation, matchedText: markedText } };
 			if (page.lost && name === "highlight_text") {
 				page.putBack = true;
 				return { ...result, annotation: { ...result.annotation, ...(args.scrollIntoView === false ? { pageMoved: false } : {}) } };
@@ -96,7 +100,8 @@ export async function runMissingMarkRegressions({ installChromeStorageStub, crea
 			attachments: [],
 			learningMode: true,
 		});
-		const answered = await waitForRuntimeCompletion(runtime);
+		// The wait goes by the same clock that a slow page moves on.
+		const answered = await waitForRuntimeCompletion(runtime, 10000 + 10 * scrollTakesMs);
 		assert.equal(answered?.activeRequestId, null, "the follow-up did not finish");
 		const trace = (answered.turns.at(-1).toolTraces || []).find((entry) => entry.toolName === "browser_scroll_to_annotation");
 		assert.ok(trace, "the jump keeps a trace");
@@ -169,6 +174,76 @@ export async function runMissingMarkRegressions({ installChromeStorageStub, crea
 		assert.equal(calls.some(isPlacesRead), false);
 		assert.ok(calls.some(isTry), "the page as it is was tried");
 	}
+
+	// ONH-83: only some of the words are there, as on a list of rows that read
+	// alike. The whole passage is looked for through the page, and no place is
+	// tried that holds only some of it.
+	const part = (args, found) => ({ known: true, items: args.items.map((item) => ({ key: item.key, found, pieces: item.pieces.length + (found ? 1 : 0) })) });
+	{
+		const { trace, calls } = await runJump({ pageAnswers: (args, ask) => (ask.kind === "place" && ask.place >= 4 ? ask.all(true) : ask.kind === "place" ? ask.all(false) : part(args, 1)), landsAfterScrolls: 4 });
+		assert.equal(trace.state, "complete");
+		assert.equal(calls.filter(isScroll).length, 4, "looked for where the whole of it is");
+		assert.ok(calls.filter(isTry).every((call) => call.args.text === "Alpha smoke content"), "whole");
+		assert.equal(calls.filter(isTry).length, 2, "on the page as it is, then at that place");
+		assert.equal(calls.some(isPlacesRestore), false, "and the page stays there");
+	}
+	{
+		const { trace, calls } = await runJump({ pageAnswers: (args, ask) => (ask.kind === "place" ? ask.all(false) : part(args, 1)) });
+		assert.equal(trace.state, "error");
+		assert.match(trace.error, /^No annotation found with id: smoke-highlight/, "some words are there: not reported as gone");
+		assert.equal(calls.filter(isPlacesRestore).length, 1, "the page is put back");
+	}
+	{
+		const { calls } = await runJump({ pageAnswers: (args) => ({ ...part(args, 1), pageMove: { pageMoved: false, pageHeld: "reader" } }) });
+		assert.equal(calls.some(isScroll), false, "a page this answer may not move is not looked through");
+	}
+	// The mark was on one row of such a list. Every place shows rows that share
+	// some of its words; only the fifth has all of them.
+	const ROW = "Entry 46. At station 46 the barnacle count by the sandy gully was 33 at low water, against 11 the year before, and the survey team noted nothing unusual about the shore that morning.";
+	const someOfRow = (args) => ({ known: true, items: args.items.map((item) => ({ key: item.key, marked: false, found: item.pieces.length - 1, pieces: item.pieces.length })) });
+	{
+		const { trace, calls } = await runJump({ markedText: ROW, pageAnswers: (args, ask) => (ask.kind === "place" && ask.place >= 5 ? ask.all(true) : someOfRow(args)), landsAfterScrolls: 5 });
+		assert.equal(trace.state, "complete");
+		assert.ok(calls.find(isPassage).args.items[0].pieces.length > 1, "the row is asked about in several pieces");
+		assert.equal(calls.filter(isScroll).length, 5);
+		assert.equal(calls.filter(isTry).length, 2, "a place with only some of the row is not tried");
+		assert.ok(calls.filter(isTry).every((call) => call.args.text === ROW), "and no part of the row is taken for it");
+	}
+	{
+		const NOTE = "Station 46 had 33 barnacles at low water. The survey team noted nothing unusual about the shore that morning and went home early.";
+		const { trace, calls } = await runJump({ markedText: NOTE, pageAnswers: (args) => someOfRow(args) });
+		assert.equal(trace.state, "error", "the whole of it is nowhere");
+		const tried = calls.filter(isTry).map((call) => call.args.text);
+		assert.ok(tried.some((text) => text !== NOTE), "parts of it are tried on the page as it is, once the whole was looked for");
+		assert.ok(calls.findIndex((call) => isTry(call) && call.args.text !== NOTE) > calls.findLastIndex(isScroll));
+		for (const text of tried) assert.ok(test.keepsNumbersOfForTest(NOTE, text), `a part without its numbers is not: ${text}`);
+	}
+	// On a slow page the look for the whole passage runs out of time. Parts of
+	// it are still tried on the page as it is.
+	{
+		const SLOW = "Station 46 had 33 barnacles at low water. The survey team noted nothing unusual about the shore that morning and went home early.";
+		const realNow = Date.now;
+		clock.ahead = 0;
+		Date.now = () => realNow() + clock.ahead;
+		try {
+			for (const scrollTakesMs of [2500, 9000]) {
+				clock.ahead = 0;
+				const { calls } = await runJump({ markedText: SLOW, pageAnswers: (args) => someOfRow(args), scrollTakesMs });
+				const scrolls = calls.filter(isScroll).length;
+				assert.ok(scrolls >= 1 && scrolls <= 3, `the look stops at its limit (${scrolls} places at ${scrollTakesMs} ms each)`);
+				assert.ok(calls.findIndex((call) => isTry(call) && call.args.text !== SLOW) > calls.findLastIndex(isScroll), `parts are tried after it (${scrollTakesMs} ms a place)`);
+			}
+		} finally {
+			Date.now = realNow;
+		}
+	}
+	// A part of a passage stands for it only with the passage's numbers.
+	assert.equal(test.keepsNumbersOfForTest("At station 3 the count was 91 at low water", "station 3 the count was 91"), true);
+	assert.equal(test.keepsNumbersOfForTest("At station 3 the count was 91 at low water", "the count was 91 at low water"), false);
+	assert.equal(test.keepsNumbersOfForTest("the count was 8", "the count was 83"), false);
+	assert.equal(test.keepsNumbersOfForTest("from 3 to 5", "from 5 to 3"), false);
+	assert.equal(test.keepsNumbersOfForTest("3. Mix the flour", "Mix the flour"), true, "a list number is not the passage's");
+	assert.equal(test.keepsNumbersOfForTest("It grew in 1990.[3] Then it fell", "It grew in 1990. Then it fell"), true, "nor is a citation marker");
 
 	// This answer may not move the page (the question was about selected text,
 	// the reader has used the page since asking, or the answer has moved it

@@ -2865,6 +2865,31 @@ async function assertSelectionFormatting() {
 		"If the separator is not found, return a 3-tuple containing the string itself, followed by two empty strings.",
 		"a near-exact quote resolves to the sentence with the same word order",
 	);
+	// ONH-83: rows that read alike. A quote of one row was swapped for the
+	// first row of the read that shared most of its words.
+	const ROW_ANIMALS = ["limpet", "mussel", "periwinkle", "barnacle", "anemone", "whelk"];
+	const surveyRow = (i) => `Entry ${i + 1}. At station ${i + 1} the ${ROW_ANIMALS[i]} count by the sandy gully was ${(i * 37 + 17) % 97} at low water, against ${(i * 53 + 29) % 89} the year before, and the survey team noted nothing unusual about the shore that morning.`;
+	const rowSentence = (i) => surveyRow(i).replace(/^Entry \d+\. /, "");
+	const readOf = (...lines) => ({ toolTraces: [{ state: "complete", toolName: "browser_extract_content", resultSummary: `Readable content:\n${lines.join("\n")}` }] });
+	const rowsRead = (...rows) => readOf(...rows.map(surveyRow));
+	const rewriteQuote = rewriteHighlightTextToRecentReadableExactPhraseForTest;
+	assert.equal(rewriteQuote(surveyRow(2), rowsRead(0, 1, 2, 3, 4, 5)), "", "a label and its sentence, as read, stay on their own row");
+	assert.equal(rewriteQuote(rowSentence(2), rowsRead(0, 1, 2, 3, 4, 5)), "", "so does the sentence alone");
+	assert.equal(rewriteQuote(surveyRow(2), rowsRead(0, 1)), "", "a row the read did not give is not swapped for one it gave");
+	assert.equal(rewriteQuote(rowSentence(2), rowsRead(0, 1)), "", "nor is its sentence");
+	assert.equal(rewriteQuote(rowSentence(2).replace(/[,.]/g, "").replace("noted nothing", "saw nothing"), rowsRead(0, 1, 2, 3)), rowSentence(2), "a near quote still resolves, to the row with its numbers");
+	assert.equal(rewriteQuote(surveyRow(2).replace("Entry 3.", "Entry 3"), rowsRead(0, 1, 2, 3)), rowSentence(2), "a quote held but for its punctuation resolves to its own sentence");
+	const drill = (n) => `Drill ${n}. Press the green button and wait for the lamp to go out again.`;
+	assert.equal(rewriteQuote(drill(2).replace("2.", "2"), readOf(drill(1), drill(2))), "", "but not to a sentence other rows have too");
+	const staff = (name, field) => `Professor ${name} teaches ${field} courses in the northern campus building every autumn and spring term.`;
+	const staffRead = readOf(staff("Alder", "biology"), staff("Birch", "biology"), staff("Cedar", "biology"));
+	assert.equal(rewriteQuote(staff("Birch", "biology").replace("every", "each"), staffRead), staff("Birch", "biology"), "the nearest sentence is taken, not the first near one");
+	assert.equal(rewriteQuote(staff("Dogwood", "biology"), staffRead), "", "and none when several are equally near");
+	assert.equal(rewriteQuote("The answer to this one is given in the back of the book. Question two follows below", readOf("Question one is set out here. The answer to this one is given in the back of the book.", "Question two follows below")), "", "a quote across two blocks of the read is kept whole");
+	const estimate = (formula) => `The method estimates the target quantity from observed data: theta_hat = ${formula}. Each estimate is one sample from the procedure.`;
+	assert.equal(rewriteQuote(estimate("3 x / n"), readOf(estimate("3 x / n"))), "The method estimates the target quantity from observed data:", "a quote that runs into a formula is still cut back to its sentence");
+	assert.equal(rewriteQuote(estimate("3 x / n"), readOf(estimate("2 x / n"), estimate("3 x / n"))), "", "but not to words that stand before another formula too");
+	assert.equal(rewriteQuote("the periwinkle count by the sandy gully at low water that morning was 8", readOf("At station 3 the periwinkle count by the sandy gully at low water that morning was 83, as expected.")), "", "a number cut short is not another number");
 	assert.equal(
 		looksLikeExpandedMathExtractionCandidateForTest(
 			"Metropolis-Hastings sampling will merge rejection sampling with the Markov chain sampling of Algorithm 1 and get rid of the problematic constant MMM.",

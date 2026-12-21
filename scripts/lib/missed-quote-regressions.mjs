@@ -54,11 +54,12 @@ export async function runMissedQuoteRegressions({ installChromeStorageStub, crea
 		const pieces = ["Segundo a lei de Boyle o produto", "pela pressão permanece constante sempre"];
 		const read = compact("li: Segundo a lei de Boyle o produto do volume");
 		const page = (found, more = {}) => ({ known: true, items: [{ key: "passage", marked: false, found, pieces: 2 }], ...more });
-		assert.deepEqual(verdict(page(0), pieces, read), { pageHoldsNone: true, held: true, mayMove: true }, "one piece that a read gave is enough to call it read");
-		assert.deepEqual(verdict(page(0), pieces, compact("nada disto")), { pageHoldsNone: true, held: false, mayMove: true });
-		assert.deepEqual(verdict(page(1), pieces, ""), { pageHoldsNone: false, held: false, mayMove: true });
-		assert.deepEqual(verdict(page(0, { pageMove: { pageMoved: false, pageHeld: "reader" } }), pieces, read), { pageHoldsNone: true, held: true, mayMove: false });
-		assert.deepEqual(verdict(page(0, { pageMove: { pageMoved: true } }), pieces, read), { pageHoldsNone: true, held: true, mayMove: true });
+		assert.deepEqual(verdict(page(0), pieces, read), { pageHoldsNone: true, pageHoldsAll: false, held: true, mayMove: true }, "one piece that a read gave is enough to call it read");
+		assert.deepEqual(verdict(page(0), pieces, compact("nada disto")), { pageHoldsNone: true, pageHoldsAll: false, held: false, mayMove: true });
+		assert.deepEqual(verdict(page(1), pieces, ""), { pageHoldsNone: false, pageHoldsAll: false, held: false, mayMove: true });
+		assert.deepEqual(verdict(page(0, { pageMove: { pageMoved: false, pageHeld: "reader" } }), pieces, read), { pageHoldsNone: true, pageHoldsAll: false, held: true, mayMove: false });
+		assert.deepEqual(verdict(page(0, { pageMove: { pageMoved: true } }), pieces, read), { pageHoldsNone: true, pageHoldsAll: false, held: true, mayMove: true });
+		assert.equal(verdict(page(2), pieces, read).pageHoldsAll, true, "every piece asked about is there");
 		// Any doubt is no verdict: nothing changes.
 		assert.equal(verdict({ known: false, items: [] }, pieces, read), null);
 		assert.equal(verdict({ known: true, items: [{ key: "passage", found: 0, pieces: 2, unsure: true }] }, pieces, read), null, "a frame that did not answer");

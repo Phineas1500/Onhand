@@ -1862,6 +1862,7 @@ function trimHighlightCandidateBeforeFormulaNoise(value: unknown) {
 	return text;
 }
 
+const FORMULA_NOISE_PATTERN = /[=∫∏∑√≈≤≥<>|∣\\{}_^]/u;
 const HIGHLIGHT_RETRY_MAX_CANDIDATES = 5;
 const HIGHLIGHT_RETRY_MAX_CHARS = 180;
 const HIGHLIGHT_FAILURE_ABORT_LIMIT = 4;
@@ -1869,6 +1870,8 @@ const COMPACT_TEACHING_HIGHLIGHT_FAILURE_ABORT_LIMIT = 3;
 const HIGHLIGHT_SKIP_ORIGINAL_OVER_CHARS = 320;
 const HIGHLIGHT_COMMAND_TIMEOUT_MS = 6000;
 const HIGHLIGHT_TOOL_CALL_TIMEOUT_MS = 12000;
+// Kept of a lost mark's look through the page for trying parts of its text.
+const MARK_PARTS_RESERVED_MS = 2000;
 // Putting a lost mark back can mean reopening its page first.
 const MISSING_ANNOTATION_RESTORE_TIMEOUT_MS = 30000;
 // A quote that isn't on the page fails its retry candidates in about a second,
@@ -2058,7 +2061,7 @@ function buildHighlightRetryCandidates(value: unknown) {
 	if (!raw) return [];
 	const hasListShape = /(?:^|\n)\s*(?:[-*•]|\d+[.)])\s+\S/u.test(raw);
 	const hasMultipleLines = raw.split(/\r?\n/).filter((line) => line.trim()).length > 1;
-	const hasFormulaNoise = /[=∫∏∑√≈≤≥<>|∣\\{}_^]/u.test(raw);
+	const hasFormulaNoise = FORMULA_NOISE_PATTERN.test(raw);
 	const retryLimit = hasFormulaNoise ? 2 : HIGHLIGHT_RETRY_MAX_CANDIDATES;
 
 	const candidates: string[] = [];
@@ -4965,10 +4968,11 @@ function requestHeldText(request: any, tab: any) {
 
 // What is known about a quote the matcher could not find on a web page:
 //   pageHoldsNone  the page's text, asked now, has none of it;
+//   pageHoldsAll   it has every piece of it that was asked about;
 //   held           the model was given some of it as text of this page, in
 //                  this answer or an earlier one;
 //   mayMove        a mark placed now for this answer could move the page.
-type MissedQuoteVerdict = { pageHoldsNone: boolean; held: boolean; mayMove: boolean };
+type MissedQuoteVerdict = { pageHoldsNone: boolean; pageHoldsAll: boolean; held: boolean; mayMove: boolean };
 // How long one answer of the page is kept: the scan's decision and the miss
 // message of one highlight call ask the same question a moment apart.
 const MISSED_QUOTE_VERDICT_KEPT_MS = 10000;
@@ -4984,6 +4988,7 @@ function readMissedQuoteVerdict(answer: any, pieces: string[], heldText: string)
 	if (!item || item.unsure === true || !(Number(item.pieces) > 0)) return null;
 	return {
 		pageHoldsNone: Number(item.found) === 0,
+		pageHoldsAll: Number(item.found) >= Number(item.pieces),
 		held: pieces.some((piece) => { const compact = compactForStillShown(piece); return Boolean(compact) && heldText.includes(compact); }),
 		mayMove: answer?.pageMove?.pageMoved !== false,
 	};
@@ -13883,6 +13888,18 @@ function orderedSignificantWordOverlap(proposed: unknown, candidate: unknown) {
 	return previous[right.length] / left.length;
 }
 
+// Whether other wording still has a passage's numbers, in their order. Rows
+// of a table, log entries and dated items often differ in little else, so
+// wording without them can belong to another row. A list's own number and a
+// citation marker ("[3]") are not the passage's.
+function keepsNumbersOf(passage: unknown, wording: unknown) {
+	const numbersIn = (value: unknown) => normalizeEntityText(normalizeHighlightRetryCandidate(value).replace(/\[\d{1,3}\]/g, " ")).split(" ").filter((word) => /\p{N}/u.test(word));
+	const wanted = numbersIn(passage);
+	let next = 0;
+	for (const number of numbersIn(wording)) if (next < wanted.length && number === wanted[next]) next += 1;
+	return next === wanted.length;
+}
+
 function findRecentReadableExactPhrase(request: any, proposed: unknown) {
 	const blocks = recentReadableTraceBlocks(request);
 	const proposedText = String(proposed || "").trim();
@@ -13896,6 +13913,20 @@ function findRecentReadableExactPhrase(request: any, proposed: unknown) {
 			if (looseHighlightMatchText(candidate) === proposedLoose) return candidate !== proposedText ? candidate : "";
 		}
 	}
+	// Nor is a quote the read holds word for word across sentences or blocks
+	// ("Entry 3. At station 3 ..."): it may only grow to its own sentence, or
+	// lose a formula, which the page draws in its own way. A quote held but for
+	// its punctuation may be cut to a sentence of it. Either is done only when
+	// what is left stands nowhere else in the read.
+	const readLoose = blocks.map(looseHighlightMatchText).join(" ");
+	const timesRead = (loose: string) => readLoose.split(loose).length - 1;
+	const heldAsQuoted = readLoose.includes(proposedLoose);
+	const hasFormula = FORMULA_NOISE_PATTERN.test(proposedText);
+	const mayBeCut = hasFormula || !blocks.join(" ").toLowerCase().includes(proposedText.replace(/\s+/g, " ").toLowerCase());
+	// The nearest wording is taken, not the first in reading order, and none
+	// when two different sentences are equally near: on a page whose rows read
+	// alike the mark went to another row and was reported as placed (ONH-83).
+	let nearest = { text: "", loose: "", score: 0, tied: false };
 	for (const block of blocks) {
 		for (const candidate of splitReadablePhraseCandidates(block)) {
 			const candidateLoose = looseHighlightMatchText(candidate);
@@ -13909,19 +13940,27 @@ function findRecentReadableExactPhrase(request: any, proposed: unknown) {
 			// already-complete sentence only adds text the model did not quote,
 			// and the near-match test below would accept any such superset.
 			if (candidateLoose.includes(proposedLoose)) {
-				if (!looksLikeCompleteSentence(proposedText)) return candidate;
+				if (!looksLikeCompleteSentence(proposedText) && keepsNumbersOf(proposedText, candidate)) return candidate;
 				continue;
 			}
-			if (proposedLoose.includes(candidateLoose) && canRewriteToContainedReadablePhrase(candidate, proposedText)) return candidate;
+			if (proposedLoose.includes(candidateLoose) && canRewriteToContainedReadablePhrase(candidate, proposedText)) {
+				if (heldAsQuoted ? mayBeCut && timesRead(candidateLoose) <= timesRead(proposedLoose) : hasFormula || keepsNumbersOf(proposedText, candidate)) return candidate;
+				continue;
+			}
+			if (heldAsQuoted || !keepsNumbersOf(proposedText, candidate)) continue;
 			// The same holds for a near-match: extraction glues headings and
 			// captions onto the next sentence ("Eighth Amendment to the United
 			// States Constitution Excessive bail shall not be required..."), and
 			// that rewrite matched nowhere, so the mark drifted to a summary.
 			if (looksLikeCompleteSentence(proposedText) && entityWords(candidate).length > entityWords(proposedText).length + 3) continue;
-			if (significantWordOverlap(proposedText, candidate) >= 0.82 && orderedSignificantWordOverlap(proposedText, candidate) >= 0.82) return candidate;
+			const ordered = orderedSignificantWordOverlap(proposedText, candidate);
+			if (significantWordOverlap(proposedText, candidate) < 0.82 || ordered < 0.82) continue;
+			const score = ordered + orderedSignificantWordOverlap(candidate, proposedText);
+			if (score > nearest.score) nearest = { text: candidate, loose: candidateLoose, score, tied: false };
+			else if (score === nearest.score && candidateLoose !== nearest.loose) nearest.tied = true;
 		}
 	}
-	return "";
+	return nearest.tied ? "" : nearest.text;
 }
 
 // Extraction shows display equations as $$...$$ blocks; the delimiters are
@@ -14620,6 +14659,7 @@ export const __browserRuntimeTest = {
 	sessionHeldPassageForTest: sessionHeldPassage,
 	requestHeldTextForTest: requestHeldText,
 	readMissedQuoteVerdictForTest: readMissedQuoteVerdict,
+	keepsNumbersOfForTest: keepsNumbersOf,
 	unreadHighlightMissMessageForTest: unreadHighlightMissMessage,
 	finalizePublicActivitiesForTest: finalizePublicActivities,
 	queueBlankReplyRetryForTest: queueBlankReplyRetry,
@@ -21280,8 +21320,9 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		for (const candidate of rawCandidates) {
 			addReplayExactCandidate(candidates, compactActionText(candidate));
 		}
-		if (!candidates.length) return { result: null, lastError: null };
-		return await tryReplayHighlightCandidates(tabId, candidates, options);
+		const usable = options.keepNumbers ? candidates.filter((candidate) => keepsNumbersOf(text, candidate)) : candidates;
+		if (!usable.length) return { result: null, lastError: null };
+		return await tryReplayHighlightCandidates(tabId, usable, options);
 	}
 
 	function replaySourcePresenceExpression(text: string) {
@@ -21356,6 +21397,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	// is put back only when the scan finds nothing. A list that holds text
 	// only near the window drops the mark again if the page leaves the place
 	// it was found at, and the jump that follows decides where the page ends.
+	//
+	// "scanNeedsAll": a place counts only when it holds every one of the pieces.
 	async function scanPageForReplayHighlight(tabId: number, candidates: string[], options: any = {}) {
 		let metrics: Awaited<ReturnType<typeof readReplayScrollMetrics>>;
 		try {
@@ -21378,7 +21421,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				);
 				const item = answer?.known === true && Array.isArray(answer.items) ? answer.items.find((entry: any) => entry?.key === "passage") : null;
 				// Any doubt: the quote is tried here, as it always was.
-				return !item || item.unsure === true || Number(item.found) > 0;
+				return !item || item.unsure === true || Number(item.found) >= (options.scanNeedsAll ? scanPieces.length : 1);
 			} catch {
 				return true;
 			}
@@ -21409,6 +21452,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		return { result: null, lastError };
 	}
 
+	// "wholeOnly": the passage as saved, no part of it. "keepNumbers": no part
+	// that leaves out a number the passage has (see keepsNumbersOf).
 	async function highlightTextWithReplayCandidates(tabId: number, text: string, options: any = {}) {
 		let lastError: any = null;
 		if (options.pdfAnchor) {
@@ -21430,7 +21475,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		}
 		const candidates: string[] = [];
 		addReplayExactCandidate(candidates, compactActionText(text));
-		for (const candidate of getReplayHighlightCandidates(text)) {
+		for (const candidate of options.wholeOnly ? [] : getReplayHighlightCandidates(text)) {
+			if (options.keepNumbers && !keepsNumbersOf(text, candidate)) continue;
 			if (!candidates.includes(candidate)) candidates.push(candidate);
 		}
 		if (!options.skipInitialAttempt) {
@@ -21446,7 +21492,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				if (visibleAttempt.result) return visibleAttempt.result;
 				lastError = visibleAttempt.lastError || lastError;
 			}
-			const scannedAttempt = await scanPageForReplayHighlight(tabId, candidates, { ...options, fallbackText: text });
+			const scannedAttempt = await scanPageForReplayHighlight(tabId, candidates, { ...options, fallbackText: options.wholeOnly ? "" : text });
 			if (scannedAttempt.result) return scannedAttempt.result;
 			lastError = scannedAttempt.lastError || lastError;
 			const missingSourceError = await replayMissingSourceError(tabId, text);
@@ -22044,6 +22090,8 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			pdfAnchor: annotation.pdfAnchor,
 			anchor: annotation.anchor,
 			scanDeadline: Date.now() + HIGHLIGHT_SCAN_DEADLINE_MS,
+			// A PDF's mark goes by its own anchor.
+			keepNumbers: !annotation.pdfAnchor,
 		};
 		// The mark's page is the web page this jump named. Every wording of the
 		// mark's text used to be tried on it, then again at each place of a
@@ -22067,8 +22115,31 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 				// nothing is put back where the reader had it.
 				highlighted = await highlightTextWithReplayCandidates(tab.id, annotation.matchedText, { ...restoreOptions, scanPage: true, ...(inFront ? { keepPlace: true, stayWhereFound: true } : {}) });
 			} else if (!verdict.pageHoldsNone) {
-				// Some of the words are there: found on the page as it is, or not at all.
-				highlighted = await highlightTextWithReplayCandidates(tab.id, annotation.matchedText, restoreOptions);
+				// Only some of the words are there: they may be those of a row that
+				// reads like the marked one, in a list that holds text only near the
+				// window (ONH-83). The whole passage is looked for through the page
+				// before any part of it is taken, and leaves time for the parts: on a
+				// slow page the look alone can use up the limit.
+				if (!verdict.pageHoldsAll && verdict.mayMove) {
+					highlighted = await highlightTextWithReplayCandidates(tab.id, annotation.matchedText, {
+						...restoreOptions,
+						scanDeadline: restoreOptions.scanDeadline - MARK_PARTS_RESERVED_MS,
+						wholeOnly: true,
+						scanPage: true,
+						visibleFirst: false,
+						keepPlace: true,
+						stayWhereFound: true,
+						scanPieces: stillShownPieces(annotation.matchedText, 3),
+						scanNeedsAll: true,
+					}).catch(() => null);
+				}
+				// Otherwise: found on the page as it is, or not at all.
+				if (!highlighted) {
+					highlighted = await highlightTextWithReplayCandidates(tab.id, annotation.matchedText, {
+						...restoreOptions,
+						scanDeadline: Math.max(restoreOptions.scanDeadline, Date.now() + MARK_PARTS_RESERVED_MS),
+					});
+				}
 			} else if (verdict.mayMove) {
 				// None of them: they may load as the page is scrolled. Each place is
 				// asked before any wording is tried there.
