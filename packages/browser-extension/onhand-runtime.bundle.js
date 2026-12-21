@@ -103887,7 +103887,7 @@ ${notice}` : text;
     const positions = replayScrollScanPositions(metrics);
     const places = options.keepPlace && positions.length ? await readScrollPlaces(tabId) : null;
     const found = async (attempt) => {
-      if (places && attempt.result?.annotation?.pageMoved === false) await restoreScrollPlaces(tabId, places);
+      if (places && !options.stayWhereFound && attempt.result?.annotation?.pageMoved === false) await restoreScrollPlaces(tabId, places);
       return attempt;
     };
     const scanPieces = Array.isArray(options.scanPieces) ? options.scanPieces.filter(Boolean) : [];
@@ -103960,9 +103960,11 @@ ${notice}` : text;
       lastError = initialAttempt.lastError || lastError;
     }
     if (options.scanPage) {
-      const visibleAttempt = await tryVisibleReplayTextCandidates(tabId, text, options);
-      if (visibleAttempt.result) return visibleAttempt.result;
-      lastError = visibleAttempt.lastError || lastError;
+      if (options.visibleFirst !== false) {
+        const visibleAttempt = await tryVisibleReplayTextCandidates(tabId, text, options);
+        if (visibleAttempt.result) return visibleAttempt.result;
+        lastError = visibleAttempt.lastError || lastError;
+      }
       const scannedAttempt = await scanPageForReplayHighlight(tabId, candidates, { ...options, fallbackText: text });
       if (scannedAttempt.result) return scannedAttempt.result;
       lastError = scannedAttempt.lastError || lastError;
@@ -104437,14 +104439,33 @@ ${requestHeldText(request2, tab)}`);
       }
     }
     let highlighted;
+    const restoreOptions = {
+      scrollIntoView: false,
+      pdfAnchor: annotation.pdfAnchor,
+      anchor: annotation.anchor,
+      scanDeadline: Date.now() + HIGHLIGHT_SCAN_DEADLINE_MS
+    };
+    const inFront = !movedTo && !annotation.pdfAnchor;
+    const verdict = inFront && String(tab.status || "") !== "loading" ? await missedQuoteVerdict(session, tab, annotation.matchedText, params?.pageMove) : null;
     try {
-      highlighted = await highlightTextWithReplayCandidates(tab.id, annotation.matchedText, {
-        scrollIntoView: false,
-        pdfAnchor: annotation.pdfAnchor,
-        anchor: annotation.anchor,
-        scanPage: true,
-        scanDeadline: Date.now() + HIGHLIGHT_SCAN_DEADLINE_MS
-      });
+      if (!verdict) {
+        highlighted = await highlightTextWithReplayCandidates(tab.id, annotation.matchedText, { ...restoreOptions, scanPage: true, ...inFront ? { keepPlace: true, stayWhereFound: true } : {} });
+      } else if (!verdict.pageHoldsNone) {
+        highlighted = await highlightTextWithReplayCandidates(tab.id, annotation.matchedText, restoreOptions);
+      } else if (verdict.mayMove) {
+        activeRequest?.missedQuoteVerdicts?.delete(missedQuoteVerdictKey(tab, annotation.matchedText));
+        highlighted = await highlightTextWithReplayCandidates(tab.id, annotation.matchedText, {
+          ...restoreOptions,
+          scanPage: true,
+          skipInitialAttempt: true,
+          visibleFirst: false,
+          keepPlace: true,
+          stayWhereFound: true,
+          scanPieces: stillShownPieces(annotation.matchedText, 3)
+        });
+      } else {
+        throw new Error(`No visible text matched: ${annotation.matchedText}`);
+      }
     } catch (error2) {
       if (!movedTo && !annotation.pdfAnchor && await pageHoldsNoneOf(tab, annotation.matchedText, markWasMadeInFrame(annotation, sessionFrameHighlightIds(session)))) {
         throw new Error(missingAnnotationGoneMessage(staleAnnotationId));
