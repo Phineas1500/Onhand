@@ -1178,6 +1178,12 @@ async function handleUsageMore(request, env, ctx) {
 const DEFAULT_DAILY_DECISIONS_CAP = 400;
 const DECISIONS_TIMEOUT_MS = 10_000;
 const MAX_DECISIONS_BODY_BYTES = 64_000;
+// What a classifier call sets aside before it is sent: its body's length as
+// tokens at the classifier's price. A token is seldom shorter than a
+// character, so this is above what most calls cost (about four times), and
+// the real cost replaces it when the answer arrives.
+const DECISIONS_RESERVE_USD_PER_CHARACTER = 0.10 / 1_000_000;
+const DECISIONS_RESERVE_MIN_CHARACTERS = 1_000;
 
 async function handleDecisions(request, env, ctx) {
 	const startedAt = Date.now();
@@ -1212,16 +1218,37 @@ async function handleDecisions(request, env, ctx) {
 	// extension sends no account header with this call, so a new device counts
 	// as new here even when its browser is signed in.
 	const newDevice = !quotaBypassed && deviceIsNew(env, known) && !(await signedInAccount(request, env));
+	// Marks a new device's classifier events as its chat events are marked.
+	const kind = newDevice ? { authMode: "new" } : {};
+	const chargeId = `decisions:${crypto.randomUUID()}`;
+	const reserve = Math.max(raw.length, DECISIONS_RESERVE_MIN_CHARACTERS) * DECISIONS_RESERVE_USD_PER_CHARACTER;
 	if (!quotaBypassed) {
 		const cap = envNumber(env, "DAILY_DECISIONS_CAP", DEFAULT_DAILY_DECISIONS_CAP);
 		const counted = await bumpDailyCounter(env, `decisions:${token}:${day}`, cap);
 		if (counted.unavailable) return refuse(503, "ledger_unavailable", "Onhand Free usage accounting is temporarily unavailable.", { deviceHash });
 		if (!counted.allowed) return refuse(429, "decisions_daily_cap", "Today's Onhand Free classification limit is reached.", { deviceHash, current: counted.current, cap });
-		let spent;
-		try { spent = await ledgerOperation(env, day, "spend", day); } catch { return refuse(503, "ledger_unavailable", "Onhand Free usage accounting is temporarily unavailable.", { deviceHash }); }
-		if (spent.total >= envNumber(env, "DAILY_COST_CAP_USD", DEFAULT_DAILY_COST_CAP_USD)) return refuse(429, "daily_cost_cap", "Onhand Free has reached today's shared compute allowance.", { deviceHash });
-		if (newDevice && spent.newDevices >= newDeviceCostCap(env)) return refuse(429, "new_device_cost_cap", "Onhand Free has reached today's allowance for new installs.", { deviceHash, authMode: "new" });
+		// The call's cost is set aside before it is sent, in one transaction
+		// with both budget checks (hold), so calls arriving together cannot all
+		// pass on the same reading of the day.
+		let held;
+		try {
+			held = await ledgerOperation(env, day, "hold", {
+				day, id: chargeId, reserve, newDevice,
+				costCap: envNumber(env, "DAILY_COST_CAP_USD", DEFAULT_DAILY_COST_CAP_USD), newDeviceCostCap: newDeviceCostCap(env),
+			});
+		} catch { return refuse(503, "ledger_unavailable", "Onhand Free usage accounting is temporarily unavailable.", { deviceHash }); }
+		if (held.reason === "daily_cost_cap") return refuse(429, "daily_cost_cap", "Onhand Free has reached today's shared compute allowance.", { deviceHash, current: held.current, cap: held.cap, ...kind });
+		if (held.reason === "new_device_cost_cap") return refuse(429, "new_device_cost_cap", "Onhand Free has reached today's allowance for new installs.", { deviceHash, current: held.current, cap: held.cap, ...kind });
+		if (!held.allowed) return refuse(503, "ledger_unavailable", "Onhand Free usage accounting is temporarily unavailable.", { deviceHash });
 	}
+	// The hold becomes the charge. A call whose cost is not known (no answer,
+	// or an answer without its usage) may have been billed, so it is charged
+	// what was set aside: giving up on a call does not make it free.
+	const charge = (cost) => {
+		if (quotaBypassed) {
+			if (cost) ctx.waitUntil(ledgerOperation(env, day, "record", { day, id: chargeId, cost }).catch(() => {}));
+		} else ctx.waitUntil(ledgerOperation(env, day, "settle", { day, id: chargeId, cost: cost ?? reserve, resolved: true }).catch(() => {}));
+	};
 	let upstream;
 	try {
 		upstream = await fetch(OPENAI_DECISIONS_URL, {
@@ -1231,16 +1258,18 @@ async function handleDecisions(request, env, ctx) {
 			signal: AbortSignal.any([AbortSignal.timeout(DECISIONS_TIMEOUT_MS), request.signal]),
 		});
 	} catch {
-		writeAnalytics(ctx, env, "decisions_error", fields({ source, deviceHash, result: "error", status: 502, errorCode: "upstream_fetch_error" }), request);
+		charge(undefined);
+		writeAnalytics(ctx, env, "decisions_error", fields({ source, deviceHash, result: "error", status: 502, errorCode: "upstream_fetch_error", ...kind }), request);
 		return json(502, { error: { message: "The Decisions connection failed." } });
 	}
 	const text = await upstream.text().catch(() => "");
 	let usage;
 	try { usage = JSON.parse(text)?.usage; } catch {}
 	const cost = decisionsUsageCost(usage);
-	if (cost) ctx.waitUntil(ledgerOperation(env, day, "record", { day, id: `decisions:${crypto.randomUUID()}`, cost, newDevice }).catch(() => {}));
+	// An error answer with no usage was not billed.
+	charge(cost === undefined && !upstream.ok ? 0 : cost);
 	writeAnalytics(ctx, env, "decisions_response", fields({
-		source, deviceHash, status: upstream.status, result: upstream.ok ? "ok" : "error", cost: cost || 0,
+		source, deviceHash, status: upstream.status, result: upstream.ok ? "ok" : "error", cost: cost || 0, ...kind,
 		promptTokens: Number(usage?.input_tokens) || 0, providerRequestId: upstream.headers.get("x-request-id") || "",
 		errorCode: upstream.ok ? "" : `upstream_${upstream.status}`,
 	}), request);

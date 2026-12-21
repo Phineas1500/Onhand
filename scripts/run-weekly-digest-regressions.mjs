@@ -1,7 +1,7 @@
 // Regressions for the weekly Onhand Free digest (workers/weekly-digest).
 import assert from "node:assert/strict";
 import { buildDigest } from "../workers/weekly-digest/src/digest.mjs";
-import { SIGN_UP_ALERT_STATE_KEY, buildSignUpAlert, checkSignUps, signUpAlertDue, signUpAlertReasons, signUpAlertThresholds, summarizeSignUps } from "../workers/weekly-digest/src/sign-up-alert.mjs";
+import { SIGN_UP_ALERT_STATE_KEY, budgetUseSql, buildSignUpAlert, checkSignUps, signUpAlertDue, signUpAlertReasons, signUpAlertThresholds, summarizeSignUps } from "../workers/weekly-digest/src/sign-up-alert.mjs";
 
 const now = new Date("2026-10-26T13:00:00Z");
 const row = (fields) => ({ events: "1", auth_mode: "api-key", ai_provider: "onhand-free", ai_model: "unknown", turn_id: "unknown", session_id: "", user_agent: "chrome/chromeos", extension_version: "", country: "US", first_seen: "2026-10-24 15:00:00", last_seen: "2026-10-24 15:05:00", ...fields });
@@ -148,6 +148,23 @@ console.log("Weekly digest: counts, ChromeOS split, install list, test exclusion
 	assert.deepEqual(signUpAlertReasons(only({ otherClientSignUps: 2 }), thresholds), []);
 	assert.deepEqual(signUpAlertReasons(only({ signUps: 500, otherClientSignUps: 9 }), { signUps: 0, otherClients: 0 }), [], "0 turns a reason off");
 	assert.deepEqual(signUpAlertReasons(only({ refusedDay: 1 }), { signUps: 0, otherClients: 0 }), ["day_budget"], "a refusal for the budget is always said");
+	// The classifier's calls count as model calls: a new device's use, and a
+	// refusal for either budget. Its refusals for other reasons are not the
+	// budget's, even if a row of one were to come back.
+	const classified = summarizeSignUps([signUp({ events: "2" })], [
+		use({ device_hash: "ffffffff66666666", event: "decisions_response", events: "40", cost: "0.01" }),
+		use({ device_hash: "ffffffff66666666", event: "decisions_denied", code: "new_device_cost_cap", events: "6", cost: "0" }),
+		use({ device_hash: "gggggggg77777777", event: "decisions_denied", code: "new_device_cost_cap", events: "1", cost: "0" }),
+		use({ device_hash: "hhhhhhhh88888888", kind: "", event: "decisions_denied", code: "daily_cost_cap", events: "4", cost: "0" }),
+		use({ device_hash: "hhhhhhhh88888888", kind: "", event: "decisions_denied", code: "decisions_daily_cap", events: "90", cost: "0" }),
+	]);
+	assert.deepEqual([classified.newDevices, classified.newDeviceCalls, classified.refusedNewDevices, classified.refusedNewDeviceCount, classified.refusedDay, classified.refusedDayDevices], [1, 40, 7, 2, 4, 1]);
+	assert.ok(Math.abs(classified.newDeviceCost - 0.01) < 1e-9);
+	assert.deepEqual(signUpAlertReasons(classified, thresholds), ["day_budget", "new_device_budget"], "a classifier call refused for the budget is enough for an email");
+	// The question asked of the usage data names both kinds of call, and only the budget's refusals.
+	const asked = budgetUseSql("onhand_events");
+	assert.match(asked, /blob1 IN \('chat_cost_quota_denied', 'decisions_denied'\) AND blob15 IN \('new_device_cost_cap', 'daily_cost_cap'\)/);
+	assert.match(asked, /blob11 = 'new' AND blob1 IN \('chat_stream_complete', 'chat_response_complete', 'decisions_response'\)/);
 	assert.equal(buildSignUpAlert(only({ signUps: 31 }), ["sign_ups"]).subject, "Onhand Free: 31 sign-ups in the last 24 hours");
 	assert.equal(buildSignUpAlert(only({ otherClientSignUps: 3, refusedOtherClients: 4 }), ["other_clients"]).subject, "Onhand Free: sign-ups from outside a browser (3 let through, 4 refused)");
 	assert.match(buildSignUpAlert(only({ refusedDay: 7, refusedDayDevices: 3 }), ["day_budget"]).text, /Refused for the whole day's budget: 7 model calls from 3 devices\./);

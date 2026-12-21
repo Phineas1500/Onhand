@@ -33,14 +33,21 @@ LIMIT 1000`.trim();
 }
 
 // What new devices used (the Free service marks their model calls "new"), and
-// every question refused for a budget: the new devices' part of the day, or
-// the whole day.
+// every model call refused for a budget: the new devices' part of the day, or
+// the whole day. Both kinds of model call count: answers, and the short
+// classifier calls made before them (the Free service's Decisions endpoint),
+// which has refusals of its own for other reasons.
+const BUDGET_CODES = ["new_device_cost_cap", "daily_cost_cap"];
+const REFUSED_EVENTS = ["chat_cost_quota_denied", "decisions_denied"];
+const ANSWERED_EVENTS = ["chat_stream_complete", "chat_response_complete", "decisions_response"];
+const quoted = (values) => values.map((value) => `'${value}'`).join(", ");
 export function budgetUseSql(dataset) {
 	return `
 SELECT blob14 AS device_hash, blob11 AS kind, blob1 AS event, blob15 AS code, SUM(_sample_interval) AS events, SUM(_sample_interval * double10) AS cost
 FROM ${dataset}
 WHERE timestamp >= NOW() - INTERVAL '${WINDOW_HOURS}' HOUR
-  AND (blob1 = 'chat_cost_quota_denied' OR (blob11 = 'new' AND blob1 IN ('chat_stream_complete', 'chat_response_complete')))
+  AND ((blob1 IN (${quoted(REFUSED_EVENTS)}) AND blob15 IN (${quoted(BUDGET_CODES)}))
+    OR (blob11 = 'new' AND blob1 IN (${quoted(ANSWERED_EVENTS)})))
 GROUP BY device_hash, kind, event, code
 ORDER BY events DESC
 LIMIT 5000`.trim();
@@ -63,8 +70,8 @@ export function summarizeSignUps(signUpRows = [], useRows = [], { testDeviceHash
 	const sum = (rows) => rows.reduce((total, row) => total + count(row.events), 0);
 	const ours = (row) => testDeviceHashes.some((hash) => hash && String(row.device_hash || "").startsWith(hash));
 	const use = useRows.filter((row) => !ours(row));
-	const answered = use.filter((row) => row.kind === "new" && row.event !== "chat_cost_quota_denied");
-	const denied = (code) => use.filter((row) => row.event === "chat_cost_quota_denied" && row.code === code);
+	const answered = use.filter((row) => row.kind === "new" && ANSWERED_EVENTS.includes(row.event));
+	const denied = (code) => use.filter((row) => REFUSED_EVENTS.includes(row.event) && row.code === code);
 	return {
 		signUps: sum(made),
 		otherClientSignUps: sum(made.filter((row) => notABrowser(row.client))),

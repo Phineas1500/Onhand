@@ -32,7 +32,7 @@ async function runLocalWorkerAttempt(modulePath, day) {
 					if (new URL(request.url).pathname === "/fixture-ledger") {
 						const input = await request.json();
 						const stub = env.FREE_TIER_COST_LEDGER.getByName(input.day);
-						if (["admit", "settle", "observe", "increment"].includes(input.op)) return Response.json((await stub[input.op](input)) ?? null);
+						if (["admit", "hold", "settle", "observe", "increment"].includes(input.op)) return Response.json((await stub[input.op](input)) ?? null);
 						if (input.op === "spend") return Response.json(await stub.spend(input.day));
 						return Response.json(input.id ? await stub.record(input) : { total: await stub.total(input.day) });
 					}
@@ -245,7 +245,18 @@ async function runLocalWorkerAttempt(modulePath, day) {
 		const fromOlder = await mf.dispatchFetch("https://fixture.test/v1/chat/completions", request());
 		assert.equal(fromOlder.status, 200, await fromOlder.clone().text());
 		await fromOlder.text();
-		// The classifier asks the ledger for both sums (spend, over RPC).
+		// A hold (the classifier's) in real SQLite and over RPC: twenty at once
+		// against room for five, then the charge in place of the hold.
+		const holdDay = new Date(Date.now() + 3 * 24 * 60 * 60_000).toISOString().slice(0, 10);
+		const holds = await Promise.all(Array.from({ length: 20 }, (_, i) => ledger({ day: holdDay, op: "hold", id: `hold-${i}`, reserve: 0.01, costCap: 100, newDevice: true, newDeviceCostCap: 0.05 })));
+		assert.equal(holds.filter((result) => result.allowed).length, 5);
+		assert.ok(holds.filter((result) => !result.allowed).every((result) => result.reason === "new_device_cost_cap"));
+		const afterHolds = await ledger({ day: holdDay, op: "spend" });
+		assert.ok(afterHolds.total === 0 && Math.abs(afterHolds.newDevices - 0.05) < 1e-9, JSON.stringify(afterHolds));
+		await ledger({ day: holdDay, op: "settle", id: `hold-${holds.findIndex((result) => result.allowed)}`, cost: 0.002, resolved: true });
+		const afterCharge = await ledger({ day: holdDay, op: "spend" });
+		assert.ok(Math.abs(afterCharge.total - 0.002) < 1e-9 && Math.abs(afterCharge.newDevices - 0.042) < 1e-9, JSON.stringify(afterCharge));
+		// Through the Worker, the classifier sets its cost aside the same way.
 		const decisions = (init) => mf.dispatchFetch("https://fixture.test/v1/decisions", { ...init,
 			body: JSON.stringify({ model: "gpt-6-luna", input: "fixture", questions: [{ type: "predicate", name: "teaching", instructions: "Is this a request to be taught?" }] }) });
 		assert.equal((await decisions(fromNewDevice(request()))).status, 200, "0.25 of 0.3 used: a new device's classifier call still goes");

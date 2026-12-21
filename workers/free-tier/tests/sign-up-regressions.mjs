@@ -158,6 +158,59 @@ export async function runSignUpRegressions({ fixture, providerResponse, completi
 		assert.equal(results.filter((result) => result.allowed).length, 4);
 		assert.ok(results.filter((result) => !result.allowed).every((result) => result.reason === "new_device_cost_cap"));
 		assert.ok(ledger instanceof DailyCostLedger);
+
+		// A hold (the classifier's): set aside with the checks, then the charge.
+		const h = fixture();
+		const held = h.env.FREE_TIER_COST_LEDGER.getByName(day);
+		const kept = (key) => held.storage.get(key);
+		const near = (value, expected) => Math.abs(value - expected) < 1e-9;
+		const hold = (id, extra = {}) => held.hold({ day, id, reserve: 0.01, costCap: 1, newDevice: true, newDeviceCostCap: 0.05, ...extra });
+		// Twenty at once against room for five: five pass, and no more.
+		const holds = await Promise.all(Array.from({ length: 20 }, (_, index) => hold(`h${index}`)));
+		assert.equal(holds.filter((result) => result.allowed).length, 5);
+		assert.ok(holds.filter((result) => !result.allowed).every((result) => result.reason === "new_device_cost_cap" && near(result.current, 0.05) && result.cap === 0.05));
+		assert.ok(near(await kept("reserved"), 0.05) && near(await kept("newReserved"), 0.05));
+		assert.deepEqual(await held.spend(day), { total: 0, newDevices: await kept("newReserved") });
+		// A hold takes no place among the requests running at once.
+		assert.equal(await kept("active"), undefined);
+		// The same hold asked for again is the one it has, not a second.
+		const first = holds.findIndex((result) => result.allowed);
+		assert.equal((await hold(`h${first}`)).replayed, true);
+		assert.ok(near(await kept("reserved"), 0.05));
+		// Settled: the real cost replaces the hold in both sums, above or below it, or nothing at all.
+		const passed = holds.map((result, index) => (result.allowed ? `h${index}` : "")).filter(Boolean);
+		await held.settle({ day, id: passed[0], cost: 0.002, resolved: true });
+		await held.settle({ day, id: passed[1], cost: 0.03, resolved: true });
+		await held.settle({ day, id: passed[2], cost: 0, resolved: true });
+		assert.ok(near(await kept("reserved"), 0.02) && near(await kept("newReserved"), 0.02));
+		assert.ok(near(await kept("total"), 0.032) && near(await kept("newTotal"), 0.032));
+		await held.settle({ day, id: passed[1], cost: 0.03, resolved: true });
+		assert.ok(near(await kept("total"), 0.032), "settled twice, charged once");
+		assert.equal(await kept("active"), undefined, "settling a hold takes nothing from the requests running");
+		// A device that is not new is held to the day alone, and the day counts every hold.
+		assert.equal((await hold("old", { newDevice: false })).allowed, true);
+		assert.ok(near(await kept("reserved"), 0.03) && near(await kept("newReserved"), 0.02));
+		const dayFull = await hold("big", { newDevice: false, reserve: 0.95 });
+		assert.equal(dayFull.allowed, false);
+		assert.equal(dayFull.reason, "daily_cost_cap");
+		assert.ok(near(dayFull.current, 0.062));
+		// A chat request running beside it keeps its own count through all of this.
+		await held.admit({ day, id: "chat", deviceHash: "device-chat", dailyKey: "daily-chat", turnKey: "", dailyCap: 100, turnCap: 100, costCap: 1, reserve: 0.1, concurrencyCap: 100, deviceConcurrencyCap: 2 });
+		await held.settle({ day, id: "old", cost: 0.001, resolved: true });
+		assert.deepEqual([await kept("active"), await kept("active:device-chat")], [1, 1]);
+		// A hold whose call never reported back: when its lease runs out it stays
+		// held for the day, its lease is gone, and the alarm does not come back for it.
+		const realNow = Date.now;
+		try {
+			Date.now = () => realNow() + 6 * 60_000;
+			await held.alarm();
+			assert.equal(await kept(`lease:${passed[3]}`), undefined);
+			assert.equal(await kept(`lease:${passed[4]}`), undefined);
+			assert.ok(near(await kept("newReserved"), 0.02), "what was not heard of is still held");
+			assert.equal((await kept(`unresolved:${passed[3]}`))?.reserve, 0.01);
+			assert.equal((await hold("late")).allowed, false, "and still counts against new devices");
+		} finally { Date.now = realNow; }
+		await assert.rejects(held.hold({ day, id: "none", reserve: 0, costCap: 1 }), /Invalid hold/);
 	}
 
 	// --- Through the service --------------------------------------------------
@@ -300,6 +353,88 @@ export async function runSignUpRegressions({ fixture, providerResponse, completi
 			assert.equal((await decide(OLD)).status, 200);
 			assert.equal((await decide(token)).status, 200);
 			assert.ok(f.events.some((point) => point.indexes[0] === "decisions_denied" && point.blobs[14] === "new_device_cost_cap" && point.blobs[10] === "new"));
+			// A new device's classifier calls are marked as its chat calls are; an older device's are not.
+			const answeredKinds = (device) => f.events.filter((point) => point.indexes[0] === "decisions_response").map((point) => point.blobs[10]);
+			assert.ok(answeredKinds().includes("new") && answeredKinds().includes(""));
+
+			// Calls that arrive together. New devices have 0.0001 of their part
+			// left, which is what one call of this size sets aside: one of twenty
+			// is sent. Read first and charged afterwards, all twenty were. The
+			// classifier here takes a moment to answer, so that every call has
+			// asked the ledger before the first is charged; with an answer at
+			// once this fixture runs the calls one after another.
+			const g = setUp();
+			const gLedger = g.env.FREE_TIER_COST_LEDGER.getByName(day);
+			await gLedger.record({ day, id: "decisions:used", cost: 0.9999, newDevice: true });
+			decisionsCalls = 0;
+			const answerAtOnce = globalThis.fetch;
+			let waiting = 0;
+			let mostWaiting = 0;
+			globalThis.fetch = async (url, init) => {
+				mostWaiting = Math.max(mostWaiting, ++waiting);
+				await new Promise((resolve) => setTimeout(resolve, 60));
+				waiting -= 1;
+				return answerAtOnce(url, init);
+			};
+			const together = await Promise.all(Array.from({ length: 20 }, (_, index) => worker.fetch(new Request("https://worker.test/v1/decisions", {
+				method: "POST", headers: { Authorization: `Bearer ${index % 2 ? NEW_A : NEW_B}`, "Content-Type": "application/json" },
+				body: JSON.stringify({ model: "gpt-6-luna", input: "fixture", questions: [{ type: "predicate", name: "teaching", instructions: "Is this a request to be taught?" }] }),
+			}), g.env, g.ctx)));
+			await g.flush();
+			assert.deepEqual(together.map((response) => response.status).sort(), [200, ...Array(19).fill(429)]);
+			assert.equal(decisionsCalls, 1, "one call sent, not twenty");
+			// The same twenty from older devices are all in flight together: the calls do overlap here.
+			mostWaiting = 0;
+			const olderTogether = await Promise.all(Array.from({ length: 20 }, () => worker.fetch(new Request("https://worker.test/v1/decisions", {
+				method: "POST", headers: { Authorization: `Bearer ${OLD}`, "Content-Type": "application/json" },
+				body: JSON.stringify({ model: "gpt-6-luna", input: "fixture", questions: [{ type: "predicate", name: "teaching", instructions: "Is this a request to be taught?" }] }),
+			}), g.env, g.ctx)));
+			await g.flush();
+			assert.ok(olderTogether.every((response) => response.status === 200));
+			assert.equal(mostWaiting, 20, "twenty calls waiting on the classifier at once");
+			globalThis.fetch = answerAtOnce;
+			const afterBurst = await gLedger.spend(day);
+			assert.ok(Math.abs(afterBurst.newDevices - 1.0002) < 1e-9, JSON.stringify(afterBurst));
+			assert.equal(await gLedger.storage.get("reserved"), 0, "nothing left set aside once the call is charged");
+
+			// What a call is charged, by how it ended (the fixture's call sets 0.0001 aside).
+			const k = setUp();
+			const kLedger = k.env.FREE_TIER_COST_LEDGER.getByName(day);
+			const kSpend = async () => { const spend = await kLedger.spend(day); return [Math.round(spend.total * 1e6) / 1e6, Math.round(spend.newDevices * 1e6) / 1e6, await kLedger.storage.get("reserved") || 0]; };
+			const decideOn = async (device) => {
+				const response = await worker.fetch(new Request("https://worker.test/v1/decisions", {
+					method: "POST", headers: { Authorization: `Bearer ${device}`, "Content-Type": "application/json" },
+					body: JSON.stringify({ model: "gpt-6-luna", input: "fixture", questions: [{ type: "predicate", name: "teaching", instructions: "Is this a request to be taught?" }] }),
+				}), k.env, k.ctx);
+				await response.text();
+				await k.flush();
+				return response.status;
+			};
+			// No answer at all: it may have been billed, so what was set aside is charged.
+			globalThis.fetch = async () => { throw new Error("connection lost"); };
+			assert.equal(await decideOn(NEW_A), 502);
+			assert.deepEqual(await kSpend(), [0.0001, 0.0001, 0]);
+			// An error answer with no usage: not billed, nothing charged, nothing left held.
+			globalThis.fetch = async () => Response.json({ error: { message: "busy" } }, { status: 503 });
+			assert.equal(await decideOn(NEW_A), 503);
+			assert.deepEqual(await kSpend(), [0.0001, 0.0001, 0]);
+			// An answer whose usage cannot be read: charged what was set aside.
+			globalThis.fetch = async () => Response.json({ answers: [] });
+			assert.equal(await decideOn(OLD), 200);
+			assert.deepEqual(await kSpend(), [0.0002, 0.0001, 0]);
+			// An answer that says it used nothing is charged nothing.
+			globalThis.fetch = async () => Response.json({ answers: [], usage: { input_tokens: 0 } });
+			assert.equal(await decideOn(OLD), 200);
+			assert.deepEqual(await kSpend(), [0.0002, 0.0001, 0]);
+			// A larger body sets more aside: its length as tokens at the classifier's price.
+			let seenReserved = 0;
+			globalThis.fetch = async () => { seenReserved = await kLedger.storage.get("reserved"); return Response.json({ answers: [], usage: { input_tokens: 5000 } }); };
+			const large = JSON.stringify({ model: "gpt-6-luna", input: "x".repeat(20_000), questions: [{ type: "predicate", name: "teaching", instructions: "Is this a request to be taught?" }] });
+			const largeResponse = await worker.fetch(new Request("https://worker.test/v1/decisions", { method: "POST", headers: { Authorization: `Bearer ${OLD}`, "Content-Type": "application/json" }, body: large }), k.env, k.ctx);
+			await largeResponse.text();
+			await k.flush();
+			assert.ok(Math.abs(seenReserved - large.length * 0.10 / 1_000_000) < 1e-12, String(seenReserved));
+			assert.deepEqual(await kSpend(), [0.0007, 0.0001, 0]);
 		}
 
 		console.log("Free-tier worker regressions: PASS (sign-ups: network counts, callers that are not a browser, new devices' part of the day)");

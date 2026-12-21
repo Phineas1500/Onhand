@@ -78,7 +78,7 @@ The OS comes from the Worker's user-agent field, recorded since 2026-10-18. Inst
 The same Worker looks at the last 24 hours of Onhand Free every hour and emails `DIGEST_TO` when any of these holds:
 - sign-ups reach `SIGN_UP_ALERT_SIGN_UPS` (20 in `wrangler.toml`);
 - sign-ups tried from callers that are not a browser, let through or refused, reach `SIGN_UP_ALERT_OTHER_CLIENTS` (3);
-- the Free service refused a model call for the new devices' part of the day's budget (`new_device_cost_cap`), or for the whole day's (`daily_cost_cap`).
+- the Free service refused a model call for the new devices' part of the day's budget (`new_device_cost_cap`), or for the whole day's (`daily_cost_cap`). An answer and the short classifier call before it both count.
 
 Setting either number to 0 turns that reason off; a refusal for the budget is always reported. While a reason lasts there is one email a day, and one sooner if sign-ups have doubled since the last or a new reason has joined. The email gives counts by country and by kind of browser, what new devices used, and what was refused. It names no address and no device. When the last email went, and for what, is one KV entry, `alert:sign-ups`.
 
