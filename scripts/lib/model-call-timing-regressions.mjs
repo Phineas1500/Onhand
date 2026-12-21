@@ -56,7 +56,7 @@ export async function runModelCallTimingRegressions({ installChromeStorageStub }
 	assert.equal(silent.told.length, 1);
 	assert.deepEqual([silent.told[0].outcome, silent.told[0].silent, silent.told[0].replied], ["error", true, false]);
 	assert.ok(silent.told[0].durationMs >= 55, `the silent wait is the call's time (${silent.told[0].durationMs} ms)`);
-	assert.match(silent.events.at(-1).error.errorMessage, /^The model stopped responding: no data for /, "the reader's message is unchanged");
+	assert.match(silent.events.at(-1).error.errorMessage, /^The model did not reply: nothing came back for /, "a call that heard nothing says so");
 
 	// A reply that began and then went silent.
 	const stalled = await call((options) => (async function* () {
@@ -65,6 +65,124 @@ export async function runModelCallTimingRegressions({ installChromeStorageStub }
 		await new Promise((resolve) => options.signal.addEventListener("abort", resolve, { once: true }));
 	})(), {}, 60);
 	assert.deepEqual([stalled.told.length, stalled.told[0].outcome, stalled.told[0].silent, stalled.told[0].replied], [1, "error", true, true]);
+	assert.match(stalled.events.at(-1).error.errorMessage, /^The model stopped responding: no data for /, "a reply that stalls keeps its message");
+
+	// A call that has heard nothing is not given the stalled-reply limit: on
+	// 2026-12-20 two questions each failed after 192 seconds, two waits of 90
+	// seconds for requests that never reached the service (ONH-74). Its limit
+	// comes from the size of the request the client library reports.
+	const hang = (options) => new Promise((resolve) => options.signal.addEventListener("abort", resolve, { once: true }));
+	const timed = async (start, { idleMs = 1500, limit = () => 80, options = {} } = {}) => {
+		const told = [];
+		const startedAt = Date.now();
+		const stream = test.withModelStreamIdleTimeoutForTest(model, { ...options, onhandModelCall: (record) => told.push(record) }, start, idleMs, limit);
+		const events = await collect(stream);
+		return { told, events, ms: Date.now() - startedAt, message: events.at(-1)?.error?.errorMessage || "" };
+	};
+	const small = { model: "gpt-6-luna", messages: [{ role: "user", content: "hi" }] };
+
+	const unanswered = await timed((options) => (async function* () {
+		await options.onPayload?.(small, model);
+		await hang(options);
+	})());
+	assert.ok(unanswered.ms >= 70 && unanswered.ms < 700, `a call that hears nothing ends at its own limit, not the stalled-reply one (${unanswered.ms} ms)`);
+	assert.match(unanswered.message, /^The model did not reply: nothing came back for /);
+	assert.deepEqual([unanswered.told.length, unanswered.told[0].outcome, unanswered.told[0].silent, unanswered.told[0].replied], [1, "error", true, false]);
+
+	// A response's arrival ends that limit, whatever follows: from there the
+	// stalled-reply limit runs.
+	const headersThenSilence = await timed((options) => (async function* () {
+		await options.onPayload?.(small, model);
+		await wait(30);
+		await options.onResponse?.(answer, model);
+		await hang(options);
+	})(), { idleMs: 400 });
+	assert.ok(headersThenSilence.ms >= 400, `a call that was answered is not cut off at the first-reply limit (${headersThenSilence.ms} ms)`);
+	assert.match(headersThenSilence.message, /^The model stopped responding: no data for /);
+	assert.equal(headersThenSilence.told[0].replied, true);
+
+	const rawEventThenSilence = await timed((options) => (async function* () {
+		await options.onPayload?.(small, model);
+		await wait(30);
+		await options.onProviderStreamEvent?.({ type: "response.created" }, model);
+		await hang(options);
+	})(), { idleMs: 400 });
+	assert.ok(rawEventThenSilence.ms >= 400, `a provider's first event ends the first-reply limit (${rawEventThenSilence.ms} ms)`);
+
+	const slowButAnswered = await timed((options) => (async function* () {
+		await options.onPayload?.(small, model);
+		await wait(40);
+		await options.onResponse?.(answer, model);
+		yield { type: "start", partial: { role: "assistant", content: [] } };
+		await wait(150);
+		yield done;
+	})());
+	assert.deepEqual([slowButAnswered.events.at(-1).type, slowButAnswered.told[0].outcome], ["done", "ok"], "a slow answer that started in time is left alone");
+
+	// No size, no hurry: a call whose request was never reported, and a
+	// provider with no first-reply limit, keep the stalled-reply limit.
+	const sizeUnknown = await timed((options) => (async function* () { await hang(options); })(), { idleMs: 400 });
+	assert.ok(sizeUnknown.ms >= 400, `a call that reported no request keeps the stalled-reply limit (${sizeUnknown.ms} ms)`);
+	const noLimit = await timed((options) => (async function* () {
+		await options.onPayload?.(small, model);
+		await hang(options);
+	})(), { idleMs: 400, limit: null });
+	assert.ok(noLimit.ms >= 400, `a provider without a first-reply limit keeps the stalled-reply limit (${noLimit.ms} ms)`);
+	// Never longer than the stalled-reply limit.
+	const capped = await timed((options) => (async function* () {
+		await options.onPayload?.(small, model);
+		await hang(options);
+	})(), { idleMs: 120, limit: () => 60_000 });
+	assert.ok(capped.ms >= 110 && capped.ms < 900, `the first-reply limit is capped at the stalled-reply limit (${capped.ms} ms)`);
+
+	// The limit is asked for with the request's size in bytes as it goes on
+	// the wire, and a caller's own hook still has the last word on the request.
+	const sizes = [];
+	const measure = async (payload, options = {}) => {
+		await timed((streamOptions) => (async function* () {
+			passedOn = await streamOptions.onPayload?.(payload, model);
+			await streamOptions.onResponse?.(answer, model);
+			yield done;
+		})(), { limit: (bytes) => { sizes.push(bytes); return 80; }, options });
+		return sizes.at(-1);
+	};
+	let passedOn = "unset";
+	assert.equal(await measure({ a: "x".repeat(1000) }), JSON.stringify({ a: "x".repeat(1000) }).length);
+	assert.equal(passedOn, undefined, "the request is left as the client library built it");
+	assert.equal(await measure({ a: "日本語".repeat(100) }), '{"a":""}'.length + 900, "text outside ASCII is counted in bytes");
+	const replaced = { b: "y".repeat(5000) };
+	assert.equal(await measure({ a: 1 }, { onPayload: () => replaced }), JSON.stringify(replaced).length, "a request the caller replaced is the one measured");
+	assert.equal(passedOn, replaced, "and the one the client library is given");
+	const circular = {};
+	circular.self = circular;
+	assert.equal(test.modelRequestBytesForTest(circular), Number.POSITIVE_INFINITY, "a request that cannot be measured is not hurried");
+
+	// The limit itself: 30 seconds, more for a large request (15 seconds
+	// plus the upload at 4 KB a second), 90 at most.
+	const limitFor = test.modelFirstReplyTimeoutMsForTest;
+	assert.deepEqual(
+		[0, 2_000, 60_000, 100_000, 150_000, 200_000, 300_000, 5_000_000, Number.POSITIVE_INFINITY, Number.NaN, -5].map((bytes) => limitFor(bytes)),
+		[30_000, 30_000, 30_000, 40_000, 52_500, 65_000, 90_000, 90_000, 90_000, 30_000, 30_000],
+	);
+	// Onhand Free, where the timings behind it were measured, and nowhere else.
+	assert.equal(test.firstReplyLimitForTest({ provider: "onhand-free" }), limitFor);
+	for (const provider of ["openai", "anthropic", "google", "openrouter", "openai-codex", "", undefined]) {
+		assert.equal(test.firstReplyLimitForTest({ provider }), null, `${provider} keeps the stalled-reply limit`);
+	}
+	assert.equal(test.firstReplyLimitForTest(null), null);
+
+	// What the reader is told when both tries heard nothing.
+	const noReply = new Error("The model did not reply: nothing came back for 30s, so the request timed out.");
+	assert.equal(test.isTransientProviderErrorForTest(noReply), true, "a call that heard nothing is asked once more");
+	const readerSees = (settings) => test.buildFinalAssistantReplyForTest("", noReply, { settings });
+	assert.equal(readerSees({ authMode: "api-key", aiProvider: "onhand-free" }), "Error: Onhand's service did not reply. Check your internet connection, then ask again.");
+	assert.equal(readerSees({ authMode: "oauth", aiProvider: "openai-codex" }), "Error: ChatGPT did not reply. Check your internet connection, then ask again.");
+	assert.equal(readerSees({}), "Error: The model service did not reply. Check your internet connection, then ask again.");
+	assert.equal(
+		test.buildFinalAssistantReplyForTest("", new Error("The model stopped responding: no data for 90s, so the request timed out."), { settings: { authMode: "api-key", aiProvider: "onhand-free" } }),
+		"Error: The model stopped responding: no data for 90s, so the request timed out.",
+		"a reply that stalled keeps its message",
+	);
 
 	// The reader's stop is not a failed call.
 	const stopper = new AbortController();
@@ -122,6 +240,8 @@ export async function runModelCallTimingRegressions({ installChromeStorageStub }
 	assert.equal(kindOf(new Error("Connection error."), failedCall()), "connection*1");
 	assert.equal(kindOf(new Error("TypeError: Failed to fetch"), failedCall()), "connection*1");
 	assert.equal(kindOf(new Error("The model stopped responding: no data for 90s, so the request timed out."), failedCall({ silent: true })), "no_reply*1");
+	assert.equal(kindOf(new Error("The model did not reply: nothing came back for 30s, so the request timed out."), failedCall({ silent: true })), "no_reply*1");
+	assert.equal(kindOf(new Error("The model did not reply: nothing came back for 30s, so the request timed out."), null), "timeout*1", "with no call recorded it is still a timeout");
 	assert.equal(kindOf(new Error("The model stopped responding: no data for 90s, so the request timed out."), failedCall({ silent: true, replied: true })), "timeout*1");
 	assert.equal(kindOf(new Error("Request timed out."), failedCall({ replied: true })), "timeout*1", "a provider's own timeout");
 	assert.equal(kindOf(new Error("529 Overloaded"), failedCall({ replied: true })), "busy*1");

@@ -5453,7 +5453,7 @@ async function assertConstitutionPromptContract() {
 			assert.equal(isConnectionErrorForTest(null), false);
 			assert.match(
 				runtimeSourceForHighlightPolicy,
-				/connectionRetries < CONNECTION_RETRY_DELAYS_MS\.length && !lastConnectionRetryHung[\s\S]{0,900}activeRequest\.connectionRetryCount = connectionRetries \+ 1;[\s\S]{0,1400}Connection lost — trying again\.\.\.[\s\S]{0,400}activeRequest\.connectionRetryStartedAt = Date\.now\(\);\s+queueBlankReplyRetry/,
+				/connectionRetries < CONNECTION_RETRY_DELAYS_MS\.length && !lastConnectionRetryHung[\s\S]{0,900}activeRequest\.connectionRetryCount = connectionRetries \+ 1;[\s\S]{0,1400}Connection lost — trying again\.\.\.[\s\S]{0,500}activeRequest\.connectionRetryStartedAt = Date\.now\(\);\s+queueBlankReplyRetry/,
 				"a dropped connection is tried again, twice at most, before the reader sees an error",
 			);
 			assert.match(
@@ -5463,7 +5463,7 @@ async function assertConstitutionPromptContract() {
 			);
 			assert.match(
 				runtimeSourceForHighlightPolicy,
-				/describeRejectedApiKey\(finalError\.message, request\?\.settings\) \|\| describeReplyNotFromService\(finalError\.message, request\?\.settings\) \|\| describeConnectionError\(finalError\.message\) \|\| describeStreamCutOff\(finalError\.message\) \|\| humanizeProviderErrorMessage/,
+				/describeRejectedApiKey\(finalError\.message, request\?\.settings\) \|\| describeReplyNotFromService\(finalError\.message, request\?\.settings\) \|\| describeConnectionError\(finalError\.message\) \|\| describeNoModelReply\(finalError\.message, request\?\.settings\) \|\| describeStreamCutOff\(finalError\.message\) \|\| humanizeProviderErrorMessage/,
 				"a connection that stayed down is worded for the reader",
 			);
 		}
