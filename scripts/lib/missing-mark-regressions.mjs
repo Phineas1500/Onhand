@@ -29,6 +29,7 @@ export async function runMissingMarkRegressions({ installChromeStorageStub, crea
 	const isPassage = (call) => call.name === "check_still_shown" && call.args.items?.[0]?.key === "passage";
 	const SAVED = { x: 0, y: 640, places: [{ path: [1, 0, 3], top: 120, left: 0 }] };
 	const PUT_BACK = "put-back-highlight";
+	const clock = { ahead: 0 };
 
 	// The first answer marks a passage; the page then loses the mark; the
 	// follow-up jumps to it. "pageAnswers(args, ask)" is the page's answer to a
@@ -38,7 +39,7 @@ export async function runMissingMarkRegressions({ installChromeStorageStub, crea
 	// "landsAfterScrolls": the mark's text can be marked again once the page
 	// has been scrolled that many times (0: on the page as it is; null: never).
 	// A mark placed without moving the page says so, as the page's own do.
-	const runJump = async ({ pageAnswers, landsAfterScrolls = null, tabMore = {}, markedText = "" }) => {
+	const runJump = async ({ pageAnswers, landsAfterScrolls = null, tabMore = {}, markedText = "", scrollTakesMs = 0 }) => {
 		installChromeStorageStub();
 		const tab = { id: 7, windowId: 3, active: true, title: "Replay smoke page", url: "https://example.test/replay-smoke", ...tabMore };
 		const page = { lost: false, lostAt: 0, putBack: false, places: 0 };
@@ -74,6 +75,8 @@ export async function runMissingMarkRegressions({ installChromeStorageStub, crea
 				if (kind === "place") page.places += 1;
 				return await pageAnswers(args, { kind, place: page.places, all });
 			}
+			// A slow page, without the wait: the clock moves on with each scroll.
+			if (page.lost && scrollTakesMs && isScroll({ name, args })) clock.ahead += scrollTakesMs;
 			const result = await runCommand(name, args);
 			if (!page.lost && markedText && name === "highlight_text") return { ...result, annotation: { ...result.annotation, matchedText: markedText } };
 			if (page.lost && name === "highlight_text") {
@@ -97,7 +100,8 @@ export async function runMissingMarkRegressions({ installChromeStorageStub, crea
 			attachments: [],
 			learningMode: true,
 		});
-		const answered = await waitForRuntimeCompletion(runtime);
+		// The wait goes by the same clock that a slow page moves on.
+		const answered = await waitForRuntimeCompletion(runtime, 10000 + 10 * scrollTakesMs);
 		assert.equal(answered?.activeRequestId, null, "the follow-up did not finish");
 		const trace = (answered.turns.at(-1).toolTraces || []).find((entry) => entry.toolName === "browser_scroll_to_annotation");
 		assert.ok(trace, "the jump keeps a trace");
@@ -213,6 +217,25 @@ export async function runMissingMarkRegressions({ installChromeStorageStub, crea
 		assert.ok(tried.some((text) => text !== NOTE), "parts of it are tried on the page as it is, once the whole was looked for");
 		assert.ok(calls.findIndex((call) => isTry(call) && call.args.text !== NOTE) > calls.findLastIndex(isScroll));
 		for (const text of tried) assert.ok(test.keepsNumbersOfForTest(NOTE, text), `a part without its numbers is not: ${text}`);
+	}
+	// On a slow page the look for the whole passage runs out of time. Parts of
+	// it are still tried on the page as it is.
+	{
+		const SLOW = "Station 46 had 33 barnacles at low water. The survey team noted nothing unusual about the shore that morning and went home early.";
+		const realNow = Date.now;
+		clock.ahead = 0;
+		Date.now = () => realNow() + clock.ahead;
+		try {
+			for (const scrollTakesMs of [2500, 9000]) {
+				clock.ahead = 0;
+				const { calls } = await runJump({ markedText: SLOW, pageAnswers: (args) => someOfRow(args), scrollTakesMs });
+				const scrolls = calls.filter(isScroll).length;
+				assert.ok(scrolls >= 1 && scrolls <= 3, `the look stops at its limit (${scrolls} places at ${scrollTakesMs} ms each)`);
+				assert.ok(calls.findIndex((call) => isTry(call) && call.args.text !== SLOW) > calls.findLastIndex(isScroll), `parts are tried after it (${scrollTakesMs} ms a place)`);
+			}
+		} finally {
+			Date.now = realNow;
+		}
 	}
 	// A part of a passage stands for it only with the passage's numbers.
 	assert.equal(test.keepsNumbersOfForTest("At station 3 the count was 91 at low water", "station 3 the count was 91"), true);

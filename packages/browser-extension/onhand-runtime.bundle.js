@@ -88983,6 +88983,7 @@ var COMPACT_TEACHING_HIGHLIGHT_FAILURE_ABORT_LIMIT = 3;
 var HIGHLIGHT_SKIP_ORIGINAL_OVER_CHARS = 320;
 var HIGHLIGHT_COMMAND_TIMEOUT_MS = 6e3;
 var HIGHLIGHT_TOOL_CALL_TIMEOUT_MS = 12e3;
+var MARK_PARTS_RESERVED_MS = 2e3;
 var MISSING_ANNOTATION_RESTORE_TIMEOUT_MS = 3e4;
 var HIGHLIGHT_SCAN_DEADLINE_MS = 8e3;
 function highlightRetryBudgetSpent(deadline, now = Date.now()) {
@@ -104482,6 +104483,7 @@ ${requestHeldText(request2, tab)}`);
         if (!verdict.pageHoldsAll && verdict.mayMove) {
           highlighted = await highlightTextWithReplayCandidates(tab.id, annotation.matchedText, {
             ...restoreOptions,
+            scanDeadline: restoreOptions.scanDeadline - MARK_PARTS_RESERVED_MS,
             wholeOnly: true,
             scanPage: true,
             visibleFirst: false,
@@ -104491,7 +104493,12 @@ ${requestHeldText(request2, tab)}`);
             scanNeedsAll: true
           }).catch(() => null);
         }
-        if (!highlighted) highlighted = await highlightTextWithReplayCandidates(tab.id, annotation.matchedText, restoreOptions);
+        if (!highlighted) {
+          highlighted = await highlightTextWithReplayCandidates(tab.id, annotation.matchedText, {
+            ...restoreOptions,
+            scanDeadline: Math.max(restoreOptions.scanDeadline, Date.now() + MARK_PARTS_RESERVED_MS)
+          });
+        }
       } else if (verdict.mayMove) {
         activeRequest?.missedQuoteVerdicts?.delete(missedQuoteVerdictKey(tab, annotation.matchedText));
         highlighted = await highlightTextWithReplayCandidates(tab.id, annotation.matchedText, {

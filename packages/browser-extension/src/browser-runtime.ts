@@ -1870,6 +1870,8 @@ const COMPACT_TEACHING_HIGHLIGHT_FAILURE_ABORT_LIMIT = 3;
 const HIGHLIGHT_SKIP_ORIGINAL_OVER_CHARS = 320;
 const HIGHLIGHT_COMMAND_TIMEOUT_MS = 6000;
 const HIGHLIGHT_TOOL_CALL_TIMEOUT_MS = 12000;
+// Kept of a lost mark's look through the page for trying parts of its text.
+const MARK_PARTS_RESERVED_MS = 2000;
 // Putting a lost mark back can mean reopening its page first.
 const MISSING_ANNOTATION_RESTORE_TIMEOUT_MS = 30000;
 // A quote that isn't on the page fails its retry candidates in about a second,
@@ -22116,10 +22118,12 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 				// Only some of the words are there: they may be those of a row that
 				// reads like the marked one, in a list that holds text only near the
 				// window (ONH-83). The whole passage is looked for through the page
-				// before any part of it is taken.
+				// before any part of it is taken, and leaves time for the parts: on a
+				// slow page the look alone can use up the limit.
 				if (!verdict.pageHoldsAll && verdict.mayMove) {
 					highlighted = await highlightTextWithReplayCandidates(tab.id, annotation.matchedText, {
 						...restoreOptions,
+						scanDeadline: restoreOptions.scanDeadline - MARK_PARTS_RESERVED_MS,
 						wholeOnly: true,
 						scanPage: true,
 						visibleFirst: false,
@@ -22130,7 +22134,12 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 					}).catch(() => null);
 				}
 				// Otherwise: found on the page as it is, or not at all.
-				if (!highlighted) highlighted = await highlightTextWithReplayCandidates(tab.id, annotation.matchedText, restoreOptions);
+				if (!highlighted) {
+					highlighted = await highlightTextWithReplayCandidates(tab.id, annotation.matchedText, {
+						...restoreOptions,
+						scanDeadline: Math.max(restoreOptions.scanDeadline, Date.now() + MARK_PARTS_RESERVED_MS),
+					});
+				}
 			} else if (verdict.mayMove) {
 				// None of them: they may load as the page is scrolled. Each place is
 				// asked before any wording is tried there.
