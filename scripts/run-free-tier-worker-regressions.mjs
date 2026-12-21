@@ -931,6 +931,9 @@ await runAdmissionRegressions({ fixture, handle, providerMock, providerResponse,
 const { runAccountLimitRegressions } = await import("../workers/free-tier/tests/account-limit-regressions.mjs");
 await runAccountLimitRegressions({ fixture, providerResponse, completionPayload, worker, day, token, freeTierTest: __freeTierTest });
 
+const { runSignUpRegressions } = await import("../workers/free-tier/tests/sign-up-regressions.mjs");
+await runSignUpRegressions({ fixture, providerResponse, completionPayload, worker, day, token, freeTierTest: __freeTierTest });
+
 if (process.env.ONHAND_MINIFLARE_MODULE) {
 	const { runLocalWorkerRegressions } = await import("../workers/free-tier/tests/runtime-regressions.mjs");
 	await runLocalWorkerRegressions(process.env.ONHAND_MINIFLARE_MODULE);

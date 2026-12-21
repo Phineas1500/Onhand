@@ -45,6 +45,8 @@ Default warning checks:
 - recovered tool failures above `5`
 - `browser_run_js` invocations above `10`
 - heavy-turn guardrail events above `5`
+- more than `20` Onhand Free sign-ups in one UTC day of the range
+- any sign-up let through from a caller that is not a browser
 
 Override thresholds with flags such as `--max-daily-cost=2`,
 `--max-avg-cost=0.02`, or `--max-heavy-turns=10`. The same values can be set
@@ -70,6 +72,26 @@ Setup, from `workers/weekly-digest`:
 - **Send one now:** `curl -X POST -H "Authorization: Bearer $ONHAND_DIGEST_TRIGGER_SECRET" https://onhand-weekly-digest.<account>.workers.dev/`. Without the secret the URL answers 404.
 
 The OS comes from the Worker's user-agent field, recorded since 2026-10-18. Installs whose network blocks Onhand Free never reach the Worker, so compare the digest with installs in the Chrome Web Store dashboard.
+
+## Sign-up alert
+
+The same Worker looks at the last 24 hours of Onhand Free every hour and emails `DIGEST_TO` when any of these holds:
+- sign-ups reach `SIGN_UP_ALERT_SIGN_UPS` (20 in `wrangler.toml`);
+- sign-ups tried from callers that are not a browser, let through or refused, reach `SIGN_UP_ALERT_OTHER_CLIENTS` (3);
+- the Free service refused a model call for the new devices' part of the day's budget (`new_device_cost_cap`), or for the whole day's (`daily_cost_cap`).
+
+Setting either number to 0 turns that reason off; a refusal for the budget is always reported. While a reason lasts there is one email a day, and one sooner if sign-ups have doubled since the last or a new reason has joined. The email gives counts by country and by kind of browser, what new devices used, and what was refused. It names no address and no device. When the last email went, and for what, is one KV entry, `alert:sign-ups`.
+
+- **Code:** `workers/weekly-digest/src/sign-up-alert.mjs`; `npm run test:weekly-digest` covers it.
+- **Run the check now:** `curl -X POST -H "Authorization: Bearer $ONHAND_DIGEST_TRIGGER_SECRET" https://onhand-weekly-digest.<account>.workers.dev/check-sign-ups`. It answers what it counted and whether an email went.
+- **The trigger:** the second entry of `crons` in `wrangler.toml`. `src/index.mjs` tells the two triggers apart by that entry's text, so change it in both places.
+
+### A jump in sign-ups
+
+1. Look at who signed up: `npm run ops:free-tier -- --days=2` has a "Sign-ups By Day" table (sign-ups, how many were not from a browser, what was refused, the country with the most), and the usage dashboard shows sign-ups and refusals per day. Many sign-ups from one country with the user agent `other` are a program. Many from browsers, in several countries, are more likely a good day.
+2. What already holds a program, without anyone doing anything: the count per network, the few sign-ups a day for callers that are not a browser, and the share of the day's budget that new devices cannot use (see "Sign-ups and new devices" in `FREE_TIER.md`). Readers from before the jump, and signed-in ones, keep being answered.
+3. To tighten it without a release, change a variable on the Free service and deploy it: `REGISTRATIONS_OTHER_CLIENTS_PER_DAY = "0"` lets no caller sign up that is not a browser; a lower `NEW_DEVICE_COST_SHARE` leaves new devices less; a longer `NEW_DEVICE_DAYS` keeps the program's devices new for longer. Lower `REGISTRATIONS_PER_IP_PER_DAY` only with care: a classroom shares one address.
+4. A device stops being new after `NEW_DEVICE_DAYS`. To end a program's devices for good, their tokens have to be removed from KV (`token:<token>`), which is a change to production data: decide it each time. A removed token's device is told to choose Onhand Free again in Options, so removing a real reader's costs them a step.
 
 ## Usage dashboard
 
@@ -109,6 +131,13 @@ Ranges are today, 3, 7, 14 or 30 days, counted midnight to midnight in `DASHBOAR
   do not add another call or repeat token usage.
 - `p95_ms`: whether the model provider is creating slow responses.
 - `quota_and_rejections`: abuse pressure or overly strict caps.
+- `register_success` and `register_rate_limited` (`network_cap`: the caller's
+  network is at its daily limit; `other_clients_cap`: a caller that is not a
+  browser, past the day's few): the "Sign-ups By Day" table. See "A jump in
+  sign-ups" above.
+- `chat_cost_quota_denied` with `new_device_cost_cap`: new devices have used
+  their part of the day's budget. Devices from before and signed-in ones are
+  still answered; with `daily_cost_cap`, nobody is.
 - `browser_run_js_*`: constrained advanced runtime-inspection usage. Unexpected
   growth here means the prompts or the runtime-inspection setting gate need another review.
 

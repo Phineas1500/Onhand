@@ -199,6 +199,7 @@ export const DENIAL_LABELS = {
 	daily_request_cap: "Daily Free limit reached",
 	turn_model_call_cap: "Turn limit reached",
 	daily_cost_cap: "Daily cost limit reached",
+	new_device_cost_cap: "New installs' cost limit reached",
 	region_unavailable: "Region not served",
 };
 

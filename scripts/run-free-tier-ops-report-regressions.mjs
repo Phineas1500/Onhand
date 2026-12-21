@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { classifyQuotaRows, findLikelyTestDevices, summarizeUsageDevices } from "./run-free-tier-ops-report.mjs";
+import { classifyQuotaRows, evaluateChecks, findLikelyTestDevices, summarizeSignUpDays, summarizeUsageDevices } from "./run-free-tier-ops-report.mjs";
 import { usageDevicesSql } from "./lib/free-tier-usage.mjs";
 
 // Worker rows carry the Free token hash; extension rows carry the diagnostics client hash.
@@ -99,5 +99,37 @@ const quota = classifyQuotaRows(
 	[...alertTestDevices],
 );
 assert.deepEqual(quota.map((row) => row.classification), ["test_device_quota_denial", "health_quota_denial", "health_quota_denial"]);
+
+// Sign-ups by day, and the two checks on them.
+{
+	const signUp = (day, fields) => ({ day: `${day} 00:00:00`, country: "US", user_agent: "chrome/windows", event: "register_success", error_code: "", events: "1", ...fields });
+	const signUps = [
+		signUp("2026-11-03", { country: "NL", user_agent: "other", events: "36" }),
+		signUp("2026-11-03", { events: "8" }),
+		signUp("2026-11-03", { country: "NL", user_agent: "chrome/linux" }),
+		signUp("2026-11-03", { country: "NL", user_agent: "other", event: "register_rate_limited", error_code: "other_clients_cap", events: "40" }),
+		signUp("2026-11-03", { country: "DE", event: "register_rate_limited", error_code: "network_cap", events: "2" }),
+		// From before refusals said why: a network's limit.
+		signUp("2026-11-02", { event: "register_rate_limited", events: "3" }),
+		signUp("2026-11-02", { country: "CN", event: "register_denied", error_code: "region_unavailable", events: "4" }),
+		signUp("2026-11-02", { events: "6" }),
+		signUp("2026-11-02", { user_agent: "unknown" }),
+	];
+	const days = summarizeSignUpDays(signUps);
+	assert.deepEqual(days, [
+		{ day: "2026-11-03", sign_ups: 45, other_client_sign_ups: 36, refused_other_clients: 40, refused_network: 2, refused_region: 0, top_country: "NL", top_country_sign_ups: 37 },
+		{ day: "2026-11-02", sign_ups: 7, other_client_sign_ups: 1, refused_other_clients: 0, refused_network: 3, refused_region: 4, top_country: "US", top_country_sign_ups: 7 },
+	]);
+	assert.deepEqual(summarizeSignUpDays(undefined), []);
+	const checked = (rows, thresholds = {}) => Object.fromEntries(evaluateChecks({ plan: { days: 2 }, sections: { sign_ups: rows } },
+		{ maxSignUpsPerDay: 20, maxOtherClientSignUps: 0, ...thresholds }).map((check) => [check.metric, [check.status, check.actual]]));
+	const burst = checked(signUps);
+	assert.deepEqual(burst.most_sign_ups_in_a_day, ["warn", 45], "the busiest day of the range, not their sum");
+	assert.deepEqual(burst.other_client_sign_ups, ["warn", 37]);
+	const usual = checked([signUp("2026-11-01", { events: "6" }), signUp("2026-10-31", { events: "20" })]);
+	assert.deepEqual([usual.most_sign_ups_in_a_day, usual.other_client_sign_ups], [["ok", 20], ["ok", 0]]);
+	assert.deepEqual(checked(signUps, { maxSignUpsPerDay: 100, maxOtherClientSignUps: 60 }).most_sign_ups_in_a_day, ["ok", 45]);
+	assert.deepEqual(checked([]).most_sign_ups_in_a_day, ["ok", 0]);
+}
 
 console.log("free-tier ops report regressions passed");

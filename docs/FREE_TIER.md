@@ -180,7 +180,13 @@ than to refuse them, and the calls are cheap (about $0.0004 each).
 - `TURN_MODEL_CALL_CAP` (default 50 model calls in one Onhand UI turn)
 - `HEAVY_TURN_MODEL_CALLS`, `HEAVY_TURN_COST_USD`, and
   `HEAVY_TURN_TOKENS` (warning-only ops thresholds)
-- `REGISTRATIONS_PER_IP_PER_DAY` (default 5)
+- `REGISTRATIONS_PER_IP_PER_DAY` (default 5), counted for the caller's
+  network and not its one address; see "Sign-ups and new devices" below
+- `REGISTRATIONS_OTHER_CLIENTS_PER_DAY` (default 3 sign-ups a day, in all,
+  from callers that are not a browser)
+- `NEW_DEVICE_DAYS` and `NEW_DEVICE_COST_SHARE` (a device is new for 7 days;
+  new devices together may use this share of `DAILY_COST_CAP_USD`. The
+  default share is 1, which keeps nothing back; `wrangler.toml` sets 0.5)
 - `TELEMETRY_EVENTS_PER_IP_PER_DAY` (default 1000 diagnostics events/day)
 - `ERROR_REPORTS_PER_IP_PER_DAY` (default 50 explicit error reports/day)
 - `ANSWER_FEEDBACK_PER_IP_PER_DAY` (default 30 "Not helpful" reports/day)
@@ -192,11 +198,44 @@ than to refuse them, and the calls are cheap (about $0.0004 each).
   It has its own per-device cap, `DAILY_DECISIONS_CAP` (default 400/day),
   instead of `DAILY_REQUEST_CAP`, so the classifier no longer spends one of a
   device's daily model calls per turn; it stops at `DAILY_COST_CAP_USD` and records
-  its actual cost there. Warm calls took 180-250 ms end to end on 2026-10-07.
+  its actual cost there. A new device's calls also stop at the new devices'
+  share and count toward it. Warm calls took 180-250 ms end to end on 2026-10-07.
 
 The values in this repo are defaults. The deployed worker may run
 different caps (set via wrangler vars), so production limits can be
 tuned without a code change or a repo update.
+
+### Sign-ups and new devices
+
+A sign-up costs nothing and gives a device its own daily allowance, so a
+program that signs up many devices could spend the whole shared budget and
+leave every reader refused until the next UTC day. Three things bound that,
+each set by a variable:
+
+- **Sign-ups are counted for a network.** `REGISTRATIONS_PER_IP_PER_DAY`
+  counts the first 64 bits of an IPv6 address and the first 24 of an IPv4
+  address, so moving to another address of the same network does not start a
+  new count. The count is kept under a hash, as the address was; neither is
+  stored or recorded as written.
+- **Callers that are not a browser get a few sign-ups a day in all.** The
+  extension signs up from a browser. `REGISTRATIONS_OTHER_CLIENTS_PER_DAY`
+  holds every other caller, from everywhere together, to a handful, and the
+  rest get `other_clients_cap`. A user agent is only what the caller says, so
+  this stops a program that does not try, and no more.
+- **New devices cannot spend the whole day.** A device is new for
+  `NEW_DEVICE_DAYS` after its sign-up (the date is kept with its token),
+  unless its browser is signed in to an Onhand account. New devices together
+  may reserve and spend `NEW_DEVICE_COST_SHARE` of `DAILY_COST_CAP_USD`; past
+  that they get `new_device_cost_cap`, with a message that says a free account
+  or their own key keeps them going. The rest of the budget stays for devices
+  from before and for signed-in ones. This is the one that holds whatever
+  addresses and user agents a program uses: making accounts takes an emailed
+  code or a Google sign-in each.
+
+What new devices use is recorded on their chat events (`blob11` is `new`;
+`account` for a signed-in browser). The hourly check in
+`workers/weekly-digest` emails when sign-ups jump or a budget starts
+refusing; see [`FREE_TIER_OPS.md`](FREE_TIER_OPS.md).
 
 Before changing the allowlisted model, run the product-shaped comparison in
 [`FREE_TIER_MODEL_EVAL.md`](FREE_TIER_MODEL_EVAL.md). It checks model cost,

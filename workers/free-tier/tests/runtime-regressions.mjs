@@ -33,6 +33,7 @@ async function runLocalWorkerAttempt(modulePath, day) {
 						const input = await request.json();
 						const stub = env.FREE_TIER_COST_LEDGER.getByName(input.day);
 						if (["admit", "settle", "observe", "increment"].includes(input.op)) return Response.json((await stub[input.op](input)) ?? null);
+						if (input.op === "spend") return Response.json(await stub.spend(input.day));
 						return Response.json(input.id ? await stub.record(input) : { total: await stub.total(input.day) });
 					}
 					return worker.fetch(request, {
@@ -45,14 +46,14 @@ async function runLocalWorkerAttempt(modulePath, day) {
 		bundle: true, format: "esm", platform: "browser", external: ["cloudflare:workers"], write: false,
 	});
 	let generation = 0;
-	const options = (cap = "5") => {
+	const options = (cap = "5", extra = {}) => {
 		const v4 = {
 			modules: true, script: outputFiles[0].text, compatibilityDate: "2026-05-01",
 			compatibilityFlags: ["enable_request_signal"],
 			unsafeDirectSockets: [{ host: "127.0.0.1", port: 0 }],
 			kvNamespaces: ["FREE_TIER_KV"],
 			durableObjects: { FREE_TIER_COST_LEDGER: { className: "FreeTierCostLedger", useSQLite: true } },
-			bindings: { OPENAI_API_KEY: "test-openai", OPENROUTER_API_KEY: "test-only", DAILY_COST_CAP_USD: cap },
+			bindings: { OPENAI_API_KEY: "test-openai", OPENROUTER_API_KEY: "test-only", DAILY_COST_CAP_USD: cap, ...extra },
 			outboundService: async (request) => {
 				const url = new URL(request.url);
 				assert.ok(["api.openai.com", "openrouter.ai"].includes(url.host), "all upstream requests are intercepted locally");
@@ -217,7 +218,43 @@ async function runLocalWorkerAttempt(modulePath, day) {
 		assert.deepEqual(await telemetryEvent(0), { ok: true, accepted: true });
 		assert.deepEqual(await telemetryEvent(1), { ok: true, accepted: true, duplicate: true });
 		assert.equal((await eventsSoFar()).filter((event) => event === "session_started").length, 1, "a repeated diagnostics event is written once");
-		console.log("Local workerd SQLite Durable Object integration: PASS (parallel updates, idempotency, legacy import, restart persistence, RPC, cap enforcement, SSE/JSON accounting, HTTP disconnect accounting, repeated diagnostics events, pre-header disconnect slot release, alarm reconciliation)");
+
+		// New devices' part of the day, in real SQLite and over RPC: twenty
+		// admissions at once, then a new device's calls through the Worker.
+		const newDeviceDay = new Date(Date.now() + 2 * 24 * 60 * 60_000).toISOString().slice(0, 10);
+		const newAdmissions = await Promise.all(Array.from({ length: 20 }, (_, i) => ledger({ day: newDeviceDay, op: "admit", id: `new-${i}`, deviceHash: `new-${i}`,
+			dailyKey: `daily-new-${i}`, turnKey: "", dailyCap: 100, turnCap: 100, costCap: 100, reserve: 0.25, concurrencyCap: 100, deviceConcurrencyCap: 2,
+			newDevice: true, newDeviceCostCap: 1 })));
+		assert.equal(newAdmissions.filter((result) => result.allowed).length, 4);
+		assert.ok(newAdmissions.filter((result) => !result.allowed).every((result) => result.reason === "new_device_cost_cap"));
+		assert.deepEqual(await ledger({ day: newDeviceDay, op: "spend" }), { total: 0, newDevices: 1 });
+		await ledger({ day: newDeviceDay, op: "settle", id: `new-${newAdmissions.findIndex((result) => result.allowed)}`, cost: 0.1, resolved: true });
+		assert.deepEqual(await ledger({ day: newDeviceDay, op: "spend" }), { total: 0.1, newDevices: 0.85 });
+		// The day's budget is 100 and new devices may use 0.3 of it: one answer
+		// at 0.25, and the next is refused while an older device goes on.
+		await mf.setOptions(options("100", { NEW_DEVICE_COST_SHARE: "0.003" }));
+		// A handle from before setOptions can no longer be used.
+		await (await mf.getKVNamespace("FREE_TIER_KV")).put("token:oft_new_fixture", JSON.stringify({ createdAt: new Date().toISOString() }));
+		const fromNewDevice = (init) => ({ ...init, headers: { ...init.headers, Authorization: "Bearer oft_new_fixture" } });
+		const firstFromNew = await mf.dispatchFetch("https://fixture.test/v1/chat/completions", fromNewDevice(request()));
+		assert.equal(firstFromNew.status, 200, await firstFromNew.clone().text());
+		await firstFromNew.text();
+		const secondFromNew = await mf.dispatchFetch("https://fixture.test/v1/chat/completions", fromNewDevice(request()));
+		assert.equal(secondFromNew.status, 429);
+		assert.equal((await secondFromNew.json()).error.code, "new_device_cost_cap");
+		const fromOlder = await mf.dispatchFetch("https://fixture.test/v1/chat/completions", request());
+		assert.equal(fromOlder.status, 200, await fromOlder.clone().text());
+		await fromOlder.text();
+		// The classifier asks the ledger for both sums (spend, over RPC).
+		const decisions = (init) => mf.dispatchFetch("https://fixture.test/v1/decisions", { ...init,
+			body: JSON.stringify({ model: "gpt-6-luna", input: "fixture", questions: [{ type: "predicate", name: "teaching", instructions: "Is this a request to be taught?" }] }) });
+		assert.equal((await decisions(fromNewDevice(request()))).status, 200, "0.25 of 0.3 used: a new device's classifier call still goes");
+		await ledger({ id: "decisions:runtime-top-up", cost: 0.1, newDevice: true });
+		const refusedDecision = await decisions(fromNewDevice(request()));
+		assert.equal(refusedDecision.status, 429);
+		assert.equal((await refusedDecision.json()).error.code, "new_device_cost_cap");
+		assert.equal((await decisions(request())).status, 200);
+		console.log("Local workerd SQLite Durable Object integration: PASS (parallel updates, idempotency, legacy import, restart persistence, RPC, cap enforcement, SSE/JSON accounting, HTTP disconnect accounting, repeated diagnostics events, new devices' part of the day, pre-header disconnect slot release, alarm reconciliation)");
 	} finally {
 		await mf.dispose();
 	}

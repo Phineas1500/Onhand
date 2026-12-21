@@ -198,7 +198,7 @@ function askerNotes(install, model) {
 	if (install.firstAskDay >= model.range.dayKeys[0]) chips.push(chip("First time"));
 	if (install.cameBack) chips.push(chip("Came back", { title: `Asked on ${plural(install.daysAsked.length, "day")} in this range` }));
 	for (const denial of install.denials) {
-		const names = { daily_request_cap: "Daily limit", turn_model_call_cap: "Turn limit", daily_cost_cap: "Cost limit", region_unavailable: "Region refused" };
+		const names = { daily_request_cap: "Daily limit", turn_model_call_cap: "Turn limit", daily_cost_cap: "Cost limit", new_device_cost_cap: "New-install cost limit", region_unavailable: "Region refused" };
 		chips.push(chip(names[denial.label] || denial.label, { alert: true, title: plural(denial.count, "request") }));
 	}
 	if (install.countries.length > 2) chips.push(chip("Several countries", { title: "Requests came from more than two countries, as with a VPN" }));

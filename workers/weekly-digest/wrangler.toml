@@ -9,8 +9,10 @@ workers_dev = true
 routes = [{ pattern = "stats.useonhand.com", custom_domain = true }]
 
 [triggers]
-# Mondays 13:00 UTC: 9 am Eastern in summer, 8 am in winter.
-crons = ["0 13 * * MON"]
+# Mondays 13:00 UTC: 9 am Eastern in summer, 8 am in winter. And every hour,
+# the look at sign-ups (src/sign-up-alert.mjs); src/index.mjs tells the two
+# apart by the hourly one's text, so change it in both places.
+crons = ["0 13 * * MON", "17 * * * *"]
 
 # Email Routing on useonhand.com sends this. The recipient must be a verified
 # destination address; it is the DIGEST_TO secret, kept out of the repo.
@@ -18,7 +20,9 @@ crons = ["0 13 * * MON"]
 name = "DIGEST_EMAIL"
 
 # The free-tier Worker's KV namespace, read for the week's uninstall survey
-# answers (uninstall-feedback:<ISO time>:<id>).
+# answers (uninstall-feedback:<ISO time>:<id>). The hourly sign-up check
+# writes one entry of its own there, "alert:sign-ups": when it last sent an
+# email and for what.
 [[kv_namespaces]]
 binding = "FREE_TIER_KV"
 id = "7b951e234331464bb18b2d62c2d80266"
@@ -29,6 +33,12 @@ ANALYTICS_DATASET = "onhand_events"
 DASHBOARD_HOST = "stats.useonhand.com"
 # Days on the dashboard run midnight to midnight in this time zone.
 DASHBOARD_TIME_ZONE = "America/New_York"
+# The hourly check emails DIGEST_TO when a day has this many sign-ups to
+# Onhand Free (set it well above a usual day), or this many tried from callers
+# that are not a browser, let through or refused. 0 turns that one off. It
+# also emails when the Free service refuses a question for its budget.
+SIGN_UP_ALERT_SIGN_UPS = "20"
+SIGN_UP_ALERT_OTHER_CLIENTS = "3"
 
 # Secrets (npx wrangler secret put <NAME>):
 #   CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN (Account Analytics Read),

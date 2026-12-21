@@ -86,7 +86,23 @@ HEAVY_TURN_COST_USD = "0.01"
 HEAVY_TURN_TOKENS = "100000"
 # Classrooms and offices share one NAT IP; 5 refused the sixth student of the
 # day. Per-device request caps still bound what each registration can spend.
+# Counted for the caller's network, not its one address: the first 64 bits of
+# an IPv6 address, the first 24 of an IPv4 one (clientNetwork in src/index.mjs).
 REGISTRATIONS_PER_IP_PER_DAY = "25"
+# Sign-ups a day, from everywhere together, by callers that do not say they
+# are a browser. The extension signs up from a browser, so none of these is an
+# install. 0 lets none through.
+REGISTRATIONS_OTHER_CLIENTS_PER_DAY = "3"
+# A device is new for NEW_DEVICE_DAYS after it signs up, unless its browser is
+# signed in to an Onhand account. New devices together may use
+# NEW_DEVICE_COST_SHARE of DAILY_COST_CAP_USD (above 0, at most 1; 1 or unset
+# keeps nothing back). The rest stays for devices from before and signed-in
+# ones, however many devices a program signs up: half of $10 here, far more
+# than a usual day costs in all. Keep share x cap well above
+# REQUEST_COST_RESERVATION_USD x the requests new devices have running at once
+# (0.15 x 20 = $3), or new installs are refused while those run.
+NEW_DEVICE_DAYS = "7"
+NEW_DEVICE_COST_SHARE = "0.5"
 TELEMETRY_EVENTS_PER_IP_PER_DAY = "1000"
 ERROR_REPORTS_PER_IP_PER_DAY = "50"
 UNINSTALL_FEEDBACK_PER_IP_PER_DAY = "10"

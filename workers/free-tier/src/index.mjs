@@ -41,6 +41,18 @@ const DEFAULT_ACCOUNT_EXTRA_PER_DAY = 1;
 // and at most 1). Half: the owner's choice of 2026-12-11, so a heavy reader
 // is offered more well before a question is refused.
 const DEFAULT_ACCOUNT_EXTRA_NEAR_SHARE = 0.5;
+// A device is new for this many days after it signs up, unless its browser is
+// signed in to an Onhand account (NEW_DEVICE_DAYS; 0 means no device is new).
+// New devices together may use this share of the day's cost cap
+// (NEW_DEVICE_COST_SHARE, above 0 and at most 1; 1 keeps nothing back). The
+// rest stays for the devices that were there before and for signed-in ones,
+// however many devices are signed up in a day.
+const DEFAULT_NEW_DEVICE_DAYS = 7;
+const DEFAULT_NEW_DEVICE_COST_SHARE = 1;
+// Sign-ups in a day, from everywhere, by callers that do not say they are a
+// browser (REGISTRATIONS_OTHER_CLIENTS_PER_DAY). The extension signs up from
+// a browser, so none of these is an install.
+const DEFAULT_REGISTRATIONS_OTHER_CLIENTS_PER_DAY = 3;
 const DEFAULT_TURN_MODEL_CALL_CAP = 50;
 const DEFAULT_HEAVY_TURN_MODEL_CALLS = 10;
 // Warning threshold remains independently configurable from model pricing.
@@ -133,6 +145,44 @@ function todayKey() {
 
 function clientIp(request) {
 	return request.headers.get("CF-Connecting-IP") || "unknown";
+}
+
+// The part of a caller's address that its network shares: the first 64 bits
+// of an IPv6 address (one home, phone or server is given that whole block and
+// can use any address in it), the first 24 of an IPv4 address. Sign-ups are
+// counted against this, so that moving to another address of the same network
+// does not start a new count. Like the address, it is only used hashed
+// (bumpDailyCounter), and anything not read as an address is used whole.
+function clientNetwork(request) {
+	const ip = clientIp(request).trim().toLowerCase();
+	const v4 = /^(?:::ffff:)?(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.\d{1,3}$/.exec(ip);
+	if (v4) return `${v4[1]}.${v4[2]}.${v4[3]}.0/24`;
+	const halves = ip.split("%")[0].split("::");
+	if (!ip.includes(":") || halves.length > 2) return ip;
+	const head = halves[0] ? halves[0].split(":") : [];
+	const tail = halves[1] ? halves[1].split(":") : [];
+	// "::" stands for as many zero groups as make eight.
+	const groups = halves.length === 2 ? [...head, ...Array(Math.max(0, 8 - head.length - tail.length)).fill("0"), ...tail] : head;
+	if (groups.length !== 8 || groups.some((group) => !/^[0-9a-f]{1,4}$/.test(group))) return ip;
+	return `${groups.slice(0, 4).map((group) => group.replace(/^0+(?=.)/, "")).join(":")}::/64`;
+}
+
+// Whether a device counts as new: see DEFAULT_NEW_DEVICE_DAYS. `record` is
+// what is kept for its token, with the date of its sign-up. A token with no
+// date is from before dates were kept, and is not new.
+function deviceIsNew(env, record) {
+	const days = envNumber(env, "NEW_DEVICE_DAYS", DEFAULT_NEW_DEVICE_DAYS);
+	if (!(days > 0)) return false;
+	let createdAt = NaN;
+	try { createdAt = Date.parse(JSON.parse(record)?.createdAt); } catch {}
+	return Number.isFinite(createdAt) && Date.now() - createdAt < days * 86_400_000;
+}
+
+// What new devices together may spend of the day's cost cap.
+function newDeviceCostCap(env) {
+	const costCap = envNumber(env, "DAILY_COST_CAP_USD", DEFAULT_DAILY_COST_CAP_USD);
+	const set = Number(env?.NEW_DEVICE_COST_SHARE);
+	return costCap * (set > 0 && set <= 1 ? set : DEFAULT_NEW_DEVICE_COST_SHARE);
 }
 
 function compactString(value, maxLength = 120) {
@@ -553,9 +603,10 @@ async function handleRegister(request, env, ctx) {
 		}, request);
 		return json(403, { error: { message: REGION_UNAVAILABLE_MESSAGE, code: "region_unavailable" } });
 	}
+	// Counted for the caller's network, not its one address (clientNetwork).
 	const cap = envNumber(env, "REGISTRATIONS_PER_IP_PER_DAY", 5);
-	const ipKey = `reg:${clientIp(request)}:${todayKey()}`;
-	const { allowed, current, unavailable } = await bumpDailyCounter(env, ipKey, cap);
+	const networkKey = `reg:${clientNetwork(request)}:${todayKey()}`;
+	const { allowed, current, unavailable } = await bumpDailyCounter(env, networkKey, cap);
 	if (unavailable) return json(503, { error: { message: "Onhand Free registration is temporarily unavailable. Please try again shortly." } });
 	if (!allowed) {
 		writeAnalytics(ctx, env, "register_rate_limited", {
@@ -564,8 +615,32 @@ async function handleRegister(request, env, ctx) {
 			durationMs: Date.now() - startedAt,
 			current,
 			cap,
+			errorCode: "network_cap",
 		}, request);
 		return json(429, { error: { message: "Too many free-tier registrations from this network today. Try again tomorrow or use your own API key." } });
+	}
+	// A caller that does not say it is a browser is not the extension. A few a
+	// day are let through, from everywhere together, so that a program signing
+	// up devices is held to those few whatever addresses it comes from. A user
+	// agent is only what the caller says, so this stops no one who looks: the
+	// share of the budget kept from new devices (deviceIsNew) is what holds
+	// then.
+	const family = userAgentFamily(request);
+	if (family === "other" || family === "unknown") {
+		const otherCap = envNumber(env, "REGISTRATIONS_OTHER_CLIENTS_PER_DAY", DEFAULT_REGISTRATIONS_OTHER_CLIENTS_PER_DAY);
+		const others = await bumpDailyCounter(env, `reg-other-clients:${todayKey()}`, otherCap);
+		if (others.unavailable) return json(503, { error: { message: "Onhand Free registration is temporarily unavailable. Please try again shortly." } });
+		if (!others.allowed) {
+			writeAnalytics(ctx, env, "register_rate_limited", {
+				result: "denied",
+				status: 429,
+				durationMs: Date.now() - startedAt,
+				current: others.current,
+				cap: otherCap,
+				errorCode: "other_clients_cap",
+			}, request);
+			return json(429, { error: { message: "Onhand Free is set up by the Onhand browser extension. Install Onhand in your browser, or use your own API key.", code: "other_clients_cap" } });
+		}
 	}
 	const token = `oft_${crypto.randomUUID().replaceAll("-", "")}`;
 	await env.FREE_TIER_KV.put(`token:${token}`, JSON.stringify({ createdAt: new Date().toISOString() }));
@@ -799,9 +874,10 @@ async function handleChatCompletions(request, env, ctx) {
 	const quotaBypassed = quotaBypassAuthorized(request, env, deviceHash);
 	const source = quotaBypassed ? QUOTA_BYPASS_SOURCE : "free-tier";
 	const account = quotaBypassed ? "" : await signedInAccount(request, env);
+	const newDevice = !quotaBypassed && !account && deviceIsNew(env, known);
 	// "account" on a chat event: the request came from a signed-in browser.
-	// Which account is not recorded.
-	const authMode = account ? "account" : "";
+	// Which account is not recorded. "new": from a new device (deviceIsNew).
+	const authMode = account ? "account" : newDevice ? "new" : "";
 	const dailyRequestCap = dailyRequestCaps(env, account).cap;
 	if (regionUnavailable(env, request)) {
 		writeAnalytics(ctx, env, "chat_request_rejected", {
@@ -932,6 +1008,8 @@ async function handleChatCompletions(request, env, ctx) {
 				extraSize: accountExtra(env).size,
 				turnCap: envNumber(env, "TURN_MODEL_CALL_CAP", DEFAULT_TURN_MODEL_CALL_CAP),
 				costCap: envNumber(env, "DAILY_COST_CAP_USD", DEFAULT_DAILY_COST_CAP_USD),
+				newDevice,
+				newDeviceCostCap: newDeviceCostCap(env),
 				reserve: envNumber(env, "REQUEST_COST_RESERVATION_USD", DEFAULT_REQUEST_COST_RESERVATION_USD),
 				concurrencyCap: envNumber(env, "CONCURRENT_REQUEST_CAP", DEFAULT_CONCURRENT_REQUEST_CAP),
 				deviceConcurrencyCap: envNumber(env, "DEVICE_CONCURRENT_REQUEST_CAP", DEFAULT_DEVICE_CONCURRENT_REQUEST_CAP),
@@ -946,12 +1024,13 @@ async function handleChatCompletions(request, env, ctx) {
 			stopEarlyDisconnect();
 			const messages = {
 				daily_cost_cap: "Onhand Free has reached today's shared compute allowance, including requests still running. Try again shortly, or switch to your own API key in options.",
+				new_device_cost_cap: "Onhand Free has reached today's allowance for new installs, including requests still running. Sign in to a free Onhand account in Onhand's options to keep going, or switch to your own API key there.",
 				daily_request_cap: "You've reached today's Onhand Free limit. It resets tomorrow, or switch to your own API key in options.",
 				turn_model_call_cap: "This Onhand Free turn needs more compute than the free tier can provide. Switch to your own API key in options to continue on this page.",
 				concurrency_cap: "Onhand Free is busy with requests already running. Wait for them to finish and try again.",
 				admission_expired: "The request took too long to start. Please try again.",
 			};
-			const event = admission.reason === "daily_cost_cap" ? "chat_cost_quota_denied" : admission.reason === "turn_model_call_cap" ? "chat_turn_quota_denied" : "chat_quota_denied";
+			const event = admission.reason === "daily_cost_cap" || admission.reason === "new_device_cost_cap" ? "chat_cost_quota_denied" : admission.reason === "turn_model_call_cap" ? "chat_turn_quota_denied" : "chat_quota_denied";
 			writeAnalytics(ctx, env, event, { ...telemetryIds, ...admission, source, deviceHash, authMode, result: "denied", status: 429, errorCode: admission.reason }, request);
 			const response = json(429, { error: { message: messages[admission.reason], code: admission.reason } });
 			if (admission.reason === "concurrency_cap") response.headers.set("Retry-After", "5");
@@ -1113,7 +1192,8 @@ async function handleDecisions(request, env, ctx) {
 	const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
 	if (!token || !token.startsWith("oft_")) return refuse(401, "missing_token", "Missing free-tier token.");
 	const deviceHash = await hashIdentifier(token);
-	if (!(await env.FREE_TIER_KV.get(`token:${token}`))) return refuse(401, "unknown_token", "Unknown free-tier token.", { deviceHash });
+	const known = await env.FREE_TIER_KV.get(`token:${token}`);
+	if (!known) return refuse(401, "unknown_token", "Unknown free-tier token.", { deviceHash });
 	const raw = await request.text();
 	if (raw.length > MAX_DECISIONS_BODY_BYTES) return refuse(413, "body_too_large", "Request too large for the free tier.", { deviceHash, bodyBytes: raw.length });
 	let body;
@@ -1127,14 +1207,20 @@ async function handleDecisions(request, env, ctx) {
 	if (!env.OPENAI_API_KEY) return json(503, { error: { message: "Onhand Free is temporarily unavailable: the OpenAI funding key is not configured." } });
 	const quotaBypassed = quotaBypassAuthorized(request, env, deviceHash);
 	const source = quotaBypassed ? QUOTA_BYPASS_SOURCE : "free-tier";
+	// A new device's classifier calls are held to the new devices' part of the
+	// day's budget, as its chat calls are (deviceIsNew). Up to 0.5.4 the
+	// extension sends no account header with this call, so a new device counts
+	// as new here even when its browser is signed in.
+	const newDevice = !quotaBypassed && deviceIsNew(env, known) && !(await signedInAccount(request, env));
 	if (!quotaBypassed) {
 		const cap = envNumber(env, "DAILY_DECISIONS_CAP", DEFAULT_DAILY_DECISIONS_CAP);
 		const counted = await bumpDailyCounter(env, `decisions:${token}:${day}`, cap);
 		if (counted.unavailable) return refuse(503, "ledger_unavailable", "Onhand Free usage accounting is temporarily unavailable.", { deviceHash });
 		if (!counted.allowed) return refuse(429, "decisions_daily_cap", "Today's Onhand Free classification limit is reached.", { deviceHash, current: counted.current, cap });
 		let spent;
-		try { spent = await ledgerOperation(env, day, "total", day); } catch { return refuse(503, "ledger_unavailable", "Onhand Free usage accounting is temporarily unavailable.", { deviceHash }); }
-		if (spent >= envNumber(env, "DAILY_COST_CAP_USD", DEFAULT_DAILY_COST_CAP_USD)) return refuse(429, "daily_cost_cap", "Onhand Free has reached today's shared compute allowance.", { deviceHash });
+		try { spent = await ledgerOperation(env, day, "spend", day); } catch { return refuse(503, "ledger_unavailable", "Onhand Free usage accounting is temporarily unavailable.", { deviceHash }); }
+		if (spent.total >= envNumber(env, "DAILY_COST_CAP_USD", DEFAULT_DAILY_COST_CAP_USD)) return refuse(429, "daily_cost_cap", "Onhand Free has reached today's shared compute allowance.", { deviceHash });
+		if (newDevice && spent.newDevices >= newDeviceCostCap(env)) return refuse(429, "new_device_cost_cap", "Onhand Free has reached today's allowance for new installs.", { deviceHash, authMode: "new" });
 	}
 	let upstream;
 	try {
@@ -1152,7 +1238,7 @@ async function handleDecisions(request, env, ctx) {
 	let usage;
 	try { usage = JSON.parse(text)?.usage; } catch {}
 	const cost = decisionsUsageCost(usage);
-	if (cost) ctx.waitUntil(ledgerOperation(env, day, "record", { day, id: `decisions:${crypto.randomUUID()}`, cost }).catch(() => {}));
+	if (cost) ctx.waitUntil(ledgerOperation(env, day, "record", { day, id: `decisions:${crypto.randomUUID()}`, cost, newDevice }).catch(() => {}));
 	writeAnalytics(ctx, env, "decisions_response", fields({
 		source, deviceHash, status: upstream.status, result: upstream.ok ? "ok" : "error", cost: cost || 0,
 		promptTokens: Number(usage?.input_tokens) || 0, providerRequestId: upstream.headers.get("x-request-id") || "",
@@ -1598,6 +1684,7 @@ export default {
 
 export const __freeTierTest = {
 	ACCOUNT_HEADER,
+	clientNetwork,
 	// What was learned about signed-in browsers is kept for the isolate's life.
 	forgetAccountChecks: () => accountChecks.clear(),
 	MAX_BODY_BYTES,
