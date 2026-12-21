@@ -21262,6 +21262,11 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	// of them now, and the quote is tried only where it does. Trying every
 	// wording at every place took seconds a place, so the limit ran out after
 	// two or three places and the rest of the page was never looked at.
+	//
+	// "stayWhereFound" (putting a lost mark back, with "keepPlace"): the page
+	// is put back only when the scan finds nothing. A list that holds text
+	// only near the window drops the mark again if the page leaves the place
+	// it was found at, and the jump that follows decides where the page ends.
 	async function scanPageForReplayHighlight(tabId: number, candidates: string[], options: any = {}) {
 		let metrics: Awaited<ReturnType<typeof readReplayScrollMetrics>>;
 		try {
@@ -21272,7 +21277,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		const positions = replayScrollScanPositions(metrics);
 		const places = options.keepPlace && positions.length ? await readScrollPlaces(tabId) : null;
 		const found = async (attempt: { result: any; lastError: any }) => {
-			if (places && attempt.result?.annotation?.pageMoved === false) await restoreScrollPlaces(tabId, places);
+			if (places && !options.stayWhereFound && attempt.result?.annotation?.pageMoved === false) await restoreScrollPlaces(tabId, places);
 			return attempt;
 		};
 		const scanPieces: string[] = Array.isArray(options.scanPieces) ? options.scanPieces.filter(Boolean) : [];
@@ -21345,9 +21350,13 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			lastError = initialAttempt.lastError || lastError;
 		}
 		if (options.scanPage) {
-			const visibleAttempt = await tryVisibleReplayTextCandidates(tabId, text, options);
-			if (visibleAttempt.result) return visibleAttempt.result;
-			lastError = visibleAttempt.lastError || lastError;
+			// "visibleFirst: false": the page holds none of the passage, so
+			// whatever the window shows that reads like it is other text.
+			if (options.visibleFirst !== false) {
+				const visibleAttempt = await tryVisibleReplayTextCandidates(tabId, text, options);
+				if (visibleAttempt.result) return visibleAttempt.result;
+				lastError = visibleAttempt.lastError || lastError;
+			}
 			const scannedAttempt = await scanPageForReplayHighlight(tabId, candidates, { ...options, fallbackText: text });
 			if (scannedAttempt.result) return scannedAttempt.result;
 			lastError = scannedAttempt.lastError || lastError;
@@ -21941,14 +21950,53 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			} catch {}
 		}
 		let highlighted: any;
+		const restoreOptions = {
+			scrollIntoView: false,
+			pdfAnchor: annotation.pdfAnchor,
+			anchor: annotation.anchor,
+			scanDeadline: Date.now() + HIGHLIGHT_SCAN_DEADLINE_MS,
+		};
+		// The mark's page is the web page this jump named. Every wording of the
+		// mark's text used to be tried on it, then again at each place of a
+		// scroll through the page, for up to HIGHLIGHT_SCAN_DEADLINE_MS: a mark
+		// whose words the page had replaced took 8 seconds to be reported gone
+		// on a tall page, 13 in use, and the reader's page was left wherever the
+		// limit ran out (ONH-79). On a list that holds text only near the
+		// window, the limit ran out before a mark far down it was reached.
+		//
+		// So the page is asked first, as for a quote the matcher missed
+		// (scanPageForMissedQuote): the matcher reads the whole document, and
+		// scrolling brings words back only to a page that holds none of them now.
+		const inFront = !movedTo && !annotation.pdfAnchor;
+		const verdict = inFront && String((tab as any).status || "") !== "loading"
+			? await missedQuoteVerdict(session, tab, annotation.matchedText, params?.pageMove)
+			: null;
 		try {
-			highlighted = await highlightTextWithReplayCandidates(tab.id, annotation.matchedText, {
-				scrollIntoView: false,
-				pdfAnchor: annotation.pdfAnchor,
-				anchor: annotation.anchor,
-				scanPage: true,
-				scanDeadline: Date.now() + HIGHLIGHT_SCAN_DEADLINE_MS,
-			});
+			if (!verdict) {
+				// Another tab, a PDF, a page still loading or one that could not
+				// say: the whole look, as before. A page in front that yields
+				// nothing is put back where the reader had it.
+				highlighted = await highlightTextWithReplayCandidates(tab.id, annotation.matchedText, { ...restoreOptions, scanPage: true, ...(inFront ? { keepPlace: true, stayWhereFound: true } : {}) });
+			} else if (!verdict.pageHoldsNone) {
+				// Some of the words are there: found on the page as it is, or not at all.
+				highlighted = await highlightTextWithReplayCandidates(tab.id, annotation.matchedText, restoreOptions);
+			} else if (verdict.mayMove) {
+				// None of them: they may load as the page is scrolled. Each place is
+				// asked before any wording is tried there.
+				(activeRequest as any)?.missedQuoteVerdicts?.delete(missedQuoteVerdictKey(tab, annotation.matchedText));
+				highlighted = await highlightTextWithReplayCandidates(tab.id, annotation.matchedText, {
+					...restoreOptions,
+					scanPage: true,
+					skipInitialAttempt: true,
+					visibleFirst: false,
+					keepPlace: true,
+					stayWhereFound: true,
+					scanPieces: stillShownPieces(annotation.matchedText, 3),
+				});
+			} else {
+				// None of them, and this answer may not move the reader's page.
+				throw new Error(`No visible text matched: ${annotation.matchedText}`);
+			}
 		} catch (error) {
 			// The tab still shows the page the highlight was made on, by its
 			// address, and none of the highlight's words are there: the page
