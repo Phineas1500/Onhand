@@ -14,6 +14,7 @@ export class FreeTierCostLedger extends DurableObject {
 	record(entry) { return this.ledger.record(entry); }
 	increment(entry) { return this.ledger.increment(entry); }
 	admit(entry) { return this.ledger.admit(entry); }
+	hold(entry) { return this.ledger.hold(entry); }
 	usage(entry) { return this.ledger.usage(entry); }
 	addExtra(entry) { return this.ledger.addExtra(entry); }
 	observe(entry) { return this.ledger.observe(entry); }

@@ -48,11 +48,21 @@ Either can refuse it: `daily_cost_cap`, or `new_device_cost_cap`. Its request
 row is marked, so every later change to its hold or its charge (settlement, a
 late provider cost, an expired lease, reconciliation by the alarm) moves the
 new devices' sums by the same amount as the day's. A hold whose cost never
-became known stays in both. Spend recorded without an admission, which is the
-classifier's, is added to `newTotal` when the device is new, and a new
-device's classifier call is refused once the new devices' sum has reached
-their share. Requests from other devices never read or change these sums, so
-with a share of 1 admission is what it was.
+became known stays in both. Requests from other devices never read or change
+these sums, so with a share of 1 admission is what it was.
+
+A classifier call (`/v1/decisions`) is not an admission: it has no place in
+the counts of requests running at once, and its own daily count per device.
+It is held to the same two sums by `hold`, which sets the call's cost aside
+in one transaction with both checks (the length of its body as tokens at the
+classifier's price, never less than 1,000 characters' worth) and writes a
+request row marked `holdOnly`. `settle` then puts the real cost in place of
+the hold, in both sums for a new device. Reading the sums first and charging
+afterwards would let every call that arrives before the first charge pass. A
+call whose cost is not known (no
+answer, or an answer without its usage) is charged what was set aside; one
+whose Worker never reports back keeps its hold for the day when its lease
+runs out, as a chat request does.
 
 Keep the share of the allowance well above the reservation times the requests
 new devices have running at once, or new installs are refused while those run.

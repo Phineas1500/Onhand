@@ -142,6 +142,43 @@ export class DailyCostLedger {
 		});
 	}
 
+	// Sets `reserve` aside for spend that is not a chat admission (a classifier
+	// call), in one transaction with the two budget checks. Calls that arrive
+	// together cannot all pass on the same reading of the day, as they could
+	// when the day was read first and charged afterwards. settle() turns the
+	// hold into the charge. The row takes no place in the counts of requests
+	// running at once (holdOnly). A hold whose call never reports back stays
+	// held for the day, as a chat request's does (alarm, settle): what was
+	// spent is not known, so the budget is not reopened.
+	async hold({ day, id, reserve, costCap, newDevice = false, newDeviceCostCap = Infinity }) {
+		await this.initialize(day);
+		if (!id || typeof id !== "string" || id.length > 160 || !(reserve > 0) || !Number.isFinite(reserve)) throw new Error("Invalid hold");
+		return await this.storage.transaction(async (txn) => {
+			// The same hold asked for again (a retried call whose first answer was
+			// lost) is the hold it already has.
+			const prior = await txn.get(`request:${id}`);
+			if (prior) return prior.holdOnly && prior.active && prior.expiresAt > Date.now()
+				? { allowed: true, expiresAt: prior.expiresAt, replayed: true }
+				: { allowed: false, reason: "admission_expired" };
+			const total = (await txn.get("total")) || 0;
+			const reserved = (await txn.get("reserved")) || 0;
+			if (total + reserved + reserve > costCap + 1e-10) return { allowed: false, reason: "daily_cost_cap", current: total + reserved, cap: costCap };
+			const newReserved = newDevice ? (await txn.get("newReserved")) || 0 : 0;
+			const newSpent = newDevice ? ((await txn.get("newTotal")) || 0) + newReserved : 0;
+			if (newDevice && newSpent + reserve > newDeviceCostCap + 1e-10) return { allowed: false, reason: "new_device_cost_cap", current: newSpent, cap: newDeviceCostCap };
+			const expiresAt = Date.now() + REQUEST_LEASE_MS;
+			await txn.put({
+				[`request:${id}`]: { day, id, reserve, active: true, holdOnly: true, expiresAt, generationId: "", ...(newDevice ? { newDevice: true } : {}) },
+				[`lease:${id}`]: expiresAt,
+				reserved: reserved + reserve,
+				...(newDevice ? { newReserved: newReserved + reserve } : {}),
+			});
+			const alarm = await txn.getAlarm();
+			if (alarm == null || alarm > expiresAt) await txn.setAlarm(expiresAt);
+			return { allowed: true, expiresAt };
+		});
+	}
+
 	// How much of the day is used, without using any: the device's count and,
 	// for a signed-in browser, its account's, and how many times the account
 	// has added more calls today.
@@ -200,7 +237,8 @@ export class DailyCostLedger {
 	async finishActive(txn, row) {
 		if (!row.active) return;
 		row.active = false;
-		await txn.put({ active: Math.max(0, ((await txn.get("active")) || 0) - 1),
+		// A hold (hold above) was never counted among the requests running.
+		if (!row.holdOnly) await txn.put({ active: Math.max(0, ((await txn.get("active")) || 0) - 1),
 			[`active:${row.deviceHash}`]: Math.max(0, ((await txn.get(`active:${row.deviceHash}`)) || 0) - 1) });
 		await txn.delete(`lease:${row.id}`);
 	}

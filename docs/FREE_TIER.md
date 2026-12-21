@@ -199,7 +199,13 @@ than to refuse them, and the calls are cheap (about $0.0004 each).
   instead of `DAILY_REQUEST_CAP`, so the classifier no longer spends one of a
   device's daily model calls per turn; it stops at `DAILY_COST_CAP_USD` and records
   its actual cost there. A new device's calls also stop at the new devices'
-  share and count toward it. Warm calls took 180-250 ms end to end on 2026-10-07.
+  share and count toward it. Before a call is sent, its cost is set aside in
+  the day's ledger in one step with those two checks (its body's length as
+  tokens, about four times what it will cost), so calls that arrive together
+  cannot all pass on the same reading; the real cost replaces it when the
+  answer arrives. A call with no answer, or an answer without its usage, is
+  charged what was set aside, since it may have been billed; an error answer
+  is charged nothing. Warm calls took 180-250 ms end to end on 2026-10-07.
 
 The values in this repo are defaults. The deployed worker may run
 different caps (set via wrangler vars), so production limits can be
