@@ -442,6 +442,145 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		return found.filter((entry) => !found.some((other) => other !== entry && other.score >= entry.score && entry.element.contains(other.element)));
 	};
 
+	// The buttons and choices a reader sees, by the words on them. Page text
+	// leaves buttons out, so a practice question whose answers are buttons read
+	// as a question with no answers, and the model took pictures of the page or
+	// guessed at words to click (ONH-86).
+	const CONTROL_SELECTOR =
+		'button, [role="button"], [role="radio"], [role="checkbox"], [role="option"], [role="switch"], [role="tab"], input[type="submit"], input[type="button"], input[type="reset"], input[type="image"], input[type="radio"], input[type="checkbox"]';
+	// The site's own frame around the page: menus, search bars, account buttons.
+	const SITE_CHROME_SELECTOR = 'nav, [role="navigation"], [role="banner"], [role="menubar"], [role="toolbar"], [role="contentinfo"], body > header, body > footer';
+	const CONTROL_SCAN_LIMIT = 400;
+	const CONTROL_LABEL_MAX_CHARS = 200;
+
+	const buttonInputText = (element) =>
+		element instanceof HTMLInputElement && /^(?:submit|button|reset|image)$/i.test(element.type)
+			? normalizeText(element.value || element.alt || (element.type === "submit" ? "Submit" : element.type === "reset" ? "Reset" : ""))
+			: "";
+
+	const getControlLabel = (element) =>
+		normalizeText(
+			buttonInputText(element) ||
+				(element instanceof HTMLInputElement ? "" : getElementText(element)) ||
+				element.getAttribute("aria-label") ||
+				getLabelTextForControl(element) ||
+				element.getAttribute("title") ||
+				"",
+		);
+
+	const listPageControls = () =>
+		Array.from(document.querySelectorAll(CONTROL_SELECTOR))
+			.slice(0, CONTROL_SCAN_LIMIT)
+			.filter((element) => !element.closest(ONHAND_ANNOTATION_DOM_SELECTOR));
+
+	// Choices built from plain elements: only a pointer cursor says they can be
+	// clicked. The cursor is inherited, so the outermost element that has it is
+	// the choice; one that holds a long text is a block of the page, not one.
+	const SCRIPT_BUILT_CONTROL_LIMIT = 40;
+	const listScriptBuiltControls = () => {
+		const found = [];
+		const seen = new Set();
+		const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+		const isPointer = (element) => window.getComputedStyle(element).cursor === "pointer";
+		let looked = 0;
+		let node;
+		while (found.length < SCRIPT_BUILT_CONTROL_LIMIT && looked < 1500 && (node = walker.nextNode())) {
+			let element = node.parentElement;
+			if (!element || seen.has(element) || !String(node.nodeValue || "").trim()) continue;
+			seen.add(element);
+			const rect = element.getBoundingClientRect();
+			if (!rect.width || rect.bottom <= 0 || rect.top >= window.innerHeight) continue;
+			looked += 1;
+			if (!isPointer(element) || element.closest(`a[href], label, summary, select, ${CONTROL_SELECTOR}, ${ONHAND_ANNOTATION_DOM_SELECTOR}`)) continue;
+			while (element.parentElement && element.parentElement !== document.body && isPointer(element.parentElement)) element = element.parentElement;
+			if (found.includes(element) || (element.textContent || "").length > CONTROL_LABEL_MAX_CHARS * 2) continue;
+			found.push(element);
+		}
+		return found;
+	};
+
+	const controlIsOn = (element) =>
+		Boolean(element.checked) || ["aria-checked", "aria-pressed", "aria-selected"].some((name) => element.getAttribute(name) === "true");
+
+	const getVisibleControls = ({ siteChrome = false, limit = 24, maxChars = 1200 } = {}) => {
+		const labelled = new Map();
+		const unlabelled = [];
+		let chars = 0;
+		const markup = listPageControls();
+		const byPlace = (left, right) => (left.compareDocumentPosition(right) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
+		for (const element of [...markup, ...listScriptBuiltControls()].sort(byPlace)) {
+			if (labelled.size >= limit || chars >= maxChars) break;
+			if (!siteChrome && element.closest(SITE_CHROME_SELECTOR)) continue;
+			// A site often hides the real radio button and draws its label.
+			const shown = isVisible(element) ? element : Array.from(element.labels || []).find((label) => isVisible(label));
+			if (!shown) continue;
+			const rect = shown.getBoundingClientRect();
+			if (rect.bottom <= 0 || rect.top >= window.innerHeight) continue;
+			const label = getControlLabel(element).slice(0, CONTROL_LABEL_MAX_CHARS);
+			if (!label) {
+				if (unlabelled.length < 4) unlabelled.push(buildSelector(element));
+				continue;
+			}
+			const on = controlIsOn(element);
+			const off = Boolean(element.disabled) || element.getAttribute("aria-disabled") === "true";
+			const known = labelled.get(label);
+			if (known) {
+				if (on) known.on = true;
+				continue;
+			}
+			labelled.set(label, { text: label, ...(on ? { on } : {}), ...(off ? { off } : {}) });
+			chars += label.length;
+		}
+		return { labelled: Array.from(labelled.values()), unlabelled };
+	};
+
+	const hasLargeFrameInView = () =>
+		Array.from(document.querySelectorAll("iframe, frame")).some((frame) => {
+			const rect = frame.getBoundingClientRect();
+			return rect.width >= 200 && rect.height >= 100 && rect.bottom > 0 && rect.top < window.innerHeight && isVisible(frame);
+		});
+
+	// What a click that found nothing could have been aimed at. It follows the
+	// words asked for, so whatever hides those words from a report hides these.
+	const describeControlsForMiss = () => {
+		const { labelled, unlabelled } = getVisibleControls({ siteChrome: true, limit: 20, maxChars: 800 });
+		return [
+			labelled.length ? `Buttons and choices in view: ${labelled.map((control) => JSON.stringify(control.text)).join(", ")}.` : "No button or choice with words on it is in view.",
+			unlabelled.length ? `In view with no words on them: ${unlabelled.join(", ")} (browser_click takes these selectors).` : "",
+			hasLargeFrameInView() ? "Part of this page is a frame from another document, whose buttons cannot be clicked from here." : "",
+		]
+			.filter(Boolean)
+			.join(" ");
+	};
+
+	// The page as a click finds it: every word it shows, and how its elements
+	// stand (which is picked, open, switched off), as a number. Wherever the
+	// page is scrolled to, since a click brings its target into view.
+	const PAGE_LOOK_MAX_CHARS = 100000;
+	const PAGE_LOOK_MAX_ELEMENTS = 8000;
+	const PAGE_LOOK_ATTRIBUTES = ["class", "style", "hidden", "open", "aria-checked", "aria-pressed", "aria-selected", "aria-expanded", "aria-disabled", "aria-current"];
+	const getPageLook = () => {
+		let standing = 5381;
+		const elements = document.querySelectorAll("body, body *");
+		for (let index = 0; index < elements.length && index < PAGE_LOOK_MAX_ELEMENTS; index += 1) {
+			const element = elements[index];
+			if (element.closest(ONHAND_ANNOTATION_DOM_SELECTOR)) continue;
+			const state = `${index}${PAGE_LOOK_ATTRIBUTES.map((name) => element.getAttribute(name) ?? "").join("|")}${element.checked ? 1 : 0}${element.disabled ? 1 : 0}`;
+			for (let at = 0; at < state.length; at += 1) standing = (Math.imul(standing, 33) ^ state.charCodeAt(at)) >>> 0;
+		}
+		return { url: location.href, text: lowerText(document.body?.innerText || "").slice(0, PAGE_LOOK_MAX_CHARS), standing };
+	};
+
+	// What has changed since that look, and the words in view that were not on
+	// the page before. "none" is said only where Onhand could have seen it.
+	const getChangeSince = (before) => {
+		const now = getPageLook();
+		const textChanged = now.text !== before?.text;
+		const kind = now.url !== before?.url ? "address" : textChanged ? "text" : now.standing !== before?.standing ? "looks" : hasLargeFrameInView() ? "unseen" : "none";
+		const blocks = textChanged ? getVisibleText({ maxBlocks: 25, maxChars: 2500 }).blocks.filter((block) => !String(before?.text || "").includes(lowerText(block.text))) : [];
+		return { kind, url: now.url, title: document.title, blocks, controls: getVisibleControls().labelled, look: `${now.url}\n${now.text}\n${now.standing}` };
+	};
+
 	const findElementsByText = (query, options = {}) => {
 		const queryLower = lowerText(query);
 		if (!queryLower) throw new Error("A non-empty text query is required");
@@ -467,6 +606,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 				["name", element.getAttribute("name") || ""],
 				["id", element.id || ""],
 				["label", getLabelTextForControl(element)],
+				["value", buttonInputText(element)],
 			];
 
 			let bestScore = 0;
@@ -670,7 +810,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 
 	const clickByText = (query, options = {}) => {
 		const matches = findElementsByText(query, { ...options, interactiveOnly: true });
-		if (matches.length === 0) throw new Error(`No visible interactive element matched text: ${query}`);
+		if (matches.length === 0) throw new Error(`No visible interactive element matched text: ${query}. ${describeControlsForMiss()}`);
 		const target = document.querySelector(matches[0].selector);
 		if (!(target instanceof Element)) throw new Error(`Matched element no longer exists for selector: ${matches[0].selector}`);
 		return {
@@ -5431,6 +5571,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 			usedChars += text.length;
 		}
 
+		const controls = getVisibleControls().labelled;
 		return {
 			url: location.href,
 			title: document.title,
@@ -5443,6 +5584,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 			blockCount: blocks.length,
 			blocks,
 			text: visibleText.join("\n\n"),
+			...(controls.length ? { controls } : {}),
 		};
 	};
 
@@ -6332,6 +6474,8 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		getAnnotationSurfaceInfo,
 		highlightText: highlightTextForReader,
 		getVisibleText,
+		getPageLook,
+		getChangeSince,
 		getSearchResultLinks,
 		getSelectionInfo,
 		getViewportHeadings,

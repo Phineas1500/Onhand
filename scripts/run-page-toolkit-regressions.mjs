@@ -3417,6 +3417,77 @@ async function assertScriptBuiltControlsCanBeClicked() {
 	console.log("Script-built controls: what shows a pointer cursor can be found and clicked passed");
 }
 
+async function assertPageControlsAreReadAndClicksSayWhatChanged() {
+	// A practice question whose answers are buttons (2026-12-22): the page's
+	// text held the question and none of its answers, a missed click said
+	// nothing about what was there, and a click told only that it had landed.
+	const page = await createToolkitAtUrl(`<!doctype html><html><body>
+		<nav><button>Menu</button></nav>
+		<main><h2 id="q">Which part of a plant cell captures light?</h2>
+			<button class="opt">Nucleus</button><button class="opt" aria-pressed="true">Chloroplast</button><button class="opt">Nucleus</button><button disabled>Hint</button>
+			<label><input type="radio" name="sure">Quite sure</label>
+			<button id="icon"><svg></svg></button><button style="display:none">Skip</button>
+			<div data-onhand-note-kind="card"><button>Close note</button></div>
+			<form><input type="submit" value="Next question"></form></main>
+	</body></html>`, "https://course.example/practice");
+	const { window } = page.dom;
+	const { document } = window;
+	// The test page has no layout, so no innerText of its own.
+	Object.defineProperty(window.HTMLElement.prototype, "innerText", { configurable: true, get() { return this.textContent; } });
+	const plain = (value) => JSON.parse(JSON.stringify(value));
+
+	assert.deepEqual(plain(page.toolkit.getVisibleText()).controls, [
+		{ text: "Nucleus" }, { text: "Chloroplast", on: true }, { text: "Hint", off: true }, { text: "Quite sure" }, { text: "Next question" },
+	], "each choice once, with how it stands; no site menu, hidden button, wordless button or button of Onhand's own");
+	assert.equal("controls" in page.toolkit.getVisibleText(), true);
+
+	assert.throws(() => page.toolkit.clickByText("Continue"), (error) => {
+		assert.match(error.message, /^No visible interactive element matched text: Continue\. Buttons and choices in view: "Menu", "Nucleus", "Chloroplast", "Hint", "Quite sure", "Next question"\./, "a miss names what could be clicked");
+		assert.match(error.message, /with no words on them: #icon \(browser_click takes these selectors\)/);
+		return true;
+	});
+
+	// A click the page ignores, one that only picks a choice, one that moves on.
+	let before = plain(page.toolkit.getPageLook());
+	page.toolkit.clickByText("Chloroplast");
+	assert.equal(page.toolkit.getChangeSince(before).kind, "none");
+	const [first] = document.querySelectorAll(".opt");
+	first.addEventListener("click", () => first.setAttribute("aria-pressed", "true"));
+	page.toolkit.clickByText("Nucleus");
+	const picked = plain(page.toolkit.getChangeSince(before));
+	assert.deepEqual([picked.kind, picked.blocks, picked.controls[0]], ["looks", [], { text: "Nucleus", on: true }]);
+	document.querySelector("form").addEventListener("submit", (event) => {
+		event.preventDefault();
+		document.getElementById("q").textContent = "What gas do leaves take in?";
+		first.textContent = "Carbon dioxide";
+	});
+	before = plain(page.toolkit.getPageLook());
+	assert.equal(page.toolkit.clickByText("Next question").element.tag, "input", "a submit button is found by the words drawn on it");
+	const moved = plain(page.toolkit.getChangeSince(before));
+	assert.deepEqual([moved.kind, moved.blocks.map((block) => block.text), moved.controls[0].text], ["text", ["What gas do leaves take in?"], "Carbon dioxide"], "only the words that are new");
+	page.dom.window.close();
+
+	// The same built from plain elements: a pointer cursor is the only sign of
+	// a choice, and a class is all that a pick changes.
+	const built = await createToolkitAtUrl(`<!doctype html><html><head><style>.pick, .pick * { cursor: pointer }</style></head><body>
+		<h2>Which vessel carries water upward?</h2><div class="pick" id="xylem"><span>A</span> <b>Xylem</b></div><div class="pick">Phloem</div><a class="pick" href="/notes">Notes</a><div>Plain words</div>
+		<div class="pick">${"A long passage that opens when it is clicked. ".repeat(12)}</div></body></html>`, "https://course.example/built");
+	Object.defineProperty(built.dom.window.HTMLElement.prototype, "innerText", { configurable: true, get() { return this.textContent; } });
+	assert.deepEqual(plain(built.toolkit.getVisibleText()).controls, [{ text: "A Xylem" }, { text: "Phloem" }], "one entry for each choice, no link and no passage");
+	const xylem = built.dom.window.document.getElementById("xylem");
+	xylem.addEventListener("click", () => xylem.classList.add("picked"));
+	before = plain(built.toolkit.getPageLook());
+	built.toolkit.clickByText("Xylem");
+	assert.equal(built.toolkit.getChangeSince(before).kind, "looks", "a choice that only changes how it looks was picked");
+	built.dom.window.close();
+
+	const words = await createToolkitAtUrl("<!doctype html><html><body><p>Only a paragraph to read here.</p></body></html>", "https://course.example/reading");
+	assert.equal("controls" in words.toolkit.getVisibleText(), false, "a page with no buttons reads as before");
+	assert.throws(() => words.toolkit.clickByText("Next"), /No button or choice with words on it is in view\.$/);
+	words.dom.window.close();
+	console.log("Buttons and choices are read, a missed click names them, and a click says what changed passed");
+}
+
 async function assertSearchResultLinks() {
 	// A research turn read Google's results as text with no links, guessed
 	// article URLs from titles and breadcrumbs, and opened 404s until it ran
@@ -7040,6 +7111,7 @@ async function main() {
 	await assertWebCitationLookup();
 	await assertSearchResultLinks();
 	await assertScriptBuiltControlsCanBeClicked();
+	await assertPageControlsAreReadAndClicksSayWhatChanged();
 	await assertZeroViewportTabStillHighlights();
 	await assertLooseTextOutsideProseContainersHighlights();
 	await assertStrayEditableCaptionsHighlightByBlock();
