@@ -88938,7 +88938,7 @@ function formatVisibleTextForModel(visible, maxChars = VISIBLE_TEXT_TOOL_MAX_CHA
   const primaryText = text || unsupportedDiagnostic;
   return truncateStructuredText([primaryText, ...diagnostics.filter((diagnostic) => diagnostic !== primaryText)].filter(Boolean).join("\n"), maxChars);
 }
-function formatControlsForModel(controls, heading = "Buttons and choices in view (controls, not text to highlight)") {
+function formatControlsForModel(controls, heading = "Buttons and choices in view (not text to highlight; click one only if the reader asked you to click, and a question about the page does not ask that)") {
   const labels = (Array.isArray(controls) ? controls : []).map((control) => {
     const text = String(control?.text || "").replace(/\s+/g, " ").trim();
     return text ? `${JSON.stringify(truncate2(text, 200))}${control.on ? " (selected)" : ""}${control.off ? " (disabled)" : ""}` : "";
@@ -96337,7 +96337,7 @@ function formatPageChangeForModel(change) {
   const text = formatVisibleTextForModel({ blocks: change.blocks }, 2500);
   return [
     change.kind === "address" ? `The tab now shows ${formatCompactTab(change)}.` : "",
-    text ? `New on the page after the click:
+    text ? `New on the page after the click (what a read would show, so do not read the page again for it):
 ${text}` : "The page's text changed, with no new words in view.",
     controls
   ].filter(Boolean).join("\n");

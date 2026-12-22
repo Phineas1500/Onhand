@@ -1809,7 +1809,7 @@ function formatVisibleTextForModel(visible: any, maxChars = VISIBLE_TEXT_TOOL_MA
 
 // The buttons and answer choices in view, on a line of their own: they are not
 // page text, and a quote from one cannot be highlighted.
-function formatControlsForModel(controls: unknown, heading = "Buttons and choices in view (controls, not text to highlight)") {
+function formatControlsForModel(controls: unknown, heading = "Buttons and choices in view (not text to highlight; click one only if the reader asked you to click, and a question about the page does not ask that)") {
 	const labels = (Array.isArray(controls) ? controls : [])
 		.map((control: any) => {
 			const text = String(control?.text || "").replace(/\s+/g, " ").trim();
@@ -12446,7 +12446,7 @@ function formatPageChangeForModel(change: any) {
 	const text = formatVisibleTextForModel({ blocks: change.blocks }, 2500);
 	return [
 		change.kind === "address" ? `The tab now shows ${formatCompactTab(change)}.` : "",
-		text ? `New on the page after the click:\n${text}` : "The page's text changed, with no new words in view.",
+		text ? `New on the page after the click (what a read would show, so do not read the page again for it):\n${text}` : "The page's text changed, with no new words in view.",
 		controls,
 	]
 		.filter(Boolean)

@@ -77,7 +77,9 @@ export async function runStalledTurnRegressions({ installChromeStorageStub }) {
 	const told = (change) => test.toolResultTextForModelForTest("browser_click_text", { tab, element: { tag: "button", text: "Next" }, ...(change ? { change } : {}) });
 	const controls = [{ text: "Nucleus" }, { text: "Chloroplast", on: true }, { text: "Hint", off: true }];
 	assert.doesNotMatch(told(null), /\n/, "nothing is said when what followed is not known");
-	assert.match(told({ kind: "text", blocks: [{ tag: "h2", text: "Question 2" }], controls }), /\nNew on the page after the click:\n## Question 2\nButtons and choices in view \(controls, not text to highlight\): "Nucleus", "Chloroplast" \(selected\), "Hint" \(disabled\)$/);
+	assert.match(told({ kind: "text", blocks: [{ tag: "h2", text: "Question 2" }], controls }), /\nNew on the page after the click \([^)]*do not read the page again for it\):\n## Question 2\nButtons and choices in view \([^)]*\): "Nucleus", "Chloroplast" \(selected\), "Hint" \(disabled\)$/);
+	// Shown the buttons alone, the model answered "Which answer is right?" by clicking through the whole exercise.
+	assert.match(test.toolResultTextForModelForTest("browser_get_visible_text", { tab, visible: { text: "Which part captures light?", controls } }), /Buttons and choices in view \([^)]*click one only if the reader asked you to click[^)]*\):/);
 	assert.match(told({ kind: "address", title: "Unit 2", url: "https://course.example/unit-2", blocks: [], controls: [] }), /The tab now shows Unit 2 - https:\/\/course\.example\/unit-2\./);
 	assert.match(told({ kind: "none", blocks: [], controls }), /seems to have done nothing/);
 	assert.match(told({ kind: "new_tab", openedTab: { id: 9, title: "Syllabus", url: "https://course.example/syllabus" } }), /opened a new tab: Syllabus - .*\[tabId 9\]/);
