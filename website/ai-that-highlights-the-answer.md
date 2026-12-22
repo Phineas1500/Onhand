@@ -1,12 +1,12 @@
 ---
-title: "AI that highlights the answer in a PDF or webpage — Onhand"
+title: "AI that highlights answers in PDFs and webpages (free)"
 description: "Onhand is a free AI extension that answers questions about the PDF or webpage you're reading and highlights the passage each answer came from. No sign-up."
 url: https://useonhand.com/ai-that-highlights-the-answer.html
 ---
 
 # An AI that highlights the answer in the PDF or page you're reading.
 
-Onhand is a free AI Chrome extension. Ask a question about the PDF, research paper or webpage you have open, and it highlights the passage that answers it, right where it sits in the document, with a short note in the margin. The explanation goes in a side panel, and each point links back to its highlight.
+Onhand is a free AI Chrome extension that works on the PDF, research paper or webpage you already have open. Ask a question, and it highlights the passage that answers it, right where it sits in the document, with a short note in the margin. There's no citation to click first and no file to upload. Your question and the relevant text go to the AI provider you chose, which is how the answer is made.
 
 [Add to Chrome](https://chromewebstore.google.com/detail/ogjmncmkpgdkkcibdiacmagaehjohljb)
 
@@ -23,6 +23,22 @@ A question about attention on the Annotated Transformer: the passages behind the
 3.  A short note appears in the margin beside the highlight. The answer in the side panel links each point to its passage: click a link and the page jumps to that highlight.
 
 An answer built from several passages gets a highlight on each one, so you see every piece of evidence and not only the first.
+
+## How AI PDF tools show where an answer came from
+
+Onhand isn't the only tool that highlights a source: Acrobat's AI Assistant does too, when you click a citation. The difference is when and where. Onhand marks the passage as part of the answer, in the PDF or webpage you were already reading.
+
+|  | How it shows the source | Where you use it | Account |
+| --- | --- | --- | --- |
+| Onhand | Highlights each passage it used as part of the answer, with a note in the margin; links in the answer jump back to each highlight | On the PDF or webpage already open in your browser | Not needed |
+| Adobe Acrobat AI Assistant | Numbered citations; click one and Acrobat highlights the source in the document | On documents you open in Acrobat or upload to Adobe's online tool | Sign-in needed to ask questions in the online tool |
+| ChatPDF | Citations; click one and the PDF beside the chat scrolls to the source | On ChatPDF, after you upload a file or paste a link | Not needed to start |
+| SciSpace Chat with PDF | Citations; click one to jump to the source page | On SciSpace, after you upload a paper; it also has a Chrome extension for papers you have open | Its help page starts with signing in |
+| Gemini Notebook (formerly NotebookLM) | Citations; hover over one to read the quote, or click it to see the quote in context | In a notebook, after you add your sources | Google account needed |
+
+Details are from each tool's own pages, checked December 22, 2026: Adobe's [AI chat](https://www.adobe.com/acrobat/online/ai-chat-pdf.html) and [AI Assistant](https://www.adobe.com/acrobat/generative-ai-pdf.html) pages; [ChatPDF's website](https://www.chatpdf.com/); SciSpace's [guide](https://scispace.com/guides/how-to-chat-with-pdf), [help page](https://scispace.com/help/en/articles/10660595-how-does-chat-with-pdf-work-chat-with-pdf-interacting-with-research-papers-using-ai) and [store listing](https://chromewebstore.google.com/detail/cipccbpjpemcnijhjcdjmkjhmhniiick); and Google's help pages on [chat](https://support.google.com/gemininotebook/answer/16179559) and [getting started](https://support.google.com/gemininotebook/answer/16164461). Product names are trademarks of their owners; Onhand isn't affiliated with any of them.
+
+[See how eight AI PDF extensions compare on what they read and what they cost](https://useonhand.com/best-ai-pdf-chrome-extensions.html).
 
 ## Why a highlight beats a page number
 
@@ -49,10 +65,6 @@ Two limits. Chrome doesn't let extensions read its own pages, such as the Chrome
 ## Highlights you can come back to
 
 Every session is saved in your browser with its highlights, notes and answers. Reopen it later and the page is marked up as you left it. From the ⋯ menu you can copy or download a session's highlights, notes and answers as Markdown, to paste into your own notes.
-
-## How this differs from other AI PDF tools
-
-Most tools that answer questions about a document reply in a chat box. Some add a page number or a citation you click to find the source. Onhand marks the passage as part of the answer, in the PDF or page you were already reading, and Onhand Free needs no account. [See how eight AI PDF tools show where their answers came from](https://useonhand.com/best-ai-pdf-chrome-extensions.html).
 
 ## Common questions
 
