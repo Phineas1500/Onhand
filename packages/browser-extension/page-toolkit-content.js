@@ -559,6 +559,10 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 	const PAGE_LOOK_MAX_CHARS = 100000;
 	const PAGE_LOOK_MAX_ELEMENTS = 8000;
 	const PASSING_TEXT_MAX_CHARS = 80;
+	const CHANGE_MAX_BLOCKS = 25;
+	const CHANGE_MAX_CHARS = 2500;
+	// The visible read leaves out loose text shorter than this ("3 / 14").
+	const SMALL_TEXT_CHARS = 12;
 	const PAGE_LOOK_ATTRIBUTES = ["class", "style", "hidden", "open", "aria-checked", "aria-pressed", "aria-selected", "aria-expanded", "aria-disabled", "aria-current", "src", "srcset"];
 	// A picture can be written out in its own address, megabytes of it.
 	const briefState = (value) => (value.length <= 400 ? value : `${value.length}${value.slice(0, 120)}${value.slice(value.length >> 1, (value.length >> 1) + 120)}${value.slice(-120)}`);
@@ -583,24 +587,69 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 			const state = `${index}${PAGE_LOOK_ATTRIBUTES.map((name) => briefState(element.getAttribute(name) ?? "")).join("|")}${element.checked ? 1 : 0}${element.disabled ? 1 : 0}${fieldState(element)}`;
 			for (let at = 0; at < state.length; at += 1) standing = (Math.imul(standing, 33) ^ state.charCodeAt(at)) >>> 0;
 		}
-		return { url: location.href, text: lowerText(document.body?.innerText || "").slice(0, PAGE_LOOK_MAX_CHARS), standing, busy: isBusy() };
+		const text = normalizeText(document.body?.innerText || "");
+		return { url: location.href, text: text.slice(0, PAGE_LOOK_MAX_CHARS), standing, busy: isBusy(), whole: text.length <= PAGE_LOOK_MAX_CHARS && elements.length <= PAGE_LOOK_MAX_ELEMENTS };
 	};
+
+	// Whether a text holds these words as words: "Question 1" is not in
+	// "Question 10". Scripts written without spaces have no such edges.
+	const NO_WORD_EDGE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+	const runsOn = (left, right) => /^(?:\p{N}\p{N}|\p{L}\p{L})$/u.test(`${left || ""}${right || ""}`) && !NO_WORD_EDGE.test(`${left}${right}`);
+	const holdsWords = (text, words) => {
+		for (let at = text.indexOf(words); at !== -1; at = text.indexOf(words, at + 1)) {
+			if (!runsOn(text[at - 1], words[0]) && !runsOn(words[words.length - 1], text[at + words.length])) return true;
+		}
+		return false;
+	};
+
+	const hasUnseenPartInView = () =>
+		hasLargeFrameInView("iframe, frame, canvas, video, object, embed") ||
+		Array.from(document.querySelectorAll("body *")).some((element) => {
+			if (!element.shadowRoot || element.closest(ONHAND_ANNOTATION_DOM_SELECTOR)) return false;
+			const rect = element.getBoundingClientRect();
+			return rect.width >= 200 && rect.height >= 100 && rect.bottom > 0 && rect.top < window.innerHeight;
+		});
 
 	// What has changed since that look, and the words in view that were not on
 	// the page before. "none" is said only where Onhand could have seen it.
 	// "passing" is a change that may not be the last one: the page shows it is
 	// waiting, or it has put up a few words and nothing to choose, as "Loading"
-	// is, in any language.
+	// is, in any language. "more" says that there are new words besides these.
 	const getChangeSince = (before) => {
 		const now = getPageLook();
-		const textChanged = now.text !== before?.text;
-		const kind = now.url !== before?.url ? "address" : textChanged ? "text" : now.standing !== before?.standing ? "looks" : hasLargeFrameInView("iframe, frame, canvas, video, object, embed") ? "unseen" : "none";
-		const blocks = textChanged ? getVisibleText({ maxBlocks: 25, maxChars: 2500 }).blocks.filter((block) => !String(before?.text || "").includes(lowerText(block.text))) : [];
+		const textBefore = String(before?.text || "");
+		const lowerBefore = textBefore.toLowerCase();
+		const textChanged = now.text !== textBefore;
+		const kind = now.url !== before?.url ? "address" : textChanged ? "text" : now.standing !== before?.standing ? "looks" : !now.whole || hasUnseenPartInView() ? "unseen" : "none";
+		// Words are new when the page did not show them. Style can draw them in
+		// another case than the page holds them, so a difference in case alone
+		// counts only when the page now shows exactly these.
+		const isNew = (text) => {
+			const words = normalizeText(text);
+			if (!words || holdsWords(textBefore, words)) return false;
+			return !holdsWords(lowerBefore, words.toLowerCase()) || holdsWords(now.text, words);
+		};
 		const controls = getVisibleControls().labelled;
-		const isNew = (text) => !String(before?.text || "").includes(lowerText(text));
+		const blocks = [];
+		let chars = 0;
+		let more = false;
+		if (textChanged) {
+			// All that is in view first, then what is new in it, then the limit:
+			// a long passage that stays put would leave no room for the question.
+			for (const block of getVisibleText({ maxBlocks: 80, maxChars: 20000 }).blocks.filter((candidate) => isNew(candidate.text))) {
+				if (blocks.length >= CHANGE_MAX_BLOCKS || chars + block.text.length > CHANGE_MAX_CHARS) { more = true; break; }
+				blocks.push(block);
+				chars += block.text.length;
+			}
+			const told = lowerText([...blocks, ...controls].map((part) => part.text).join(" "));
+			more ||= String(document.body?.innerText || "").slice(0, PAGE_LOOK_MAX_CHARS).split("\n").some((line) => {
+				const words = normalizeText(line);
+				return words.length >= SMALL_TEXT_CHARS && isNew(words) && !told.includes(words.toLowerCase());
+			});
+		}
 		const busy = now.busy && !before?.busy;
-		const passing = busy || (textChanged && blocks.reduce((sum, block) => sum + block.text.length, 0) <= PASSING_TEXT_MAX_CHARS && !controls.some((control) => isNew(control.text)));
-		return { kind, url: now.url, title: document.title, blocks, controls, ...(busy ? { busy } : {}), ...(passing ? { passing } : {}), look: `${now.url}\n${now.text}\n${now.standing}` };
+		const passing = busy || (textChanged && !more && chars <= PASSING_TEXT_MAX_CHARS && !controls.some((control) => isNew(control.text)));
+		return { kind, url: now.url, title: document.title, blocks, controls, ...(more ? { more } : {}), ...(busy ? { busy } : {}), ...(passing ? { passing } : {}), look: `${now.url}\n${now.text}\n${now.standing}` };
 	};
 
 	const findElementsByText = (query, options = {}) => {

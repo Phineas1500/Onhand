@@ -81,7 +81,9 @@ export async function runStalledTurnRegressions({ installChromeStorageStub }) {
 	const passing = told({ kind: "text", passing: true, blocks: [{ tag: "p", text: "Loading" }], controls: [] });
 	assert.match(passing, /\nNew on the page after the click:\nLoading$/, "a few words may not be the last of it: nothing says to leave the page unread");
 	assert.match(told({ kind: "text", passing: true, busy: true, blocks: [{ tag: "p", text: "Loading" }], controls: [] }), /still loading; read it again for the rest\):\nLoading$/);
-	assert.match(told({ kind: "unseen", blocks: [], controls }), /a drawing or a video does not show here/);
+	assert.match(told({ kind: "address", more: true, title: "Unit 2", url: "https://course.example/unit-2", blocks: [{ tag: "p", text: "The first part" }], controls: [] }), /\(the part in view; read the page for the rest\):\nThe first part$/);
+	assert.match(told({ kind: "text", more: true, blocks: [], controls: [] }), /what is new is not in view; read the page to see it/);
+	assert.match(told({ kind: "unseen", blocks: [], controls }), /a drawing or a video, or far down a very long page, does not show here/);
 	// Shown the buttons alone, the model answered "Which answer is right?" by clicking through the whole exercise.
 	assert.match(test.toolResultTextForModelForTest("browser_get_visible_text", { tab, visible: { text: "Which part captures light?", controls } }), /Buttons and choices in view \([^)]*click one only if the reader asked you to click[^)]*\):/);
 	assert.match(told({ kind: "address", title: "Unit 2", url: "https://course.example/unit-2", blocks: [], controls: [] }), /The tab now shows Unit 2 - https:\/\/course\.example\/unit-2\./);

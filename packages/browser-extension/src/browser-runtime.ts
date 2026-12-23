@@ -12442,13 +12442,14 @@ function formatPageChangeForModel(change: any) {
 	const controls = formatControlsForModel(change.controls);
 	if (change.kind === "looks") return ["The page's text is as before, but something on it now looks different, such as a choice that is picked.", controls].filter(Boolean).join("\n");
 	if (change.kind === "none") return "The page's text, buttons and choices are the same as before the click, so it seems to have done nothing. The same click again is unlikely to help.";
-	if (change.kind === "unseen") return "The page's text, buttons and choices are the same as before the click; a change inside a frame, a drawing or a video does not show here.";
+	if (change.kind === "unseen") return "The page's text, buttons and choices are the same as before the click; a change inside a frame, a drawing or a video, or far down a very long page, does not show here.";
 	const text = formatVisibleTextForModel({ blocks: change.blocks }, 2500);
-	// Told not to read again, the model would be left with "Loading".
-	const standing = change.busy ? " (the page shows it is still loading; read it again for the rest)" : change.passing ? "" : " (what a read would show, so do not read the page again for it)";
+	// Told not to read again, the model would be left with "Loading", or with
+	// the first part of a text.
+	const standing = change.busy ? " (the page shows it is still loading; read it again for the rest)" : change.more ? " (the part in view; read the page for the rest)" : change.passing ? "" : " (what a read would show, so do not read the page again for it)";
 	return [
 		change.kind === "address" ? `The tab now shows ${formatCompactTab(change)}.` : "",
-		text ? `New on the page after the click${standing}:\n${text}` : "The page's text changed, with no new words in view.",
+		text ? `New on the page after the click${standing}:\n${text}` : change.more ? "The page's text changed, and what is new is not in view; read the page to see it." : "The page's text changed, with no new words in view.",
 		controls,
 	]
 		.filter(Boolean)

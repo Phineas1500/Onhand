@@ -3508,6 +3508,37 @@ async function assertPageControlsAreReadAndClicksSayWhatChanged() {
 	assert.equal(changedBy(() => { say.textContent = "Which tree?"; cardsDocument.getElementById("go").textContent = "Maple"; }).passing, undefined, "a short question comes with something new to choose");
 	cards.dom.window.close();
 
+	// A reading exercise: a long passage stays, the question under it changes.
+	const passage = Array.from({ length: 6 }, (_, index) => `<p>Paragraph ${index + 1} of the passage. ${"Leaves open their pores in the morning light. ".repeat(10)}</p>`).join("");
+	const reading = await createToolkitAtUrl(`<!doctype html><html><head><style>.caps { text-transform: uppercase }</style></head><body>${passage}<h2 id="count">Question 10 of 14</h2><p id="ask">Which compound is CO?</p><p id="below"></p><div id="part"></div></body></html>`, "https://course.example/reading-set");
+	const readingDocument = reading.dom.window.document;
+	const lines = () => Array.from(readingDocument.body.children, (element) => element.textContent).join("\n");
+	Object.defineProperty(readingDocument.body, "innerText", { configurable: true, get: lines });
+	const readingChange = (act) => { const look = plain(reading.toolkit.getPageLook()); act(); const change = plain(reading.toolkit.getChangeSince(look)); return { ...change, said: change.blocks.map((block) => block.text) }; };
+	const set = (id, text) => { readingDocument.getElementById(id).textContent = text; };
+	let change = readingChange(() => { set("ask", "Which compound is Co?"); });
+	assert.deepEqual([change.kind, change.said], ["text", ["Which compound is Co?"]], "another case is another question, and the passage leaves room for it");
+	change = readingChange(() => { set("count", "Question 1 of 14"); set("ask", "Why do leaves close their pores on a dry afternoon, and what do they save by it?"); });
+	assert.deepEqual([change.said, change.more, change.passing], [["Question 1 of 14", "Why do leaves close their pores on a dry afternoon, and what do they save by it?"], undefined, undefined], "Question 1 was not there because Question 10 was");
+	change = readingChange(() => { set("ask", "A new text that goes on. ".repeat(60)); });
+	assert.equal(change.more, true, "a text cut short is not all of it");
+	const below = readingDocument.getElementById("below");
+	below.getBoundingClientRect = () => ({ width: 600, height: 40, top: 5000, bottom: 5040, left: 0, right: 600 });
+	change = readingChange(() => { set("below", "An explanation far below the window."); });
+	assert.deepEqual([change.kind, change.said, change.more], ["text", [], true], "new words out of view are not passed over");
+	const part = readingDocument.getElementById("part");
+	part.getBoundingClientRect = () => ({ width: 600, height: 300, top: 100, bottom: 400, left: 0, right: 600 });
+	assert.equal(readingChange(() => {}).kind, "none");
+	part.attachShadow({ mode: "open" });
+	assert.equal(readingChange(() => {}).kind, "unseen", "a component with a page of its own can change without a sign");
+	reading.dom.window.close();
+	const chinese = await createToolkitAtUrl("<!doctype html><html><body><p>使用<code>open</code>函数打开气孔。</p><p id=\"ask\">叶子什么时候打开气孔？</p></body></html>", "https://course.example/zh");
+	Object.defineProperty(chinese.dom.window.document.body, "innerText", { configurable: true, get() { return Array.from(this.children, (element) => element.textContent).join("\n"); } });
+	const chineseLook = plain(chinese.toolkit.getPageLook());
+	chinese.dom.window.document.getElementById("ask").textContent = "仙人掌什么时候打开气孔？";
+	assert.deepEqual(plain(chinese.toolkit.getChangeSince(chineseLook)).blocks.map((block) => block.text), ["仙人掌什么时候打开气孔？"]);
+	chinese.dom.window.close();
+
 	const words = await createToolkitAtUrl("<!doctype html><html><body><p>Only a paragraph to read here.</p></body></html>", "https://course.example/reading");
 	assert.equal("controls" in words.toolkit.getVisibleText(), false, "a page with no buttons reads as before");
 	assert.throws(() => words.toolkit.clickByText("Next"), /No button or choice with words on it is in view\.$/);
