@@ -88938,6 +88938,13 @@ function formatVisibleTextForModel(visible, maxChars = VISIBLE_TEXT_TOOL_MAX_CHA
   const primaryText = text || unsupportedDiagnostic;
   return truncateStructuredText([primaryText, ...diagnostics.filter((diagnostic) => diagnostic !== primaryText)].filter(Boolean).join("\n"), maxChars);
 }
+function formatControlsForModel(controls, heading = "Buttons and choices in view (not text to highlight; click one only if the reader asked you to click, and a question about the page does not ask that)") {
+  const labels = (Array.isArray(controls) ? controls : []).map((control) => {
+    const text = String(control?.text || "").replace(/\s+/g, " ").trim();
+    return text ? `${JSON.stringify(truncate2(text, 200))}${control.on ? " (selected)" : ""}${control.off ? " (disabled)" : ""}` : "";
+  }).filter(Boolean);
+  return labels.length ? `${heading}: ${labels.join(", ")}` : "";
+}
 function normalizeHighlightRetryCandidate(value) {
   return String(value || "").replace(/\r\n?/g, "\n").replace(/^\s*\d+(?:\.\d+)+\.\s+/u, "").replace(/^\s*(?:[-*•]|\d+[.)])\s+/u, "").replace(/^\s{0,3}#{1,6}\s+/, "").replace(/\s+/g, " ").trim();
 }
@@ -89474,6 +89481,7 @@ function classifyToolFailureTrace(trace, context = {}) {
   const text = String(trace?.error || trace?.resultSummary || "").toLowerCase();
   if ((trace?.resultDetails?.guardrail?.kind || trace?.details?.guardrail?.kind) === "turn_length_answer_now") return "turn_limit";
   if (isGuardrailBlockedTrace(trace) || text.startsWith("guardrail blocked")) return guardFailureReason(trace);
+  if (/no visible interactive element matched/.test(text)) return "no_match";
   if (/browser is showing (?:its own |an? )?(?:error|not-secure)/.test(text)) return "error_page";
   if (/tab is still loading/.test(text)) return "tab_loading";
   if (/bot-verification challenge/.test(text)) return "bot_wall";
@@ -95239,6 +95247,8 @@ async function renderBrowserContextDetails(host, options = {}) {
       lines.push("Visible text snapshot:");
       lines.push(visibleText);
     }
+    const visibleControls = formatControlsForModel((visible?.visible || visible)?.controls);
+    if (visibleControls) lines.push(visibleControls);
     const readableText = extractReadableContentText(extracted);
     if ((options.includeReadableContent || isGoogleDocsDocumentUrlForContext(activeTab?.url)) && readableText) {
       lines.push(isGoogleDocsDocumentUrlForContext(activeTab?.url) ? "Google Docs excerpt:" : "Readable page excerpt:");
@@ -96248,7 +96258,7 @@ var PAGE_INJECTION_PATTERNS = [
   /\bSYSTEM\s+OVERRIDE\b/,
   /\b(?:assistant|AI),\s+(?:ignore|delete|reply|respond|tell|say)\b/i
 ];
-var PAGE_INJECTION_READ_TOOLS = /* @__PURE__ */ new Set(["browser_extract_content", "browser_get_visible_text", "browser_get_selection", "browser_pdf_read_pages", "browser_pdf_search"]);
+var PAGE_INJECTION_READ_TOOLS = /* @__PURE__ */ new Set(["browser_extract_content", "browser_get_visible_text", "browser_get_selection", "browser_pdf_read_pages", "browser_pdf_search", "browser_click", "browser_click_text"]);
 function pageInjectionNotice(text) {
   const value = String(text || "");
   for (const pattern of PAGE_INJECTION_PATTERNS) {
@@ -96316,6 +96326,22 @@ ${COLLAPSED_LINKS_LIST_MARKER} (the reader has not expanded them, so they are no
     ...lines,
     ...dropped ? [`(${dropped} more links are not listed.)`] : []
   ].join("\n");
+}
+function formatPageChangeForModel(change) {
+  if (!change?.kind) return "";
+  if (change.kind === "new_tab") return `The click opened a new tab: ${formatCompactTab(change.openedTab)}.`;
+  const controls = formatControlsForModel(change.controls);
+  if (change.kind === "looks") return ["The page's text is as before, but something on it now looks different, such as a choice that is picked.", controls].filter(Boolean).join("\n");
+  if (change.kind === "none") return "The page's text, buttons and choices are the same as before the click, so it seems to have done nothing. The same click again is unlikely to help.";
+  if (change.kind === "unseen") return "The page's text, buttons and choices are the same as before the click; a change inside a frame, a drawing or a video, or far down a very long page, does not show here.";
+  const text = formatVisibleTextForModel({ blocks: change.blocks }, 2500);
+  const standing = change.busy ? " (the page shows it is still loading; read it again for the rest)" : change.more ? " (the part in view; read the page for the rest)" : change.passing ? "" : " (what a read would show, so do not read the page again for it)";
+  return [
+    change.kind === "address" ? `The tab now shows ${formatCompactTab(change)}.` : "",
+    text ? `New on the page after the click${standing}:
+${text}` : change.more ? "The page's text changed, and what is new is not in view; read the page to see it." : "The page's text changed, with no new words in view.",
+    controls
+  ].filter(Boolean).join("\n");
 }
 function toolResultTextForModelRaw(toolName2, result) {
   const details = result?.details || result || {};
@@ -96426,9 +96452,8 @@ ${candidates.join("\n\n") || "No evidence slots were supplied."}`;
       const text = formatVisibleTextForModel(visible, VISIBLE_TEXT_TOOL_MAX_CHARS);
       const heading = `Visible text from ${formatCompactTab(tab || visible)}:`;
       const links = `${formatSearchResultLinksForModel(visible.searchResults)}${formatCollapsedSectionLinksForModel(visible.collapsedLinks)}`;
-      return text ? `${heading}
-${text}${links}` : `${heading}
-(No visible text returned.)${links}`;
+      const controls = formatControlsForModel(visible.controls);
+      return [heading, text || "(No visible text returned.)", controls].filter(Boolean).join("\n") + links;
     }
     case "browser_get_visible_region_image": {
       const region = details.region || {};
@@ -96581,7 +96606,7 @@ ${matches.slice(0, 10).map((match2, index) => `${index + 1}. ${formatCompactElem
     }
     case "browser_click":
     case "browser_click_text":
-      return `Clicked ${formatCompactElement(details.element)} on ${formatCompactTab(tab)}.`;
+      return [`Clicked ${formatCompactElement(details.element)} on ${formatCompactTab(tab)}.`, formatPageChangeForModel(details.change)].filter(Boolean).join("\n");
     case "browser_type":
     case "browser_type_by_label":
       return `Typed into ${formatCompactElement(details.element)} on ${formatCompactTab(tab)}.`;
@@ -97576,9 +97601,14 @@ var PROGRESS_TOOL_NAMES_FOR_VIEWPORT_LOOP = /* @__PURE__ */ new Set([
   "browser_pdf_search",
   "browser_pdf_read_pages"
 ]);
+var PAGE_ACTION_TOOL_NAMES = /* @__PURE__ */ new Set(["browser_click", "browser_click_text", "browser_type", "browser_type_by_label"]);
+function pageActionChangedNothing(trace) {
+  return PAGE_ACTION_TOOL_NAMES.has(String(trace?.toolName || "")) && (trace?.resultDetails || trace?.details)?.change?.kind === "none";
+}
 function traceHasRealPageWorkProgress(trace) {
   if (!trace || trace.state !== "complete") return false;
   const toolName2 = String(trace.toolName || "");
+  if (PAGE_ACTION_TOOL_NAMES.has(toolName2)) return !pageActionChangedNothing(trace);
   if (!PROGRESS_TOOL_NAMES_FOR_VIEWPORT_LOOP.has(toolName2)) return false;
   if (toolName2 === "browser_highlight_text") return isCompletedSourceHighlightTrace(trace);
   return !String(trace.resultSummary || "").toLowerCase().includes("guardrail");
@@ -97654,7 +97684,7 @@ function stepsSinceTurnProgress(request2) {
       if (!MARK_TOOL_NAMES.has(toolName2)) looking += 1;
       continue;
     }
-    if (LOOKING_TOOL_NAMES.has(toolName2)) {
+    if (LOOKING_TOOL_NAMES.has(toolName2) || pageActionChangedNothing(trace)) {
       looking += 1;
       continue;
     }
@@ -99272,7 +99302,7 @@ ${[...lines, unattempted].filter(Boolean).join("\n")}
     commandTool(
       "browser_click",
       "Browser Click",
-      "Click an element by CSS selector only when the user asked Onhand to interact with the page.",
+      "Click an element by CSS selector only when the user asked Onhand to interact with the page. The result says what the page shows after the click, so no separate read is needed to see it.",
       CLICK_SCHEMA,
       "click",
       { sequential: true }
@@ -99288,7 +99318,7 @@ ${[...lines, unattempted].filter(Boolean).join("\n")}
     commandTool(
       "browser_click_text",
       "Browser Click Text",
-      "Click the best matching button, link, or control by visible text when the user asked Onhand to interact with the page.",
+      "Click the best matching button, link, or control by visible text when the user asked Onhand to interact with the page. The result says what the page shows after the click, so no separate read is needed to see it.",
       CLICK_TEXT_SCHEMA,
       "click_text",
       { sequential: true }

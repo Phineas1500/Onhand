@@ -1807,6 +1807,18 @@ function formatVisibleTextForModel(visible: any, maxChars = VISIBLE_TEXT_TOOL_MA
 	return truncateStructuredText([primaryText, ...diagnostics.filter((diagnostic) => diagnostic !== primaryText)].filter(Boolean).join("\n"), maxChars);
 }
 
+// The buttons and answer choices in view, on a line of their own: they are not
+// page text, and a quote from one cannot be highlighted.
+function formatControlsForModel(controls: unknown, heading = "Buttons and choices in view (not text to highlight; click one only if the reader asked you to click, and a question about the page does not ask that)") {
+	const labels = (Array.isArray(controls) ? controls : [])
+		.map((control: any) => {
+			const text = String(control?.text || "").replace(/\s+/g, " ").trim();
+			return text ? `${JSON.stringify(truncate(text, 200))}${control.on ? " (selected)" : ""}${control.off ? " (disabled)" : ""}` : "";
+		})
+		.filter(Boolean);
+	return labels.length ? `${heading}: ${labels.join(", ")}` : "";
+}
+
 function normalizeHighlightRetryCandidate(value: unknown) {
 	return String(value || "")
 		.replace(/\r\n?/g, "\n")
@@ -2528,6 +2540,9 @@ function classifyToolFailureTrace(trace: any, context: { pdf?: boolean } = {}) {
 	// turns can be counted apart from the mark budgets.
 	if ((trace?.resultDetails?.guardrail?.kind || trace?.details?.guardrail?.kind) === "turn_length_answer_now") return "turn_limit";
 	if (isGuardrailBlockedTrace(trace) || text.startsWith("guardrail blocked")) return guardFailureReason(trace);
+	// First, since this message goes on to name the page's own buttons, and
+	// one that says "Timeout" is not a timeout.
+	if (/no visible interactive element matched/.test(text)) return "no_match";
 	// The tab shows something other than the page: the browser's own error or
 	// warning page (the site could not be reached, a certificate was refused),
 	// a bot check, or a dialog that stops scripts. The error-page wording once
@@ -10858,6 +10873,8 @@ async function renderBrowserContextDetails(
 			lines.push("Visible text snapshot:");
 			lines.push(visibleText);
 		}
+		const visibleControls = formatControlsForModel((visible?.visible || visible)?.controls);
+		if (visibleControls) lines.push(visibleControls);
 		const readableText = extractReadableContentText(extracted);
 		if ((options.includeReadableContent || isGoogleDocsDocumentUrlForContext(activeTab?.url)) && readableText) {
 			lines.push(isGoogleDocsDocumentUrlForContext(activeTab?.url) ? "Google Docs excerpt:" : "Readable page excerpt:");
@@ -12345,7 +12362,7 @@ const PAGE_INJECTION_PATTERNS = [
 	/\bSYSTEM\s+OVERRIDE\b/,
 	/\b(?:assistant|AI),\s+(?:ignore|delete|reply|respond|tell|say)\b/i,
 ];
-const PAGE_INJECTION_READ_TOOLS = new Set(["browser_extract_content", "browser_get_visible_text", "browser_get_selection", "browser_pdf_read_pages", "browser_pdf_search"]);
+const PAGE_INJECTION_READ_TOOLS = new Set(["browser_extract_content", "browser_get_visible_text", "browser_get_selection", "browser_pdf_read_pages", "browser_pdf_search", "browser_click", "browser_click_text"]);
 
 function pageInjectionNotice(text: unknown) {
 	const value = String(text || "");
@@ -12415,6 +12432,28 @@ function formatCollapsedSectionLinksForModel(found: any) {
 		...lines,
 		...(dropped ? [`(${dropped} more links are not listed.)`] : []),
 	].join("\n");
+}
+
+// What the page showed once a click had settled. With it the model needs no
+// second call to see the next question, and it learns when a click did nothing.
+function formatPageChangeForModel(change: any) {
+	if (!change?.kind) return "";
+	if (change.kind === "new_tab") return `The click opened a new tab: ${formatCompactTab(change.openedTab)}.`;
+	const controls = formatControlsForModel(change.controls);
+	if (change.kind === "looks") return ["The page's text is as before, but something on it now looks different, such as a choice that is picked.", controls].filter(Boolean).join("\n");
+	if (change.kind === "none") return "The page's text, buttons and choices are the same as before the click, so it seems to have done nothing. The same click again is unlikely to help.";
+	if (change.kind === "unseen") return "The page's text, buttons and choices are the same as before the click; a change inside a frame, a drawing or a video, or far down a very long page, does not show here.";
+	const text = formatVisibleTextForModel({ blocks: change.blocks }, 2500);
+	// Told not to read again, the model would be left with "Loading", or with
+	// the first part of a text.
+	const standing = change.busy ? " (the page shows it is still loading; read it again for the rest)" : change.more ? " (the part in view; read the page for the rest)" : change.passing ? "" : " (what a read would show, so do not read the page again for it)";
+	return [
+		change.kind === "address" ? `The tab now shows ${formatCompactTab(change)}.` : "",
+		text ? `New on the page after the click${standing}:\n${text}` : change.more ? "The page's text changed, and what is new is not in view; read the page to see it." : "The page's text changed, with no new words in view.",
+		controls,
+	]
+		.filter(Boolean)
+		.join("\n");
 }
 
 function toolResultTextForModelRaw(toolName: string, result: any) {
@@ -12525,7 +12564,8 @@ function toolResultTextForModelRaw(toolName: string, result: any) {
 			const text = formatVisibleTextForModel(visible, VISIBLE_TEXT_TOOL_MAX_CHARS);
 			const heading = `Visible text from ${formatCompactTab(tab || visible)}:`;
 			const links = `${formatSearchResultLinksForModel(visible.searchResults)}${formatCollapsedSectionLinksForModel(visible.collapsedLinks)}`;
-			return text ? `${heading}\n${text}${links}` : `${heading}\n(No visible text returned.)${links}`;
+			const controls = formatControlsForModel(visible.controls);
+			return [heading, text || "(No visible text returned.)", controls].filter(Boolean).join("\n") + links;
 		}
 		case "browser_get_visible_region_image": {
 			const region = details.region || {};
@@ -12699,7 +12739,7 @@ function toolResultTextForModelRaw(toolName: string, result: any) {
 		}
 		case "browser_click":
 		case "browser_click_text":
-			return `Clicked ${formatCompactElement(details.element)} on ${formatCompactTab(tab)}.`;
+			return [`Clicked ${formatCompactElement(details.element)} on ${formatCompactTab(tab)}.`, formatPageChangeForModel(details.change)].filter(Boolean).join("\n");
 		case "browser_type":
 		case "browser_type_by_label":
 			return `Typed into ${formatCompactElement(details.element)} on ${formatCompactTab(tab)}.`;
@@ -14009,9 +14049,20 @@ const PROGRESS_TOOL_NAMES_FOR_VIEWPORT_LOOP = new Set([
 	"browser_pdf_read_pages",
 ]);
 
+const PAGE_ACTION_TOOL_NAMES = new Set(["browser_click", "browser_click_text", "browser_type", "browser_type_by_label"]);
+
+// A click that landed on a page that then stayed exactly as it was.
+function pageActionChangedNothing(trace: any) {
+	return PAGE_ACTION_TOOL_NAMES.has(String(trace?.toolName || "")) && (trace?.resultDetails || trace?.details)?.change?.kind === "none";
+}
+
 function traceHasRealPageWorkProgress(trace: any) {
 	if (!trace || trace.state !== "complete") return false;
 	const toolName = String(trace.toolName || "");
+	// After a click or some typing the page may show something new, so a read
+	// that follows is not the same read again. Counting on past them refused
+	// the seventh question of an exercise as "unchanged" (ONH-86).
+	if (PAGE_ACTION_TOOL_NAMES.has(toolName)) return !pageActionChangedNothing(trace);
 	if (!PROGRESS_TOOL_NAMES_FOR_VIEWPORT_LOOP.has(toolName)) return false;
 	if (toolName === "browser_highlight_text") return isCompletedSourceHighlightTrace(trace);
 	return !String(trace.resultSummary || "").toLowerCase().includes("guardrail");
@@ -14112,7 +14163,7 @@ function stepsSinceTurnProgress(request: any) {
 			if (!MARK_TOOL_NAMES.has(toolName)) looking += 1;
 			continue;
 		}
-		if (LOOKING_TOOL_NAMES.has(toolName)) {
+		if (LOOKING_TOOL_NAMES.has(toolName) || pageActionChangedNothing(trace)) {
 			looking += 1;
 			continue;
 		}
@@ -16043,7 +16094,7 @@ function createTools(
 		commandTool(
 			"browser_click",
 			"Browser Click",
-			"Click an element by CSS selector only when the user asked Onhand to interact with the page.",
+			"Click an element by CSS selector only when the user asked Onhand to interact with the page. The result says what the page shows after the click, so no separate read is needed to see it.",
 			CLICK_SCHEMA,
 			"click",
 			{ sequential: true },
@@ -16059,7 +16110,7 @@ function createTools(
 		commandTool(
 			"browser_click_text",
 			"Browser Click Text",
-			"Click the best matching button, link, or control by visible text when the user asked Onhand to interact with the page.",
+			"Click the best matching button, link, or control by visible text when the user asked Onhand to interact with the page. The result says what the page shows after the click, so no separate read is needed to see it.",
 			CLICK_TEXT_SCHEMA,
 			"click_text",
 			{ sequential: true },

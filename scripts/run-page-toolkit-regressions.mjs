@@ -3417,6 +3417,135 @@ async function assertScriptBuiltControlsCanBeClicked() {
 	console.log("Script-built controls: what shows a pointer cursor can be found and clicked passed");
 }
 
+async function assertPageControlsAreReadAndClicksSayWhatChanged() {
+	// A practice question whose answers are buttons (2026-12-22): the page's
+	// text held the question and none of its answers, a missed click said
+	// nothing about what was there, and a click told only that it had landed.
+	const page = await createToolkitAtUrl(`<!doctype html><html><body>
+		<nav><button>Menu</button></nav>
+		<main><h2 id="q">Which part of a plant cell captures light?</h2>
+			<button class="opt">Nucleus</button><button class="opt" aria-pressed="true">Chloroplast</button><button class="opt">Nucleus</button><button disabled>Hint</button>
+			<label><input type="radio" name="sure">Quite sure</label>
+			<button id="icon"><svg></svg></button><button style="display:none">Skip</button>
+			<div data-onhand-note-kind="card"><button>Close note</button></div>
+			<form><input type="submit" value="Next question"></form></main>
+	</body></html>`, "https://course.example/practice");
+	const { window } = page.dom;
+	const { document } = window;
+	// The test page has no layout, so no innerText of its own.
+	Object.defineProperty(window.HTMLElement.prototype, "innerText", { configurable: true, get() { return this.textContent; } });
+	const plain = (value) => JSON.parse(JSON.stringify(value));
+
+	assert.deepEqual(plain(page.toolkit.getVisibleText()).controls, [
+		{ text: "Nucleus" }, { text: "Chloroplast", on: true }, { text: "Hint", off: true }, { text: "Quite sure" }, { text: "Next question" },
+	], "each choice once, with how it stands; no site menu, hidden button, wordless button or button of Onhand's own");
+	assert.equal("controls" in page.toolkit.getVisibleText(), true);
+
+	assert.throws(() => page.toolkit.clickByText("Continue"), (error) => {
+		assert.match(error.message, /^No visible interactive element matched text: Continue\. Buttons and choices in view: "Menu", "Nucleus", "Chloroplast", "Hint", "Quite sure", "Next question"\./, "a miss names what could be clicked");
+		assert.match(error.message, /with no words on them: #icon \(browser_click takes these selectors\)/);
+		return true;
+	});
+
+	// A click the page ignores, one that only picks a choice, one that moves on.
+	let before = plain(page.toolkit.getPageLook());
+	page.toolkit.clickByText("Chloroplast");
+	assert.equal(page.toolkit.getChangeSince(before).kind, "none");
+	const [first] = document.querySelectorAll(".opt");
+	first.addEventListener("click", () => first.setAttribute("aria-pressed", "true"));
+	page.toolkit.clickByText("Nucleus");
+	const picked = plain(page.toolkit.getChangeSince(before));
+	assert.deepEqual([picked.kind, picked.blocks, picked.controls[0]], ["looks", [], { text: "Nucleus", on: true }]);
+	document.querySelector("form").addEventListener("submit", (event) => {
+		event.preventDefault();
+		document.getElementById("q").textContent = "What gas do leaves take in?";
+		first.textContent = "Carbon dioxide";
+	});
+	before = plain(page.toolkit.getPageLook());
+	assert.equal(page.toolkit.clickByText("Next question").element.tag, "input", "a submit button is found by the words drawn on it");
+	const moved = plain(page.toolkit.getChangeSince(before));
+	assert.deepEqual([moved.kind, moved.blocks.map((block) => block.text), moved.controls[0].text], ["text", ["What gas do leaves take in?"], "Carbon dioxide"], "only the words that are new");
+	page.dom.window.close();
+
+	// The same built from plain elements: a pointer cursor is the only sign of
+	// a choice, and a class is all that a pick changes.
+	const built = await createToolkitAtUrl(`<!doctype html><html><head><style>.pick, .pick * { cursor: pointer }</style></head><body>
+		<h2>Which vessel carries water upward?</h2><div class="pick" id="xylem"><span>A</span> <b>Xylem</b></div><div class="pick">Phloem</div><a class="pick" href="/notes">Notes</a><div>Plain words</div>
+		<div class="pick">${"A long passage that opens when it is clicked. ".repeat(12)}</div></body></html>`, "https://course.example/built");
+	Object.defineProperty(built.dom.window.HTMLElement.prototype, "innerText", { configurable: true, get() { return this.textContent; } });
+	assert.deepEqual(plain(built.toolkit.getVisibleText()).controls, [{ text: "A Xylem" }, { text: "Phloem" }], "one entry for each choice, no link and no passage");
+	const xylem = built.dom.window.document.getElementById("xylem");
+	xylem.addEventListener("click", () => xylem.classList.add("picked"));
+	before = plain(built.toolkit.getPageLook());
+	built.toolkit.clickByText("Xylem");
+	assert.equal(built.toolkit.getChangeSince(before).kind, "looks", "a choice that only changes how it looks was picked");
+	built.dom.window.close();
+
+	// Changes with no words in them, and words that may not be the last.
+	const cards = await createToolkitAtUrl(`<!doctype html><html><body><p id="say">Name the leaf in the picture.</p><img id="leaf" alt="A leaf" src="/one.png"><input id="name" value="">
+		<input type="password" id="secret"><button id="go">Next card</button><canvas id="drawing"></canvas></body></html>`, "https://course.example/cards");
+	const cardsDocument = cards.dom.window.document;
+	Object.defineProperty(cards.dom.window.HTMLElement.prototype, "innerText", { configurable: true, get() { return this.textContent; } });
+	const drawing = cardsDocument.getElementById("drawing");
+	let drawingSize = { width: 0, height: 0, top: 0, bottom: 0, left: 0, right: 0 };
+	drawing.getBoundingClientRect = () => drawingSize;
+	const changedBy = (act) => { const look = plain(cards.toolkit.getPageLook()); act(); return plain(cards.toolkit.getChangeSince(look)); };
+	assert.equal(changedBy(() => {}).kind, "none");
+	assert.equal(changedBy(() => { cardsDocument.getElementById("leaf").src = "/two.png"; }).kind, "looks", "another picture");
+	assert.equal(changedBy(() => { cardsDocument.getElementById("leaf").src = `data:image/png;base64,${"A".repeat(50000)}B${"A".repeat(50000)}`; }).kind, "looks", "a picture written out in its address");
+	assert.equal(changedBy(() => { cardsDocument.getElementById("name").value = "Oak"; }).kind, "looks", "a field filled in");
+	assert.equal(changedBy(() => { cardsDocument.getElementById("name").value = ""; }).kind, "looks", "a field emptied");
+	cardsDocument.getElementById("secret").value = "one";
+	assert.equal(changedBy(() => { cardsDocument.getElementById("secret").value = "two"; }).kind, "none", "what a password is stays out of it");
+	drawingSize = { width: 600, height: 400, top: 100, bottom: 500, left: 0, right: 600 };
+	assert.equal(changedBy(() => {}).kind, "unseen", "a drawing can change without a sign");
+	const say = cardsDocument.getElementById("say");
+	const loading = changedBy(() => { say.textContent = "Cargando la siguiente tarjeta"; });
+	assert.deepEqual([loading.kind, loading.passing, loading.busy], ["text", true, undefined], "a few words and nothing new to choose may not be the last");
+	const waiting = changedBy(() => { say.textContent = "One moment while the next card is fetched. ".repeat(4); say.setAttribute("aria-busy", "true"); });
+	assert.deepEqual([waiting.passing, waiting.busy], [true, true]);
+	assert.equal(changedBy(() => { say.textContent = "What is this leaf called, and which tree has it?".repeat(2); }).passing, undefined, "a page that was busy before the click says nothing about it");
+	assert.equal(changedBy(() => { say.textContent = "Which tree?"; cardsDocument.getElementById("go").textContent = "Maple"; }).passing, undefined, "a short question comes with something new to choose");
+	cards.dom.window.close();
+
+	// A reading exercise: a long passage stays, the question under it changes.
+	const passage = Array.from({ length: 6 }, (_, index) => `<p>Paragraph ${index + 1} of the passage. ${"Leaves open their pores in the morning light. ".repeat(10)}</p>`).join("");
+	const reading = await createToolkitAtUrl(`<!doctype html><html><head><style>.caps { text-transform: uppercase }</style></head><body>${passage}<h2 id="count">Question 10 of 14</h2><p id="ask">Which compound is CO?</p><p id="below"></p><div id="part"></div></body></html>`, "https://course.example/reading-set");
+	const readingDocument = reading.dom.window.document;
+	const lines = () => Array.from(readingDocument.body.children, (element) => element.textContent).join("\n");
+	Object.defineProperty(readingDocument.body, "innerText", { configurable: true, get: lines });
+	const readingChange = (act) => { const look = plain(reading.toolkit.getPageLook()); act(); const change = plain(reading.toolkit.getChangeSince(look)); return { ...change, said: change.blocks.map((block) => block.text) }; };
+	const set = (id, text) => { readingDocument.getElementById(id).textContent = text; };
+	let change = readingChange(() => { set("ask", "Which compound is Co?"); });
+	assert.deepEqual([change.kind, change.said], ["text", ["Which compound is Co?"]], "another case is another question, and the passage leaves room for it");
+	change = readingChange(() => { set("count", "Question 1 of 14"); set("ask", "Why do leaves close their pores on a dry afternoon, and what do they save by it?"); });
+	assert.deepEqual([change.said, change.more, change.passing], [["Question 1 of 14", "Why do leaves close their pores on a dry afternoon, and what do they save by it?"], undefined, undefined], "Question 1 was not there because Question 10 was");
+	change = readingChange(() => { set("ask", "A new text that goes on. ".repeat(60)); });
+	assert.equal(change.more, true, "a text cut short is not all of it");
+	const below = readingDocument.getElementById("below");
+	below.getBoundingClientRect = () => ({ width: 600, height: 40, top: 5000, bottom: 5040, left: 0, right: 600 });
+	change = readingChange(() => { set("below", "An explanation far below the window."); });
+	assert.deepEqual([change.kind, change.said, change.more], ["text", [], true], "new words out of view are not passed over");
+	const part = readingDocument.getElementById("part");
+	part.getBoundingClientRect = () => ({ width: 600, height: 300, top: 100, bottom: 400, left: 0, right: 600 });
+	assert.equal(readingChange(() => {}).kind, "none");
+	part.attachShadow({ mode: "open" });
+	assert.equal(readingChange(() => {}).kind, "unseen", "a component with a page of its own can change without a sign");
+	reading.dom.window.close();
+	const chinese = await createToolkitAtUrl("<!doctype html><html><body><p>使用<code>open</code>函数打开气孔。</p><p id=\"ask\">叶子什么时候打开气孔？</p></body></html>", "https://course.example/zh");
+	Object.defineProperty(chinese.dom.window.document.body, "innerText", { configurable: true, get() { return Array.from(this.children, (element) => element.textContent).join("\n"); } });
+	const chineseLook = plain(chinese.toolkit.getPageLook());
+	chinese.dom.window.document.getElementById("ask").textContent = "仙人掌什么时候打开气孔？";
+	assert.deepEqual(plain(chinese.toolkit.getChangeSince(chineseLook)).blocks.map((block) => block.text), ["仙人掌什么时候打开气孔？"]);
+	chinese.dom.window.close();
+
+	const words = await createToolkitAtUrl("<!doctype html><html><body><p>Only a paragraph to read here.</p></body></html>", "https://course.example/reading");
+	assert.equal("controls" in words.toolkit.getVisibleText(), false, "a page with no buttons reads as before");
+	assert.throws(() => words.toolkit.clickByText("Next"), /No button or choice with words on it is in view\.$/);
+	words.dom.window.close();
+	console.log("Buttons and choices are read, a missed click names them, and a click says what changed passed");
+}
+
 async function assertSearchResultLinks() {
 	// A research turn read Google's results as text with no links, guessed
 	// article URLs from titles and breadcrumbs, and opened 404s until it ran
@@ -7040,6 +7169,7 @@ async function main() {
 	await assertWebCitationLookup();
 	await assertSearchResultLinks();
 	await assertScriptBuiltControlsCanBeClicked();
+	await assertPageControlsAreReadAndClicksSayWhatChanged();
 	await assertZeroViewportTabStillHighlights();
 	await assertLooseTextOutsideProseContainersHighlights();
 	await assertStrayEditableCaptionsHighlightByBlock();
