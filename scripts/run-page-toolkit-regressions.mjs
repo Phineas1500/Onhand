@@ -3481,6 +3481,33 @@ async function assertPageControlsAreReadAndClicksSayWhatChanged() {
 	assert.equal(built.toolkit.getChangeSince(before).kind, "looks", "a choice that only changes how it looks was picked");
 	built.dom.window.close();
 
+	// Changes with no words in them, and words that may not be the last.
+	const cards = await createToolkitAtUrl(`<!doctype html><html><body><p id="say">Name the leaf in the picture.</p><img id="leaf" alt="A leaf" src="/one.png"><input id="name" value="">
+		<input type="password" id="secret"><button id="go">Next card</button><canvas id="drawing"></canvas></body></html>`, "https://course.example/cards");
+	const cardsDocument = cards.dom.window.document;
+	Object.defineProperty(cards.dom.window.HTMLElement.prototype, "innerText", { configurable: true, get() { return this.textContent; } });
+	const drawing = cardsDocument.getElementById("drawing");
+	let drawingSize = { width: 0, height: 0, top: 0, bottom: 0, left: 0, right: 0 };
+	drawing.getBoundingClientRect = () => drawingSize;
+	const changedBy = (act) => { const look = plain(cards.toolkit.getPageLook()); act(); return plain(cards.toolkit.getChangeSince(look)); };
+	assert.equal(changedBy(() => {}).kind, "none");
+	assert.equal(changedBy(() => { cardsDocument.getElementById("leaf").src = "/two.png"; }).kind, "looks", "another picture");
+	assert.equal(changedBy(() => { cardsDocument.getElementById("leaf").src = `data:image/png;base64,${"A".repeat(50000)}B${"A".repeat(50000)}`; }).kind, "looks", "a picture written out in its address");
+	assert.equal(changedBy(() => { cardsDocument.getElementById("name").value = "Oak"; }).kind, "looks", "a field filled in");
+	assert.equal(changedBy(() => { cardsDocument.getElementById("name").value = ""; }).kind, "looks", "a field emptied");
+	cardsDocument.getElementById("secret").value = "one";
+	assert.equal(changedBy(() => { cardsDocument.getElementById("secret").value = "two"; }).kind, "none", "what a password is stays out of it");
+	drawingSize = { width: 600, height: 400, top: 100, bottom: 500, left: 0, right: 600 };
+	assert.equal(changedBy(() => {}).kind, "unseen", "a drawing can change without a sign");
+	const say = cardsDocument.getElementById("say");
+	const loading = changedBy(() => { say.textContent = "Cargando la siguiente tarjeta"; });
+	assert.deepEqual([loading.kind, loading.passing, loading.busy], ["text", true, undefined], "a few words and nothing new to choose may not be the last");
+	const waiting = changedBy(() => { say.textContent = "One moment while the next card is fetched. ".repeat(4); say.setAttribute("aria-busy", "true"); });
+	assert.deepEqual([waiting.passing, waiting.busy], [true, true]);
+	assert.equal(changedBy(() => { say.textContent = "What is this leaf called, and which tree has it?".repeat(2); }).passing, undefined, "a page that was busy before the click says nothing about it");
+	assert.equal(changedBy(() => { say.textContent = "Which tree?"; cardsDocument.getElementById("go").textContent = "Maple"; }).passing, undefined, "a short question comes with something new to choose");
+	cards.dom.window.close();
+
 	const words = await createToolkitAtUrl("<!doctype html><html><body><p>Only a paragraph to read here.</p></body></html>", "https://course.example/reading");
 	assert.equal("controls" in words.toolkit.getVisibleText(), false, "a page with no buttons reads as before");
 	assert.throws(() => words.toolkit.clickByText("Next"), /No button or choice with words on it is in view\.$/);

@@ -5354,8 +5354,8 @@ const createPageToolkit = (options = {}) => {
 		return { labelled: Array.from(labelled.values()), unlabelled };
 	};
 
-	const hasLargeFrameInView = () =>
-		Array.from(document.querySelectorAll("iframe, frame")).some((frame) => {
+	const hasLargeFrameInView = (selector = "iframe, frame") =>
+		Array.from(document.querySelectorAll(selector)).some((frame) => {
 			const rect = frame.getBoundingClientRect();
 			return rect.width >= 200 && rect.height >= 100 && rect.bottom > 0 && rect.top < window.innerHeight && isVisible(frame);
 		});
@@ -5378,27 +5378,49 @@ const createPageToolkit = (options = {}) => {
 	// page is scrolled to, since a click brings its target into view.
 	const PAGE_LOOK_MAX_CHARS = 100000;
 	const PAGE_LOOK_MAX_ELEMENTS = 8000;
-	const PAGE_LOOK_ATTRIBUTES = ["class", "style", "hidden", "open", "aria-checked", "aria-pressed", "aria-selected", "aria-expanded", "aria-disabled", "aria-current"];
+	const PASSING_TEXT_MAX_CHARS = 80;
+	const PAGE_LOOK_ATTRIBUTES = ["class", "style", "hidden", "open", "aria-checked", "aria-pressed", "aria-selected", "aria-expanded", "aria-disabled", "aria-current", "src", "srcset"];
+	// A picture can be written out in its own address, megabytes of it.
+	const briefState = (value) => (value.length <= 400 ? value : `${value.length}${value.slice(0, 120)}${value.slice(value.length >> 1, (value.length >> 1) + 120)}${value.slice(-120)}`);
+	const fieldState = (element) => {
+		if (!/^(?:INPUT|TEXTAREA|SELECT)$/.test(element.tagName) || element.type === "hidden") return "";
+		return element.type === "password" ? String(Boolean(element.value)) : briefState(String(element.value || ""));
+	};
+	// Marks a page puts up while it waits for something. A bar that says how
+	// far along it is counts questions as often as it counts seconds.
+	const BUSY_SELECTOR = '[aria-busy="true"], [role="progressbar"]:not([aria-valuenow]), progress:not([value])';
+	const isBusy = () =>
+		Array.from(document.querySelectorAll(BUSY_SELECTOR)).some((element) => {
+			const rect = element.getBoundingClientRect();
+			return isVisible(element) && rect.bottom > 0 && rect.top < window.innerHeight;
+		});
 	const getPageLook = () => {
 		let standing = 5381;
 		const elements = document.querySelectorAll("body, body *");
 		for (let index = 0; index < elements.length && index < PAGE_LOOK_MAX_ELEMENTS; index += 1) {
 			const element = elements[index];
 			if (element.closest(ONHAND_ANNOTATION_DOM_SELECTOR)) continue;
-			const state = `${index}${PAGE_LOOK_ATTRIBUTES.map((name) => element.getAttribute(name) ?? "").join("|")}${element.checked ? 1 : 0}${element.disabled ? 1 : 0}`;
+			const state = `${index}${PAGE_LOOK_ATTRIBUTES.map((name) => briefState(element.getAttribute(name) ?? "")).join("|")}${element.checked ? 1 : 0}${element.disabled ? 1 : 0}${fieldState(element)}`;
 			for (let at = 0; at < state.length; at += 1) standing = (Math.imul(standing, 33) ^ state.charCodeAt(at)) >>> 0;
 		}
-		return { url: location.href, text: lowerText(document.body?.innerText || "").slice(0, PAGE_LOOK_MAX_CHARS), standing };
+		return { url: location.href, text: lowerText(document.body?.innerText || "").slice(0, PAGE_LOOK_MAX_CHARS), standing, busy: isBusy() };
 	};
 
 	// What has changed since that look, and the words in view that were not on
 	// the page before. "none" is said only where Onhand could have seen it.
+	// "passing" is a change that may not be the last one: the page shows it is
+	// waiting, or it has put up a few words and nothing to choose, as "Loading"
+	// is, in any language.
 	const getChangeSince = (before) => {
 		const now = getPageLook();
 		const textChanged = now.text !== before?.text;
-		const kind = now.url !== before?.url ? "address" : textChanged ? "text" : now.standing !== before?.standing ? "looks" : hasLargeFrameInView() ? "unseen" : "none";
+		const kind = now.url !== before?.url ? "address" : textChanged ? "text" : now.standing !== before?.standing ? "looks" : hasLargeFrameInView("iframe, frame, canvas, video, object, embed") ? "unseen" : "none";
 		const blocks = textChanged ? getVisibleText({ maxBlocks: 25, maxChars: 2500 }).blocks.filter((block) => !String(before?.text || "").includes(lowerText(block.text))) : [];
-		return { kind, url: now.url, title: document.title, blocks, controls: getVisibleControls().labelled, look: `${now.url}\n${now.text}\n${now.standing}` };
+		const controls = getVisibleControls().labelled;
+		const isNew = (text) => !String(before?.text || "").includes(lowerText(text));
+		const busy = now.busy && !before?.busy;
+		const passing = busy || (textChanged && blocks.reduce((sum, block) => sum + block.text.length, 0) <= PASSING_TEXT_MAX_CHARS && !controls.some((control) => isNew(control.text)));
+		return { kind, url: now.url, title: document.title, blocks, controls, ...(busy ? { busy } : {}), ...(passing ? { passing } : {}), look: `${now.url}\n${now.text}\n${now.standing}` };
 	};
 
 	const findElementsByText = (query, options = {}) => {
@@ -12537,15 +12559,19 @@ async function executePageToolkitMethodViaGenericWebFrames(tabId, methodName, ar
 // A click used to answer only that it landed, so every step through an
 // exercise took a second call to see what the page showed next, and a click
 // the page ignored looked like any other (ONH-86). The page is looked at
-// before the click and again until it settles. Whatever goes wrong here, the
-// click has landed: the answer then just leaves out what followed.
+// before the click and again until it settles; a few words such as "Loading"
+// are watched for longer, and a page that shows it is waiting for longer
+// still. Whatever goes wrong here, the click has landed: the answer then just
+// leaves out what followed.
 const AFTER_CLICK_LOOK_WAITS_MS = [120, 160, 220, 300, 400];
+const AFTER_CLICK_BUSY_WAITS_MS = [500, 700, 900];
 const AFTER_CLICK_LOAD_TIMEOUT_MS = 5000;
 const AFTER_CLICK_TOTAL_TIMEOUT_MS = 8000;
 
 async function pageChangeAfter(tabId, before, tabIdsBefore) {
 	let last = null;
-	for (const waitMs of AFTER_CLICK_LOOK_WAITS_MS) {
+	for (const [index, waitMs] of [...AFTER_CLICK_LOOK_WAITS_MS, ...AFTER_CLICK_BUSY_WAITS_MS].entries()) {
+		if (index >= AFTER_CLICK_LOOK_WAITS_MS.length && !last?.busy) break;
 		await delay(waitMs);
 		const opened = (await chrome.tabs.query({})).find((candidate) => candidate.openerTabId === tabId && !tabIdsBefore.has(candidate.id));
 		if (opened) {
@@ -12556,7 +12582,7 @@ async function pageChangeAfter(tabId, before, tabIdsBefore) {
 		if (current.status === "loading" || current.pendingUrl) await waitForTabComplete(tabId, AFTER_CLICK_LOAD_TIMEOUT_MS).catch(() => {});
 		const now = await runPageToolkitMethod(tabId, "getChangeSince", before).catch(() => null);
 		if (!now) continue;
-		const settled = last?.look === now.look && (now.kind === "text" || now.kind === "address");
+		const settled = last?.look === now.look && (now.kind === "text" || now.kind === "address") && !now.passing;
 		last = now;
 		if (settled) break;
 	}
