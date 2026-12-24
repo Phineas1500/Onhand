@@ -174,6 +174,11 @@ export async function runHighlightRefusalRegressions({ installChromeStorageStub 
 	assert.equal(prefer(null, notLoaded), notLoaded, "with nothing better, the scan's message stands");
 	assert.equal(prefer(weakMiss, timedOut), timedOut, "any other scan failure is still reported");
 	assert.equal(prefer(weakMiss, null), weakMiss);
+	// Firefox, on a page whose policy refuses script given as text: the scan
+	// could not run, which says nothing about the quote (ONH-89).
+	const refusedByPage = new Error("call to eval() blocked by CSP");
+	assert.equal(prefer(weakMiss, refusedByPage), weakMiss, "a scan the page did not let run does not replace the miss");
+	assert.equal(prefer(null, refusedByPage), refusedByPage);
 
 	// The failure limit.
 	const guard = (toolTraces) => test.buildRepeatedHighlightFailureGuardResultForTest("browser_highlight_text", "highlight_text", { displayPrompt: "Take notes on this chapter for me.", toolTraces });

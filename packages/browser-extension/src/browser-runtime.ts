@@ -2523,12 +2523,18 @@ function highlightTargetIsOnhandPdfViewer(request: any, tabId: number) {
 
 const REPLAY_MISSING_SOURCE_PATTERN = /^Saved source text is not currently loaded in this page/i;
 
+// The page's own rules refused a script that was sent to it as text, and no
+// other route ran it (Firefox, which has no debugger).
+const PAGE_POLICY_ERROR_PATTERN = /blocked by CSP|unsafe-eval|Content Security Policy|Trusted ?(?:Type|Script)/i;
+
 // The scan's "not loaded in this page" says only that the quote is nowhere in
 // the page. The matcher's own miss says more (the closest passage), so it is
-// the one the model and the miss reasons get.
+// the one the model and the miss reasons get. The same where the page did not
+// let the scan run: that says nothing about the quote.
 function preferredHighlightMissError(matcherError: unknown, scanError: unknown) {
 	if (!scanError) return matcherError;
-	if (matcherError && REPLAY_MISSING_SOURCE_PATTERN.test(String((scanError as any)?.message || scanError))) return matcherError;
+	const scanMessage = String((scanError as any)?.message || scanError);
+	if (matcherError && (REPLAY_MISSING_SOURCE_PATTERN.test(scanMessage) || PAGE_POLICY_ERROR_PATTERN.test(scanMessage))) return matcherError;
 	return scanError;
 }
 
@@ -2589,6 +2595,11 @@ function classifyToolFailureTrace(trace: any, context: { pdf?: boolean } = {}) {
 	// the browser left no way to load it signed in: no debugger (developer
 	// tools turned off on a managed device, or Firefox) and no page to ask.
 	if (/needs your sign-in to its site/.test(text)) return "signin_pdf";
+	// The page's own rules refuse a script given as text, and no other route ran
+	// it. Filed under "other" until 0.5.5, which hid that every whole-page read
+	// on such a page failed in Firefox (2026-12-24). After the missed quotes: a
+	// quote can itself be about these policies.
+	if (PAGE_POLICY_ERROR_PATTERN.test(text)) return "page_policy";
 	if (/no tab with id|tab (was )?closed|tab not found|invalid tab/.test(text)) return "tab";
 	if (/receiving end does not exist|could not establish connection|frame (was )?removed|context invalidated|no frame/.test(text)) return "unreachable";
 	if (/cannot access|cannot be scripted|chrome:\/\/|chrome-extension:\/\/|restricted|permission|not allowed/.test(text)) return "restricted";
@@ -21541,11 +21552,11 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			if (options.visibleFirst !== false) {
 				const visibleAttempt = await tryVisibleReplayTextCandidates(tabId, text, options);
 				if (visibleAttempt.result) return visibleAttempt.result;
-				lastError = visibleAttempt.lastError || lastError;
+				lastError = preferredHighlightMissError(lastError, visibleAttempt.lastError);
 			}
 			const scannedAttempt = await scanPageForReplayHighlight(tabId, candidates, { ...options, fallbackText: options.wholeOnly ? "" : text });
 			if (scannedAttempt.result) return scannedAttempt.result;
-			lastError = scannedAttempt.lastError || lastError;
+			lastError = preferredHighlightMissError(lastError, scannedAttempt.lastError);
 			const missingSourceError = await replayMissingSourceError(tabId, text);
 			if (missingSourceError) throw missingSourceError;
 		}

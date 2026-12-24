@@ -89472,9 +89472,11 @@ function highlightTargetIsOnhandPdfViewer(request2, tabId) {
   });
 }
 var REPLAY_MISSING_SOURCE_PATTERN = /^Saved source text is not currently loaded in this page/i;
+var PAGE_POLICY_ERROR_PATTERN = /blocked by CSP|unsafe-eval|Content Security Policy|Trusted ?(?:Type|Script)/i;
 function preferredHighlightMissError(matcherError, scanError) {
   if (!scanError) return matcherError;
-  if (matcherError && REPLAY_MISSING_SOURCE_PATTERN.test(String(scanError?.message || scanError))) return matcherError;
+  const scanMessage = String(scanError?.message || scanError);
+  if (matcherError && (REPLAY_MISSING_SOURCE_PATTERN.test(scanMessage) || PAGE_POLICY_ERROR_PATTERN.test(scanMessage))) return matcherError;
   return scanError;
 }
 function classifyToolFailureTrace(trace, context = {}) {
@@ -89503,6 +89505,7 @@ function classifyToolFailureTrace(trace, context = {}) {
     return `${base}${pdf ? "_pdf" : ""}${nonLatin ? "_nl" : ""}`;
   }
   if (/needs your sign-in to its site/.test(text)) return "signin_pdf";
+  if (PAGE_POLICY_ERROR_PATTERN.test(text)) return "page_policy";
   if (/no tab with id|tab (was )?closed|tab not found|invalid tab/.test(text)) return "tab";
   if (/receiving end does not exist|could not establish connection|frame (was )?removed|context invalidated|no frame/.test(text)) return "unreachable";
   if (/cannot access|cannot be scripted|chrome:\/\/|chrome-extension:\/\/|restricted|permission|not allowed/.test(text)) return "restricted";
@@ -104020,11 +104023,11 @@ ${notice}` : text;
       if (options.visibleFirst !== false) {
         const visibleAttempt = await tryVisibleReplayTextCandidates(tabId, text, options);
         if (visibleAttempt.result) return visibleAttempt.result;
-        lastError = visibleAttempt.lastError || lastError;
+        lastError = preferredHighlightMissError(lastError, visibleAttempt.lastError);
       }
       const scannedAttempt = await scanPageForReplayHighlight(tabId, candidates, { ...options, fallbackText: options.wholeOnly ? "" : text });
       if (scannedAttempt.result) return scannedAttempt.result;
-      lastError = scannedAttempt.lastError || lastError;
+      lastError = preferredHighlightMissError(lastError, scannedAttempt.lastError);
       const missingSourceError = await replayMissingSourceError(tabId, text);
       if (missingSourceError) throw missingSourceError;
     }
