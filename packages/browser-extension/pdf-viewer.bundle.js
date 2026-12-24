@@ -28914,16 +28914,34 @@ function textRunBoxes(drag, textLayer) {
   for (const run of textLayer.querySelectorAll("span")) {
     if (run.childNodes.length !== 1 || run.firstChild?.nodeType !== Node.TEXT_NODE) continue;
     const rect = run.getBoundingClientRect();
-    if (rect.width > 0 && rect.height > 0) runs.push({ run, left: rect.left - origin.left, top: rect.top - origin.top, right: rect.right - origin.left, bottom: rect.bottom - origin.top });
+    if (rect.width > 0 && rect.height > 0) runs.push({ run, rightToLeft: run.dir === "rtl", left: rect.left - origin.left, top: rect.top - origin.top, right: rect.right - origin.left, bottom: rect.bottom - origin.top });
   }
   drag.runs.set(textLayer, runs);
   textLayer.append(selectionBackdrop());
   return runs;
 }
+function storedLine(runs, entry) {
+  const middle = (entry.top + entry.bottom) / 2;
+  const isOnLine = (other) => Boolean(other && Math.abs((other.top + other.bottom) / 2 - middle) < (entry.bottom - entry.top) / 2);
+  let first = runs.indexOf(entry);
+  let last = first;
+  while (isOnLine(runs[first - 1])) first -= 1;
+  while (isOnLine(runs[last + 1])) last += 1;
+  return runs.slice(first, last + 1);
+}
+function placeBesideRightToLeftLine(line, nearest, x) {
+  if (line.reduce((sum, entry) => sum + (entry.right - entry.left) * (entry.rightToLeft ? 1 : -1), 0) <= 0) return null;
+  if (line.every((entry) => x < entry.left)) return { run: line[line.length - 1].run, side: "after" };
+  if (line.every((entry) => x > entry.right)) return { run: line[0].run, side: "before" };
+  const next = line[line.indexOf(nearest) + 1];
+  const nextIsAcross = next && (x > nearest.right ? next.left > x : next.right < x);
+  return { run: nearest.run, side: nextIsAcross ? "after" : "before" };
+}
 function placeInBlankSpace(runs, x, y, reached) {
   const from = runs.find((entry) => entry.run === reached);
-  const left = from ? Math.min(from.left, x) : -Infinity;
-  const right = from ? Math.max(from.right, x) : Infinity;
+  const fromLine = from ? storedLine(runs, from) : runs;
+  const left = Math.min(x, ...fromLine.map((entry) => entry.left));
+  const right = Math.max(x, ...fromLine.map((entry) => entry.right));
   let nearest = null;
   let nearestDistance = Infinity;
   for (const entry of runs) {
@@ -28937,6 +28955,10 @@ function placeInBlankSpace(runs, x, y, reached) {
   }
   if (!nearest) return null;
   const { run } = nearest;
+  if (x < nearest.left || x > nearest.right) {
+    const place = placeBesideRightToLeftLine(storedLine(runs, nearest), nearest, x);
+    if (place) return place;
+  }
   if (x > nearest.right) return { run, side: "after" };
   if (x < nearest.left) return { run, side: "before" };
   if (run === reached) return { run, side: null };
@@ -28982,10 +29004,11 @@ function applySelectionDrag() {
 function followSelectionDrag() {
   if (!selectionDrag) return;
   const { overText, end } = readDragPoint(selectionDrag);
+  const held = selectionDrag.end;
   selectionDrag.end = null;
   if (overText && !(selectionDrag.anchor && end)) return;
   const selection = window.getSelection();
-  selectionDrag.end = end || (selection?.focusNode ? { node: selection.focusNode, offset: selection.focusOffset } : null);
+  selectionDrag.end = end || held || (selection?.focusNode ? { node: selection.focusNode, offset: selection.focusOffset } : null);
   applySelectionDrag();
 }
 function endSelectionDrag() {

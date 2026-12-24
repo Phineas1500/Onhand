@@ -4678,7 +4678,7 @@ function scheduleResizeRender() {
 // behind the pages, keeps it from doing so in blank space. Firefox does it all
 // the same, and is put right when it reports the change. The boxes are there
 // only during a drag, so nothing that reads the text layer meets them.
-type TextRunBox = { run: HTMLElement; left: number; top: number; right: number; bottom: number };
+type TextRunBox = { run: HTMLElement; rightToLeft: boolean; left: number; top: number; right: number; bottom: number };
 type SelectionPoint = { node: Node; offset: number };
 type SelectionDrag = {
 	x: number;
@@ -4708,22 +4708,49 @@ function textRunBoxes(drag: SelectionDrag, textLayer: HTMLElement) {
 	for (const run of textLayer.querySelectorAll<HTMLElement>("span")) {
 		if (run.childNodes.length !== 1 || run.firstChild?.nodeType !== Node.TEXT_NODE) continue;
 		const rect = run.getBoundingClientRect();
-		if (rect.width > 0 && rect.height > 0) runs.push({ run, left: rect.left - origin.left, top: rect.top - origin.top, right: rect.right - origin.left, bottom: rect.bottom - origin.top });
+		if (rect.width > 0 && rect.height > 0) runs.push({ run, rightToLeft: run.dir === "rtl", left: rect.left - origin.left, top: rect.top - origin.top, right: rect.right - origin.left, bottom: rect.bottom - origin.top });
 	}
 	drag.runs.set(textLayer, runs);
 	textLayer.append(selectionBackdrop());
 	return runs;
 }
 
+// The runs of a line, as far as the PDF stores them one after the other.
+function storedLine(runs: TextRunBox[], entry: TextRunBox) {
+	const middle = (entry.top + entry.bottom) / 2;
+	const isOnLine = (other?: TextRunBox) => Boolean(other && Math.abs((other.top + other.bottom) / 2 - middle) < (entry.bottom - entry.top) / 2);
+	let first = runs.indexOf(entry);
+	let last = first;
+	while (isOnLine(runs[first - 1])) first -= 1;
+	while (isOnLine(runs[last + 1])) last += 1;
+	return runs.slice(first, last + 1);
+}
+
+// Beside a line of Hebrew or Arabic, which ends at its left edge: past that
+// edge the whole line is taken, past the other none of it. Null for a line that
+// reads left to right. A PDF often stores such a line in several runs, a number
+// or an English word being one of its own, and in either order, so the line
+// goes by what most of it is, and by its first and last run as stored. Between
+// two of its runs, the place is between them.
+function placeBesideRightToLeftLine(line: TextRunBox[], nearest: TextRunBox, x: number) {
+	if (line.reduce((sum, entry) => sum + (entry.right - entry.left) * (entry.rightToLeft ? 1 : -1), 0) <= 0) return null;
+	if (line.every((entry) => x < entry.left)) return { run: line[line.length - 1].run, side: "after" as const };
+	if (line.every((entry) => x > entry.right)) return { run: line[0].run, side: "before" as const };
+	const next = line[line.indexOf(nearest) + 1];
+	const nextIsAcross = next && (x > nearest.right ? next.left > x : next.right < x);
+	return { run: nearest.run, side: nextIsAcross ? ("after" as const) : ("before" as const) };
+}
+
 // Where the selection ends for a point in a page's blank space: before or
 // after a run, or, with neither, where it was. The line at the point's height
 // comes first, then the nearest run in it. A column on the far side of the
-// point from the text the selection has reached is left out, so a pointer that
+// point from the line the selection has reached is left out, so a pointer that
 // strays between two columns stays with the one it came from.
 function placeInBlankSpace(runs: TextRunBox[], x: number, y: number, reached: HTMLElement | null) {
 	const from = runs.find((entry) => entry.run === reached);
-	const left = from ? Math.min(from.left, x) : -Infinity;
-	const right = from ? Math.max(from.right, x) : Infinity;
+	const fromLine = from ? storedLine(runs, from) : runs;
+	const left = Math.min(x, ...fromLine.map((entry) => entry.left));
+	const right = Math.max(x, ...fromLine.map((entry) => entry.right));
 	let nearest: TextRunBox | null = null;
 	let nearestDistance = Infinity;
 	for (const entry of runs) {
@@ -4737,6 +4764,10 @@ function placeInBlankSpace(runs: TextRunBox[], x: number, y: number, reached: HT
 	}
 	if (!nearest) return null;
 	const { run } = nearest;
+	if (x < nearest.left || x > nearest.right) {
+		const place = placeBesideRightToLeftLine(storedLine(runs, nearest), nearest, x);
+		if (place) return place;
+	}
 	if (x > nearest.right) return { run, side: "after" as const };
 	if (x < nearest.left) return { run, side: "before" as const };
 	if (run === reached) return { run, side: null };
@@ -4791,11 +4822,14 @@ function applySelectionDrag() {
 function followSelectionDrag() {
 	if (!selectionDrag) return;
 	const { overText, end } = readDragPoint(selectionDrag);
+	const held = selectionDrag.end;
 	selectionDrag.end = null;
 	// A drag that began in blank space is not one the browser has right.
 	if (overText && !(selectionDrag.anchor && end)) return;
+	// Where it was is where the viewer last put it: right after a press the
+	// browser can still have a place of its own.
 	const selection = window.getSelection();
-	selectionDrag.end = end || (selection?.focusNode ? { node: selection.focusNode, offset: selection.focusOffset } : null);
+	selectionDrag.end = end || held || (selection?.focusNode ? { node: selection.focusNode, offset: selection.focusOffset } : null);
 	applySelectionDrag();
 }
 

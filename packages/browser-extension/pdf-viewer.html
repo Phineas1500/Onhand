@@ -169,6 +169,13 @@
 				transform-origin: 0% 0%;
 			}
 
+			/* The groups of a tagged PDF. Without a place of its own, one that
+			   follows a line break sat a line lower, and its text with it. */
+			.textLayer span.markedContent {
+				top: 0;
+				height: 0;
+			}
+
 			.textLayer ::selection {
 				background: rgba(43, 111, 137, 0.32);
 			}
