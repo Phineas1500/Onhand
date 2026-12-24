@@ -13,12 +13,14 @@ const EXPECTED_EVENTS = {
 	githubSourceEvent: "github_source_click",
 	sponsorEvent: "sponsor_click",
 	demoVideoEvent: "demo_video_play",
-	phoneShareEvent: "phone_share_click",
 };
-// Phones swap the store buttons for the share button, and only Firefox and
-// Edge fire their own store events, so a Chrome desktop visit fires the rest.
-const DESKTOP_EVENTS = Object.fromEntries(Object.entries(EXPECTED_EVENTS).filter(([key]) => !["phoneShareEvent", "firefoxStoreEvent", "edgeStoreEvent"].includes(key)));
-const PHONE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1";
+// Only Firefox and Edge fire their own store events, so a Chrome visit fires the rest.
+const DESKTOP_EVENTS = Object.fromEntries(Object.entries(EXPECTED_EVENTS).filter(([key]) => !["firefoxStoreEvent", "edgeStoreEvent"].includes(key)));
+const PHONE_USER_AGENTS = {
+	"Safari on an iPhone": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+	"Chrome on Android": "Mozilla/5.0 (Linux; Android 15; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Mobile Safari/537.36",
+	"Firefox on Android": "Mozilla/5.0 (Android 15; Mobile; rv:150.0) Gecko/150.0 Firefox/150.0",
+};
 const CHROME_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36";
 const CHROME_STORE_URL = "https://chromewebstore.google.com/detail/ogjmncmkpgdkkcibdiacmagaehjohljb";
 const BROWSER_STORES = [
@@ -44,7 +46,7 @@ const BROWSER_STORES = [
 const STORE_BUTTONS = [".nav-cta", ".btn-primary", ".release-download", ".inline-action"].map((selector) => `${selector}[data-onhand-store-link]`).join(", ");
 const WEBSITE_PAGES = (await readdir(WEBSITE_DIR)).filter((name) => name.endsWith(".html"));
 
-async function loadPage(fileName, { userAgent = "", share } = {}) {
+async function loadPage(fileName, { userAgent = "" } = {}) {
 	const html = await readFile(join(WEBSITE_DIR, fileName), "utf8");
 	const dom = new JSDOM(html, {
 		url: "https://useonhand.com/",
@@ -52,7 +54,6 @@ async function loadPage(fileName, { userAgent = "", share } = {}) {
 	});
 	const { window } = dom;
 	if (userAgent) Object.defineProperty(window.navigator, "userAgent", { value: userAgent, configurable: true });
-	if (share) window.navigator.share = share;
 	const gaEvents = [];
 	const umamiEvents = [];
 
@@ -145,42 +146,24 @@ async function verifyIndexPage() {
 	assert(!document.querySelector("[data-onhand-video]"), "the preview link should be replaced by the player");
 }
 
+// Phones get the Chrome Web Store link itself, in every browser, so a visitor
+// can open the listing there or send it to a computer.
 async function verifyPhonePages() {
-	for (const fileName of ["index.html", "chatpdf-alternative.html"]) {
-		const shares = [];
-		const { window, gaEvents, umamiEvents } = await loadPage(fileName, {
-			userAgent: PHONE_USER_AGENT,
-			share: async (data) => { shares.push(data); },
-		});
-		const { document } = window;
-		const buttons = [...document.querySelectorAll("[data-onhand-send-to-computer]")];
-		assert(buttons.length >= 2, `${fileName} should turn its install buttons into send-to-computer buttons on phones`);
-		assert(buttons.every((node) => node.href.startsWith("mailto:") && !node.target), `${fileName} phone buttons should fall back to an email draft`);
-		assert(!buttons.some((node) => /Add to Chrome/.test(node.textContent)), `${fileName} phone buttons should not say Add to Chrome`);
-		assert(document.querySelector(".hero-ctas + .handheld-note"), `${fileName} should explain why phones get a link`);
+	for (const [phone, userAgent] of Object.entries(PHONE_USER_AGENTS)) {
+		for (const fileName of ["index.html", "chatpdf-alternative.html"]) {
+			const { window, gaEvents, umamiEvents } = await loadPage(fileName, { userAgent });
+			const { document } = window;
+			const buttons = [...document.querySelectorAll(STORE_BUTTONS)];
+			assert(buttons.length >= 3, `${fileName} should have install buttons`);
+			assert(buttons.every((node) => node.href === CHROME_STORE_URL && node.textContent.includes("Chrome")), `${fileName} buttons should open the Chrome Web Store in ${phone}`);
+			assert(squash(document.querySelector(".hero-note")?.textContent).endsWith("Also on Firefox and Edge."), `${fileName} should keep the Also on Firefox and Edge note in ${phone}`);
 
-		click(document.querySelector(".hero-ctas [data-onhand-send-to-computer]"));
-		await new Promise((resolve) => setTimeout(resolve, 0));
-		assert(shares.length === 1 && shares[0].url.includes("utm_source=phone"), `${fileName} should share the tagged site link`);
-		const event = gaEvents.find((entry) => entry.name === EXPECTED_EVENTS.phoneShareEvent);
-		assert(event?.data.result === "shared" && event.data.event_category === "install", `${fileName} should record a shared phone_share_click`);
-		assert(umamiEvents.some((entry) => entry.name === EXPECTED_EVENTS.phoneShareEvent), `${fileName} should send phone_share_click to Umami`);
-		assert(!gaEvents.some((entry) => entry.name === EXPECTED_EVENTS.chromeStoreEvent), `${fileName} phone buttons should not count as store clicks`);
+			click(document.querySelector(".hero-ctas .btn-primary"));
+			const event = gaEvents.find((entry) => entry.name === EXPECTED_EVENTS.chromeStoreEvent);
+			assert(event?.data.event_category === "install" && event.data.link_url === CHROME_STORE_URL, `${fileName} should record chrome_store_click in ${phone}`);
+			assert(umamiEvents.some((entry) => entry.name === EXPECTED_EVENTS.chromeStoreEvent), `${fileName} should send chrome_store_click to Umami in ${phone}`);
+		}
 	}
-
-	// A closed share sheet is not a failure: no email draft opens.
-	const { window, gaEvents } = await loadPage("index.html", {
-		userAgent: PHONE_USER_AGENT,
-		share: async () => { throw new window.DOMException("closed", "AbortError"); },
-	});
-	click(window.document.querySelector(".hero-ctas [data-onhand-send-to-computer]"));
-	await new Promise((resolve) => setTimeout(resolve, 0));
-	assert(gaEvents.find((entry) => entry.name === EXPECTED_EVENTS.phoneShareEvent)?.data.result === "cancelled", "a closed share sheet should record cancelled");
-	assert(window.location.href === "https://useonhand.com/", "a closed share sheet should not open an email draft");
-
-	// Chromebooks install extensions: keep the store buttons.
-	const chromebook = await loadPage("index.html", { userAgent: "Mozilla/5.0 (X11; CrOS x86_64 15000.0.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36" });
-	assert(!chromebook.window.document.querySelector("[data-onhand-send-to-computer]"), "Chromebooks should keep the Add to Chrome buttons");
 }
 
 function squash(text) {
@@ -224,11 +207,6 @@ async function verifyBrowserStores() {
 	const buttons = [...window.document.querySelectorAll(STORE_BUTTONS)];
 	assert(buttons.every((node) => node.href === CHROME_STORE_URL && node.textContent.includes("Chrome")), "Chrome should keep the Add to Chrome buttons");
 	assert(squash(window.document.querySelector(".hero-note")?.textContent).endsWith("Also on Firefox and Edge."), "Chrome should keep the Also on Firefox and Edge note");
-
-	// Firefox on a phone gets the send-to-computer buttons, not Add to Firefox.
-	const phone = await loadPage("index.html", { userAgent: "Mozilla/5.0 (Android 15; Mobile; rv:150.0) Gecko/150.0 Firefox/150.0" });
-	assert(phone.window.document.querySelector(".hero-ctas [data-onhand-send-to-computer]"), "Firefox on a phone should get the send-to-computer button");
-	assert(squash(phone.window.document.querySelector(".hero-note")?.textContent).endsWith("Also on Firefox and Edge."), "Firefox on a phone should keep the Also on Firefox and Edge note");
 }
 
 // The Firefox guide is about one browser, so its own install buttons and
@@ -265,10 +243,10 @@ async function verifyFirefoxGuide() {
 		assert(!gaEvents.some((entry) => entry.name === EXPECTED_EVENTS.chromeStoreEvent), `${fileName} hero button should not count as a Chrome store click in ${visitor.name}`);
 	}
 
-	// Phones can't install it either: the buttons send the site to a computer.
-	const phone = await loadPage(fileName, { userAgent: PHONE_USER_AGENT });
-	assert(phone.window.document.querySelector(".hero-ctas [data-onhand-send-to-computer]"), `${fileName} should get the send-to-computer button on phones`);
-	assert(![...phone.window.document.querySelectorAll("[data-onhand-send-to-computer]")].some((node) => /Add (Onhand )?to Firefox/.test(node.textContent)), `${fileName} phone buttons should not say Add to Firefox`);
+	// On a phone the guide's own buttons still open Firefox Add-ons.
+	const phone = await loadPage(fileName, { userAgent: PHONE_USER_AGENTS["Safari on an iPhone"] });
+	assert([...phone.window.document.querySelectorAll('[data-onhand-fixed-store="firefox"]')].every((node) => node.href === firefox.url && node.textContent.includes("Firefox")), `${fileName} Firefox links should open Firefox Add-ons on phones`);
+	assert(phone.window.document.querySelector(".nav-cta").href === CHROME_STORE_URL, `${fileName} nav button should open the Chrome Web Store on phones`);
 }
 
 async function verifySupportPage() {
