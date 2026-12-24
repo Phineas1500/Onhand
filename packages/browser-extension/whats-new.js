@@ -8,6 +8,14 @@
 // releases sees the newest few lines.
 globalThis.ONHAND_WHATS_NEW = Object.freeze([
 	{
+		version: "0.5.6",
+		items: [
+			"Exercises that show one question at a time: Onhand sees the buttons in view and what each click changed, so it gets further through them.",
+			"Selecting text in a PDF no longer jumps when you drag across a margin, a gap between paragraphs or a page break.",
+			"Firefox: Onhand can now read whole pages, click and type on many sites whose security rules used to block it.",
+		],
+	},
+	{
 		version: "0.5.5",
 		items: [
 			"Highlights land on the right row in tables, logs and lists whose rows read almost the same.",
