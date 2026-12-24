@@ -173,6 +173,32 @@
 				background: rgba(43, 111, 137, 0.32);
 			}
 
+			/* A selected line end showed as a mark in the page's corner. */
+			.textLayer br::selection {
+				background: transparent;
+			}
+
+			/* Behind the text of a page, and behind the pages, while text is
+			   being selected (see "Selecting text across blank space" in
+			   pdf-viewer.ts). */
+			.onhand-pdf-selection-backdrop,
+			.onhand-pdf-selecting .onhand-pdf-toolbar,
+			.onhand-pdf-selecting [data-onhand-note-for] {
+				-webkit-user-select: none;
+				user-select: none;
+			}
+
+			.onhand-pdf-selection-backdrop {
+				position: fixed;
+				inset: 0;
+			}
+
+			.textLayer .onhand-pdf-selection-backdrop {
+				position: absolute;
+				z-index: -1;
+				cursor: text;
+			}
+
 			.onhand-pdf-error {
 				max-width: 720px;
 				margin: 48px auto;

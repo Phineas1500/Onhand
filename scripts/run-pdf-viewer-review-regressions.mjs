@@ -1212,7 +1212,30 @@ async function assertSectionsComeFromBookmarksOrNumberedHeadings() {
 	assert.deepEqual(await load(unreadable), []);
 }
 
+// Two columns of three lines, the second line of the left one short, with a gap
+// between the second and third lines as between paragraphs.
+function assertSelectionStaysNearThePointerInBlankSpace() {
+	const { placeInBlankSpace } = loadFunctions(["placeInBlankSpace"], {});
+	const box = (run, left, right, top) => ({ run, left, right, top, bottom: top + 10 });
+	const runs = [box("L1", 0, 100, 0), box("L2", 0, 40, 14), box("L3", 0, 100, 50), box("R1", 120, 220, 0), box("R2", 120, 220, 14), box("R3", 120, 220, 50)];
+	const place = (x, y, reached) => placeInBlankSpace(runs, x, y, reached);
+	// Past a short line's end, the end of that line and not of the longer one above.
+	assert.deepEqual(place(60, 19, "L1"), { run: "L2", side: "after" });
+	assert.deepEqual(place(-8, 55, "L1"), { run: "L3", side: "before" });
+	// Between two columns, the column the selection came from, though the other is nearer.
+	assert.deepEqual(place(115, 5, "L1"), { run: "L1", side: "after" });
+	assert.deepEqual(place(105, 5, "R1"), { run: "R1", side: "before" });
+	// Between two paragraphs: where it was, until the next line is the nearer one.
+	assert.deepEqual(place(30, 28, "L2"), { run: "L2", side: null });
+	assert.deepEqual(place(30, 45, "L2"), { run: "L3", side: "before" });
+	assert.deepEqual(place(30, 30, "L3"), { run: "L2", side: "after" });
+	// Pressed in blank space, with nothing reached yet: the nearest line.
+	assert.deepEqual(place(112, 5, null), { run: "R1", side: "before" });
+	assert.equal(placeInBlankSpace([], 5, 5, null), null);
+}
+
 assertZoomCommitKeepsScrollFromPreview();
+assertSelectionStaysNearThePointerInBlankSpace();
 assertNarrowPdfNotesFoldToTabs();
 assertPdfPagesSlideForOneNoteColumn();
 assertPageRangesParse();

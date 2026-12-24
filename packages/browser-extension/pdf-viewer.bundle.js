@@ -28899,6 +28899,134 @@ function scheduleResizeRender() {
     rescaleDocument(nextScale);
   }, RESIZE_RENDER_DELAY_MS);
 }
+var selectionDrag = null;
+var READY_TEXT_LAYER = '.textLayer[data-onhand-pdf-text-ready="true"]';
+function selectionBackdrop() {
+  const box = document.createElement("div");
+  box.className = "onhand-pdf-selection-backdrop";
+  return box;
+}
+function textRunBoxes(drag, textLayer) {
+  const known = drag.runs.get(textLayer);
+  if (known) return known;
+  const origin = textLayer.getBoundingClientRect();
+  const runs = [];
+  for (const run of textLayer.querySelectorAll("span")) {
+    if (run.childNodes.length !== 1 || run.firstChild?.nodeType !== Node.TEXT_NODE) continue;
+    const rect = run.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) runs.push({ run, left: rect.left - origin.left, top: rect.top - origin.top, right: rect.right - origin.left, bottom: rect.bottom - origin.top });
+  }
+  drag.runs.set(textLayer, runs);
+  textLayer.append(selectionBackdrop());
+  return runs;
+}
+function placeInBlankSpace(runs, x, y, reached) {
+  const from = runs.find((entry) => entry.run === reached);
+  const left = from ? Math.min(from.left, x) : -Infinity;
+  const right = from ? Math.max(from.right, x) : Infinity;
+  let nearest = null;
+  let nearestDistance = Infinity;
+  for (const entry of runs) {
+    if (entry.right < left || entry.left > right) continue;
+    const upDown = Math.max(entry.top - y, 0, y - entry.bottom);
+    const sideways = Math.max(entry.left - x, 0, x - entry.right);
+    const distance = upDown * 40 + sideways;
+    if (distance >= nearestDistance) continue;
+    nearest = entry;
+    nearestDistance = distance;
+  }
+  if (!nearest) return null;
+  const { run } = nearest;
+  if (x > nearest.right) return { run, side: "after" };
+  if (x < nearest.left) return { run, side: "before" };
+  if (run === reached) return { run, side: null };
+  return { run, side: y > nearest.bottom ? "after" : "before" };
+}
+function textPointAt(x, y) {
+  const position = document.caretPositionFromPoint?.(x, y);
+  if (position?.offsetNode) return { node: position.offsetNode, offset: position.offset };
+  const range = document.caretRangeFromPoint?.(x, y);
+  return range ? { node: range.startContainer, offset: range.startOffset } : null;
+}
+function readDragPoint(drag) {
+  const { x, y } = drag;
+  const under = document.elementFromPoint(x, y);
+  if (!under) return { overText: true, end: null };
+  const page = under.closest(".page") || document.elementFromPoint(viewer.clientWidth / 2, y)?.closest(".page");
+  const textLayer = page?.querySelector(READY_TEXT_LAYER);
+  if (!textLayer) return { overText: false, end: null };
+  const runs = textRunBoxes(drag, textLayer);
+  for (const neighbour of [page?.previousElementSibling, page?.nextElementSibling]) {
+    const layer = neighbour?.querySelector(READY_TEXT_LAYER);
+    if (layer) textRunBoxes(drag, layer);
+  }
+  if (runs.some((entry) => entry.run === under)) {
+    drag.reached = under;
+    return { overText: true, end: textPointAt(x, y) };
+  }
+  const origin = textLayer.getBoundingClientRect();
+  const place = placeInBlankSpace(runs, x - origin.left, y - origin.top, drag.reached);
+  if (!place) return { overText: false, end: null };
+  drag.reached = place.run;
+  const text = place.run.firstChild;
+  return { overText: false, end: place.side ? { node: text, offset: place.side === "after" ? text.length : 0 } : null };
+}
+function applySelectionDrag() {
+  const selection = window.getSelection();
+  if (!selectionDrag?.end || !selection?.rangeCount) return;
+  const { end } = selectionDrag;
+  const anchor = selectionDrag.anchor || { node: selection.anchorNode, offset: selection.anchorOffset };
+  if (selection.focusNode === end.node && selection.focusOffset === end.offset && selection.anchorNode === anchor.node && selection.anchorOffset === anchor.offset) return;
+  selection.setBaseAndExtent(anchor.node, anchor.offset, end.node, end.offset);
+}
+function followSelectionDrag() {
+  if (!selectionDrag) return;
+  const { overText, end } = readDragPoint(selectionDrag);
+  selectionDrag.end = null;
+  if (overText && !(selectionDrag.anchor && end)) return;
+  const selection = window.getSelection();
+  selectionDrag.end = end || (selection?.focusNode ? { node: selection.focusNode, offset: selection.focusOffset } : null);
+  applySelectionDrag();
+}
+function endSelectionDrag() {
+  if (!selectionDrag) return;
+  applySelectionDrag();
+  selectionDrag = null;
+  document.body.classList.remove("onhand-pdf-selecting");
+  for (const box of document.querySelectorAll(".onhand-pdf-selection-backdrop")) box.remove();
+}
+viewer.addEventListener(
+  "mousedown",
+  (event) => {
+    endSelectionDrag();
+    const target = event.target;
+    if (event.button !== 0 || target.closest("[data-onhand-note-for]") || target !== viewer && !target.closest(".page")) return;
+    selectionDrag = { x: event.clientX, y: event.clientY, reached: null, anchor: null, end: null, runs: /* @__PURE__ */ new Map() };
+    document.body.classList.add("onhand-pdf-selecting");
+    viewer.prepend(selectionBackdrop());
+    const { overText, end } = readDragPoint(selectionDrag);
+    if (overText || event.detail > 1) return;
+    selectionDrag.end = end;
+    if (!event.shiftKey) selectionDrag.anchor = end;
+  },
+  { capture: true }
+);
+window.addEventListener(
+  "mousemove",
+  (event) => {
+    if (!selectionDrag) return;
+    if (!(event.buttons & 1)) return endSelectionDrag();
+    selectionDrag.x = event.clientX;
+    selectionDrag.y = event.clientY;
+    followSelectionDrag();
+  },
+  { capture: true }
+);
+document.addEventListener("selectionchange", applySelectionDrag);
+window.addEventListener("scroll", followSelectionDrag, { passive: true });
+window.addEventListener("mouseup", endSelectionDrag, { capture: true });
+window.addEventListener("dragstart", endSelectionDrag, { capture: true });
+window.addEventListener("blur", endSelectionDrag);
 document.addEventListener("visibilitychange", () => {
   if (document.hidden || !pendingFitRender) return;
   pendingFitRender = false;

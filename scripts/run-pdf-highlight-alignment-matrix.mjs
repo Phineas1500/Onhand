@@ -23,6 +23,11 @@
 //   printed   an HTML page printed to PDF by the test browser, with embedded
 //             fonts, justified text and ligatures
 //
+// On the standard document's first page it also selects text with the mouse,
+// down past the ends of the lines and back: the selection must stay with the
+// pointer. (The printed document holds its ligatures out of reading order,
+// which a selection follows.)
+//
 // Every cell's picture is saved for review, with a page that lists them:
 //   tmp/pdf-highlight-alignment/index.html   (or --out <folder>)
 //
@@ -774,6 +779,48 @@ async function screenshot(viewer) {
 	return decodePng(Buffer.from(data, "base64"));
 }
 
+// Drags from the first line to the last, down the blank margin beside them and
+// back up over the text, and says where the selection was not level with the
+// pointer. A page's blank space is where a browser left alone loses it.
+async function selectionDragProblems(viewer) {
+	if (HEADLESS) await viewer.cdp.send("Page.bringToFront", {}, viewer.sessionId).catch(() => {});
+	const runs = `[...document.querySelectorAll('.page[data-page-number="1"] .textLayer span')].filter((run) => !run.childElementCount && run.textContent.trim())`;
+	const lines = JSON.parse(await viewer.evaluate(`JSON.stringify(${runs}.map((run) => { const r = run.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom }; }).filter((r) => r.top > 60 && r.bottom < innerHeight - 10))`));
+	assert.ok(lines.length > 4, "the first page should have lines to select");
+	const first = lines[0];
+	const last = lines.reduce((low, line) => (line.bottom > low.bottom ? line : low));
+	const middle = (line) => (line.top + line.bottom) / 2;
+	const beside = Math.max(...lines.map((line) => line.right)) + 12;
+	const start = { x: first.left + 20, y: middle(first) };
+	const stops = [start, { x: beside, y: middle(first) }, { x: beside, y: middle(last) }, { x: last.left + 20, y: middle(last) }, start];
+	const mouse = (type, point, buttons) => viewer.cdp.send("Input.dispatchMouseEvent", { type, x: point.x, y: point.y, button: "left", buttons, clickCount: 1 }, viewer.sessionId);
+	const problems = [];
+	await viewer.evaluate("getSelection().removeAllRanges()");
+	await mouse("mousePressed", start, 1);
+	for (let leg = 1; leg < stops.length; leg += 1) {
+		for (let step = 1; step <= 10; step += 1) {
+			const point = { x: stops[leg - 1].x + ((stops[leg].x - stops[leg - 1].x) * step) / 10, y: stops[leg - 1].y + ((stops[leg].y - stops[leg - 1].y) * step) / 10 };
+			await mouse("mouseMoved", point, 1);
+			const wrong = JSON.parse(await viewer.evaluate(`(() => {
+				const selection = getSelection();
+				const range = selection.rangeCount && !selection.isCollapsed ? selection.getRangeAt(0) : null;
+				return JSON.stringify(${runs}.filter((run) => {
+					const r = run.getBoundingClientRect();
+					const selected = Boolean(range) && range.intersectsNode(run);
+					const passed = r.top > ${start.y} && r.bottom < ${point.y} - r.height;
+					return selected ? r.top > ${point.y} + r.height : passed;
+				}).length);
+			})()`));
+			if (wrong) problems.push(`${wrong} lines wrong with the pointer at ${Math.round(point.x)}, ${Math.round(point.y)}`);
+		}
+	}
+	await mouse("mouseReleased", start, 0);
+	const left = await viewer.evaluate(`document.querySelectorAll('.onhand-pdf-selection-backdrop').length`);
+	if (left) problems.push(`${left} helper boxes left behind`);
+	await viewer.evaluate("getSelection().removeAllRanges()");
+	return problems;
+}
+
 const NEXT_FRAME = `new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))`;
 
 // Asks the viewer to highlight a quote, as Onhand does for an answer, and
@@ -1028,6 +1075,7 @@ async function main() {
 	await mkdir(options.out, { recursive: true });
 	const cells = [];
 	let skippedPrinted = "";
+	const dragProblems = [];
 	try {
 		for (const density of options.densities) {
 			const profile = await mkdtemp(join(tmpdir(), "onhand-pdf-alignment-"));
@@ -1049,6 +1097,11 @@ async function main() {
 					const viewer = await openViewer(cdp, extensionId, `${origin}/${item.id}-plain.pdf`, item.cases.length);
 					const inkViewer = await openViewer(cdp, extensionId, `${origin}/${item.id}-ink.pdf`, item.cases.length);
 					const bareViewer = await openViewer(cdp, extensionId, `${origin}/${item.id}-bare.pdf`, item.cases.length);
+					if (item.id === "standard") {
+						const drag = await selectionDragProblems(bareViewer);
+						console.log(`${drag.length ? "FAIL" : "pass"}  ${item.id.padEnd(8)} x${density}  selecting text with the mouse${drag.length ? `  — off at ${drag.length} of 40 steps, first: ${drag[0]}` : ""}`);
+						dragProblems.push(...drag);
+					}
 					for (const zoom of zooms) {
 						const zoomText = await setZoom(viewer, zoom);
 						for (const other of [inkViewer, bareViewer]) assert.equal(await setZoom(other, zoom), zoomText, "the copies should be at the same zoom");
@@ -1099,8 +1152,8 @@ async function main() {
 	// means coloured fringes, which this test can mistake for the red words.
 	const cast = Math.max(0, ...cells.map((cell) => cell.cast || 0));
 	console.log(`Strongest colour cast on black text: ${Math.round(cast)}${cast > 40 ? " (text is smoothed by colour channel here; the quoted words may be misread)" : ""}`);
-	if (failed.length) {
-		console.error(`PDF highlight alignment: FAIL — ${failed.length} of ${cells.length} cells`);
+	if (failed.length || dragProblems.length) {
+		console.error(`PDF highlight alignment: FAIL — ${failed.length} of ${cells.length} cells${dragProblems.length ? "; selecting text with the mouse" : ""}`);
 		process.exitCode = 1;
 	} else {
 		console.log(`PDF highlight alignment: PASS (${cells.length} cells)`);
