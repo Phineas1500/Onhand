@@ -48,7 +48,7 @@ aws s3 sync website/ s3://onhand-site/ --acl public-read
 - **Feature card text:** `index.html`, the four `<div class="feat">` blocks.
 - **Add to Chrome link:** generated from `ONHAND_STORE.url` for elements with `data-onhand-store-link`.
 - **In Firefox and Edge:** `site.js` relabels the install buttons "Add to Firefox" or "Add to Edge" and links them to that browser's store (`ONHAND_BROWSER_STORES`). Links to the visitor's own store elsewhere on the page ("Also on Firefox and Edge", the footer) point to the Chrome Web Store instead, and the homepage install steps name the visitor's store (`data-onhand-browser-name`, `data-onhand-store-name`, `data-onhand-other-browsers`). Text links that name the Chrome Web Store stay as they are. Other Chromium browsers (Brave, Opera, Vivaldi, Arc) keep the Chrome Web Store. A page about one browser pins its own links with `data-onhand-fixed-store="firefox"` (or `"edge"`) next to `data-onhand-store-link`: the Firefox guide's "Add to Firefox" buttons open Firefox Add-ons in every browser and count as `firefox_store_click`.
-- **On phones and tablets:** phones can't install extensions, so `site.js` relabels the `data-onhand-store-link` buttons "Send to my computer" and opens the share sheet with a link tagged `utm_source=phone` (an email draft where sharing isn't available). Chromebooks keep the store buttons. Text links to the store stay as they are.
+- **On phones and tablets:** the install buttons open the Chrome Web Store in every browser, Firefox and Edge included, so the listing can be opened, copied or sent to a computer. Links pinned with `data-onhand-fixed-store` keep their own store.
 - **Open Graph image:** `<meta property="og:image">` — currently the attention screenshot. Replace with a 1200×630 dedicated card when you have one.
 
 ## Analytics events
@@ -64,7 +64,6 @@ The site uses Google Analytics 4 (`G-JQ159C5BGF`) and Umami. Custom conversion e
 | `github_source_click` | View repo / build from source | `data-onhand-source-link` | `source` |
 | `sponsor_click` | Open GitHub Sponsors | `data-onhand-sponsor-link` | `support` |
 | `demo_video_play` | Play the homepage demo video (loads the YouTube player) | `data-onhand-video` | `video` |
-| `phone_share_click` | On a phone or tablet, send the site to your computer (share sheet, or an email draft); `result` is `shared`, `cancelled` or `mailto` | `data-onhand-store-link` buttons, relabeled on phones | `install` |
 
 Tracked elements also receive `data-onhand-analytics-event` with the event name for inspection in DevTools.
 

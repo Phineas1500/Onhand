@@ -14,7 +14,6 @@ const ONHAND_ANALYTICS = {
   githubSourceEvent: 'github_source_click',
   sponsorEvent: 'sponsor_click',
   demoVideoEvent: 'demo_video_play',
-  phoneShareEvent: 'phone_share_click',
   // The interactive demo. Each carries fixed words and numbers only, never
   // anything a visitor typed into its question box.
   demoAskEvent: 'demo_ask',
@@ -49,15 +48,6 @@ const ONHAND_BROWSER_STORES = {
   },
 };
 
-// Phones and tablets can't run browser extensions, so there the install
-// buttons send the site to the visitor's computer instead of opening a store
-// listing they can't use. The link is tagged so GA shows when it comes back.
-const ONHAND_SEND_TO_COMPUTER = {
-  url: 'https://useonhand.com/?utm_source=phone&utm_medium=share&utm_campaign=send-to-computer',
-  subject: 'Onhand, for my computer',
-  text: 'Install Onhand on my computer:',
-};
-
 function trackConversion(eventName, category, label, data){
   if (typeof window.gtag === 'function') {
     window.gtag('event', eventName, {
@@ -90,65 +80,6 @@ function storeBrowser(){
   if (/\bFirefox\//.test(ua)) return 'firefox';
   return 'chrome';
 }
-
-// 0a) Phones: relabel the install buttons and send the link instead. Plain
-//     text links to the store (in support steps, say) stay as they are.
-(function(){
-  if (!isHandheldDevice()) return;
-  document.documentElement.classList.add('is-handheld');
-  const { url, subject, text } = ONHAND_SEND_TO_COMPUTER;
-  const mailto = `mailto:?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(`${text} ${url}`)}`;
-  const labels = [
-    ['.nav-cta', '.nav-cta-label', 'Send link'],
-    ['.btn-primary, .release-download', 'span:not(.mc)', 'Send to my computer'],
-    ['.inline-action', null, 'Send Onhand to my computer ↗'],
-    ['.demo-cta', null, 'Send to my computer'],
-  ];
-
-  async function send(node){
-    let result = 'mailto';
-    if (typeof navigator.share === 'function') {
-      try {
-        await navigator.share({ title: subject, text, url });
-        result = 'shared';
-      } catch (error) {
-        // A closed share sheet is a choice; anything else falls back to email.
-        result = error && error.name === 'AbortError' ? 'cancelled' : 'mailto';
-      }
-    }
-    trackConversion(ONHAND_ANALYTICS.phoneShareEvent, 'install', url, {
-      result,
-      link_url: url,
-      link_text: node.textContent.replace(/\s+/g, ' ').trim(),
-    });
-    if (result === 'mailto') window.location.href = mailto;
-  }
-
-  document.querySelectorAll('[data-onhand-store-link]').forEach((node) => {
-    const match = labels.find(([selector]) => node.matches(selector));
-    if (!match) return;
-    const [, labelSelector, label] = match;
-    const labelNode = labelSelector ? node.querySelector(labelSelector) : node;
-    if (!labelNode) return;
-    labelNode.textContent = label;
-    node.href = mailto;
-    node.removeAttribute('target');
-    node.setAttribute('data-onhand-send-to-computer', '');
-    node.setAttribute('data-onhand-analytics-event', ONHAND_ANALYTICS.phoneShareEvent);
-    node.addEventListener('click', (event) => {
-      event.preventDefault();
-      send(node);
-    });
-  });
-
-  const ctas = document.querySelector('.hero-ctas');
-  if (ctas && ctas.querySelector('[data-onhand-send-to-computer]')) {
-    const note = document.createElement('p');
-    note.className = 'handheld-note';
-    note.textContent = "Onhand runs in Chrome, Edge or Firefox on a computer. Phones can't add browser extensions, so send yourself the link and install it there.";
-    ctas.after(note);
-  }
-})();
 
 // 0) Release metadata: keep visible version labels and release links in sync.
 (function(){
@@ -228,10 +159,11 @@ function storeBrowser(){
 
   // In Firefox and Edge the install buttons say "Add to Firefox" or "Add to
   // Edge" and open that browser's store. Text links that name the Chrome Web
-  // Store (the support page's update steps) keep pointing there.
+  // Store (the support page's update steps) keep pointing there. Phones and
+  // tablets always get the Chrome Web Store, so its link can be opened, copied
+  // or sent to a computer from there.
   const browserStore = isHandheldDevice() ? null : ONHAND_BROWSER_STORES[storeBrowser()];
   document.querySelectorAll('[data-onhand-store-link]').forEach((node) => {
-    if (node.hasAttribute('data-onhand-send-to-computer')) return;
     // A guide about one browser (the Firefox guide) names that browser's
     // store on its own buttons and links, whatever the visitor is using.
     const fixedStore = ONHAND_BROWSER_STORES[node.getAttribute('data-onhand-fixed-store')] || null;

@@ -108,8 +108,6 @@ section:first-of-type{border-top:0}
   .nav-cta{padding:8px 10px;gap:6px;white-space:nowrap;flex:0 0 auto}
   .nav-cta-label{font-size:0}
   .nav-cta-label::after{content:"Install";font-size:11.5px}
-  .is-handheld .nav-cta-label{font-size:11.5px}
-  .is-handheld .nav-cta-label::after{content:none}
 }
 @media (max-width:360px){
   .nav-brand span{display:none}
@@ -131,8 +129,6 @@ section:first-of-type{border-top:0}
 
 .hero-ctas{display:flex;flex-wrap:wrap;gap:12px;margin-bottom:14px;align-items:center}
 .hero-note{margin:0;font-family:var(--font-mono);font-size:11.5px;color:var(--fg-muted);text-transform:uppercase;letter-spacing:0.06em}
-/* Phones get a "send to my computer" button instead of a store link (site.js). */
-.hero-ctas + .handheld-note{margin:0 0 14px;max-width:44ch;font-size:15px;line-height:1.5;color:var(--fg-muted)}
 .hero .hero-h1{margin-bottom:0}
 .btn-primary{display:inline-flex;align-items:center;gap:10px;padding:14px 22px;background:var(--rp-pine);color:var(--rp-base);font-family:var(--font-serif);font-size:17px;font-weight:600;border-radius:3px;border:0;cursor:pointer;letter-spacing:-0.005em;text-decoration:none}
 .btn-primary:hover{background:var(--rp-foam);color:var(--rp-base);text-decoration:none}
