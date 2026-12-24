@@ -28929,6 +28929,14 @@ function storedLine(runs, entry) {
   while (isOnLine(runs[last + 1])) last += 1;
   return runs.slice(first, last + 1);
 }
+function storedColumn(runs, entry) {
+  const isStepUp = (from, to) => (to.top + to.bottom) / 2 < from.top;
+  let first = runs.indexOf(entry);
+  let last = first;
+  while (first > 0 && !isStepUp(runs[first - 1], runs[first])) first -= 1;
+  while (last < runs.length - 1 && !isStepUp(runs[last], runs[last + 1])) last += 1;
+  return { first, last };
+}
 function placeBesideRightToLeftLine(line, nearest, x) {
   if (line.reduce((sum, entry) => sum + (entry.right - entry.left) * (entry.rightToLeft ? 1 : -1), 0) <= 0) return null;
   if (line.every((entry) => x < entry.left)) return { run: line[line.length - 1].run, side: "after" };
@@ -28942,10 +28950,11 @@ function placeInBlankSpace(runs, x, y, reached) {
   const fromLine = from ? storedLine(runs, from) : runs;
   const left = Math.min(x, ...fromLine.map((entry) => entry.left));
   const right = Math.max(x, ...fromLine.map((entry) => entry.right));
+  const column = from ? storedColumn(runs, from) : { first: 0, last: runs.length };
   let nearest = null;
   let nearestDistance = Infinity;
-  for (const entry of runs) {
-    if (entry.right < left || entry.left > right) continue;
+  for (const [index, entry] of runs.entries()) {
+    if ((entry.right < left || entry.left > right) && (index < column.first || index > column.last)) continue;
     const upDown = Math.max(entry.top - y, 0, y - entry.bottom);
     const sideways = Math.max(entry.left - x, 0, x - entry.right);
     const distance = upDown * 40 + sideways;

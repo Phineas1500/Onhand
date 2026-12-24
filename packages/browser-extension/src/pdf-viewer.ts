@@ -4726,6 +4726,17 @@ function storedLine(runs: TextRunBox[], entry: TextRunBox) {
 	return runs.slice(first, last + 1);
 }
 
+// The first and last of the runs stored around one with no step back up the
+// page between them, which is where a PDF goes on to the next column.
+function storedColumn(runs: TextRunBox[], entry: TextRunBox) {
+	const isStepUp = (from: TextRunBox, to: TextRunBox) => (to.top + to.bottom) / 2 < from.top;
+	let first = runs.indexOf(entry);
+	let last = first;
+	while (first > 0 && !isStepUp(runs[first - 1], runs[first])) first -= 1;
+	while (last < runs.length - 1 && !isStepUp(runs[last], runs[last + 1])) last += 1;
+	return { first, last };
+}
+
 // Beside a line of Hebrew or Arabic, which ends at its left edge: past that
 // edge the whole line is taken, past the other none of it. Null for a line that
 // reads left to right. A PDF often stores such a line in several runs, a number
@@ -4745,16 +4756,19 @@ function placeBesideRightToLeftLine(line: TextRunBox[], nearest: TextRunBox, x: 
 // after a run, or, with neither, where it was. The line at the point's height
 // comes first, then the nearest run in it. A column on the far side of the
 // point from the line the selection has reached is left out, so a pointer that
-// strays between two columns stays with the one it came from.
+// strays between two columns stays with the one it came from. Text stored in one
+// go with that line is never left out: under a short line, an indented block is
+// as far to the side as a column.
 function placeInBlankSpace(runs: TextRunBox[], x: number, y: number, reached: HTMLElement | null) {
 	const from = runs.find((entry) => entry.run === reached);
 	const fromLine = from ? storedLine(runs, from) : runs;
 	const left = Math.min(x, ...fromLine.map((entry) => entry.left));
 	const right = Math.max(x, ...fromLine.map((entry) => entry.right));
+	const column = from ? storedColumn(runs, from) : { first: 0, last: runs.length };
 	let nearest: TextRunBox | null = null;
 	let nearestDistance = Infinity;
-	for (const entry of runs) {
-		if (entry.right < left || entry.left > right) continue;
+	for (const [index, entry] of runs.entries()) {
+		if ((entry.right < left || entry.left > right) && (index < column.first || index > column.last)) continue;
 		const upDown = Math.max(entry.top - y, 0, y - entry.bottom);
 		const sideways = Math.max(entry.left - x, 0, x - entry.right);
 		const distance = upDown * 40 + sideways;
