@@ -4658,6 +4658,228 @@ function scheduleResizeRender() {
 	}, RESIZE_RENDER_DELAY_MS);
 }
 
+// --- Selecting text across blank space ---
+//
+// A text layer is one box for each run of text, with nothing between them. A
+// drag that crossed the nothing (between two paragraphs, beside a column)
+// left the browser to pick a place for the selection's end, often the far end
+// of the page: letting go there left most of a column selected, and a question
+// about the selected text was asked about that.
+//
+// So over blank space the viewer sets the selection's end itself: beside a
+// line, at that line's near end; above or below the line the selection has
+// reached, where it was. Over text the browser selects as it always did.
+// PDF.js's own viewer deals with this in its TextLayerBuilder, which this one
+// does not use; there the selection only stops until the pointer is back over
+// text.
+//
+// The browser still moves the end by itself on every movement. In Chrome a box
+// that cannot be selected, behind the text of the pages near the pointer and
+// behind the pages, keeps it from doing so in blank space. Firefox does it all
+// the same, and is put right when it reports the change. The boxes are there
+// only during a drag, so nothing that reads the text layer meets them.
+type TextRunBox = { run: HTMLElement; rightToLeft: boolean; left: number; top: number; right: number; bottom: number };
+type SelectionPoint = { node: Node; offset: number };
+type SelectionDrag = {
+	x: number;
+	y: number;
+	/** The run the selection has reached. */
+	reached: HTMLElement | null;
+	/** Where the drag began, if that was in blank space. */
+	anchor: SelectionPoint | null;
+	/** Where the selection is to end; null over text, where the browser says. */
+	end: SelectionPoint | null;
+	runs: Map<HTMLElement, TextRunBox[]>;
+};
+let selectionDrag: SelectionDrag | null = null;
+const READY_TEXT_LAYER = '.textLayer[data-onhand-pdf-text-ready="true"]';
+
+function selectionBackdrop() {
+	const box = document.createElement("div");
+	box.className = "onhand-pdf-selection-backdrop";
+	return box;
+}
+
+function textRunBoxes(drag: SelectionDrag, textLayer: HTMLElement) {
+	const known = drag.runs.get(textLayer);
+	if (known) return known;
+	const origin = textLayer.getBoundingClientRect();
+	const runs: TextRunBox[] = [];
+	for (const run of textLayer.querySelectorAll<HTMLElement>("span")) {
+		if (run.childNodes.length !== 1 || run.firstChild?.nodeType !== Node.TEXT_NODE) continue;
+		const rect = run.getBoundingClientRect();
+		if (rect.width > 0 && rect.height > 0) runs.push({ run, rightToLeft: run.dir === "rtl", left: rect.left - origin.left, top: rect.top - origin.top, right: rect.right - origin.left, bottom: rect.bottom - origin.top });
+	}
+	drag.runs.set(textLayer, runs);
+	textLayer.append(selectionBackdrop());
+	return runs;
+}
+
+// The runs of a line, as far as the PDF stores them one after the other.
+function storedLine(runs: TextRunBox[], entry: TextRunBox) {
+	const middle = (entry.top + entry.bottom) / 2;
+	const isOnLine = (other?: TextRunBox) => Boolean(other && Math.abs((other.top + other.bottom) / 2 - middle) < (entry.bottom - entry.top) / 2);
+	let first = runs.indexOf(entry);
+	let last = first;
+	while (isOnLine(runs[first - 1])) first -= 1;
+	while (isOnLine(runs[last + 1])) last += 1;
+	return runs.slice(first, last + 1);
+}
+
+// Beside a line of Hebrew or Arabic, which ends at its left edge: past that
+// edge the whole line is taken, past the other none of it. Null for a line that
+// reads left to right. A PDF often stores such a line in several runs, a number
+// or an English word being one of its own, and in either order, so the line
+// goes by what most of it is, and by its first and last run as stored. Between
+// two of its runs, the place is between them.
+function placeBesideRightToLeftLine(line: TextRunBox[], nearest: TextRunBox, x: number) {
+	if (line.reduce((sum, entry) => sum + (entry.right - entry.left) * (entry.rightToLeft ? 1 : -1), 0) <= 0) return null;
+	if (line.every((entry) => x < entry.left)) return { run: line[line.length - 1].run, side: "after" as const };
+	if (line.every((entry) => x > entry.right)) return { run: line[0].run, side: "before" as const };
+	const next = line[line.indexOf(nearest) + 1];
+	const nextIsAcross = next && (x > nearest.right ? next.left > x : next.right < x);
+	return { run: nearest.run, side: nextIsAcross ? ("after" as const) : ("before" as const) };
+}
+
+// Where the selection ends for a point in a page's blank space: before or
+// after a run, or, with neither, where it was. The line at the point's height
+// comes first, then the nearest run in it. A column on the far side of the
+// point from the line the selection has reached is left out, so a pointer that
+// strays between two columns stays with the one it came from.
+function placeInBlankSpace(runs: TextRunBox[], x: number, y: number, reached: HTMLElement | null) {
+	const from = runs.find((entry) => entry.run === reached);
+	const fromLine = from ? storedLine(runs, from) : runs;
+	const left = Math.min(x, ...fromLine.map((entry) => entry.left));
+	const right = Math.max(x, ...fromLine.map((entry) => entry.right));
+	let nearest: TextRunBox | null = null;
+	let nearestDistance = Infinity;
+	for (const entry of runs) {
+		if (entry.right < left || entry.left > right) continue;
+		const upDown = Math.max(entry.top - y, 0, y - entry.bottom);
+		const sideways = Math.max(entry.left - x, 0, x - entry.right);
+		const distance = upDown * 40 + sideways;
+		if (distance >= nearestDistance) continue;
+		nearest = entry;
+		nearestDistance = distance;
+	}
+	if (!nearest) return null;
+	const { run } = nearest;
+	if (x < nearest.left || x > nearest.right) {
+		const place = placeBesideRightToLeftLine(storedLine(runs, nearest), nearest, x);
+		if (place) return place;
+	}
+	if (x > nearest.right) return { run, side: "after" as const };
+	if (x < nearest.left) return { run, side: "before" as const };
+	if (run === reached) return { run, side: null };
+	return { run, side: y > nearest.bottom ? ("after" as const) : ("before" as const) };
+}
+
+function textPointAt(x: number, y: number): SelectionPoint | null {
+	const position = (document as any).caretPositionFromPoint?.(x, y);
+	if (position?.offsetNode) return { node: position.offsetNode, offset: position.offset };
+	const range = (document as any).caretRangeFromPoint?.(x, y);
+	return range ? { node: range.startContainer, offset: range.startOffset } : null;
+}
+
+// What is under the drag's pointer: text, or blank space with the place in the
+// text that stands for it (null: wherever the selection was).
+function readDragPoint(drag: SelectionDrag): { overText: boolean; end: SelectionPoint | null } {
+	const { x, y } = drag;
+	const under = document.elementFromPoint(x, y);
+	// Outside the window the browser scrolls the page and selects as it goes.
+	if (!under) return { overText: true, end: null };
+	// On the grey beside a page, the line at that height; between two pages, none.
+	const page = under.closest(".page") || document.elementFromPoint(viewer.clientWidth / 2, y)?.closest(".page");
+	const textLayer = page?.querySelector<HTMLElement>(READY_TEXT_LAYER);
+	if (!textLayer) return { overText: false, end: null };
+	const runs = textRunBoxes(drag, textLayer);
+	for (const neighbour of [page?.previousElementSibling, page?.nextElementSibling]) {
+		const layer = neighbour?.querySelector<HTMLElement>(READY_TEXT_LAYER);
+		if (layer) textRunBoxes(drag, layer);
+	}
+	if (runs.some((entry) => entry.run === under)) {
+		drag.reached = under as HTMLElement;
+		return { overText: true, end: textPointAt(x, y) };
+	}
+	const origin = textLayer.getBoundingClientRect();
+	const place = placeInBlankSpace(runs, x - origin.left, y - origin.top, drag.reached);
+	if (!place) return { overText: false, end: null };
+	drag.reached = place.run;
+	const text = place.run.firstChild as Text;
+	return { overText: false, end: place.side ? { node: text, offset: place.side === "after" ? text.length : 0 } : null };
+}
+
+// Puts the selection's end where the drag has it.
+function applySelectionDrag() {
+	const selection = window.getSelection();
+	if (!selectionDrag?.end || !selection?.rangeCount) return;
+	const { end } = selectionDrag;
+	const anchor = selectionDrag.anchor || { node: selection.anchorNode as Node, offset: selection.anchorOffset };
+	if (selection.focusNode === end.node && selection.focusOffset === end.offset && selection.anchorNode === anchor.node && selection.anchorOffset === anchor.offset) return;
+	selection.setBaseAndExtent(anchor.node, anchor.offset, end.node, end.offset);
+}
+
+function followSelectionDrag() {
+	if (!selectionDrag) return;
+	const { overText, end } = readDragPoint(selectionDrag);
+	const held = selectionDrag.end;
+	selectionDrag.end = null;
+	// A drag that began in blank space is not one the browser has right.
+	if (overText && !(selectionDrag.anchor && end)) return;
+	// Where it was is where the viewer last put it: right after a press the
+	// browser can still have a place of its own.
+	const selection = window.getSelection();
+	selectionDrag.end = end || held || (selection?.focusNode ? { node: selection.focusNode, offset: selection.focusOffset } : null);
+	applySelectionDrag();
+}
+
+function endSelectionDrag() {
+	if (!selectionDrag) return;
+	applySelectionDrag();
+	selectionDrag = null;
+	document.body.classList.remove("onhand-pdf-selecting");
+	for (const box of document.querySelectorAll(".onhand-pdf-selection-backdrop")) box.remove();
+}
+
+viewer.addEventListener(
+	"mousedown",
+	(event) => {
+		endSelectionDrag();
+		const target = event.target as Element;
+		// The text of a note, or of a message shown in place of the pages, is
+		// selected like any other.
+		if (event.button !== 0 || target.closest("[data-onhand-note-for]") || (target !== viewer && !target.closest(".page"))) return;
+		selectionDrag = { x: event.clientX, y: event.clientY, reached: null, anchor: null, end: null, runs: new Map() };
+		document.body.classList.add("onhand-pdf-selecting");
+		viewer.prepend(selectionBackdrop());
+		const { overText, end } = readDragPoint(selectionDrag);
+		if (overText || event.detail > 1) return;
+		// Pressed beside a line or between two words: the selection starts there,
+		// or with Shift ends there.
+		selectionDrag.end = end;
+		if (!event.shiftKey) selectionDrag.anchor = end;
+	},
+	{ capture: true },
+);
+window.addEventListener(
+	"mousemove",
+	(event) => {
+		if (!selectionDrag) return;
+		// The button came up outside the window.
+		if (!(event.buttons & 1)) return endSelectionDrag();
+		selectionDrag.x = event.clientX;
+		selectionDrag.y = event.clientY;
+		followSelectionDrag();
+	},
+	{ capture: true },
+);
+document.addEventListener("selectionchange", applySelectionDrag);
+// Held at the window's edge, a drag scrolls the page with no pointer movement.
+window.addEventListener("scroll", followSelectionDrag, { passive: true });
+window.addEventListener("mouseup", endSelectionDrag, { capture: true });
+window.addEventListener("dragstart", endSelectionDrag, { capture: true });
+window.addEventListener("blur", endSelectionDrag);
+
 document.addEventListener("visibilitychange", () => {
 	if (document.hidden || !pendingFitRender) return;
 	pendingFitRender = false;

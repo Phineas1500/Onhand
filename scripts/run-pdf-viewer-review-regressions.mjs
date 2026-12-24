@@ -1212,7 +1212,47 @@ async function assertSectionsComeFromBookmarksOrNumberedHeadings() {
 	assert.deepEqual(await load(unreadable), []);
 }
 
+// Two columns of three lines, the second line of the left one short, with a gap
+// between the second and third lines as between paragraphs.
+function assertSelectionStaysNearThePointerInBlankSpace() {
+	const { placeInBlankSpace } = loadFunctions(["placeInBlankSpace", "placeBesideRightToLeftLine", "storedLine"], {});
+	const box = (run, left, right, top, rightToLeft = false) => ({ run, rightToLeft, left, right, top, bottom: top + 10 });
+	const runs = [box("L1", 0, 100, 0), box("L2", 0, 40, 14), box("L3", 0, 100, 50), box("R1", 120, 220, 0), box("R2", 120, 220, 14), box("R3", 120, 220, 50)];
+	const place = (x, y, reached) => placeInBlankSpace(runs, x, y, reached);
+	// Past a short line's end, the end of that line and not of the longer one above.
+	assert.deepEqual(place(60, 19, "L1"), { run: "L2", side: "after" });
+	assert.deepEqual(place(-8, 55, "L1"), { run: "L3", side: "before" });
+	// Between two columns, the column the selection came from, though the other is nearer.
+	assert.deepEqual(place(115, 5, "L1"), { run: "L1", side: "after" });
+	assert.deepEqual(place(105, 5, "R1"), { run: "R1", side: "before" });
+	// Between two paragraphs: where it was, until the next line is the nearer one.
+	assert.deepEqual(place(30, 28, "L2"), { run: "L2", side: null });
+	assert.deepEqual(place(30, 45, "L2"), { run: "L3", side: "before" });
+	assert.deepEqual(place(30, 30, "L3"), { run: "L2", side: "after" });
+	// Pressed in blank space, with nothing reached yet: the nearest line.
+	assert.deepEqual(place(112, 5, null), { run: "R1", side: "before" });
+	assert.equal(placeInBlankSpace([], 5, 5, null), null);
+	// A line stored in two runs, then a short one: that is the next line, not a column.
+	const linked = [box("A1", 0, 50, 0), box("A2", 55, 100, 0), box("B", 0, 30, 14)];
+	assert.deepEqual(placeInBlankSpace(linked, 45, 19, "A2"), { run: "B", side: "after" });
+	// Hebrew: a line ends at its left edge. The second is stored in three runs from
+	// left to right, one of them a number; the third in two, from right to left.
+	const hebrew = [box("H1", 0, 100, 0, true), box("H2a", 20, 40, 14, true), box("H2b", 42, 50, 14), box("H2c", 56, 100, 14, true), box("H3a", 60, 100, 28, true), box("H3b", 10, 50, 28, true)];
+	const beside = (x, y, reached = "H1") => placeInBlankSpace(hebrew, x, y, reached);
+	assert.deepEqual(beside(-8, 5), { run: "H1", side: "after" });
+	assert.deepEqual(beside(108, 5), { run: "H1", side: "before" });
+	assert.deepEqual(beside(10, 19), { run: "H2c", side: "after" }, "the whole of a line stored left to right");
+	assert.deepEqual(beside(108, 19), { run: "H2a", side: "before" }, "none of it");
+	assert.deepEqual(beside(52, 19), { run: "H2b", side: "after" }, "between two of its runs");
+	assert.deepEqual(beside(-8, 33), { run: "H3b", side: "after" });
+	assert.deepEqual(beside(108, 33), { run: "H3a", side: "before" });
+	assert.deepEqual(beside(52, 33), { run: "H3b", side: "before" }, "between two runs stored right to left");
+	// An English line that ends with a Hebrew word still ends at its right edge.
+	assert.deepEqual(placeInBlankSpace([box("E", 0, 80, 0), box("H", 84, 100, 0, true)], 108, 5, "E"), { run: "H", side: "after" });
+}
+
 assertZoomCommitKeepsScrollFromPreview();
+assertSelectionStaysNearThePointerInBlankSpace();
 assertNarrowPdfNotesFoldToTabs();
 assertPdfPagesSlideForOneNoteColumn();
 assertPageRangesParse();
