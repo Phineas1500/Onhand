@@ -1215,7 +1215,7 @@ async function assertSectionsComeFromBookmarksOrNumberedHeadings() {
 // Two columns of three lines, the second line of the left one short, with a gap
 // between the second and third lines as between paragraphs.
 function assertSelectionStaysNearThePointerInBlankSpace() {
-	const { placeInBlankSpace } = loadFunctions(["placeInBlankSpace", "placeBesideRightToLeftLine", "storedLine"], {});
+	const { placeInBlankSpace } = loadFunctions(["placeInBlankSpace", "placeBesideRightToLeftLine", "storedLine", "storedColumn"], {});
 	const box = (run, left, right, top, rightToLeft = false) => ({ run, rightToLeft, left, right, top, bottom: top + 10 });
 	const runs = [box("L1", 0, 100, 0), box("L2", 0, 40, 14), box("L3", 0, 100, 50), box("R1", 120, 220, 0), box("R2", 120, 220, 14), box("R3", 120, 220, 50)];
 	const place = (x, y, reached) => placeInBlankSpace(runs, x, y, reached);
@@ -1235,6 +1235,12 @@ function assertSelectionStaysNearThePointerInBlankSpace() {
 	// A line stored in two runs, then a short one: that is the next line, not a column.
 	const linked = [box("A1", 0, 50, 0), box("A2", 55, 100, 0), box("B", 0, 30, 14)];
 	assert.deepEqual(placeInBlankSpace(linked, 45, 19, "A2"), { run: "B", side: "after" });
+	// A short heading, an indented block under it, and a second column: down the
+	// margin the block is taken line by line, and the second column is not.
+	const indented = [box("T", 0, 30, 0), box("I1", 50, 100, 20), box("I2", 50, 100, 34), box("C1", 120, 220, 0), box("C2", 120, 220, 48)];
+	assert.deepEqual(placeInBlankSpace(indented, -8, 25, "T"), { run: "I1", side: "before" });
+	assert.deepEqual(placeInBlankSpace(indented, -8, 39, "T"), { run: "I2", side: "before" });
+	assert.deepEqual(placeInBlankSpace(indented, -8, 53, "I2"), { run: "I2", side: "before" });
 	// Hebrew: a line ends at its left edge. The second is stored in three runs from
 	// left to right, one of them a number; the third in two, from right to left.
 	const hebrew = [box("H1", 0, 100, 0, true), box("H2a", 20, 40, 14, true), box("H2b", 42, 50, 14), box("H2c", 56, 100, 14, true), box("H3a", 60, 100, 28, true), box("H3b", 10, 50, 28, true)];
