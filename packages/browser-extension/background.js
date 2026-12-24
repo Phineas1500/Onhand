@@ -11392,10 +11392,21 @@ async function evaluateInTab(tabId, expression, options = {}) {
 			if (isRestrictedScriptingError(scriptError)) {
 				throw scriptError;
 			}
-			// Without a debugger (Firefox), a page whose content security policy
-			// blocks eval in the page's own world can still be read from the
-			// extension's isolated world, which can't see the page's JS globals.
-			if (!chrome.debugger) return await evaluateExpressionViaScripting(executeScriptInTab, tabId, expression, timeoutMs);
+			// Firefox has no debugger. What ran in the page and failed there is the
+			// answer; only a page that refused the expression as text needs another
+			// route. One of Onhand's own page functions has its prebuilt file.
+			// Firefox refuses text in the extension's own world as well, on every
+			// page (seen in 158), so for any other expression that try is a last
+			// one, and what the page answered is the error to report.
+			if (!chrome.debugger) {
+				if (!isEvaluationRefusedByPage(scriptError)) throw scriptError;
+				if (options.pageFunction) return await runPageFunctionInExtensionWorld(tabId, options.pageFunction, timeoutMs);
+				try {
+					return await evaluateExpressionViaScripting(executeScriptInTab, tabId, expression, timeoutMs);
+				} catch (extensionWorldError) {
+					throw isEvaluationRefusedByPage(extensionWorldError) ? scriptError : extensionWorldError;
+				}
+			}
 			try {
 				return await withOperationTimeout(
 					withDebugger(tabId, async ({ send }) => {
@@ -11502,6 +11513,16 @@ async function runPageFunctionInExtensionWorld(tabId, pageFunction, timeoutMs) {
 function pageFunctionCall(func, argument) {
 	const text = JSON.stringify(argument);
 	return { expression: `(${func.toString()})(${text})`, options: { pageFunction: { name: func.name, argument: JSON.parse(text) } } };
+}
+
+// The PDFs a page links to, for the search across them.
+async function collectPdfLinksInPage({ limit = 100 } = {}) {
+	return Array.from(document.querySelectorAll("a[href]"), (anchor) => ({
+		title: String(anchor.textContent || anchor.getAttribute("aria-label") || anchor.getAttribute("title") || "").replace(/\s+/g, " ").trim(),
+		url: anchor.href || "",
+	}))
+		.filter((link) => /^https?:\/\//i.test(link.url) && /\.pdf(?:[?#]|$)/i.test(link.url))
+		.slice(0, limit);
 }
 
 async function getPageToolkitOptions(tab = null) {
@@ -16984,13 +17005,8 @@ async function handleCommandInner(name, args = {}) {
 			const remainingOverallMs = () => Math.max(0, overallTimeoutMs - (Date.now() - commandStartedAt));
 			const tab = await resolveReadTargetTab(args);
 			const linkScrape = withTabCommand(tab.id, async () => {
-				return await evaluateInTab(
-					tab.id,
-					`(() => Array.from(document.querySelectorAll("a[href]"), (anchor) => ({
-						title: String(anchor.textContent || anchor.getAttribute("aria-label") || anchor.getAttribute("title") || "").replace(/\\s+/g, " ").trim(),
-						url: anchor.href || ""
-					})).filter((link) => /^https?:\\/\\//i.test(link.url) && /\\.pdf(?:[?#]|$)/i.test(link.url)).slice(0, 100))()`,
-				);
+				const collect = pageFunctionCall(collectPdfLinksInPage, { limit: 100 });
+				return await evaluateInTab(tab.id, collect.expression, collect.options);
 			});
 			const links = await withOperationTimeout(linkScrape, Math.max(100, remainingOverallMs()), "PDF corpus search deadline exceeded");
 			// Only DOM access belongs under the serialized 15-second tab-command

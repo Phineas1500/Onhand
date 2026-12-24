@@ -543,7 +543,9 @@ filed under `bad_args` for an https address and `other` for an http one),
 seconds for it, and for the next minute other calls on that tab are refused at
 once instead of each waiting out its own limit; before 0.5.0 these were
 `timeout`), `bot_wall` (a bot check) and `unresponsive` (a dialog on the page
-stops scripts). Two more name a turn's own state: `turn_limit` (the turn had
+stops scripts). `page_policy` is a page whose own security rules refused
+Onhand's script and left no other route (Firefox; up to 0.5.5 this was filed
+under `other`). Two more name a turn's own state: `turn_limit` (the turn had
 made more than 30 model calls, so page reads and navigation were refused and
 the model was told to answer; past 40 calls the next model call goes out
 without tools) and `stale_mark` (a highlight asked for by id was no longer on

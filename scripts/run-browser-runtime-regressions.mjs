@@ -413,6 +413,17 @@ async function assertRepeatedToolFailuresAnswerNow() {
 		"get_visible_text:timeout*2,highlight_text:no_match*1,navigate:tab*1,extract_content:unreachable*1,highlight_text:guard_weak*1",
 	);
 	{
+		// A page whose own rules refused the script (ONH-89), and a missed quote that is about such rules.
+		const reasonOf = (toolName, error) => test.summarizeToolReliabilityForTest([], [], [failed(toolName, error)]).tool_failure_reasons;
+		assert.equal(reasonOf("browser_extract_content", "call to eval() blocked by CSP"), "extract_content:page_policy*1");
+		assert.equal(
+			reasonOf("browser_click", "Evaluating a string as JavaScript violates the following Content Security Policy directive because 'unsafe-eval' is not an allowed source of script: script-src 'self'"),
+			"click:page_policy*1",
+		);
+		assert.equal(reasonOf("browser_click", "This document requires 'TrustedScript' assignment."), "click:page_policy*1");
+		assert.equal(reasonOf("browser_highlight_text", "No visible text matched: a Content Security Policy without unsafe-eval"), "highlight_text:no_match*1");
+	}
+	{
 		// A call refused by one of Onhand's rules says which kind of rule, in a
 		// name the Worker accepts (letters and underscores, 16 at most).
 		const refusedBy = (kind) => test.summarizeToolReliabilityForTest([], [], [failed("browser_highlight_text", "Guardrail blocked browser_highlight_text: private words", 5, { resultDetails: { guardrail: { kind } } })]).tool_failure_reasons;

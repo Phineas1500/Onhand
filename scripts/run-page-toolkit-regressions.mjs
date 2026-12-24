@@ -377,7 +377,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	);
 	const MAIN_WORLD = Symbol("main world");
 	const EXTENSION_WORLD = Symbol("extension world");
-	const makeEvaluate = ({ mainWorld, debuggerOutcome, hasDebugger = true, pageFunctions = {} }) => {
+	const makeEvaluate = ({ mainWorld, debuggerOutcome, hasDebugger = true, pageFunctions = {}, inExtensionWorld = async () => assert.fail("nothing is evaluated in the extension's world") }) => {
 		const seen = { files: [], debugger: 0, evaluatedInExtensionWorld: 0, ranFromFile: [] };
 		const executeInExtensionWorld = async (tabId, func, args) => {
 			seen.ranFromFile.push(args[0]);
@@ -397,7 +397,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 			async (executeScript, tabId, expression) => {
 				if (executeScript === MAIN_WORLD) return await mainWorld(expression);
 				seen.evaluatedInExtensionWorld += 1;
-				return "read in the extension's world";
+				return await inExtensionWorld(expression);
 			},
 			MAIN_WORLD,
 			executeInExtensionWorld,
@@ -466,17 +466,41 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	await assert.rejects(attachedMiss.evaluateInTab(7, strictCall.expression, strictCall.options), /^Error: Error: No element matches selector: #go$/);
 	assert.deepEqual(attachedMiss.seen.ranFromFile, []);
 
-	// Firefox has no debugger and takes the text in the extension's world, as before.
-	const firefox = makeEvaluate({ mainWorld: pageRefusesText, debuggerOutcome: attachRefused(), hasDebugger: false, pageFunctions: { clickElementInPage } });
-	assert.equal(await firefox.evaluateInTab(7, strictCall.expression, strictCall.options), "read in the extension's world");
-	assert.deepEqual(firefox.seen, { files: [], debugger: 0, evaluatedInExtensionWorld: 1, ranFromFile: [] });
+	// Firefox has no debugger, and refuses text in the extension's own world on every page (ONH-89).
+	const firefoxRefused = "call to eval() blocked by CSP";
+	const refusesInFirefox = async () => {
+		throw new Error(firefoxRefused);
+	};
+	const makeFirefox = (options) => makeEvaluate({ debuggerOutcome: attachRefused(), hasDebugger: false, inExtensionWorld: refusesInFirefox, ...options });
+	const firefox = makeFirefox({ mainWorld: refusesInFirefox, pageFunctions: { clickElementInPage: async ({ selector }) => ({ selector, tag: "button" }) } });
+	assert.deepEqual(await firefox.evaluateInTab(7, strictCall.expression, strictCall.options), { selector: "#go", tag: "button" }, "a page that refuses the text gets the function from its prebuilt file");
+	assert.deepEqual(firefox.seen, { files: ["page-functions-content.js"], debugger: 0, evaluatedInExtensionWorld: 0, ranFromFile: ["clickElementInPage"] });
+	const firefoxTrustedTypes = makeFirefox({ mainWorld: pageRefusesText, pageFunctions: { clickElementInPage } });
+	assert.deepEqual(await firefoxTrustedTypes.evaluateInTab(7, strictCall.expression, strictCall.options), { selector: "#go" });
+
+	// What failed in the page is the error, on any page: it is neither run again nor hidden behind a refusal.
+	const firefoxMissed = makeFirefox({
+		mainWorld: async () => {
+			throw new Error("No element matches selector: #go");
+		},
+		pageFunctions: { clickElementInPage },
+	});
+	await assert.rejects(firefoxMissed.evaluateInTab(7, strictCall.expression, strictCall.options), (error) => error.message === "No element matches selector: #go");
+	assert.deepEqual(firefoxMissed.seen, { files: [], debugger: 0, evaluatedInExtensionWorld: 0, ranFromFile: [] });
+
+	// An expression with no prebuilt function: the extension's world is tried, and the page's own answer is what is reported.
+	const firefoxExpression = makeFirefox({ mainWorld: pageRefusesText });
+	await assert.rejects(firefoxExpression.evaluateInTab(7, "document.title"), (error) => error.message === evalRefused);
+	assert.deepEqual(firefoxExpression.seen, { files: [], debugger: 0, evaluatedInExtensionWorld: 1, ranFromFile: [] });
+	const firefoxReads = makeFirefox({ mainWorld: pageRefusesText, inExtensionWorld: async () => "read in the extension's world" });
+	assert.equal(await firefoxReads.evaluateInTab(7, "document.title"), "read in the extension's world");
 
 	// 3. The prebuilt file holds each function as background.js has it, and every call names one it holds.
 	const buildSource = await readSourceFile("scripts/build-page-toolkit-content.mjs");
 	const built = JSON.parse(/const PAGE_FUNCTION_NAMES = (\[[^\]]*\]);/.exec(buildSource)?.[1] || "[]");
 	const called = [...backgroundSource.matchAll(/(?<!function )pageFunctionCall\((\w+),/g)].map((match) => match[1]);
 	assert.deepEqual([...new Set(called)].sort(), [...built].sort(), "the build lists exactly the functions that are called this way");
-	assert.equal(built.length, 5);
+	assert.equal(built.length, 6);
 	const pageFunctionsSource = await readSourceFile("packages/browser-extension/page-functions-content.js");
 	for (const name of built) {
 		const declaredAt = [`\nasync function ${name}(`, `\nconst ${name} = `].map((text) => backgroundSource.indexOf(text)).find((at) => at >= 0);
