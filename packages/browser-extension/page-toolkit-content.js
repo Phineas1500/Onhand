@@ -3320,6 +3320,9 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 
 	const collectHighlightTextNodes = (root, options = {}) => {
 		const accepted = [];
+		// One inline parent can hold thousands of these nodes (the <code> of a listing), and its box is
+		// measured over all its lines. The page does not change during the walk, so each is asked once.
+		const visibleParents = new Map();
 		const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
 			acceptNode(node) {
 				if (!(node instanceof Text)) return NodeFilter.FILTER_REJECT;
@@ -3343,7 +3346,8 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 					if (isInsideExcludedAnnotationAncestor(parent)) return NodeFilter.FILTER_REJECT;
 				if (parent.closest(EXCLUDED_HIGHLIGHT_TEXT_ANCESTOR_SELECTOR)) return NodeFilter.FILTER_REJECT;
 				if (isFootnoteReferenceMarker(parent)) return NodeFilter.FILTER_REJECT;
-				if (!isVisible(parent)) return NodeFilter.FILTER_REJECT;
+				if (!visibleParents.has(parent)) visibleParents.set(parent, isVisible(parent));
+				if (!visibleParents.get(parent)) return NodeFilter.FILTER_REJECT;
 				return NodeFilter.FILTER_ACCEPT;
 			},
 		});
@@ -4424,6 +4428,24 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		return best;
 	};
 
+	// The elements that can hold a fuzzy match, by the least such a match needs
+	// above: three of the quote's words or most of them, and its first word or
+	// three quarters of them. "findHolders" says where each word can be.
+	const findNearQuoteHolders = (query, findHolders) => {
+		const queryTokens = tokenizeApproximateQuery(query);
+		if (queryTokens.length < 2) return new Set();
+		const holdersByToken = new Map(queryTokens.map((token) => [token, null]));
+		for (const token of holdersByToken.keys()) holdersByToken.set(token, findHolders([token]));
+		const canHold = (element, token) => holdersByToken.get(token)?.has(element) ?? true;
+		return {
+			has(element) {
+				const overlap = queryTokens.filter((token) => canHold(element, token)).length;
+				const coverage = overlap / queryTokens.length;
+				return (overlap >= Math.min(3, queryTokens.length) || coverage >= 0.6) && (canHold(element, queryTokens[0]) || coverage >= 0.75);
+			},
+		};
+	};
+
 	const wrapRangeInHighlight = (range, annotationId) => {
 		const highlight = document.createElement("span");
 		highlight.setAttribute("data-onhand-highlight-kind", "inline");
@@ -5446,9 +5468,9 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		}
 
 		// Nothing on the page is the quote word for word: take the closest passage.
-		// Any container may hold that one, so this is the pass that reads them all.
 		let bestApproximateMatch = null;
 		if (!exactOnly && occurrence === 1) {
+			const nearHolders = findNearQuoteHolders(rawQuery, findQuoteHolders);
 			const consider = (container, mapOptions) => {
 				const textNodes = collectHighlightTextNodes(container);
 				if (!textNodes.length) return;
@@ -5458,9 +5480,9 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 					bestApproximateMatch = { ...approximate, mappedText, container };
 				}
 			};
-			for (const container of collectHighlightContainers(normalizedQuery, rawQuery)) consider(container);
+			for (const container of collectHighlightContainers(normalizedQuery, rawQuery, nearHolders)) consider(container);
 			if (matchIndex === 0) {
-				for (const block of collectLooseTextBlocks(highlightQueries, rawQuery)) consider(block, { blockBoundaries: true });
+				for (const block of collectLooseTextBlocks(highlightQueries, rawQuery, nearHolders)) consider(block, { blockBoundaries: true });
 			}
 		}
 		if (bestApproximateMatch) {

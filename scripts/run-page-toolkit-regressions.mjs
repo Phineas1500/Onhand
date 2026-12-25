@@ -4977,7 +4977,7 @@ async function assertQuoteSearchReadsOnlyWhereTheQuoteCanBe() {
 	// and every comment around it was measured, copied and compared, twice for
 	// a saved highlight. What it costs must not grow with the page.
 	const comment = (index) => `<li class="comment"><div><a href="#u${index}">user${index}</a><p id="p${index}">Comment number ${index} says that the harvest festival drew visitors from village ${index * 7}. It closed early.</p></div></li>`;
-	const pageOf = (count) => `<main><h1>Thread</h1><ol>${Array.from({ length: count }, (_, index) => comment(index)).join("")}</ol></main>`;
+	const pageOf = (count) => `<main><h1>Thread</h1><p id="rules">The lighthouse keeper recorded seventeen storms during that winter.</p><ol>${Array.from({ length: count }, (_, index) => comment(index)).join("")}</ol></main>`;
 	const quoteOf = (index) => `Comment number ${index} says that the harvest festival drew visitors from village ${index * 7}.`;
 	const saved = (exact) => ({ exactOnly: true, reuseExisting: true, anchor: { surface: "html", textQuote: { exact, prefix: "earlier words of a comment", suffix: "It closed early." }, occurrence: 1 } });
 	const measure = async (count, query, options) => {
@@ -4988,6 +4988,8 @@ async function assertQuoteSearchReadsOnlyWhereTheQuoteCanBe() {
 	for (const { name, query, options, marked } of [
 		{ name: "a quote", query: quoteOf(35), options: {}, marked: "p35" },
 		{ name: "a saved highlight", query: quoteOf(35), options: saved(quoteOf(35)), marked: "p35" },
+		{ name: "a quote with a word changed", query: "The lighthouse keeper noted seventeen storms during that winter.", options: {}, marked: "rules" },
+		{ name: "a quote that is not on the page", query: "Nothing on this page reads like this sentence does.", options: {}, marked: null },
 		{ name: "a saved highlight whose words are gone", query: "Nothing on this page reads like this sentence does.", options: saved("Nothing on this page reads like this sentence does."), marked: null },
 	]) {
 		const small = await measure(40, query, options);
@@ -4999,6 +5001,20 @@ async function assertQuoteSearchReadsOnlyWhereTheQuoteCanBe() {
 			assert.equal(large.counts[counter], small.counts[counter], `${name}: ten times the comments must not mean more ${counter} (${JSON.stringify(small.counts)} -> ${JSON.stringify(large.counts)})`);
 		}
 	}
+
+	// The signs between the coloured words of a listing all sit in its one
+	// <code>, whose box is as long as the listing. Measuring it for each of
+	// them took 25 s on a listing of 50,000 nodes.
+	const measureListing = async (lines) => {
+		const { dom, toolkit } = await createToolkit(`<main><pre><code>${Array.from({ length: lines }, (_, line) => `<span>const</span> <span>value${line}</span> = <span>read</span>(<span>${line}</span>);\n`).join("")}</code></pre></main>`);
+		const code = dom.window.document.querySelector("code");
+		let boxes = 0;
+		code.getBoundingClientRect = () => { boxes += 1; return dom.window.HTMLElement.prototype.getBoundingClientRect.call(code); };
+		const result = await toolkit.highlightText("const value7 = read(7);", { scrollIntoView: false });
+		assert.equal(result.matchedText, "const value7 = read(7);");
+		return boxes;
+	};
+	assert.equal(await measureListing(200), await measureListing(20), "a longer listing must not have its box measured more often");
 }
 
 async function assertQuoteSearchFindsWhatTheExactPassesMatch() {
@@ -5031,6 +5047,24 @@ async function assertQuoteSearchFindsWhatTheExactPassesMatch() {
 		const mark = dom.window.document.querySelector("[data-onhand-highlight-kind]:not([data-onhand-note-kind])");
 		assert.ok(mark?.closest("#want") || mark?.querySelector("#want"), `${name}: marked where the words are, not ${mark?.outerHTML}`);
 		assert.ok(result.annotationId, name);
+	}
+
+	// A quote that is only near to the page's words lands on the closest passage.
+	for (const [name, html, query] of [
+		["another first word", `<p>The harbour was quiet.</p><p id="want">Suddenly the kettle whistled in the empty kitchen, everyone woke.</p>`, "Yesterday the kettle whistled in the empty kitchen, everyone woke."],
+		["a first word in another script", `<p id="want">東京 lighthouse keeper recorded seventeen storms.</p>`, "東京 lighthouse keeper counted seventeen storms."],
+		["words cut by their markup", `<p id="want">The light<b>house</b> kee<i>per</i> recorded seven<u>teen</u> storms that winter.</p>`, "The lighthouse keeper counted seventeen storms that winter."],
+		["hidden words between them", `<p id="want">The lighthouse <span ${hidden}>(sort key)</span>keeper recorded <script>var storms = 1;</script>seventeen storms that winter.</p>`, "The lighthouse keeper counted seventeen storms that winter."],
+		["three words", `<p id="want">Bring sturdy boots and gloves.</p><p>Bring nothing else.</p>`, "Bring sturdy sandals"],
+		["loose text", `<section><div>First card</div><div id="want">Loose words <span>stand in a</span> bare block here.</div></section>`, "Loose words lie in a bare block here."],
+		["Chinese", `<p>其他文字在这里。</p><p id="want">光合作用将<b>光能</b>转化为化学能，储存在植物细胞中。</p>`, "光合作用把光能转化为化学能，储存在植物细胞中"],
+		["Greek", `<p id="want">Ο Οδυσσέας γύρισ<b>ε</b> στο σπίτι του με τους συντρόφους.</p>`, "Ο Οδυσσέας έφτασε στο σπίτι του με τους συντρόφους."],
+	]) {
+		const { dom, toolkit } = await createToolkit(`<main>${html}</main>`);
+		const result = await toolkit.highlightText(query, { scrollIntoView: false });
+		const mark = dom.window.document.querySelector("[data-onhand-highlight-kind]:not([data-onhand-note-kind])");
+		assert.ok(mark?.closest("#want") || mark?.querySelector("#want"), `near, ${name}: marked at the closest passage, not ${mark?.outerHTML}`);
+		assert.equal(result.approximate, true, `near, ${name}`);
 	}
 
 	// Nested containers hold the same words: the outermost is read first.
