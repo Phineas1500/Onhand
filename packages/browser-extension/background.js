@@ -2664,12 +2664,12 @@ function normalizeClipboardSelectionText(value) {
 		.trim();
 }
 
+// Spaces and line breaks don't count: a long paragraph is read in pieces, and
+// Chinese or Japanese has no space where it is split.
 function googleDocsExportTextContainsSelection(content, selectionText) {
-	const normalizedSelection = normalizeClipboardSelectionText(selectionText).toLowerCase();
-	if (!normalizedSelection) return false;
-	const normalizedDocument = normalizeClipboardSelectionText(content?.text || content?.markdown || "").toLowerCase();
-	if (!normalizedDocument) return false;
-	return normalizedDocument.includes(normalizedSelection);
+	const bare = (value) => String(value ?? "").replace(/\s+/g, "").toLowerCase();
+	const selection = bare(selectionText);
+	return Boolean(selection) && bare(content?.text || content?.markdown).includes(selection);
 }
 
 function getGoogleDocsTextEventCopyExpression() {

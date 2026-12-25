@@ -41,7 +41,7 @@ export async function runGoogleDocsReadRegressions({ installChromeStorageStub })
 			collapsedSectionLinksForTab: async () => null,
 			simplifyTab: (value) => ({ ...value }),
 		};
-		h.run = new Function(...Object.keys(dependencies), `${functions}\nreturn async (args) => { switch ("extract_content") { ${command} } };`)(...Object.values(dependencies));
+		[h.run, h.holds] = new Function(...Object.keys(dependencies), `${functions}\nreturn [async (args) => { switch ("extract_content") { ${command} } }, googleDocsExportTextContainsSelection];`)(...Object.values(dependencies));
 		h.read = async (args = {}) => {
 			const result = await h.run(args);
 			return { ...result, model: test.formatToolResultForModel("browser_extract_content", result) };
@@ -98,12 +98,26 @@ export async function runGoogleDocsReadRegressions({ installChromeStorageStub })
 	const chinese = await readToEnd(open(sentences.join("")));
 	assert.ok(chinese.length > 1);
 	for (const sentence of sentences) assert.ok(chinese.some((part) => part.includes(sentence)), "no sentence is lost or cut in two");
+	// Text the reader selected is checked against this read. A selection across
+	// the split is still the document's, and other words are still not.
+	const { content: chineseContent } = await open(sentences.join("")).read({ maxChars: 50000 });
+	assert.ok(chineseContent.blocks.length > 1);
+	const first = sentences.findIndex((sentence) => chineseContent.blocks[1].text.startsWith(sentence));
+	const { holds } = open("");
+	assert.equal(holds(chineseContent, sentences.slice(first - 2, first + 2).join("")), true);
+	assert.equal(holds(chineseContent, `${sentences[first - 1]}${sentences[first + 1]}`), false);
+	const { content: prose } = await open("The pool was warm.\r\n\r\nThe snails hid.").read();
+	for (const selection of ["pool was\u00a0warm.\nThe snails", "the POOL"]) assert.equal(holds(prose, selection), true);
+	for (const selection of ["The pool was cold.", "The snails hid. The pool", " ", ""]) assert.equal(holds(prose, selection), false);
+	assert.equal(holds({ text: "" }, "The pool"), false);
+
 	const unbroken = (await readToEnd(open(`x${"\u{1F980}".repeat(9001)}`))).join("");
 	assert.equal(unbroken.match(/\u{1F980}/gu).length, 9001, "text with nowhere to split is cut between characters");
 
 	// A document that fits in one part, up to the last character of it, reads as it always did.
 	const short = open("My name is made up.\n\nI count snails.");
 	assert.match((await short.read()).model, /Readable body excerpt:\nMy name is made up\.\n\nI count snails\.$/);
+	assert.equal(short.frameSearches, 1, "a first read this short may still be replaced by what a frame holds");
 	const page = open("x".repeat(1998));
 	assert.equal((await page.read({ maxChars: 2000 })).content.truncated, false);
 	const full = open("x".repeat(2000));
