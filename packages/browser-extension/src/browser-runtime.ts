@@ -10633,6 +10633,36 @@ function pickActiveTab(state: any, targetWindowId?: number | null) {
 	return tabs.find((tab: any) => tab.active && tab.windowFocused) || tabs.find((tab: any) => tab.active) || tabs[0] || null;
 }
 
+// What a tab shows, or is on its way to: is it still the page a question was
+// asked on? Onhand's viewer writes the page in view into its own address, so
+// there the PDF counts. A place in a page (#part) is the same page; an app's
+// view (#inbox/2) is another one.
+function shownPageAddress(tab: any) {
+	const address = String(tab?.nextUrl || tab?.url || "");
+	return (onhandPdfViewerSourceUrl(address) || address).replace(/#[^/]*$/, "");
+}
+
+const ASKED_TAB_CLOSED_MESSAGE = "The tab you asked about was closed before Onhand had read it.";
+
+// For preparing a question on the tab it was asked on, which the reader may
+// have left: that tab stands for the active one. A PDF opened for the question
+// takes its place.
+function hostAskedOnTab(host: RuntimeHost, tabId: number): RuntimeHost {
+	return {
+		...host,
+		runCommand: async (name, args) => {
+			const result = await host.runCommand(name, { tabId, ...args });
+			if (name === "open_pdf_in_onhand_viewer") tabId = Number(result?.tab?.id) || tabId;
+			return result;
+		},
+		snapshotState: async (args) => {
+			const state = await host.snapshotState(args);
+			if (!flattenTabs(state).some((tab: any) => tab.id === tabId)) throw new Error(ASKED_TAB_CLOSED_MESSAGE);
+			return { ...state, windows: state.windows.map((entry: any) => ({ ...entry, tabs: (entry.tabs || []).map((tab: any) => ({ ...tab, active: tab.id === tabId })) })) };
+		},
+	};
+}
+
 function isPrivilegedUrl(url: unknown) {
 	return /^(?:chrome|edge|brave|about):\/\//i.test(String(url || ""));
 }
@@ -23549,10 +23579,26 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		},
 
 		async submitPrompt(request: any) {
-			await endOfAnsweredRequest();
+			// A question that waits for the answer before it is about the page it was
+			// asked on. Voice speaks about the page in front.
+			const [askedOn] = await Promise.all([
+				activeRequest?.answered && request?.source !== "live-voice"
+					? host.snapshotState().then((state) => pickActiveTab(state, request?.targetWindowId)).catch(() => null)
+					: null,
+				endOfAnsweredRequest(),
+			]);
 			if (activeRequest || activeAgent || submissionInProgress || sessionTransitionInProgress) throw new Error("Onhand is already responding. Please wait for the current reply to finish.");
 			submissionInProgress = true;
 			try {
+				if (askedOn) {
+					const tab = flattenTabs(await host.snapshotState()).find((entry: any) => entry.id === askedOn.id);
+					if (!tab) throw new Error("Not sent: the tab you asked about was closed.");
+					const wasOpening = askedOn.nextUrl || !askedOn.url || askedOn.url === "about:blank";
+					if (!wasOpening && shownPageAddress(tab) !== shownPageAddress(askedOn)) {
+						throw new Error("Not sent: the page you asked about has changed. Send again to ask about the new one.");
+					}
+					request = { ...request, targetWindowId: tab.windowId };
+				}
 				const store = await loadStore();
 				let session = store.sessions[store.currentSessionId] as RuntimeSession;
 				if (request.source === "live-voice" && request.sessionId !== session.id) throw new Error("The voice conversation changed. Start Voice again in this session.");
@@ -23625,7 +23671,8 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 					provisionalAnswerExposed: false,
 				};
 				const requestContext = activeRequest;
-				const preparationHost = requestHostFor(requestContext);
+				const requestHost = requestHostFor(requestContext);
+				const preparationHost = askedOn ? hostAskedOnTab(requestHost, askedOn.id) : requestHost;
 				const prepare = <T>(run: () => Promise<T>) => withAbortSignal(requestContext.abortController.signal, run);
 				// Kick the classification off concurrently with PDF handoff and page
 				// capture below; its first consumers (the reasoning profile and
@@ -23723,6 +23770,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 						learningMode,
 					});
 					requestContext.abortController.signal.throwIfAborted();
+					if (browserContextDetails.warning === ASKED_TAB_CLOSED_MESSAGE) throw new Error(ASKED_TAB_CLOSED_MESSAGE);
 					for (const feature of askFeatureNames({
 						entry: request?.entry,
 						learningMode,

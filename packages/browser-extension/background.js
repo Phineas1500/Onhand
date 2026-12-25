@@ -497,7 +497,8 @@ function simplifyWindow(windowInfo) {
 		focused: Boolean(windowInfo.focused),
 		type: windowInfo.type,
 		state: windowInfo.state,
-		tabs: (windowInfo.tabs || []).map(simplifyTab),
+		// nextUrl: where the tab is going, while that page has not answered.
+		tabs: (windowInfo.tabs || []).map((tab) => ({ ...simplifyTab(tab), ...(tab.pendingUrl ? { nextUrl: tab.pendingUrl } : {}) })),
 	};
 }
 

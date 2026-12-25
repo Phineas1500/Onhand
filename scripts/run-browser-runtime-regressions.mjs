@@ -11448,6 +11448,92 @@ async function assertNextQuestionWaitsForTheReviewSnapshot() {
 	assert.equal(getStoredStore().sessions[store.currentSessionId].turns.length, 3, "a new session waits until the answer is saved");
 }
 
+// A question that waits is about the page it was asked on, wherever the reader
+// goes meanwhile. When that page is gone, the question is not sent.
+async function assertWaitingQuestionKeepsItsPage() {
+	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+	const show = (tabs, id) => { for (const tab of tabs) if (tab.windowId === 3) tab.active = tab.id === id; };
+	const close = (tabs) => { show(tabs, 42); tabs[0].closed = true; };
+	const next = "https://example.test/next";
+	const viewer = (page) => `chrome-extension://onhand/pdf-viewer.html?url=${encodeURIComponent("https://example.test/paper.pdf")}&page=${page}`;
+	const usual = "Highlight Alpha smoke content and answer briefly.";
+	const changed = /^Not sent: the page you asked about has changed/;
+	// meanwhile: during the wait. later: once the question has been let through.
+	for (const { name, meanwhile = () => {}, later = () => {}, refuses, fails, prompt = usual, tab = {}, inFront = 3 } of [
+		{ name: "the reader stays" },
+		{ name: "another tab", meanwhile: (tabs) => show(tabs, 42) },
+		{ name: "another tab, and back", meanwhile: (tabs) => show(tabs, 42), later: (tabs) => show(tabs, 41) },
+		{ name: "another tab, and then a third", meanwhile: (tabs) => show(tabs, 42), later: (tabs) => show(tabs, 44) },
+		{ name: "another tab once it is let through", later: (tabs) => show(tabs, 42) },
+		{ name: "another window in front", inFront: 9 },
+		{ name: "the tab moved to another window, behind another tab", meanwhile: (tabs) => { show(tabs, 42); Object.assign(tabs[0], { windowId: 9, active: false }); } },
+		{ name: "the tab moved to a window of its own", meanwhile: (tabs) => { show(tabs, 42); Object.assign(tabs[0], { windowId: 10, active: true }); } },
+		{ name: "another place in the same page", meanwhile: (tabs) => { tabs[0].url += "#part-2"; } },
+		{ name: "a PDF scrolled in Onhand's viewer", tab: { url: viewer(2) }, meanwhile: (tabs) => { tabs[0].url = viewer(3); } },
+		{ name: "another PDF in Onhand's viewer", tab: { url: viewer(2) }, meanwhile: (tabs) => { tabs[0].url = viewer(2).replace("paper", "other"); }, refuses: changed },
+		{ name: "a tab that was going to another page already", tab: { status: "loading", nextUrl: next }, meanwhile: (tabs) => { Object.assign(tabs[0], { url: next, status: "complete", nextUrl: undefined }); } },
+		{ name: "a new tab whose page had not come yet", tab: { status: "loading", url: "" }, meanwhile: (tabs) => { Object.assign(tabs[0], { url: next, status: "complete" }); } },
+		{ name: "another page in the tab", meanwhile: (tabs) => { tabs[0].url = next; }, refuses: changed },
+		{ name: "another page that has not answered yet", meanwhile: (tabs) => { Object.assign(tabs[0], { status: "loading", nextUrl: next }); }, refuses: changed },
+		{ name: "another page in a tab whose page was still loading a picture", tab: { status: "loading" }, meanwhile: (tabs) => { tabs[0].url = next; }, refuses: changed },
+		{ name: "another view of an app that keeps it after the #", tab: { url: "https://example.test/#inbox/1" }, meanwhile: (tabs) => { tabs[0].url = "https://example.test/#inbox/2"; }, refuses: changed },
+		{ name: "the tab closed", meanwhile: close, refuses: /^Not sent: the tab you asked about was closed/ },
+		{ name: "the tab moved once it is let through", later: (tabs) => { show(tabs, 42); Object.assign(tabs[0], { windowId: 9, active: false }); } },
+		{ name: "the tab closed once it is let through", later: close, fails: /tab you asked about was closed before Onhand had read it/ },
+		{ name: "another tab, and the question opens a PDF", prompt: "Use browser_open_pdf_in_onhand_viewer with pdfUrl: https://example.test/paper.pdf", meanwhile: (tabs) => show(tabs, 42) },
+	]) {
+		installChromeStorageStub();
+		const page = (id, windowId, active, more) => ({ id, windowId, active, title: `Page ${id}`, url: `https://example.test/${id}`, ...more });
+		const tabs = [page(41, 3, true, tab), page(42, 3, false), page(44, 3, false), page(43, 9, true)];
+		const replay = createReplayHost({ tabs });
+		let takeScreenshot;
+		let waited = false;
+		const screenshot = new Promise((resolve) => { takeScreenshot = resolve; });
+		const runtime = createOnhandBrowserRuntime({
+			...replay,
+			async snapshotState(args) {
+				const state = structuredClone(await replay.snapshotState(args));
+				for (const entry of state.windows) {
+					entry.focused = entry.id === inFront;
+					entry.tabs = entry.tabs.filter((candidate) => !candidate.closed);
+				}
+				if (waited) later(tabs);
+				return state;
+			},
+			async runCommand(command, args) {
+				if (command === "capture_screenshot") await screenshot;
+				if (waited) await new Promise((resolve) => setTimeout(resolve, 20));
+				return await replay.runCommand(command, args);
+			},
+		});
+		await runtime.updateSettings({ aiProvider: "onhand-smoke", aiModel: "onhand-smoke-1", aiApiKey: "test", authMode: "api-key" });
+		const ask = (text) => runtime.submitPrompt({ prompt: text, attachments: [], learningMode: false, targetWindowId: 3 }).then(() => "", (error) => error.message);
+		assert.equal(await ask(usual), "");
+		await waitForCondition(async () => { const state = await runtime.getState(); return state.answeredRequestId && state.answeredRequestId === state.activeRequestId; }, "the answer to be complete");
+		const outcome = ask(prompt);
+		const oneTooMany = ask("Another question at once.");
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		const before = replay.calls.length;
+		meanwhile(tabs);
+		waited = true;
+		takeScreenshot();
+		if (refuses) assert.match(await outcome, refuses, name);
+		else assert.equal(await outcome, "", name);
+		assert.match(await oneTooMany, refuses || (fails ? /already responding|^Not sent/ : /already responding/), `${name}: one question is taken`);
+		await waitForRuntimeCompletion(runtime);
+		const calls = replay.calls.slice(before);
+		const read = [...new Set(calls.filter((call) => /^(?:get_visible_text|get_selection|extract_content)$/.test(call.name)).map((call) => call.args.tabId))];
+		assert.deepEqual(read, refuses || fails ? [] : [41], `${name}: the page read for the question`);
+		const opened = calls.find((call) => call.name === "open_pdf_in_onhand_viewer");
+		assert.equal(opened?.args.tabId, prompt === usual ? undefined : 41, `${name}: the tab the PDF is opened from`);
+		const { turns } = await runtime.getState();
+		assert.equal(turns.length, refuses ? 1 : 2, `${name}: the answer before it is kept`);
+		if (fails) assert.match(turns[1].reply, fails, name);
+		else assert.doesNotMatch(turns.at(-1).reply, /Error/, name);
+		if (fails) assert.equal(calls.some((call) => call.name === "highlight_text"), false, `${name}: no page is marked`);
+	}
+}
+
 // What a reader can do with a complete answer whose request still takes its
 // review snapshot: it works at once, or waits until the answer is recorded.
 async function assertCompleteAnswerCanBeUsedBeforeItIsRecorded() {
@@ -15887,6 +15973,7 @@ async function main() {
 	await assertSessionReplaySnapshotPayload();
 	await assertSuccessfulAnnotatedTurnAutoPersistsReviewSnapshot();
 	await assertNextQuestionWaitsForTheReviewSnapshot();
+	await assertWaitingQuestionKeepsItsPage();
 	await assertCompleteAnswerCanBeUsedBeforeItIsRecorded();
 	await assertReplayActionActivationCanTargetSavedSession();
 	await assertConnectorMarksBecomeAHistorySession();

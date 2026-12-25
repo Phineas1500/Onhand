@@ -189,6 +189,8 @@
 	let sending = false;
 	// The question on its way to the background, until its request is in the state.
 	let sentQuestion = null;
+	// Why the background did not take the question that is still in the field.
+	let refusedReason = "";
 	let progressExpanded = null;
 	let lastActiveRequestId = null;
 	let katexModule = null;
@@ -5792,6 +5794,8 @@
 	}
 
 	function composerIdleHint() {
+		if (refusedReason) return refusedReason;
+		if (attachmentDrafts.length) return "attachments ready · enter ask";
 		return followUpSuggestion && !input.value
 			? "tab use suggestion · enter ask · shift+enter newline"
 			: "esc dismiss · enter ask · shift+enter newline";
@@ -8074,6 +8078,7 @@
 		const nextSessionPath = getStateSessionPath(state);
 		if (previousSessionPath && nextSessionPath && previousSessionPath !== nextSessionPath) {
 			if (liveVoice) void stopLiveVoice("Voice ended · conversation changed");
+			refusedReason = "";
 		}
 		lastActiveRequestId = state?.activeRequestId || null;
 		const archivedTurns = Array.isArray(state?.turns) ? state.turns : [];
@@ -8124,9 +8129,7 @@
 			? liveVoice ? liveVoice.snapshot().delegation === "responses" ? "Speak or type a correction · Stop ends Voice" : "Speak or type a correction · Enter sends · Stop cancels" : "Onhand is responding · press Stop to cancel"
 			: realtimeConnected
 				? liveVoice ? "Live · speak naturally, or type here" : "voice is live · speak then pause, or type here"
-			: attachmentDrafts.length
-				? "attachments ready · enter ask"
-				: composerIdleHint();
+			: composerIdleHint();
 		// Continue following an answer only while the reader is at the bottom.
 		// An active request must not override scrolling up to read or cite.
 		if (followLatestAnswer || previousSessionPath !== nextSessionPath) scrollToLatestAnswer();
@@ -8268,6 +8271,7 @@
 		const learningMode =
 			learningModeToggle instanceof HTMLInputElement ? Boolean(learningModeToggle.checked) : Boolean(currentState?.preferences?.learningMode);
 		sending = true;
+		refusedReason = "";
 		// Shown at once: the background may still be saving the answer before it.
 		sentQuestion = {
 			after: currentState?.currentTurnId || null,
@@ -8296,6 +8300,9 @@
 				attachmentDrafts = [];
 			}
 			await Promise.all([requestState(), requestSessions()]);
+		} catch (error) {
+			refusedReason = error?.message || String(error);
+			throw error;
 		} finally {
 			sending = false;
 			sentQuestion = null;
@@ -10160,9 +10167,12 @@
 		submitComposerInput();
 	});
 
-	// The idle hint mentions Tab only while the suggestion is showing.
+	// The idle hint mentions Tab only while the suggestion is showing, and why a
+	// question was refused only until the reader changes it.
 	input.addEventListener("input", () => {
-		if (followUpSuggestion && !currentState?.activeRequestId && !realtimeConnected && !attachmentDrafts.length) {
+		const wasRefused = Boolean(refusedReason);
+		refusedReason = "";
+		if ((followUpSuggestion || wasRefused) && !currentState?.activeRequestId && !realtimeConnected) {
 			helper.textContent = composerIdleHint();
 		}
 	});
