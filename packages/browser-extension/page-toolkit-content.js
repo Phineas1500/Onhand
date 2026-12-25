@@ -705,9 +705,21 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		// only the best are named. Where a name fits more than one element
 		// (an id used twice), which of them keeps it depends on all of them.
 		const summarize = ({ element, matchedBy, score }) => summarizeElement(element, { matchedBy, score });
-		const best = [...found].sort((a, b) => b.score - a.score || a.textLength - b.textLength).slice(0, maxResults).map(summarize);
-		if (best.length && best.every((summary) => document.querySelectorAll(summary.selector).length === 1)) return best;
+		const best = [];
+		for (const match of [...found].sort((a, b) => b.score - a.score || a.textLength - b.textLength)) {
+			if (best.length === maxResults) break;
+			const summary = summarize(match);
+			// The page's root has no name, so it cannot be given back.
+			if (!summary.selector) continue;
+			if (!uniqueSelector(summary.selector, match.element)) {
+				best.length = 0;
+				break;
+			}
+			best.push(summary);
+		}
+		if (best.length) return best;
 		for (const summary of found.map(summarize)) {
+			if (!summary.selector) continue;
 			const existing = seen.get(summary.selector);
 			if (!existing || existing.score < summary.score) {
 				seen.set(summary.selector, summary);

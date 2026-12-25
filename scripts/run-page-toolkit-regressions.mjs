@@ -5094,6 +5094,25 @@ async function assertFindingElementsNamesOnlyTheBest() {
 	assert.equal(new Set(large.result.map((match) => match.selector)).size, 10, "each under a name of its own");
 	assert.ok(large.counts.searches <= small.counts.searches + 10, `ten times the replies must not mean more searches (${small.counts.searches} -> ${large.counts.searches})`);
 
+	// The page's root can listen for clicks too, but it has no name to give
+	// back; and a tag such as <my:button> makes a name no search accepts.
+	for (const [html, query, options, expected] of [
+		["<main><button>Send</button></main>", "send", {}, ["button"]],
+		["<main><button>Send</button></main>", "send", { maxResults: 1 }, ["button"]],
+		["<main><my:button onclick=\"send()\">Send</my:button><button>Send it</button></main>", "send", {}, ["my:button", "button"]],
+	]) {
+		const { dom, toolkit } = await createToolkit(html);
+		dom.window.document.documentElement.setAttribute("onclick", "note()");
+		dom.window.document.documentElement.setAttribute("tabindex", "0");
+		assert.deepEqual(Array.from(toolkit.findElementsByText(query, options), (match) => match.tag), expected, `${html} ${JSON.stringify(options)}`);
+	}
+	const rooted = await createToolkit("<main><button>Send</button></main>");
+	rooted.dom.window.document.documentElement.setAttribute("onclick", "note()");
+	let clicked = 0;
+	rooted.dom.window.document.querySelector("button").addEventListener("click", () => { clicked += 1; });
+	await rooted.toolkit.clickByText("Send");
+	assert.equal(clicked, 1, "a page whose root listens for clicks still has its button clicked");
+
 	// Two elements under one id share a name, and the better of them has it.
 	const twice = await find(`<main><button id="go">Send the form now</button><button id="go">Send</button><a href="#x">Send it</a></main>`, "send", {});
 	assert.deepEqual(Array.from(twice.result, (match) => match.text), ["Send", "Send it"]);
