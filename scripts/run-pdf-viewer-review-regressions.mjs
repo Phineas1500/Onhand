@@ -1337,7 +1337,137 @@ function assertSelectionStaysNearThePointerInBlankSpace() {
 	assert.deepEqual(placeInBlankSpace([box("E", 0, 80, 0), box("H", 84, 100, 0, true)], 108, 5, "E"), { run: "H", side: "after" });
 }
 
+// A PDF from a server that sends it only whole had 20 s to arrive: 8 MB at
+// 300 KB a second take 27 s and could never be opened. The time now counts
+// from the last bytes.
+async function assertPdfsThatKeepArrivingAreWaitedFor() {
+	const names = ["megabytes", "describePdfDownload", "pdfDownloadStatus", "pdfNotLoadedMessage", "getPdfDocumentWithTimeout"];
+	const build = () => {
+		let now = 0;
+		let timers = [];
+		const task = { destroyed: false, onProgress: null, destroy: async () => { task.destroyed = true; } };
+		task.promise = new Promise((resolve, reject) => Object.assign(task, { resolve, reject }));
+		task.promise.catch(() => {});
+		const statusElement = { textContent: "Loading PDF..." };
+		const dom = new JSDOM("<body></body>");
+		const viewer = loadFunctions(names, {
+			window: { setTimeout: (run, ms) => { const timer = { run, at: now + ms }; timers.push(timer); return timer; }, clearTimeout: (timer) => { timers = timers.filter((other) => other !== timer); } },
+			Date: { now: () => now },
+			document: dom.window.document,
+			statusElement,
+			setStatus: (text) => { statusElement.textContent = text; },
+			getDocument: () => task,
+			pdfDownload: null,
+			PDF_LOAD_PROGRESS_BYTES: constant("PDF_LOAD_PROGRESS_BYTES"),
+			PDF_LOAD_PATIENCE_MAX_BYTES: constant("PDF_LOAD_PATIENCE_MAX_BYTES"),
+		});
+		const pass = async (ms) => {
+			now += ms;
+			const due = timers.filter((timer) => timer.at <= now);
+			timers = timers.filter((timer) => timer.at > now);
+			for (const timer of due) timer.run();
+			for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+		};
+		const start = (options = { url: "https://papers.example/slow.pdf" }) => {
+			const outcome = { done: "" };
+			viewer.getPdfDocumentWithTimeout(options, 20000).then(() => { outcome.done = "open"; }, (error) => { outcome.done = error.message; });
+			return outcome;
+		};
+		// `bytes` every second, as PDF.js reports them, until the load ends.
+		const stream = async (outcome, bytes, seconds, total, from = 0) => {
+			let loaded = from;
+			for (let second = 0; second < seconds && !outcome.done; second += 1) {
+				loaded += bytes;
+				task.onProgress?.({ loaded, total });
+				await pass(1000);
+			}
+			return loaded;
+		};
+		return { ...viewer, task, statusElement, dom, pass, start, stream, clock: () => now, pending: () => timers.length };
+	};
+	{
+		const h = build();
+		const outcome = h.start();
+		await h.stream(outcome, 300_000, 26, 8_000_000);
+		assert.equal(outcome.done, "", "still loading after 26 s, with bytes coming");
+		assert.equal(h.statusElement.textContent, "Loading PDF... 7.8 of 8.0 MB", "the reader sees how far it is");
+		assert.deepEqual(h.pdfDownloadStatus(), { progress: "7.8 of 8.0 MB", quietMs: 1000, restMs: 641 }, "and so does whoever waits for the viewer");
+		h.task.resolve({});
+		await h.pass(0);
+		assert.equal(outcome.done, "open");
+		assert.equal(h.pending(), 0, "no time limit is left running");
+		assert.equal(h.task.onProgress, null, "bytes that arrive after the PDF has opened change no status line");
+		assert.equal(h.pdfDownloadStatus(), null);
+	}
+	{
+		const h = build();
+		const outcome = h.start();
+		await h.stream(outcome, 2_000_000, 2, 8_000_000);
+		await h.pass(18_000);
+		assert.equal(outcome.done, "", "19 s after the last bytes");
+		await h.pass(1000);
+		assert.equal(outcome.done, "Timed out loading the PDF.", "20 s after them, a download that stopped half-way has failed");
+		assert.equal(h.task.destroyed, true, "and its request is closed");
+	}
+	{
+		const h = build();
+		const outcome = h.start();
+		await h.pass(20_000);
+		assert.equal(outcome.done, "Timed out loading the PDF.", "a server that sends nothing gets the same 20 s as before");
+	}
+	{
+		const h = build();
+		const outcome = h.start();
+		const loaded = await h.stream(outcome, 2_000_000, 2, 8_000_000);
+		await h.stream(outcome, 1, 60, 8_000_000, loaded);
+		assert.equal(outcome.done, "Timed out loading the PDF.");
+		assert.equal(h.clock(), 21_000, "a byte now and then does not keep a load going");
+	}
+	{
+		// No Content-Length, and an address that never stops sending.
+		const h = build();
+		const outcome = h.start();
+		await h.stream(outcome, 20_000_000, 5, undefined);
+		assert.equal(h.statusElement.textContent, "Loading PDF... 100.0 MB");
+		assert.equal(h.pdfDownloadStatus().restMs, null);
+		await h.stream(outcome, 20_000_000, 100, undefined, 100_000_000);
+		assert.equal(outcome.done, "Timed out loading the PDF.");
+		assert.ok(h.clock() < 50_000, "an endless file ends at a size");
+	}
+	{
+		// Bytes already in memory: only opening them is timed, as before.
+		const h = build();
+		const outcome = h.start({ data: new Uint8Array(4) });
+		assert.equal(h.task.onProgress, null);
+		assert.equal(h.pdfDownloadStatus(), null);
+		await h.pass(20_000);
+		assert.equal(outcome.done, "Timed out loading the PDF.");
+	}
+	{
+		// A tool that needs the PDF is told that it is not here. An empty
+		// result read as a PDF without text: a scan.
+		const h = build();
+		const outcome = h.start();
+		assert.match(h.pdfNotLoadedMessage(), /^This PDF has not finished downloading, so nothing in it can be read/);
+		await h.stream(outcome, 300_000, 10, 8_000_000);
+		assert.match(h.pdfNotLoadedMessage(), /^This PDF has not finished downloading \(3\.0 of 8\.0 MB so far\), so nothing in it can be read/);
+		h.dom.window.document.body.innerHTML = '<section class="onhand-pdf-error">Timed out loading the PDF.</section>';
+		assert.equal(h.pdfNotLoadedMessage(), "Onhand PDF viewer failed to load the PDF: Timed out loading the PDF.");
+		const run = (pdfDocument) => loadFunctions(["runPdfToolkitMethod"], {
+			pdfDocument,
+			pdfNotLoadedMessage: () => "not here yet",
+			pdfSearch: () => "searched", pdfReadPages: () => "read", pdfCapturePageImage: () => "pictured", pdfGetSelectionInfo: () => "selection",
+		}).runPdfToolkitMethod;
+		for (const [method, answer] of [["searchPdf", "searched"], ["readPdfPages", "read"], ["capturePdfPageImage", "pictured"]]) {
+			await assert.rejects(run(null)(method, [{}]), /^Error: not here yet$/);
+			assert.equal(await run({ numPages: 3 })(method, [{}]), answer);
+		}
+		assert.equal(await run(null)("getSelectionInfo"), "selection", "what the reader has selected can still be asked");
+	}
+}
+
 assertZoomCommitKeepsScrollFromPreview();
+await assertPdfsThatKeepArrivingAreWaitedFor();
 assertZoomStretchesTextLayers();
 await assertTextLayersCarryTheirScale();
 assertSelectionStaysNearThePointerInBlankSpace();

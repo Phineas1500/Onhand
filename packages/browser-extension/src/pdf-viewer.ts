@@ -26,6 +26,11 @@ const PAGE_TEXT_READS_AT_ONCE = 8;
 const TOOLKIT_QUIET_MS = 400;
 const PDF_LOAD_TIMEOUT_MS = 20000;
 const CREDENTIALED_PDF_LOAD_RETRY_TIMEOUT_MS = 12000;
+// A download starts its time limit again with every 20 KB, so a server that
+// only sends a byte now and then still runs into it. Past 512 MB it no longer
+// does: an address that never stops sending must not fill the memory.
+const PDF_LOAD_PROGRESS_BYTES = 20 * 1024;
+const PDF_LOAD_PATIENCE_MAX_BYTES = 512 * 1024 * 1024;
 const PDF_FETCHING_FROM_SITE_ATTRIBUTE = "data-onhand-pdf-fetching-from-site";
 const PDF_SLOW_SITE_NOTICE_MS = 5000;
 const PDF_VIEWER_ANNOTATION_THEME = "light";
@@ -40,6 +45,7 @@ const zoomOutButton = document.getElementById("onhand-pdf-zoom-out") as HTMLButt
 const zoomValueButton = document.getElementById("onhand-pdf-zoom-value") as HTMLButtonElement;
 
 let pdfDocument: any = null;
+let pdfDownload: { loaded: number; total: number; startedAt: number; lastBytesAt: number } | null = null;
 let sourceUrl = "";
 let currentScale = DEFAULT_SCALE;
 let committedScale = DEFAULT_SCALE;
@@ -1518,6 +1524,7 @@ async function pdfHighlightText(query: string, options: Record<string, any> = {}
 	}
 	// On a scan no quote can match. Said in the error, so the caller stops
 	// trying other wordings and is sent to a region mark instead.
+	if (!pdfDocument) throw new Error(`No visible text matched: ${rawQuery} (${pdfNotLoadedMessage()})`);
 	const textLayer = await describePdfTextLayer().catch(() => null);
 	if (textLayer?.likelyScanned === true) throw new Error(`No visible text matched: ${rawQuery} (${PDF_SCAN_MISS_NOTE})`);
 	throw new Error(`No visible text matched: ${rawQuery}`);
@@ -3453,6 +3460,7 @@ async function pdfRestoreScrollPosition(options: Record<string, any> = {}) {
 }
 
 async function runPdfToolkitMethod(methodName: string, args: any[] = []) {
+	if (["searchPdf", "readPdfPages", "capturePdfPageImage"].includes(methodName) && !pdfDocument) throw new Error(pdfNotLoadedMessage());
 	switch (methodName) {
 		case "restoreScrollPosition":
 			return await pdfRestoreScrollPosition(args[0] || {});
@@ -3499,6 +3507,7 @@ async function runViewerCommand(data: any) {
 			pageCount: Number(pdfDocument?.numPages || 0),
 			sections: pdfSections,
 			fetchingFromSite: document.body?.getAttribute(PDF_FETCHING_FROM_SITE_ATTRIBUTE) === "true",
+			download: pdfDownloadStatus(),
 			pageNumber: Number.parseInt(pageInput?.value || "1", 10) || 1,
 			sourceUrl,
 		};
@@ -3655,6 +3664,34 @@ function isHttpsUrl(value: string) {
 	}
 }
 
+function megabytes(bytes: number) {
+	return (bytes / 1e6).toFixed(1);
+}
+
+function describePdfDownload(download: { loaded: number; total: number }) {
+	return download.total >= download.loaded ? `${megabytes(download.loaded)} of ${megabytes(download.total)} MB` : `${megabytes(download.loaded)} MB`;
+}
+
+// For whoever waits for this viewer: how much is here, how long ago the last
+// of it came, and how long the rest takes at this pace (null: size unknown).
+function pdfDownloadStatus() {
+	if (!pdfDownload?.loaded) return null;
+	const { loaded, total, startedAt, lastBytesAt } = pdfDownload;
+	return {
+		progress: describePdfDownload(pdfDownload),
+		quietMs: Date.now() - lastBytesAt,
+		restMs: total >= loaded ? Math.round(((lastBytesAt - startedAt) * (total - loaded)) / loaded) : null,
+	};
+}
+
+// An empty search or read says the PDF holds nothing, and the model told
+// readers that a PDF which had not arrived yet was a scan.
+function pdfNotLoadedMessage() {
+	const failure = document.querySelector(".onhand-pdf-error")?.textContent || "";
+	if (failure) return `Onhand PDF viewer failed to load the PDF: ${failure}`;
+	return `This PDF has not finished downloading${pdfDownload?.loaded ? ` (${describePdfDownload(pdfDownload)} so far)` : ""}, so nothing in it can be read, searched or marked yet. Do not call PDF tools on it again this turn: tell the user it is still downloading, and to ask again once the viewer shows it.`;
+}
+
 async function getPdfDocumentWithTimeout(options: Record<string, any>, timeoutMs: number) {
 	const loadingTask = getDocument(options);
 	let timeoutId: number | null = null;
@@ -3662,7 +3699,28 @@ async function getPdfDocumentWithTimeout(options: Record<string, any>, timeoutMs
 		return await Promise.race([
 			loadingTask.promise,
 			new Promise((_, reject) => {
-				timeoutId = window.setTimeout(() => reject(new Error("Timed out loading the PDF.")), timeoutMs);
+				const startTimeLimit = () => {
+					if (timeoutId !== null) window.clearTimeout(timeoutId);
+					timeoutId = window.setTimeout(() => reject(new Error("Timed out loading the PDF.")), timeoutMs);
+				};
+				startTimeLimit();
+				if (!options.url) return;
+				// Counted from the last bytes, not from the start: from a server
+				// that sends a file only whole, 8 MB at 300 KB a second take 27 s
+				// and could never be opened, however often the reader tried.
+				const download = { loaded: 0, total: 0, startedAt: Date.now(), lastBytesAt: 0 };
+				pdfDownload = download;
+				let counted = 0;
+				loadingTask.onProgress = (progress: any) => {
+					const loaded = Number(progress?.loaded) || 0;
+					if (loaded <= download.loaded) return;
+					Object.assign(download, { loaded, total: Number(progress?.total) || 0, lastBytesAt: Date.now() });
+					const status = `Loading PDF... ${describePdfDownload(download)}`;
+					if (statusElement.textContent !== status) setStatus(status);
+					if (loaded - counted < PDF_LOAD_PROGRESS_BYTES || loaded > PDF_LOAD_PATIENCE_MAX_BYTES) return;
+					counted = loaded;
+					startTimeLimit();
+				};
 			}),
 		]);
 	} catch (error) {
@@ -3672,6 +3730,8 @@ async function getPdfDocumentWithTimeout(options: Record<string, any>, timeoutMs
 		throw error;
 	} finally {
 		if (timeoutId !== null) window.clearTimeout(timeoutId);
+		loadingTask.onProgress = null;
+		pdfDownload = null;
 	}
 }
 

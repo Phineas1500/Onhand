@@ -715,6 +715,9 @@ const ONHAND_AUTHENTICATED_PDF_LOAD_TIMEOUT_MS = 45000;
 // While the viewer says the file is still coming from its site, whoever
 // waits for the viewer waits this long before calling it failed.
 const ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS = 70000;
+// While a PDF's bytes keep coming the wait goes on too, and ends this long
+// after the last of them.
+const ONHAND_PDF_VIEWER_QUIET_DOWNLOAD_MS = 10000;
 const ONHAND_PDF_VIEWER_FETCHING_FROM_SITE_ATTRIBUTE = "data-onhand-pdf-fetching-from-site";
 const ONHAND_AUTHENTICATED_PDF_STREAM_CHUNK_BYTES = 4 * 1024 * 1024;
 const ONHAND_SAVED_PDF_COPY_STEP_TIMEOUT_MS = 4000;
@@ -13625,19 +13628,39 @@ async function readOnhandPdfViewerTabStatus(tabId, pdfUrl = "") {
 	);
 }
 
+// When a wait for the viewer ends, now that it has said how far the PDF is.
+function onhandPdfViewerDeadline(deadline, startedAt, status) {
+	const latest = startedAt + ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS;
+	// The file is still coming from a site that is slow to send it.
+	if (status?.fetchingFromSite) return Math.max(deadline, latest);
+	const download = status?.download;
+	// A PDF that can't be here by then is not waited for any longer than usual.
+	if (!download || Date.now() + (download.restMs || 0) > latest) return deadline;
+	return Math.max(deadline, Math.min(latest, Date.now() - download.quietMs + ONHAND_PDF_VIEWER_QUIET_DOWNLOAD_MS));
+}
+
+function unfinishedPdfDownloadMessage(status) {
+	if (!status?.download) return "";
+	const { progress, quietMs } = status.download;
+	const stalled = quietMs >= ONHAND_PDF_VIEWER_QUIET_DOWNLOAD_MS / 2 ? `, and nothing more for ${Math.round(quietMs / 1000)} seconds` : "";
+	return `The PDF has not finished downloading (${progress} so far${stalled}).`;
+}
+
 async function waitForOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUrl = "") {
 	const startedAt = Date.now();
 	let deadline = startedAt + timeoutMs;
 	let lastError = null;
+	let lastStatus = null;
 	while (Date.now() < deadline) {
+		lastStatus = null;
 		try {
 			const status = await readOnhandPdfViewerTabStatus(tabId, pdfUrl);
+			lastStatus = status;
 			if (status?.ready) return { ok: true, ...status };
 			if (status?.error) {
 				throw new Error(`Onhand PDF viewer failed to load the PDF: ${status.error}`);
 			}
-			// The file is still coming from a site that is slow to send it.
-			if (status?.fetchingFromSite) deadline = Math.max(deadline, startedAt + ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS);
+			deadline = onhandPdfViewerDeadline(deadline, startedAt, status);
 		} catch (error) {
 			lastError = error;
 			// The viewer has given up on a web PDF, and waiting changes nothing:
@@ -13648,7 +13671,7 @@ async function waitForOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUrl = ""
 		}
 		await delay(150);
 	}
-	throw new Error(lastError?.message || "Timed out waiting for Onhand PDF viewer to finish rendering.");
+	throw new Error(unfinishedPdfDownloadMessage(lastStatus) || lastError?.message || "Timed out waiting for Onhand PDF viewer to finish rendering.");
 }
 
 const INLINE_VIEWER_PORT_GRACE_MS = 2000;
@@ -13656,6 +13679,7 @@ const INLINE_VIEWER_PORT_GRACE_MS = 2000;
 async function waitForInlineOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUrl = "") {
 	let deadline = Date.now() + timeoutMs;
 	let lastError = null;
+	let lastStatus = null;
 	const statusCommand = { command: "status" };
 	const expression = `(() => {
 		const error = document.querySelector(".onhand-pdf-error")?.textContent || "";
@@ -13674,6 +13698,7 @@ async function waitForInlineOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUr
 		const attemptStartedAt = Date.now();
 		try {
 			const value = await run();
+			lastStatus = value;
 			if (attempts.length < 24) attempts.push({ method, ms: Date.now() - attemptStartedAt, ready: Boolean(value?.ready) });
 			return value;
 		} catch (error) {
@@ -13683,14 +13708,14 @@ async function waitForInlineOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUr
 	};
 	const readyResult = (status, via) => ({ ok: true, ...status, via, waitedMs: Date.now() - startedAt, attempts });
 	while (Date.now() < deadline) {
+		lastStatus = null;
 		try {
 			const status = await timed("runtimePort", () => callOnhandPdfViewerFrameViaRuntimePort(tabId, statusCommand, "No Onhand PDF viewer runtime port found", pdfUrl));
 			if (status?.ready) return readyResult(status, "runtimePort");
 			if (status?.error) {
 				throw new Error(`Onhand PDF viewer failed to load the PDF: ${status.error}`);
 			}
-			// The file is still coming from a site that is slow to send it.
-			if (status?.fetchingFromSite) deadline = Math.max(deadline, startedAt + ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS);
+			deadline = onhandPdfViewerDeadline(deadline, startedAt, status);
 			// The port answered; the viewer is still rendering. Poll it again.
 			await delay(150);
 			continue;
@@ -13710,7 +13735,7 @@ async function waitForInlineOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUr
 		try {
 			const status = await timed("bridge", () => callOnhandPdfViewerFrameViaBridge(tabId, statusCommand, "No Onhand PDF viewer frame context found", pdfUrl));
 			if (status?.ready) return readyResult(status, "bridge");
-			if (status?.fetchingFromSite) deadline = Math.max(deadline, startedAt + ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS);
+			deadline = onhandPdfViewerDeadline(deadline, startedAt, status);
 			if (status?.error) {
 				throw new Error(`Onhand PDF viewer failed to load the PDF: ${status.error}`);
 			}
@@ -13718,7 +13743,7 @@ async function waitForInlineOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUr
 			try {
 				const status = await timed("scripting", () => evaluateInOnhandPdfViewerFrameViaScripting(tabId, expression, "No Onhand PDF viewer frame context found"));
 				if (status?.ready) return readyResult(status, "scripting");
-				if (status?.fetchingFromSite) deadline = Math.max(deadline, startedAt + ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS);
+				deadline = onhandPdfViewerDeadline(deadline, startedAt, status);
 				if (status?.error) {
 					throw new Error(`Onhand PDF viewer failed to load the PDF: ${status.error}`);
 				}
@@ -13731,7 +13756,7 @@ async function waitForInlineOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUr
 						"No Onhand PDF viewer frame context found",
 					));
 					if (status?.ready) return readyResult(status, "matchingFrame");
-					if (status?.fetchingFromSite) deadline = Math.max(deadline, startedAt + ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS);
+					deadline = onhandPdfViewerDeadline(deadline, startedAt, status);
 					if (status?.error) {
 						throw new Error(`Onhand PDF viewer failed to load the PDF: ${status.error}`);
 					}
@@ -13742,7 +13767,7 @@ async function waitForInlineOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUr
 		}
 		await delay(150);
 	}
-	throw new Error(lastError?.message || "Timed out waiting for inline Onhand PDF viewer to finish rendering.");
+	throw new Error(unfinishedPdfDownloadMessage(lastStatus) || lastError?.message || "Timed out waiting for inline Onhand PDF viewer to finish rendering.");
 }
 
 function pdfViewerReadyFailure(error) {
@@ -17475,7 +17500,10 @@ async function handleCommandInner(name, args = {}) {
 						active: args.active !== false,
 						...(typeof args.windowId === "number" ? { windowId: args.windowId } : {}),
 					});
-					const openTimeoutMs = clampNumber(args.timeoutMs, 15000, { min: 100, max: 120000 }) * 2 + 5000;
+					const openTimeoutMs = Math.max(
+						clampNumber(args.timeoutMs, 15000, { min: 100, max: 120000 }) * 2 + 5000,
+						ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS + TAB_COMMAND_TIMEOUT_MS,
+					);
 					return await withTabCommand(detachedTab.id, async () => {
 						try {
 							return await openPdfInOnhandViewer({

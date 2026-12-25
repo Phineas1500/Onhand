@@ -7688,9 +7688,9 @@ async function assertViewerWaitsForASlowSite() {
 	assert.ok(limit >= 30000, "a tab may take its time to hand over a PDF its site builds on request");
 	assert.match(background, /return await readDebuggerStream\(send, resource\.stream\);[\s\S]{0,120}\}, ONHAND_AUTHENTICATED_PDF_LOAD_TIMEOUT_MS \+ 30000\);/, "and the debugger task that carries it is given as long");
 	assert.match(background, /\}, ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS \+ TAB_COMMAND_TIMEOUT_MS, \{ allowStuckPendingTab: !pdfOpenConcernsPendingTab\(tab, targetArgs\) \}\);/, "the open command outlasts the wait");
-	assert.equal((background.match(/if \(status\?\.fetchingFromSite\) deadline = Math\.max\(deadline, startedAt \+ ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS\);/g) || []).length, 5, "every status route extends the wait");
+	assert.equal((background.match(/deadline = onhandPdfViewerDeadline\(deadline, startedAt, status\);/g) || []).length, 5, "every status route extends the wait");
 
-	const declaration = await loadBackgroundFunction("waitForOnhandPdfViewerReady");
+	const declaration = (await Promise.all(["onhandPdfViewerDeadline", "unfinishedPdfDownloadMessage", "waitForOnhandPdfViewerReady"].map(loadBackgroundFunction))).join("\n");
 	const build = (statuses) => {
 		let now = 0;
 		let polls = 0;
@@ -7699,12 +7699,14 @@ async function assertViewerWaitsForASlowSite() {
 			"delay",
 			"Date",
 			"ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS",
+			"ONHAND_PDF_VIEWER_QUIET_DOWNLOAD_MS",
 			`${declaration}\nreturn waitForOnhandPdfViewerReady;`,
 		)(
 			async () => { const status = statuses(now, polls); polls += 1; if (status instanceof Error) throw status; return status; },
 			async () => { now += 1000; },
 			{ now: () => now },
 			70000,
+			10000,
 		);
 		return { wait, elapsed: () => now };
 	};
@@ -7721,6 +7723,30 @@ async function assertViewerWaitsForASlowSite() {
 	const failed = build((now) => (now < 12000 ? { ready: false, fetchingFromSite: true } : { ready: false, error: "Timed out loading the PDF through its authenticated browser tab." }));
 	await assert.rejects(() => failed.wait(7, 15000, "https://grades.example.edu/s/1.pdf"), /failed to load the PDF: Timed out loading/);
 	assert.equal(failed.elapsed(), 12000, "a failure is still reported at once");
+
+	// A PDF whose bytes keep coming, `loaded` of 80 a second, until `stops`.
+	const arriving = (perSecond, { stops = Infinity, sized = true } = {}) => (now) => {
+		const at = Math.min(now, stops);
+		const loaded = (at / 1000) * perSecond;
+		if (loaded >= 80) return { ready: true };
+		return { ready: false, download: loaded ? { progress: `${loaded.toFixed(1)} of 80.0 MB`, quietMs: now - at, restMs: sized ? Math.round((at * (80 - loaded)) / loaded) : null } : null };
+	};
+	const pdf = "https://papers.example.edu/slow.pdf";
+	const steady = build(arriving(3));
+	assert.equal((await steady.wait(7, 15000, pdf)).ok, true, "a PDF that is still arriving is waited for");
+	assert.equal(steady.elapsed(), 27000);
+	const stalled = build(arriving(3, { stops: 9000 }));
+	await assert.rejects(() => stalled.wait(7, 15000, pdf), /^Error: The PDF has not finished downloading \(27\.0 of 80\.0 MB so far, and nothing more for 9 seconds\)\.$/, "and what is told is that it has not arrived, not that it failed");
+	assert.equal(stalled.elapsed(), 19000, "a download that stops is waited for 10 s more");
+	const early = build(arriving(3, { stops: 2000 }));
+	await assert.rejects(() => early.wait(7, 15000, pdf), /has not finished downloading/);
+	assert.equal(early.elapsed(), 15000, "one that stops early gets the usual wait and no more");
+	const tooSlow = build(arriving(1));
+	await assert.rejects(() => tooSlow.wait(7, 15000, pdf), /has not finished downloading \(14\.0 of 80\.0 MB so far\)/);
+	assert.equal(tooSlow.elapsed(), 15000, "nobody is kept waiting for one that can't be here within 70 s");
+	const endless = build(arriving(1, { sized: false }));
+	await assert.rejects(() => endless.wait(7, 15000, pdf), /has not finished downloading/);
+	assert.equal(endless.elapsed(), 70000, "a PDF of unknown size is waited for as long as a slow site");
 
 	const viewer = await readFile(new URL("../packages/browser-extension/src/pdf-viewer.ts", import.meta.url), "utf8");
 	assert.match(viewer, /document\.body\?\.setAttribute\(PDF_FETCHING_FROM_SITE_ATTRIBUTE, "true"\);[\s\S]{0,400}type: "pdf-viewer:load-authorized-source"[\s\S]{0,200}finally \{[\s\S]{0,120}document\.body\?\.removeAttribute\(PDF_FETCHING_FROM_SITE_ATTRIBUTE\);/, "the viewer says so while the tab fetches the file, and stops saying so after");
