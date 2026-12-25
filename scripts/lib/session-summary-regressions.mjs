@@ -276,6 +276,15 @@ export async function runSessionSummaryRegressions({ installChromeStorageStub, c
 			assert.equal(stored(next, PAGES).has("page-of-older-version"), false);
 		}
 
+		// The list of pages an app read, which one day's development builds kept
+		// as a session, is removed here too, though it is known by its summary.
+		{
+			const memory = await oldDatabase([...variedSessions(), { ...variedSessions()[0], id: "s98-reads", connector: { client: "ChatGPT", titled: true, reads: true } }]);
+			assert.deepEqual((await start().listSessions()).sessions.map((session) => session.id).sort(), allIds);
+			assert.equal(stored(memory).has("s98-reads"), false);
+			assert.equal(summariesIn(memory).has("s98-reads"), false);
+		}
+
 		// Deleting reads no other conversation and no page of the one that goes.
 		{
 			const memory = await oldDatabase(variedSessions(), variedPages());
