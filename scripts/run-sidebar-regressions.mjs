@@ -1,3 +1,4 @@
+import "./lib/skip-idle-time.mjs"; // first, so everything after it uses the test clock
 import { runSidebarIncrementalRegressions } from "./lib/sidebar-incremental-regressions.mjs";
 import { runSidebarScrollRegressions } from "./lib/sidebar-scroll-regressions.mjs";
 import { runSidebarHistoryRegressions } from "./lib/sidebar-history-regressions.mjs";
