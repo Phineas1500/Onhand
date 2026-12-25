@@ -4600,18 +4600,20 @@ async function assertMarkLeavesRawFormulaWhole() {
 	const formula = "The density is \\(p(\\theta \\mid x)\\) for every value.";
 	const display = "Then \\[ E = mc^2 + \\frac{p^2}{2m} \\label{eq:energy} \\] holds.";
 	const lines = "So \\begin{align} a_1 = b + c \\\\[2pt] d_1 = e + f \\end{align} holds.";
-	for (const [text, quote, marked, drawn] of [
+	const indices = "\\[ P_{total} = P_{static} + P_{dynamic} + P_{short} + P_{leak} + P_{clock} \\]";
+	for (const [text, quote, marked, drawn, saved = quote] of [
 		// Quoted without the delimiters.
 		[formula, "p(\\theta \\mid x)", "\\(p(\\theta \\mid x)\\)", "drawn"],
-		[formula, "The density is $p(\\theta \\mid x)$", "The density is \\(p(\\theta \\mid x)\\)", "The density is drawn"],
-		["Then $$ E = mc^2 $$ holds.", "$$E = mc^2$$", "$$ E = mc^2 $$", "drawn"],
+		[formula, "The density is $p(\\theta \\mid x)$", "The density is \\(p(\\theta \\mid x)\\)", "The density is drawn", "The density is \\(p(\\theta \\mid x"],
+		["Then $$ E = mc^2 $$ holds.", "$$E = mc^2$$", "$$ E = mc^2 $$", "drawn", "E = mc^2"],
 		["Pay $$ and see \\(x + yz\\) there.", "x + yz", "\\(x + yz\\)", "drawn"],
-		["We have \\(a_1\\), \\(b_2\\) and \\(c_3\\) here.", "a_1, b_2 and c_3", "\\(a_1\\), \\(b_2\\) and \\(c_3\\)", "drawn, drawn and drawn"],
+		["We have \\(a_1\\), \\(b_2\\) and \\(c_3\\) here.", "a_1, b_2 and c_3", "\\(a_1\\), \\(b_2\\) and \\(c_3\\)", "drawn, drawn and drawn", "a_1\\), \\(b_2\\) and \\(c_3"],
 		// Quoted from or up to the middle of the formula.
 		[formula, "The density is \\(p(\\theta", "The density is \\(p(\\theta \\mid x)\\)", "The density is drawn"],
 		[formula, "x)\\) for every value", "\\(p(\\theta \\mid x)\\) for every value", "drawn for every value"],
 		[display, "E = mc^2", "\\[ E = mc^2 + \\frac{p^2}{2m} \\label{eq:energy} \\]", "drawn"],
 		[lines, "d_1 = e + f", "\\begin{align} a_1 = b + c \\\\[2pt] d_1 = e + f \\end{align}", "drawn"],
+		[`Then ${indices} holds.`, "P_{dynamic}", indices, "drawn"],
 		// Nothing to take in: no pair, words or a sentence between two shell "$$", prices, code.
 		["Run echo $$ and compare it.", "and compare it", "and compare it"],
 		["Run echo $$ twice, and then ps $$ again.", "twice, and then", "twice, and then"],
@@ -4622,45 +4624,35 @@ async function assertMarkLeavesRawFormulaWhole() {
 		const page = await createToolkitOnPageLoaded(60000, `<main><p id="tex">${text}</p></main>`);
 		const { result, element } = await page.mark(quote);
 		assert.equal(element.textContent, marked, `the mark for ${quote}`);
-		assert.equal(result.matchedText, marked, `${quote}: the saved words are those of the mark`);
+		assert.equal(result.matchedText, saved, `${quote}: the mark is still the mark of its quote`);
+		assert.equal(result.anchor.textQuote.exact, saved, `${quote}: and is saved with it`);
 		if (!drawn) continue;
 		drawWholeFormulas(page.dom.window.document);
 		assert.ok(element.isConnected, `${quote}: the mark stays when the formula is drawn`);
 		assert.equal(element.textContent, drawn, `${quote}: the formula is drawn inside the mark`);
 	}
 
-	// Saved with the words around the mark, not with those around the quote: the same
-	// formula in another row, further up by then, is not taken for it. The letters
-	// taken in can read as others ("²" as 2), be none of a to z, or be many.
-	const terms = (name) => Array.from({ length: 30 }, (_, index) => `${name}_${index}`).join(" + ");
-	for (const [quote, tex] of [
-		["d_1 = e + f", "\\begin{align} a_1 = b + c \\\\[2pt] d_1 = e + f \\end{align}"],
-		["k + m", "\\(x² + y² + k + m + u² + w²\\)"],
-		["k + m", "\\(ﬁ + ﬃ + k + m + ﬂ + ﬀ\\)"],
-		["k + m", "\\(αβ + γ + k + m + δ + ε\\)"],
-		["k + m", "\\(é + ü + k + m + ñ + ç\\)"],
-		["k + m", `\\(${terms("a")} + k + m + ${terms("b")}\\)`],
-	]) {
-		const rows = (...names) => `<main>${names.map((name) => `<p>The ${name} case gives ${tex} which is the ${name} rule.</p>`).join("")}</main>`;
-		const { result: saved } = await (await createToolkitOnPageLoaded(60000, rows("southern"))).mark(quote);
-		const { prefix, suffix } = saved.anchor.textQuote;
-		assert.match(prefix, /^the southern case gives$/i, `${tex}: the words before the mark`);
-		assert.match(suffix, /^which is the southern rule\.$/i, `${tex}: the words after the mark`);
-		const later = await createToolkitOnPageLoaded(60000, rows("northern", "southern"));
-		const { annotationId } = await later.toolkit.highlightText(saved.matchedText, { scrollIntoView: false, exactOnly: true, anchor: saved.anchor });
-		const paragraph = later.dom.window.document.querySelector(`[data-onhand-annotation-id="${annotationId}"]`).closest("p");
-		assert.match(paragraph.textContent, /^The southern case/, `${tex}: the saved mark goes back to its own row`);
+	// Several quotes from one formula, also with words beside it: each has one mark
+	// of its own, on the first page and on the one they are put back on.
+	const open = () => createToolkitOnPageLoaded(60000, `<main><p id="tex">${lines}</p></main>`);
+	const first = await open();
+	const later = await open();
+	const quotes = { "a_1 = b + c": "drawn", "d_1 = e + f": "drawn", "e + f \\end{align} holds": "drawn holds", "So \\begin{align} a_1": "So drawn holds" };
+	const ids = [];
+	for (const quote of Object.keys(quotes)) {
+		const { result } = await first.mark(quote);
+		const back = await later.toolkit.highlightText(result.matchedText, { scrollIntoView: false, exactOnly: true, reuseExisting: true, anchor: result.anchor });
+		ids.push(back.annotationId);
 	}
-
-	// A mark saved inside a formula, before marks took formulas in, on a page that
-	// has changed the words since: found by the words around it, and grown then.
-	const changed = await createToolkitOnPageLoaded(60000, "<p>The southern case gives \\(a + b + k + n + c + d\\) which is the southern rule.</p>");
-	const textQuote = { exact: "k + m", prefix: "The southern case gives \\(a + b +", suffix: "+ c + d\\) which is the southern rule." };
-	const recovered = await changed.toolkit.highlightText("k + m", { scrollIntoView: false, exactOnly: true, anchor: { surface: "html", textQuote } });
-	assert.equal(recovered.fallback, "context");
-	assert.equal(recovered.matchedText, "\\(a + b + k + n + c + d\\)");
-	assert.match(recovered.anchor.textQuote.prefix, /gives$/, "the words before a mark found by its context");
-	assert.match(recovered.anchor.textQuote.suffix, /^which/, "the words after a mark found by its context");
+	const marks = later.dom.window.document.querySelectorAll("[data-onhand-annotation-id]");
+	assert.deepEqual([...marks].map((mark) => mark.getAttribute("data-onhand-annotation-id")).sort(), [...ids].sort(), "one mark for each quote, none of them cut in two");
+	drawWholeFormulas(later.dom.window.document);
+	for (const [index, [quote, drawn]] of Object.entries(quotes).entries()) {
+		const asked = await later.toolkit.highlightText(quote, { scrollIntoView: false, reuseExisting: true });
+		assert.equal(asked.annotationId, ids[index], `${quote}: its own mark is found when it is asked for again`);
+		assert.equal(asked.matchedText, quote);
+		assert.equal([...marks].find((mark) => mark.getAttribute("data-onhand-annotation-id") === ids[index]).textContent, drawn, `${quote}: the mark holds the drawn formula`);
+	}
 }
 
 async function assertHiddenTabAnnotationCommandsSkipThrottledWaits() {

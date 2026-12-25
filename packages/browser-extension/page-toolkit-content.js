@@ -4156,14 +4156,6 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		return context;
 	};
 
-	// The words around a mark, in the text its quote was found in. The mark can hold more than the quote.
-	const readAnchorContextAround = (range, { text, positions, start, length }) => {
-		let end = start + length;
-		while (positions[start - 1]?.node === range.startContainer && positions[start - 1].offset >= range.startOffset) start -= 1;
-		while (positions[end]?.node === range.endContainer && positions[end].offset < range.endOffset) end += 1;
-		return extractHighlightAnchorContext(text, start, end - start);
-	};
-
 	const parseHtmlHighlightAnchor = (anchor) => {
 		if (!anchor || typeof anchor !== "object") return null;
 		if (anchor.surface && anchor.surface !== "html") return null;
@@ -4554,7 +4546,8 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		const isFormula = (tex) => {
 			const inner = tex.replace(/^\$\$|\$\$$/g, "");
 			if (!isMathLikeHighlightQuery(inner) && /\p{L}{2}/u.test(inner)) return false;
-			return !isProseDominantHighlightQuery(inner.replace(/\\[a-z]+\*?(?:\{[^{}]*\})?/gi, " "));
+			// The words of a command or in an index ("P_{total}") are no sentence.
+			return !isProseDominantHighlightQuery(inner.replace(/\\[a-z]+\*?(?:\{[^{}]*\})?|[_^]\{[^{}]*\}/gi, " "));
 		};
 		const formulaAround = (node, offset) => {
 			if (node.nodeType !== Node.TEXT_NODE || node.parentElement?.closest("pre, code")) return null;
@@ -4564,13 +4557,32 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 			}
 			return null;
 		};
+		// A mark that took a formula in can hold where another quote begins or ends:
+		// that quote's mark goes around it, for one cut in two would be there twice.
+		const markAround = (node, otherEnd) => {
+			let outermost = null;
+			for (let mark = node.parentElement; mark; mark = mark.parentElement) {
+				if (mark.hasAttribute("data-onhand-quote") && !mark.contains(otherEnd)) outermost = mark;
+			}
+			return outermost;
+		};
 		const { startContainer, startOffset, endContainer, endOffset } = range;
 		const first = formulaAround(startContainer, startOffset);
 		const last = formulaAround(endContainer, endOffset);
-		if (first) range.setStart(startContainer, first.start);
-		if (last) range.setEnd(endContainer, last.end);
-		return Boolean(first || last);
+		const markBefore = markAround(startContainer, endContainer);
+		const markAfter = markAround(endContainer, startContainer);
+		if (!first && !last && !markBefore && !markAfter) return null;
+		const whole = range.cloneRange();
+		if (markBefore) whole.setStartBefore(markBefore);
+		else if (first) whole.setStart(startContainer, first.start);
+		if (markAfter) whole.setEndAfter(markAfter);
+		else if (last) whole.setEnd(endContainer, last.end);
+		return whole;
 	};
+
+	// A mark that took a formula in is still the mark of its quote: two quotes from
+	// one formula are two marks, and each is saved and found again by its own words.
+	const getMarkText = (mark) => mark.getAttribute("data-onhand-quote") || getElementText(mark);
 
 	const wrapRangeInHighlight = (range, annotationId) => {
 		const highlight = document.createElement("span");
@@ -4738,7 +4750,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		return {
 			annotationId,
 			kind,
-			matchedText: getElementText(annotationElement).slice(0, 500) || normalizeText(rawQuery),
+			matchedText: getMarkText(annotationElement).slice(0, 500) || normalizeText(rawQuery),
 			container: summarizeElement(findAnnotationContainer(annotationElement)),
 			rect: rectToObject(annotationElement.getBoundingClientRect()),
 			scrollY: window.scrollY,
@@ -4759,7 +4771,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		for (const annotationElement of Array.from(document.querySelectorAll("[data-onhand-highlight-kind]"))) {
 			if (!(annotationElement instanceof Element)) continue;
 			if (!isVisible(annotationElement)) continue;
-			const text = getElementText(annotationElement);
+			const text = getMarkText(annotationElement);
 			if (!text) continue;
 			const lower = lowerText(text);
 			const searchText = normalizeHighlightSearchText(text);
@@ -5012,12 +5024,14 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 				fallback: options.fallback || "block-range",
 			});
 		}
-		const grown = takeInRawFormulas(range);
-		const anchorContext = (!grown && options.anchorContext) || readAnchorContextAround(range, options.foundIn);
 		const annotationId = nextAnnotationId();
-		const highlight = wrapRangeInHighlight(range, annotationId);
-		const matchedText = getElementText(highlight).slice(0, 500) || normalizeText(options.fallbackText || rawQuery);
-		applyHighlightAnchorAttributes(highlight, matchedText, { ...options, anchorContext });
+		const whole = takeInRawFormulas(range);
+		const quoted = document.createElement("span");
+		if (whole) quoted.appendChild(range.cloneContents());
+		const highlight = wrapRangeInHighlight(whole || range, annotationId);
+		if (whole) highlight.setAttribute("data-onhand-quote", getElementText(quoted));
+		const matchedText = getMarkText(highlight).slice(0, 500) || normalizeText(options.fallbackText || rawQuery);
+		applyHighlightAnchorAttributes(highlight, matchedText, options);
 		if (options.scrollIntoView !== false) {
 			highlight.scrollIntoView({ behavior: "auto", block: "center", inline: "nearest" });
 		}
@@ -5383,7 +5397,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 						scrollIntoView,
 						approximate: Boolean(chosen.mode.fallback),
 						fallback: chosen.mode.fallback,
-						foundIn: { ...chosen.mode, start: chosen.foundAt, length: chosen.mode.query.length },
+						anchorContext: extractHighlightAnchorContext(chosen.mode.text, chosen.foundAt, chosen.mode.query.length),
 						anchorOccurrence: occurrence,
 					});
 				}
@@ -5425,7 +5439,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 							scrollIntoView,
 							approximate: Boolean(mode.fallback),
 							fallback: mode.fallback,
-							foundIn: { ...mode, start: foundAt, length: mode.query.length },
+							anchorContext: extractHighlightAnchorContext(mode.text, foundAt, mode.query.length),
 							anchorOccurrence: occurrence,
 						});
 					}
@@ -5479,7 +5493,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 						scrollIntoView,
 						approximate: Boolean(mode.fallback),
 						fallback: mode.fallback || "table-row",
-						foundIn: { ...mode, start: foundAt, length: mode.query.length },
+						anchorContext: extractHighlightAnchorContext(mode.text, foundAt, mode.query.length),
 						anchorOccurrence: occurrence,
 					});
 				}
@@ -5548,7 +5562,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 						scrollIntoView,
 						approximate: Boolean(mode.fallback),
 						fallback: mode.fallback,
-						foundIn: { ...mode, start: foundAt, length: mode.query.length },
+						anchorContext: extractHighlightAnchorContext(mode.text, foundAt, mode.query.length),
 						anchorOccurrence: occurrence,
 					});
 				}
@@ -5637,12 +5651,11 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 					scrollIntoView,
 					approximate: true,
 					fallbackText: bestApproximateMatch.text,
-					foundIn: {
-						text: bestApproximateMatch.mappedText.text,
-						positions: bestApproximateMatch.mappedText.positions,
-						start: bestApproximateMatch.startIndex,
-						length: bestApproximateMatch.endIndex - bestApproximateMatch.startIndex,
-					},
+					anchorContext: extractHighlightAnchorContext(
+						bestApproximateMatch.mappedText.text,
+						bestApproximateMatch.startIndex,
+						bestApproximateMatch.endIndex - bestApproximateMatch.startIndex,
+					),
 					anchorOccurrence: occurrence,
 				});
 			}
@@ -5697,12 +5710,6 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 						fallback: "context",
 						fallbackText: htmlAnchor.exact || rawQuery,
 						anchorContext: { prefix: htmlAnchor.prefix, suffix: htmlAnchor.suffix },
-						foundIn: {
-							text: bestRecovery.mappedText.compactText,
-							positions: bestRecovery.mappedText.compactPositions,
-							start: bestRecovery.spanStart,
-							length: bestRecovery.spanLength,
-						},
 						anchorOccurrence: htmlAnchor.occurrence,
 					});
 				}
