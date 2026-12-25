@@ -80,11 +80,11 @@ async function assertTextFlows(helpers) {
 
 async function assertLongConversationsRest(helpers) {
 	const panel = await openPanel(helpers);
-	// 60 ms for each refresh: it may take a fifth of the time.
+	// 60 ms for each refresh: it may take a tenth of the time.
 	panel.reading = 60;
 	await panel.afterPoll();
 	const some = await panel.stream(6000);
-	assert.ok(some >= 17 && some <= 21, `a refresh of 60 ms comes every 300 ms (${some} in 6 s)`);
+	assert.ok(some >= 8 && some <= 11, `a refresh of 60 ms comes every 600 ms (${some} in 6 s)`);
 	// 200 ms: the rest would outlast a poll, so the polls are all there is.
 	panel.reading = 200;
 	await panel.afterPoll();
@@ -114,8 +114,8 @@ async function assertChangesDuringARefreshAreNotLost(helpers) {
 	panel.window.close();
 }
 
-// A changed answer is drawn as new elements, so a reader who has hold of it
-// keeps it until the next poll, as before.
+// The part of an answer that changes can be the one the reader has hold of, so
+// it is left alone until the next poll, as before.
 async function assertReaderKeepsHoldOfTheAnswer(helpers) {
 	const panel = await openPanel(helpers);
 	const { window, shadow } = panel;
@@ -143,6 +143,82 @@ async function assertReaderKeepsHoldOfTheAnswer(helpers) {
 	window.close();
 }
 
+// What an answer can hold, cut off at every point while it is written.
+const ANSWER = [
+	"## What the page says", "First **bold words**, *light words*, `code()` and [a link](https://example.org/a?b=1&c=2). [[cite:one]]",
+	"- a point with \\(a_1^2\\)\n- **another** point [[cite:two]]\n- a third", "| Pool | Oxygen |\n| --- | --- |\n| shallow | $x_1$ |\n| deep | much [[cite:one]] |",
+	"```js\nif (a < b) return \"|x|\";\n```", "1. one\n2. two", "> a quoted line", "$$\\frac{a}{b} = 1$$", "The last words, once more from the first source. [[cite:one,two]]",
+].join("\n\n");
+
+// The answer being written grows in place: at every step it reads exactly like
+// one drawn in one go, and what was there already keeps its elements.
+async function assertTheAnswerGrowsInPlace(helpers) {
+	const panel = await openPanel(helpers);
+	const whole = await openPanel(helpers);
+	const { state, shadow } = panel;
+	const action = (id) => ({ key: `highlight:${id}`, type: "annotation", annotationId: id, title: "Tide pools", url: "https://example.test/", citationText: `The passage called ${id}.` });
+	const refresh = (which) => which.window.__onhandSidebarTestHooks.requestState();
+	const turn = (which) => which.shadow.querySelector("[data-onhand-turn-id='streaming']");
+	const step = async (text) => {
+		state.messages[1].text = text;
+		await refresh(panel);
+		// Another turn in its place first, so that this one is drawn from nothing.
+		Object.assign(whole.state, structuredClone(state), { activeRequestId: "other", currentTurnId: "other", messages: [{ id: "user:other", text: "Other" }] });
+		await refresh(whole);
+		Object.assign(whole.state, structuredClone(state));
+		await refresh(whole);
+		assert.equal(turn(panel).outerHTML, turn(whole).outerHTML, `the answer after ${JSON.stringify(text.slice(-30))}`);
+	};
+	state.pageActions = [action("one"), action("two")];
+	await step("");
+	const kept = { answer: turn(panel), log: turn(panel).querySelector(".onhand-progress > summary"), sources: turn(panel).querySelector(".onhand-source-summary") };
+	kept.log.focus();
+	let added = 0;
+	new panel.window.MutationObserver((list) => {
+		for (const { addedNodes } of list) for (const node of addedNodes) added += node.nodeType === 1 ? 1 + node.querySelectorAll("*").length : 0;
+	}).observe(shadow.getElementById("messages"), { subtree: true, childList: true });
+	for (let end = 5; end < ANSWER.length; end += 5) await step(ANSWER.slice(0, end));
+	await step(ANSWER);
+	const chips = [...turn(panel).querySelectorAll(".onhand-cite")];
+	assert.ok(chips.length >= 5);
+	const elements = turn(panel).querySelectorAll("*").length;
+	assert.ok(added < elements * 5, `${added} elements were made for an answer of ${elements}, in ${Math.ceil(ANSWER.length / 5)} steps`);
+	await step(`${ANSWER} And`);
+	assert.deepEqual([...turn(panel).querySelectorAll(".onhand-cite")], chips, "a source button that is there can be pressed while text arrives");
+	for (const [name, node] of Object.entries(kept)) assert.ok(turn(panel).contains(node), `${name} keeps its element`);
+	assert.equal(shadow.activeElement, kept.log, "the focus stays");
+
+	// The connection dropped: the text is taken back and written again.
+	await step("");
+	await step("Once **more");
+	await step("Once **more** [[cite:two]]");
+	// Complete, and one of the turns now.
+	const paragraph = turn(panel).querySelector(".onhand-response > p");
+	state.turns = [...state.turns, { id: "streaming", userPrompt: "Continue", reply: "Once **more** [[cite:two]] and done.", activities: [], pageActions: state.pageActions, createdAt: state.messages[0].createdAt }];
+	Object.assign(state, { activeRequestId: null, messages: [], pageActions: [] });
+	for (const which of [panel, whole]) { Object.assign(which.state, structuredClone(state)); await refresh(which); }
+	assert.equal(turn(panel).outerHTML, turn(whole).outerHTML);
+	assert.equal(turn(panel).querySelector(".onhand-response > p"), paragraph, "a complete answer keeps its elements too");
+
+	// The next answer. A press on its step log does its work once, however often
+	// the text has grown.
+	Object.assign(state, { activeRequestId: "next", currentTurnId: "next", messages: [{ id: "user:next", text: "And then?" }, { id: "assistant:next", text: "", pending: true }] });
+	await refresh(panel);
+	const log = shadow.querySelector("[data-onhand-turn-id='next'] .onhand-progress");
+	for (const open of [false, true, false]) {
+		for (const word of ["More ", "and ", "more. "]) {
+			state.messages[1].text += word;
+			await refresh(panel);
+		}
+		log.querySelector("summary").click();
+		assert.equal(log.open, open);
+	}
+	await refresh(panel);
+	assert.equal(shadow.querySelector("[data-onhand-turn-id='next'] .onhand-progress"), log);
+	assert.equal(log.open, false, "a step log the reader closed stays closed");
+	for (const which of [panel, whole]) which.window.close();
+}
+
 async function assertHiddenAndClosedPanelsStayQuiet(helpers) {
 	const panel = await openPanel(helpers);
 	await panel.afterPoll();
@@ -165,6 +241,7 @@ export async function runSidebarStateChangeRegressions(helpers) {
 	await assertLongConversationsRest(helpers);
 	await assertChangesDuringARefreshAreNotLost(helpers);
 	await assertReaderKeepsHoldOfTheAnswer(helpers);
+	await assertTheAnswerGrowsInPlace(helpers);
 	await assertHiddenAndClosedPanelsStayQuiet(helpers);
 	console.log("Panel hears of changes: text in steps of about 80 ms, slow refreshes at the pace of the poll, urgent changes at once, nothing while idle");
 }

@@ -18895,7 +18895,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 			} catch (error) {
 				tabCaptureError = error?.message || String(error);
 			}
-			const { state: runtimeState, historyRevision, historyUnchanged } = await runtime.getSidebarState({
+			const { state: runtimeState, historyRevision, historyUnchanged, lastMessage } = await runtime.getSidebarState({
 				knownHistoryRevision: typeof message.knownHistoryRevision === "string" ? message.knownHistoryRevision : undefined,
 				activeUrl: resolvedTab?.url || "",
 			});
@@ -18944,6 +18944,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 				state,
 				historyRevision,
 				historyUnchanged,
+				lastMessage,
 			});
 			return;
 		}
