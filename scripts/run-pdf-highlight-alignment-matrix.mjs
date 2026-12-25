@@ -1084,20 +1084,27 @@ async function measureSideBySide(options, { zooms, documents }) {
 	const parts = await mkdtemp(join(tmpdir(), "onhand-pdf-alignment-slices-"));
 	const results = [];
 	let next = 0;
+	let failure = null;
 	const worker = async () => {
 		while (next < slices.length) {
 			const index = next++;
 			const folder = join(parts, String(index));
-			results[index] = await measureSlice(options, slices[index], folder);
-			for (const name of await readdir(folder)) if (name.endsWith(".png")) await copyFile(join(folder, name), join(options.out, name));
+			try {
+				results[index] = await measureSlice(options, slices[index], folder);
+				for (const name of await readdir(folder)) if (name.endsWith(".png")) await copyFile(join(folder, name), join(options.out, name));
+			} catch (error) {
+				failure ??= error;
+				next = slices.length;
+			}
 		}
 	};
 	try {
 		await rm(options.out, { recursive: true, force: true });
 		await mkdir(options.out, { recursive: true });
 		await Promise.all(Array.from({ length: Math.min(options.jobs, slices.length) }, worker));
+		// Only now: the slices still under way at a failure write to this folder too.
+		if (failure) throw failure;
 	} finally {
-		next = slices.length;
 		await rm(parts, { recursive: true, force: true }).catch(() => {});
 	}
 	return { cells: results.flatMap((result) => result.cells), dragProblems: results.flatMap((result) => result.dragProblems), skippedPrinted: results.map((result) => result.skippedPrinted).find(Boolean) || "" };
