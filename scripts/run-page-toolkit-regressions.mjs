@@ -892,8 +892,8 @@ async function assertSelectionInTheConnectedViewerIsFinal() {
 }
 
 // Looking into a tab's frames slept 150 ms for their contexts, which were
-// there already: about fifteen times, two seconds, before the first question
-// about a PDF. The wait ends when every frame has reported.
+// there already: eleven times, 1.7 seconds, before the first question about a
+// PDF. The wait ends when every frame has reported.
 async function assertFrameContextsAreNotWaitedForOnceReported() {
 	const declarations = await Promise.all(["collectDebuggerFrameTree", "withDebuggerFrameContexts"].map(loadBackgroundFunction));
 	const context = (id, frameId, name = "") => ["Runtime.executionContextCreated", { context: { id, name, auxData: { frameId } } }];
