@@ -87995,6 +87995,11 @@ var ONHAND_FREE_VISUAL_IMAGE_SMALL_BASE64_CHARS = 18e4;
 var ONHAND_FREE_VISUAL_IMAGE_MAX_EDGE_PX = 1440;
 var ONHAND_FREE_VISUAL_IMAGE_EDGE_STEPS = [1440, 1200, 960];
 var ONHAND_FREE_VISUAL_IMAGE_QUALITY_STEPS = [0.76, 0.66, 0.56];
+var MODEL_IMAGE_SMALL_BASE64_CHARS = 6e5;
+var MODEL_IMAGE_JPEG_QUALITY = 0.9;
+var CLAUDE_IMAGE_MAX_EDGE_PX = 3e3;
+var CLAUDE_IMAGE_MAX_BASE64_CHARS = 1e7;
+var CLAUDE_ROUTED_IMAGE_MAX_BASE64_CHARS = 5e6;
 var ONHAND_FREE_TIER_DEFAULT_BASE_URL = true ? "" : "";
 var ONHAND_FREE_BASE_URL_STORAGE_KEY = "onhandFreeTierBaseUrl";
 var ONHAND_FREE_TOKEN_STORAGE_KEY = "onhandFreeTierToken";
@@ -94776,7 +94781,67 @@ async function compressImageDataUrlForFreeTier(dataUrl) {
     }
   }
 }
-async function compressFreeTierVisualImageBlock(block, compressDataUrl = compressImageDataUrlForFreeTier) {
+async function jpegLosesColors(context, width, height, blob) {
+  const jpeg = await createImageBitmap(blob);
+  context.globalCompositeOperation = "difference";
+  context.drawImage(jpeg, 0, 0);
+  context.globalCompositeOperation = "source-over";
+  jpeg.close();
+  const { data } = context.getImageData(0, 0, width, height);
+  const columns = Math.ceil(width / 64);
+  const changed = new Uint16Array(columns * Math.ceil(height / 16));
+  for (let pixel = 0; pixel < width * height; pixel += 1) {
+    if (data[pixel * 4] + data[pixel * 4 + 1] + data[pixel * 4 + 2] <= 96) continue;
+    const tile = Math.floor(pixel / width / 16) * columns + Math.floor(pixel % width / 64);
+    changed[tile] += 1;
+    if (changed[tile] === 12) return true;
+  }
+  return false;
+}
+async function shrinkImageDataUrl(dataUrl, maxEdge = Infinity, maxChars = Infinity) {
+  const png = /^data:image\/png;/i.test(dataUrl);
+  if (!png && !(Number.isFinite(maxEdge) && /^data:image\/jpe?g;/i.test(dataUrl))) return dataUrl;
+  const size = dataUrlBase64Length(dataUrl);
+  if (size <= MODEL_IMAGE_SMALL_BASE64_CHARS) return dataUrl;
+  const image = await loadImageForFreeTierCompression(dataUrl);
+  try {
+    const dimensions = scaledImageDimensions(image?.width, image?.height, maxEdge);
+    if (!dimensions || !png && dimensions.width === image.width && size <= maxChars) return dataUrl;
+    const { width, height } = dimensions;
+    const canvas = new OffscreenCanvas(width, height);
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    const putOnWhite = () => {
+      context.globalCompositeOperation = "destination-over";
+      context.fillStyle = "#fff";
+      context.fillRect(0, 0, width, height);
+      context.globalCompositeOperation = "source-over";
+    };
+    const chars = (blob) => blob.size * 4 / 3;
+    context.drawImage(image, 0, 0, width, height);
+    const jpeg = await canvas.convertToBlob({ type: "image/jpeg", quality: MODEL_IMAGE_JPEG_QUALITY });
+    if (size <= maxChars && chars(jpeg) > (png ? size / 2 : size)) return dataUrl;
+    if (png) putOnWhite();
+    if (!png || !await jpegLosesColors(context, width, height, jpeg)) return await blobToDataUrl(jpeg);
+    if (size <= maxChars) return dataUrl;
+    for (const type of ["image/png", "image/jpeg"]) {
+      context.clearRect(0, 0, width, height);
+      context.drawImage(image, 0, 0, width, height);
+      if (type === "image/jpeg") putOnWhite();
+      const exact = await canvas.convertToBlob({ type, quality: 1 });
+      if (chars(exact) <= maxChars) return await blobToDataUrl(exact, type);
+    }
+    return await blobToDataUrl(await canvas.convertToBlob({ type: "image/jpeg", quality: MODEL_IMAGE_JPEG_QUALITY }));
+  } finally {
+    image?.close?.();
+  }
+}
+var compressedImageBlocks = /* @__PURE__ */ new WeakMap();
+function compressVisualImageBlock(block, compressDataUrl) {
+  const compressed = compressedImageBlocks.get(block) || compressVisualImageBlockOnce(block, compressDataUrl);
+  compressedImageBlocks.set(block, compressed);
+  return compressed;
+}
+async function compressVisualImageBlockOnce(block, compressDataUrl) {
   const dataUrl = imageDataUrlFromBlock(block);
   if (!dataUrl) return block;
   try {
@@ -94787,20 +94852,21 @@ async function compressFreeTierVisualImageBlock(block, compressDataUrl = compres
     return block;
   }
 }
-async function compressFreeTierVisualContextMessages(messages = [], compressDataUrl = compressImageDataUrlForFreeTier) {
+async function compressVisualContextMessages(messages = [], compressDataUrl = compressImageDataUrlForFreeTier, signal) {
   if (!messagesContainImage(messages)) return messages;
-  return await Promise.all(
-    messages.map(async (message) => {
-      const content = message?.content;
-      if (!Array.isArray(content)) return message;
-      const nextContent = await Promise.all(
-        content.map(
-          (block) => contentBlockIsImage(block) ? compressFreeTierVisualImageBlock(block, compressDataUrl) : block
-        )
-      );
-      return { ...message, content: nextContent };
-    })
-  );
+  const next = [];
+  for (const message of messages) {
+    if (!Array.isArray(message?.content)) {
+      next.push(message);
+      continue;
+    }
+    const content = [];
+    for (const block of message.content) {
+      content.push(contentBlockIsImage(block) && !signal?.aborted ? await compressVisualImageBlock(block, compressDataUrl) : block);
+    }
+    next.push({ ...message, content });
+  }
+  return next;
 }
 function contextContainsImage(context) {
   const messages = Array.isArray(context?.messages) ? context.messages : [];
@@ -94874,7 +94940,7 @@ function compactMessageForFreeTierVisualRoute(message, messageIndex, latestImage
   if (!Array.isArray(content)) return message;
   const nextContent = content.flatMap((block, blockIndex) => {
     if (contentBlockIsImage(block)) {
-      if (imageKeysToKeep.has(imageKeyForMessageBlock(messageIndex, blockIndex))) return [{ ...block }];
+      if (imageKeysToKeep.has(imageKeyForMessageBlock(messageIndex, blockIndex))) return [block];
       return [{ type: "text", text: "(older visual capture omitted from compacted Onhand Free image context)" }];
     }
     if (contentBlockIsText(block)) {
@@ -94965,10 +95031,15 @@ function compactFreeTierVisualContextMessages(messages = [], launcherParts = nul
   });
   return enforceFreeTierVisualTextBudget(compacted, latestImageIndex, settled);
 }
-async function transformFreeTierContextForModel(model2, messages, launcherParts = null) {
-  if (model2?.provider !== ONHAND_FREE_PROVIDER) return messages;
+async function transformContextForModel(model2, messages, signal, launcherParts = null) {
+  if (model2?.provider !== ONHAND_FREE_PROVIDER) {
+    const claude = /claude/i.test(String(model2?.id || ""));
+    const maxEdge = claude ? CLAUDE_IMAGE_MAX_EDGE_PX : Infinity;
+    const maxChars = !claude ? Infinity : model2.provider === ANTHROPIC_API_PROVIDER ? CLAUDE_IMAGE_MAX_BASE64_CHARS : CLAUDE_ROUTED_IMAGE_MAX_BASE64_CHARS;
+    return await compressVisualContextMessages(messages, (dataUrl) => shrinkImageDataUrl(dataUrl, maxEdge, maxChars), signal);
+  }
   const compacted = compactFreeTierVisualContextMessages(messages, launcherParts);
-  return await compressFreeTierVisualContextMessages(compacted);
+  return await compressVisualContextMessages(compacted, compressImageDataUrlForFreeTier, signal);
 }
 function imageAttachmentFromDataUrl(dataUrl, name = "visible-region.png") {
   const text = String(dataUrl || "").trim();
@@ -98236,8 +98307,10 @@ var __browserRuntimeTest = {
   compactFreeTierVisualContextMessagesForTest: compactFreeTierVisualContextMessages,
   buildLauncherPromptForTest: buildLauncherPrompt,
   buildLauncherPromptPartsForTest: buildLauncherPromptParts,
-  compressFreeTierVisualContextMessagesForTest: compressFreeTierVisualContextMessages,
+  compressFreeTierVisualContextMessagesForTest: compressVisualContextMessages,
+  transformContextForModelForTest: transformContextForModel,
   messagesContainImageForTest: messagesContainImage,
+  markedTabsForTest: markedTabs,
   getMissingApiKeyError,
   getApiKeyForProvider,
   getProviderModelOptions,
@@ -99794,6 +99867,25 @@ function isReviewableAnnotationAction(action) {
   if (!action || typeof action !== "object") return false;
   if (action.type === "note") return true;
   return action.type === "annotation" && (String(action.key || "").startsWith("highlight:") || action.label === "Highlighted text");
+}
+function pageAddress(url) {
+  return (onhandPdfViewerSourceUrl(url) || String(url || "")).replace(/#[^/]*$/, "");
+}
+function markedTabs(state2, marks, targetWindowId) {
+  const tabIds = marks.map((mark) => mark.tabId);
+  const inFront = pickActiveTab(state2, targetWindowId)?.id;
+  const rank = (tab) => tab.id === inFront ? tabIds.length : tabIds.lastIndexOf(tab.id);
+  return flattenTabs(state2).filter((tab) => tabIds.includes(tab.id)).sort((a, b) => rank(b) - rank(a));
+}
+function holdsMarks(page, marks) {
+  const markIds = new Set((page?.annotations || []).map((annotation) => annotation?.annotationId));
+  return marks.some((mark) => mark.annotationId && markIds.has(mark.annotationId));
+}
+function holdsOnlyPdfViewer(tab, html) {
+  return Boolean(onhandPdfViewerSourceUrl(tab?.url)) || /^<html\b[^>]*\sdata-onhand-inline-pdf-viewer=|<body\b[^>]*>\s*<embed\b[^>]*\stype="application\/pdf"[^>]*>\s*<\/body>/i.test(html || "");
+}
+function showsMarkedPage(tab, page, marks) {
+  return holdsMarks(page, marks) || marks.some((mark) => mark.url && pageAddress(mark.url) === pageAddress(tab?.url));
 }
 function getPublicActivities(activities = []) {
   return activities.filter((activity) => activity?.kind === "tool" && !isInternalToolName(activity.toolName || ""));
@@ -101755,7 +101847,7 @@ function createOnhandBrowserRuntime(host) {
         thinkingLevel: "off"
       },
       sessionId: telemetry.sessionId || telemetry.turnId,
-      transformContext: (messages) => transformFreeTierContextForModel(model2, messages),
+      transformContext: (messages, signal2) => transformContextForModel(model2, messages, signal2),
       getApiKey: (provider2) => resolveApiKey3(provider2),
       streamFn: (streamModel, streamContext, streamOptions = {}) => streamOnhandFast(streamModel, streamContext, {
         ...streamOptions,
@@ -102047,13 +102139,23 @@ function createOnhandBrowserRuntime(host) {
     if (finalError || !shouldAutoPersistReviewSnapshot(request2)) return;
     try {
       const labelBase = session.name || request2.displayPrompt || "Onhand review snapshot";
-      const result = await captureArtifact({
-        persist: true,
-        includeHtml: true,
-        includeScreenshot: true,
-        label: `Review snapshot: ${truncate2(labelBase, 96)}`
-      });
-      appendUniquePageAction(request2.pageActions, buildPageAction("browser_capture_state", { details: result }));
+      const marks = request2.pageActions.filter(isReviewableAnnotationAction);
+      for (const tab of markedTabs(await host.snapshotState(), marks, request2.targetWindowId)) {
+        const result = await captureArtifact({
+          persist: true,
+          includeHtml: true,
+          includeScreenshot: true,
+          label: `Review snapshot: ${truncate2(labelBase, 96)}`,
+          tabId: tab.id,
+          windowId: tab.windowId,
+          bringToFront: false
+        }, marks.filter((mark) => mark.tabId === tab.id)).catch((error2) => {
+          host.log?.("automatic review snapshot of one tab failed", error2);
+        });
+        if (!result?.persistedArtifact) continue;
+        appendUniquePageAction(request2.pageActions, buildPageAction("browser_capture_state", { details: result }));
+        return;
+      }
     } catch (error2) {
       host.log?.("automatic review snapshot capture failed", error2);
     }
@@ -103194,13 +103296,13 @@ ${notice}` : text;
     const title = String(page?.title || tab?.title || "page").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "page";
     return `artifact_${stamp}_${title}_${crypto.randomUUID().slice(0, 8)}`;
   }
-  async function captureArtifact(params = {}) {
-    const captureParams = withDefaultBrowserTarget(params);
+  async function captureArtifact(params = {}, marks = null) {
+    const captureParams = marks ? params : withDefaultBrowserTarget(params);
     const capture = await host.runCommand("capture_state", captureParams);
     const tab = capture?.tab || null;
     const page = capture?.page || null;
     let persistedArtifact = null;
-    if (params?.persist) {
+    if (params?.persist && (!marks || showsMarkedPage(tab, page, marks))) {
       let outerHTML = null;
       let screenshotDataUrl = null;
       if (params.includeHtml === true) {
@@ -103220,6 +103322,11 @@ ${notice}` : text;
           host.log?.("artifact screenshot capture failed", error2);
         }
       }
+      if (marks) {
+        const shown = flattenTabs(await host.snapshotState()).find((entry) => entry.id === tab.id);
+        const samePage = shown && (pageAddress(shown.url) === pageAddress(tab.url) || shown.status !== "loading" && holdsMarks((await host.runCommand("capture_state", captureParams))?.page, marks));
+        if (!samePage) return { tab, page, persistedArtifact };
+      }
       const now = nowIso();
       const artifact = {
         id: buildArtifactId(tab, page),
@@ -103232,6 +103339,7 @@ ${notice}` : text;
         outerHTML,
         screenshotDataUrl
       };
+      if (marks && !screenshotDataUrl && holdsOnlyPdfViewer(tab, outerHTML)) artifact.outerHTML = null;
       await putBrowserArtifact(artifact);
       if (activeRequest) {
         activeRequest.artifactIds = Array.from(/* @__PURE__ */ new Set([...activeRequest.artifactIds || [], artifact.id]));
@@ -105707,7 +105815,7 @@ Mark and answer from this text. Call browser_extract_content again only to conti
               thinkingLevel: "off"
             },
             sessionId: session.id,
-            transformContext: (messages) => transformFreeTierContextForModel(model2, messages, launcherPromptParts),
+            transformContext: (messages, signal) => transformContextForModel(model2, messages, signal, launcherPromptParts),
             getApiKey: (provider2) => resolveApiKey3(provider2),
             streamFn: (streamModel, streamContext, streamOptions = {}) => {
               const callRequest = activeRequest;

@@ -14669,8 +14669,16 @@ async function getDomOuterHtml(tabId) {
 	}
 }
 
+async function requireTabInFront(tabId) {
+	const tab = await chrome.tabs.get(tabId);
+	if (!tab.active) throw new Error("The reader is on another tab.");
+	return tab;
+}
+
+// bringToFront: false is for a picture that nobody asked for. The tab and the window stay as the reader
+// left them, so only a tab that is in front in its window has one.
 async function captureTabScreenshot(tabId, options = {}) {
-	const focusedTab = await focusTab(tabId);
+	const focusedTab = options.bringToFront === false ? await requireTabInFront(tabId) : await focusTab(tabId);
 	await delay(typeof options.delayMs === "number" ? options.delayMs : SCREENSHOT_DELAY_MS);
 	const format = options.format === "jpeg" ? "jpeg" : "png";
 	const quality =
@@ -18160,6 +18168,8 @@ async function handleCommandInner(name, args = {}) {
 			const tab = await resolveReadTargetTab(args);
 			return await withTabCommand(tab.id, async () => {
 				const screenshot = await captureTabScreenshot(tab.id, args);
+				// captureVisibleTab takes the tab that is in front by now.
+				if (args.bringToFront === false) await requireTabInFront(tab.id);
 				return {
 					tab: simplifyTab(screenshot.tab),
 					dataUrl: screenshot.dataUrl,

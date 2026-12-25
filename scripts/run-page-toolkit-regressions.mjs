@@ -135,6 +135,50 @@ async function assertDetachedPdfViewerOpenRouting() {
 	);
 }
 
+// The copy that Onhand saves by itself after an answer comes with a picture of the page. The reader may be on
+// another tab or in another app by then, and is left there. A picture that was asked for brings its tab to the front.
+async function assertPictureNobodyAskedForMovesNoTab() {
+	const names = ["focusTab", "requireTabInFront", "captureTabScreenshot"];
+	const declarations = await Promise.all(names.map((name) => loadBackgroundFunction(name)));
+	const make = ({ active = true, debuggerWorks = true } = {}) => {
+		const moved = [];
+		const tab = { id: 7, windowId: 3, active };
+		const chrome = {
+			tabs: {
+				get: async () => ({ ...tab }),
+				update: async (id, change) => { moved.push(change); Object.assign(tab, change); },
+				captureVisibleTab: async () => "data:image/png;base64,VISIBLE",
+			},
+			windows: { update: async (id, change) => { moved.push(change); } },
+		};
+		const withDebugger = async (tabId, fn) => {
+			if (!debuggerWorks) throw new Error("Cannot attach to this target.");
+			return await fn({ send: async () => ({ data: "PICTURE" }) });
+		};
+		const capture = new Function("chrome", "withDebugger", "delay", "clampNumber", "isChromeWebStoreUrl", "createUnreadableTabError", "SCREENSHOT_DELAY_MS", `${declarations.join("\n")}\nreturn captureTabScreenshot;`)(
+			chrome, withDebugger, async () => {}, (value) => value, () => false, () => new Error("unreadable"), 0,
+		);
+		return { capture, moved };
+	};
+	for (const debuggerWorks of [true, false]) {
+		const inFront = make({ debuggerWorks });
+		assert.match((await inFront.capture(7, { bringToFront: false })).dataUrl, /^data:image\/png;base64,/);
+		assert.deepEqual(inFront.moved, [], "no window comes to the front");
+		const behind = make({ active: false, debuggerWorks });
+		await assert.rejects(behind.capture(7, { bringToFront: false }), /on another tab/);
+		assert.deepEqual(behind.moved, [], "no tab comes to the front");
+		const asked = make({ active: false, debuggerWorks });
+		assert.ok((await asked.capture(7)).dataUrl);
+		assert.deepEqual(asked.moved, [{ focused: true }, { active: true }]);
+	}
+	const source = await readSourceFile("packages/browser-extension/background.js");
+	assert.match(
+		source.slice(source.indexOf('case "capture_screenshot": {')),
+		/captureTabScreenshot\(tab\.id, args\);[\s\S]{0,120}if \(args\.bringToFront === false\) await requireTabInFront\(tab\.id\);/,
+		"the tab is still in front once the picture is taken, or the picture may be of another tab",
+	);
+}
+
 async function assertRemoveAnnotationsTargetsSingleMarks() {
 	const { dom, toolkit } = await createToolkit(
 		`<main><p>The actual failure was due to aeroelastic flutter. Heavy cross winds drove the bridge into oscillations at its resonant frequency.</p></main>`,
@@ -8164,6 +8208,7 @@ async function main() {
 	await assertFramedNoteKeepsItsWordsOutOfThePage();
 	await assertFramedNoteIsLaidOutOnAHiddenTab();
 	await assertFramedNoteWordsWaitInTheExtension();
+	await assertPictureNobodyAskedForMovesNoTab();
 
 	console.log("Page toolkit regressions: PASS");
 }
