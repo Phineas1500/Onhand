@@ -32,19 +32,27 @@ function pdfWith(...pages) {
 	return Buffer.from(`${pdf}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`, "latin1");
 }
 
-// Another question about the page downloads its linked PDFs only when their
-// text is not in memory any more. Requests are counted, not timed.
+// Another question about the page reads its linked PDFs only when they changed
+// or their text is not in memory any more. A file counts when it is read: one
+// request for each is made every time, as the browser's cache may answer it.
 export async function runLinkedPdfRegressions() {
 	const originalFetch = globalThis.fetch;
 	const requests = [];
 	const files = new Map();
-	globalThis.fetch = async (url, { signal } = {}) => {
-		const request = { url, signal };
+	const versions = new Map();
+	globalThis.fetch = async (address, { signal } = {}) => {
+		const url = address.replace(/#.*$/, "");
+		const request = { url, signal, read: false };
 		requests.push(request);
-		return await files.get(url)(request);
+		const response = await files.get(url)(request);
+		const { redirectedTo = url, ...headers } = versions.get(url);
+		for (const [name, value] of Object.entries(headers)) response.headers.set(name, value);
+		const { body } = response;
+		return Object.defineProperties(response, { url: { value: redirectedTo }, body: { get() { request.read = true; return body; } } });
 	};
-	const serve = (name, answer) => {
+	const serve = (name, answer, version = { etag: `"${versions.size}-${requests.length}"` }) => {
 		const url = `https://course.test/${name}.pdf`;
+		versions.set(url, version);
 		files.set(url, Buffer.isBuffer(answer) ? () => new Response(answer) : answer);
 		return { title: name, url };
 	};
@@ -65,7 +73,7 @@ export async function runLinkedPdfRegressions() {
 	const requestsDuring = async (run) => {
 		const before = requests.length;
 		const result = await run();
-		return { result, count: requests.length - before };
+		return { result, count: requests.slice(before).filter((request) => request.read).length };
 	};
 	try {
 		forgetLinkedPdfText();
@@ -74,7 +82,9 @@ export async function runLinkedPdfRegressions() {
 		assert.equal(first.count, 5);
 		assert.equal(pagesFound(first.result)[0], "pruning#2");
 		const again = await requestsDuring(() => search(lectures, "pruning technique"));
-		assert.equal(again.count, 0, "a second search of the same linked PDFs downloads none of them");
+		assert.equal(again.count, 0, "a second search of the same linked PDFs reads none of them");
+		assert.equal(requests.length, 10);
+		assert.ok(requests.slice(5).every((request) => request.signal.aborted), "and stops their downloads");
 		assert.deepEqual(again.result, first.result, "and answers the same");
 		const other = await requestsDuring(() => search([{ title: "Week 3", url: `${lectures[2].url}#page=2` }], "momentum technique"));
 		assert.equal(other.count, 0, "another question, link text and place in the file still use the kept text");
@@ -86,19 +96,28 @@ export async function runLinkedPdfRegressions() {
 		assert.match(read.retrievalCandidates[0].matches[0].excerpt, /[^\0-\xff]/);
 		assert.deepEqual(await search([marks], "words"), read);
 
-		// Old text goes ten minutes after the download, used in between or not.
-		await wait(9 * 60 * 1000);
+		// A replaced file is read at once, by whichever header tells.
 		serve("pruning", pdfWith("Rewritten lecture about quantization"));
-		assert.equal((await requestsDuring(() => search([lectures[1]], "pruning technique"))).count, 0);
-		// Timers stand still while the computer sleeps, but the clock moves on.
-		const { now } = Date;
-		Date.now = () => now() + 60 * 1000;
-		assert.equal((await requestsDuring(() => search([lectures[2]], "momentum technique"))).count, 1);
-		Date.now = now;
-		await wait(60 * 1000);
-		const replaced = await requestsDuring(() => search([lectures[1]], "quantization lecture"));
-		assert.equal(replaced.count, 1, "a file replaced at its address is read again after ten minutes");
+		const replaced = await requestsDuring(() => search(lectures, "quantization lecture"));
+		assert.equal(replaced.count, 1, "only the file that was replaced is read again");
 		assert.deepEqual(pagesFound(replaced.result), ["pruning#1"]);
+		const day = "Mon, 05 Jan 2026 10:00:00 GMT";
+		const versionsOfOne = [[{ "last-modified": day }, 1], [{ "last-modified": day }, 0], [{ "last-modified": day, "content-length": "900" }, 1], [{ "last-modified": "Tue, 06 Jan 2026 10:00:00 GMT", "content-length": "900" }, 1], [{}, 1], [{}, 1], [{ "content-length": "900" }, 1], [{ "content-length": "900" }, 1]];
+		for (const [version, count] of versionsOfOne) {
+			const source = serve("dated", pdfWith("Dated lecture"), version);
+			assert.equal((await requestsDuring(() => search([source], "dated lecture"))).count, count, JSON.stringify(version));
+		}
+		// Another file can have the same ETag. Storage sites sign each redirect anew.
+		for (const [redirectedTo, count] of [["https://files.test/1.pdf?signature=a", 1], ["https://files.test/1.pdf?signature=b", 0], ["https://files.test/2.pdf?signature=c", 1]]) {
+			const source = serve("moved", pdfWith("Moved lecture"), { redirectedTo, etag: '"1"' });
+			assert.equal((await requestsDuring(() => search([source], "moved lecture"))).count, count, redirectedTo);
+		}
+		// Text goes ten minutes after the download, used in between or not.
+		await wait(9 * 60 * 1000);
+		assert.equal((await requestsDuring(() => search([lectures[2]], "momentum technique"))).count, 0);
+		await wait(60 * 1000);
+		assert.equal((await requestsDuring(() => search([lectures[2]], "momentum technique"))).count, 1);
+		const { now } = Date;
 
 		// A file that could not be read is asked for again, not remembered as empty.
 		const good = pdfWith("Entropy measures surprise");
@@ -120,10 +139,10 @@ export async function runLinkedPdfRegressions() {
 		// A connection closed early without an error can leave a file that opens
 		// in part: one saved for the web has a trailer near its start as well.
 		const whole = Buffer.from(pdfWith("Entropy measures surprise", "Closing words on perplexity").toString("latin1").replace("\n", "\ntrailer\n<< /Root 1 0 R >>\n"), "latin1");
-		const partly = serve("partly", whole.subarray(0, whole.indexOf("8 0 obj")));
+		const partly = serve("partly", whole.subarray(0, whole.indexOf("8 0 obj")), { etag: "one" });
 		const part = await search([partly], "closing perplexity");
 		assert.deepEqual([part.readableSourceCount, pagesFound(part)], [1, []], "the cut file opens without its last page's text");
-		serve("partly", whole);
+		serve("partly", whole, { etag: "one" });
 		assert.deepEqual(pagesFound(await search([partly], "closing perplexity")), ["partly#2"], "half a file is not kept as the whole one");
 		// A scan has no text however often it is read, so that is kept.
 		const scan = serve("scan", pdfWith("", ""));
@@ -131,6 +150,13 @@ export async function runLinkedPdfRegressions() {
 		const scanAgain = await requestsDuring(() => search([scan], "entropy"));
 		assert.equal(scanAgain.count, 0);
 		assert.equal(scanAgain.result.readableSourceCount, 1);
+		// Searches at once ask for it together. Stopping the download fails none of
+		// them, also when the one that started it has run out of time.
+		serve("scan", async () => { await wait(2000); return new Response(pdfWith("", "")); }, versions.get(scan.url));
+		const asking = requests.length;
+		const together = await requestsDuring(() => Promise.all([1000, 5000, 5000].map((overallTimeoutMs) => search([scan], "entropy", { overallTimeoutMs }))));
+		assert.deepEqual(together.result.map((result) => result.readableSourceCount), [0, 1, 1]);
+		assert.deepEqual([together.count, requests.length - asking], [0, 1]);
 
 		// Two searches at once share a download, and each keeps its own deadline.
 		const shared = held(good);
@@ -192,6 +218,10 @@ export async function runLinkedPdfRegressions() {
 		late.release();
 		await reading;
 		assert.equal((await requestsDuring(() => search([secret, lateSource], "entropy"))).count, 2, "forgetting drops what is kept and what was being read");
+		// Also while the server is asked whether the file is still the same.
+		const asked = requestsDuring(() => search([secret], "entropy"));
+		forgetLinkedPdfText();
+		assert.equal((await asked).count, 1);
 
 		// Five million bytes at most: four of these books, 1.2 million each.
 		const books = Array.from({ length: 5 }, (_, book) => serve(`book${book}`, pdfWith(...Array.from({ length: 50 }, (_, page) => `Chapter${page} ${"~".repeat(99)}`))));

@@ -84964,12 +84964,12 @@ function dropKeptText(key) {
   keptTexts.delete(key);
   keptBytes -= kept.bytes.length;
 }
-function keepText(key, pages) {
+function keepText(key, pages, version2) {
   dropKeptText(key);
   const bytes = new TextEncoder().encode(pages.map((page) => page.text).join(PAGE_BREAK));
   if (keptBytes + bytes.length > MAX_KEPT_TEXT_BYTES) return;
   keptBytes += bytes.length;
-  keptTexts.set(key, { bytes, readAt: Date.now(), dropTimer: setTimeout(() => dropKeptText(key), KEPT_TEXT_LIFE_MS) });
+  keptTexts.set(key, { bytes, version: version2, dropTimer: setTimeout(() => dropKeptText(key), KEPT_TEXT_LIFE_MS) });
 }
 function keptPages(kept) {
   return new TextDecoder().decode(kept.bytes).split(PAGE_BREAK).map((text, index) => ({ pageNumber: index + 1, text }));
@@ -84979,9 +84979,9 @@ function forgetLinkedPdfText() {
   activeReads.clear();
 }
 function startPdfRead(key, source, search) {
-  const read = { controller: new AbortController(), searches: /* @__PURE__ */ new Set(), whole: false };
-  read.pages = readPdfPages(source, search.fetchTimeoutMs, search.maxPdfBytes, read).then((pages) => {
-    if (read.whole && activeReads.get(key) === read) keepText(key, pages);
+  const read = { controller: new AbortController(), searches: /* @__PURE__ */ new Set(), version: "" };
+  read.pages = readPdfPages(source, search.fetchTimeoutMs, search.maxPdfBytes, read, search.privateWindow ? void 0 : key).then((pages) => {
+    if (read.version && activeReads.get(key) === read) keepText(key, pages, read.version);
     return pages;
   }).finally(() => {
     if (activeReads.get(key) === read) activeReads.delete(key);
@@ -85008,8 +85008,6 @@ function waitForPdfRead(read, search) {
 async function linkedPdfPages(source, search) {
   const key = source.url.replace(/#.*$/, "");
   if (search.privateWindow) return await waitForPdfRead(startPdfRead(key, source, search), search);
-  const kept = keptTexts.get(key);
-  if (kept && Date.now() - kept.readAt < KEPT_TEXT_LIFE_MS) return keptPages(kept);
   const shared = activeReads.get(key);
   if (!shared) {
     const read = startPdfRead(key, source, search);
@@ -85023,10 +85021,14 @@ async function linkedPdfPages(source, search) {
     return await linkedPdfPages(source, search);
   }
 }
+function fileVersion({ headers, url }) {
+  const [etag, modified, length] = ["etag", "last-modified", "content-length"].map((name) => headers.get(name) || "");
+  return etag || modified ? `${url.replace(/\?.*$/, "")} ${etag} ${modified} ${length}` : "";
+}
 function hasPdfEnd(data) {
   return new TextDecoder("latin1").decode(data.subarray(-1024)).includes("%%EOF");
 }
-async function readPdfPages(source, fetchTimeoutMs, maxPdfBytes, read) {
+async function readPdfPages(source, fetchTimeoutMs, maxPdfBytes, read, key) {
   const controller = new AbortController();
   let timeoutTriggered = false;
   let corpusDeadlineTriggered = false;
@@ -85062,10 +85064,16 @@ async function readPdfPages(source, fetchTimeoutMs, maxPdfBytes, read) {
   try {
     const response = await fetch(source.url, { credentials: "omit", signal: controller.signal });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const version2 = fileVersion(response);
+    const kept = key && keptTexts.get(key);
+    if (version2 && kept && kept.version === version2) {
+      controller.abort();
+      return keptPages(kept);
+    }
     const data = await readResponseBytes(response, controller, maxPdfBytes);
     clearTimeout(timeoutId);
     enforceCorpusDeadline();
-    read.whole = hasPdfEnd(data);
+    if (hasPdfEnd(data)) read.version = version2;
     loadingTask = __webpack_exports__getDocument({ data });
     const document2 = await loadingTask.promise;
     enforceCorpusDeadline();

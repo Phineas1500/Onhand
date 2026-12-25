@@ -84,7 +84,7 @@ await measure(sources, largestRequest, "rank", 8);
 // Exercise the whole local search with PDF.js. Only the network is stubbed.
 const originalFetch = globalThis.fetch;
 try {
-	globalThis.fetch = async () => new Response(data);
+	globalThis.fetch = async () => new Response(data, { headers: { etag: '"1"' } });
 	await measure(sources, slots, "parse + rank");
 	await measure(sources, slots, "second question");
 } finally {

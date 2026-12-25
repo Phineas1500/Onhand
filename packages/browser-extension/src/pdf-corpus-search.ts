@@ -14,10 +14,10 @@ const DEFAULT_MAX_PDF_BYTES = 40 * 1024 * 1024;
 const DEFAULT_CORPUS_SEARCH_TIMEOUT_MS = 30000;
 
 // One question can search the same linked PDFs twice, and the next question about
-// the page searches them again. Their text stays in memory for ten minutes after
-// the download, so a file replaced at the same address is not answered from old
-// text for longer than that. The download carries no sign-in, so the text is what
-// anyone with the link can read.
+// the page searches them again. Their text stays in memory for ten minutes, and is
+// used when the server or the browser's cache answers with the same version of the
+// file. The download carries no sign-in, so the text is what anyone with the link
+// can read.
 const KEPT_TEXT_LIFE_MS = 10 * 60 * 1000;
 const MAX_KEPT_TEXT_BYTES = 5_000_000;
 
@@ -243,8 +243,8 @@ async function readResponseBytes(response: Response, controller: AbortController
 
 type CorpusSearch = { controller: AbortController; deadlineAt: number; fetchTimeoutMs: number; maxPdfBytes: number; privateWindow: boolean };
 // One download, and the searches waiting for it.
-type PdfRead = { controller: AbortController; searches: Set<CorpusSearch>; whole: boolean; pages: Promise<PdfCorpusPage[]> };
-type KeptText = { bytes: Uint8Array; readAt: number; dropTimer: ReturnType<typeof setTimeout> };
+type PdfRead = { controller: AbortController; searches: Set<CorpusSearch>; version: string; pages: Promise<PdfCorpusPage[]> };
+type KeptText = { bytes: Uint8Array; version: string; dropTimer: ReturnType<typeof setTimeout> };
 
 const activeReads = new Map<string, PdfRead>();
 const keptTexts = new Map<string, KeptText>();
@@ -260,7 +260,7 @@ function dropKeptText(key: string) {
 	keptBytes -= kept.bytes.length;
 }
 
-function keepText(key: string, pages: PdfCorpusPage[]) {
+function keepText(key: string, pages: PdfCorpusPage[], version: string) {
 	dropKeptText(key);
 	// Bytes, not strings: one for most characters, where a string takes two for
 	// all of a page with a single bullet or curly quote in it.
@@ -269,7 +269,7 @@ function keepText(key: string, pages: PdfCorpusPage[]) {
 	// push out the first ones just before the next question asks for them.
 	if (keptBytes + bytes.length > MAX_KEPT_TEXT_BYTES) return;
 	keptBytes += bytes.length;
-	keptTexts.set(key, { bytes, readAt: Date.now(), dropTimer: setTimeout(() => dropKeptText(key), KEPT_TEXT_LIFE_MS) });
+	keptTexts.set(key, { bytes, version, dropTimer: setTimeout(() => dropKeptText(key), KEPT_TEXT_LIFE_MS) });
 }
 
 function keptPages(kept: KeptText): PdfCorpusPage[] {
@@ -283,9 +283,9 @@ export function forgetLinkedPdfText() {
 }
 
 function startPdfRead(key: string, source: PdfCorpusSource, search: CorpusSearch) {
-	const read = { controller: new AbortController(), searches: new Set(), whole: false } as PdfRead;
-	read.pages = readPdfPages(source, search.fetchTimeoutMs, search.maxPdfBytes, read).then((pages) => {
-		if (read.whole && activeReads.get(key) === read) keepText(key, pages);
+	const read = { controller: new AbortController(), searches: new Set(), version: "" } as PdfRead;
+	read.pages = readPdfPages(source, search.fetchTimeoutMs, search.maxPdfBytes, read, search.privateWindow ? undefined : key).then((pages) => {
+		if (read.version && activeReads.get(key) === read) keepText(key, pages, read.version);
 		return pages;
 	}).finally(() => {
 		if (activeReads.get(key) === read) activeReads.delete(key);
@@ -315,9 +315,6 @@ async function linkedPdfPages(source: PdfCorpusSource, search: CorpusSearch): Pr
 	const key = source.url.replace(/#.*$/, "");
 	// Text from a private window stays out of the memory all windows share.
 	if (search.privateWindow) return await waitForPdfRead(startPdfRead(key, source, search), search);
-	const kept = keptTexts.get(key);
-	// Timers stand still while the computer sleeps, so look at the time as well.
-	if (kept && Date.now() - kept.readAt < KEPT_TEXT_LIFE_MS) return keptPages(kept);
 	const shared = activeReads.get(key);
 	if (!shared) {
 		const read = startPdfRead(key, source, search);
@@ -333,12 +330,20 @@ async function linkedPdfPages(source: PdfCorpusSource, search: CorpusSearch): Pr
 	}
 }
 
+// What tells one version of a file from the next, or nothing if the server
+// does not say. Such a file is read every time. An ETag belongs to one address, so
+// where a redirect led counts too, without the signature that is new each time.
+function fileVersion({ headers, url }: Response) {
+	const [etag, modified, length] = ["etag", "last-modified", "content-length"].map((name) => headers.get(name) || "");
+	return etag || modified ? `${url.replace(/\?.*$/, "")} ${etag} ${modified} ${length}` : "";
+}
+
 // A connection closed early can leave a file that PDF.js still opens in part.
 function hasPdfEnd(data: Uint8Array) {
 	return new TextDecoder("latin1").decode(data.subarray(-1024)).includes("%%EOF");
 }
 
-async function readPdfPages(source: PdfCorpusSource, fetchTimeoutMs: number, maxPdfBytes: number, read: PdfRead) {
+async function readPdfPages(source: PdfCorpusSource, fetchTimeoutMs: number, maxPdfBytes: number, read: PdfRead, key?: string) {
 	// Corpus candidates are normally public course/paper PDFs. Cross-origin
 	// credentialed fetches from an extension worker are rejected by many servers
 	// that otherwise serve the PDF, so keep the batch path credential-free. An
@@ -378,10 +383,16 @@ async function readPdfPages(source: PdfCorpusSource, fetchTimeoutMs: number, max
 	try {
 		const response = await fetch(source.url, { credentials: "omit", signal: controller.signal });
 		if (!response.ok) throw new Error(`HTTP ${response.status}`);
+		const version = fileVersion(response);
+		const kept = key && keptTexts.get(key);
+		if (version && kept && kept.version === version) {
+			controller.abort();
+			return keptPages(kept);
+		}
 		const data = await readResponseBytes(response, controller, maxPdfBytes);
 		clearTimeout(timeoutId);
 		enforceCorpusDeadline();
-		read.whole = hasPdfEnd(data);
+		if (hasPdfEnd(data)) read.version = version;
 		// The corpus path extracts text only. Supplying browser font/CMap URLs makes
 		// PDF.js's display-layer fetch helper read `document.baseURI`, which does not
 		// exist in an MV3 service worker. Embedded text extraction works without
