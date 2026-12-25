@@ -16124,7 +16124,13 @@ async function main() {
 	console.log("Browser runtime regressions: PASS");
 }
 
-main().catch((error) => {
-	console.error(error?.stack || error?.message || String(error));
-	process.exitCode = 1;
-});
+main()
+	.then(() => {
+		// Fixtures leave timers of up to a minute running (a site that never
+		// answers), which kept the process open long after the last test.
+		process.exit(process.exitCode || 0);
+	})
+	.catch((error) => {
+		console.error(error?.stack || error?.message || String(error));
+		process.exit(1);
+	});

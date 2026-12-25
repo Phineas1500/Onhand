@@ -328,7 +328,12 @@ async function main() {
 	console.log(`events: ${Object.values(EXPECTED_EVENTS).join(", ")}`);
 }
 
-main().catch((error) => {
-	console.error(error.message);
-	process.exit(1);
-});
+main()
+	.then(() => {
+		// The pages' own timers keep their JSDOM windows, and so the process, open.
+		process.exit(process.exitCode || 0);
+	})
+	.catch((error) => {
+		console.error(error.message);
+		process.exit(1);
+	});
