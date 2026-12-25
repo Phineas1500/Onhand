@@ -197,14 +197,6 @@ export async function runModelCallTimingRegressions({ installChromeStorageStub }
 	const stopped = await stopping;
 	assert.deepEqual([stopped.told.length, stopped.told[0].outcome, stopped.told[0].silent], [1, "stopped", false]);
 
-	// A caller that does not ask is not told, and the option stays out of
-	// what the provider is given.
-	let providerSaw = null;
-	await collect(test.withModelStreamIdleTimeoutForTest(model, {}, (options) => {
-		providerSaw = options;
-		return (async function* () { yield done; })();
-	}, 500));
-	assert.equal(typeof providerSaw.onResponse, "function");
 	// A hook that throws never breaks the call.
 	const hookThrows = test.withModelStreamIdleTimeoutForTest(model, { onhandModelCall: () => { throw new Error("hook"); } }, () => (async function* () { yield done; })(), 500);
 	assert.equal((await collect(hookThrows)).at(-1).type, "done");

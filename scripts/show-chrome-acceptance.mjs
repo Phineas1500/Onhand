@@ -637,8 +637,6 @@ function buildPlan(args) {
 			cases: suite.cases.map((testCase) => ({
 				...testCase,
 				prompt: hydrate(testCase.prompt, args.runId),
-				expected: testCase.expected.map((line) => hydrate(line, args.runId)),
-				steps: Array.isArray(testCase.steps) ? testCase.steps.map((line) => hydrate(line, args.runId)) : testCase.steps,
 			})),
 		})),
 	};

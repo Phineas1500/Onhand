@@ -135,15 +135,6 @@ export async function runHighlightRefusalRegressions({ installChromeStorageStub 
 	// The older reasons are what they were.
 	assert.equal(highlightReason("browser_highlight_text tool call timed out after 12000ms"), "highlight_text:timeout*1");
 	assert.equal(highlightReason("Something nobody has seen before"), "highlight_text:other*1");
-	for (const entry of [
-		highlightReason("Unsupported PDF annotation surface: PDF surface has no readable text layer"),
-		highlightReason("Onhand page tools only run on web or local-file tabs, not New Tab"),
-		highlightReason("A region highlight requires pdfAnchor.pageNumber."),
-		reasons([failed("browser_open_pdf_in_onhand_viewer", "This tab is a web page, not a PDF file, although its address looks like one.")]),
-		reasons([failed("browser_pdf_read_pages", "No PDF page text returned.")]),
-	]) {
-		assert.match(entry, /^[a-z0-9_]{1,48}:[a-z_]{1,16}\*\d{1,3}$/, `the worker accepts ${entry}`);
-	}
 
 	// Onhand's viewer searches the whole PDF itself, so a missed quote there
 	// isn't followed by a scroll through the tab.

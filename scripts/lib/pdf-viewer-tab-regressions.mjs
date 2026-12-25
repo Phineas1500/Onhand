@@ -71,7 +71,6 @@ export async function runPdfViewerTabRegressions() {
 			isGoogleDocsDocumentUrl: (url) => String(url).startsWith("https://docs.google.com/document/d/") && !String(url).includes("/export"),
 			buildGoogleDocsPdfExportUrl: () => exportUrl,
 			isAllowedFileSchemeAccess: async () => false,
-			localFileAccessMessage: () => "Allow access to file URLs",
 			createPdfViewerHandoffDiagnostics: () => null,
 			normalizePdfSelectionForViewerHandoff: () => null,
 			getPdfSelectionForViewerHandoff: async (tab) => { selectionProbes.push(tab.id); return null; },

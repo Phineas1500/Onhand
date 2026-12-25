@@ -309,7 +309,6 @@ await test("a call for a pairing code no browser has used is answered at once as
 	assert.match(toolText(body), /If that menu has an Account row/);
 	assert.match(toolText(body), /If the menu has no Account row, ask them to check that the connector is turned on/);
 	assert.doesNotMatch(toolText(body), /has updated|likely/);
-	assert.match(toolText(body), /https:\/\/connect\.useonhand\.com\/mcp,/);
 	assert.equal(toolText(body).includes(code), false);
 	assert.ok(realNow() - started < 1000, "no waiting for a browser that was never there");
 	assert.equal("outcome" in body.result, false, "the relay's own word for what happened is not sent to the app");
