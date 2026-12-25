@@ -231,7 +231,6 @@ export function consentPage({ details, scopes, handle, user, formToken, hasBrows
 	// Reading is what connecting means, so it is stated; highlighting is a
 	// choice, and is left out when the app asked for reading alone.
 	const permissions = scopes
-		.filter((scope) => SCOPE_TEXT[scope])
 		.map((scope) =>
 			scope === "pages:read"
 				? `<p class="check"><span aria-hidden="true">✓</span> <span>${escapeHtml(scopeText[scope])}</span></p>`

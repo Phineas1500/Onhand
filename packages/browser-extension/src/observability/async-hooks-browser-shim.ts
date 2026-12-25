@@ -13,6 +13,4 @@ export class AsyncLocalStorage<T = unknown> {
 	}
 
 	enterWith(_: T) {}
-
-	disable() {}
 }
