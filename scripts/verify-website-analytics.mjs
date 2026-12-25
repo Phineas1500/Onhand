@@ -58,12 +58,7 @@ async function loadPage(fileName, { userAgent = "" } = {}) {
 	const gaEvents = [];
 	const umamiEvents = [];
 
-	window.CSS = window.CSS || {};
-	window.CSS.escape = window.CSS.escape || ((value) => String(value).replace(/[^a-zA-Z0-9_-]/g, "\\$&"));
-	window.HTMLElement.prototype.scrollTo = window.HTMLElement.prototype.scrollTo || (() => {});
-	window.dataLayer = window.dataLayer || [];
 	window.gtag = (...args) => {
-		window.dataLayer.push(args);
 		if (args[0] === "event") {
 			gaEvents.push({ name: args[1], data: args[2] });
 		}

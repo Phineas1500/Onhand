@@ -16,7 +16,6 @@ export interface BrowserOAuthProgressEvent {
 	status: string;
 	detail?: string;
 	url?: string;
-	userCode?: string;
 }
 
 export interface BrowserOAuthProviderConfig {

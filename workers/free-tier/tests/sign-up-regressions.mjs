@@ -4,7 +4,6 @@
 // (src/index.mjs: clientNetwork, handleRegister, deviceIsNew; the ledger's
 // newDevice). The addresses here are the ones reserved for examples.
 import assert from "node:assert/strict";
-import { DailyCostLedger } from "../src/daily-cost-ledger.mjs";
 
 const BROWSER = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
 const DAY_MS = 86_400_000;
@@ -158,7 +157,6 @@ export async function runSignUpRegressions({ fixture, providerResponse, completi
 			newDevice: true, newDeviceCostCap: 1 })));
 		assert.equal(results.filter((result) => result.allowed).length, 4);
 		assert.ok(results.filter((result) => !result.allowed).every((result) => result.reason === "new_device_cost_cap"));
-		assert.ok(ledger instanceof DailyCostLedger);
 
 		// A hold (the classifier's): set aside with the checks, then the charge.
 		const h = fixture();
