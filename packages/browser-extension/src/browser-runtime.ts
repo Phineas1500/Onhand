@@ -20803,8 +20803,9 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			let restoredAnnotations = 0;
 			let recoveredAnnotations = 0;
 			let restoredNotes = 0;
-			const restoredTargets: any[] = [];
-			const annotationResults: any[] = [];
+			// By mark, so that one found late keeps its place in the saved order.
+			const targetsByMark: any[][] = annotations.map(() => []);
+			const resultsByMark: any[][] = annotations.map(() => []);
 			await placeSavedMarks<any>(
 				tabId,
 				annotations.filter((annotation: any) => String(annotation?.matchedText || "").trim()),
@@ -20817,7 +20818,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				const restoredFallback = String(highlighted?.annotation?.fallback || "");
 				const recovered = restoredFallback === "context";
 				if (recovered) recoveredAnnotations += 1;
-				annotationResults.push({
+				resultsByMark[annotations.indexOf(annotation)].push({
 					annotationId: String(annotation?.annotationId || ""),
 					matchedText: truncate(text, 200),
 					status: recovered ? "recovered" : "restored",
@@ -20825,7 +20826,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				});
 				const noteText = String(annotation?.note?.text || "").trim();
 				const annotationId = highlighted?.annotation?.annotationId;
-				restoredTargets.push({
+				targetsByMark[annotations.indexOf(annotation)].push({
 					annotationId: String(annotation?.annotationId || ""),
 					matchedText: text,
 					noteText,
@@ -20849,7 +20850,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					const text = String(annotation.matchedText).trim();
 					host.log?.("artifact restore highlight failed", artifactEffectiveUrl(artifact), text.slice(0, 60), error?.message || String(error));
 					failures.push(error?.message || String(error));
-					annotationResults.push({
+					resultsByMark[annotations.indexOf(annotation)].push({
 						annotationId: String(annotation?.annotationId || ""),
 						matchedText: truncate(text, 200),
 						status: "failed",
@@ -20857,6 +20858,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					});
 				},
 			);
+			const restoredTargets = targetsByMark.flat();
+			const annotationResults = resultsByMark.flat();
 			if (annotations.length > 0 && (typeof artifact.page?.scrollY === "number" || typeof artifact.page?.scrollX === "number" || artifact.page?.scrollContainer)) {
 				await restoreReplayScrollPosition(tabId, artifact.page?.scrollX, artifact.page?.scrollY, artifact.page?.scrollContainer, pdfScroll).catch((error) => {
 					host.log?.("artifact scroll restore failed", error);
@@ -21569,7 +21572,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	}
 
 	// Puts the marks saved for a page back on it. "place" gets each mark with
-	// what the page made of it; "miss" gets each one that could not be put back.
+	// what the page made of it, as soon as it is there; "miss" gets each one that
+	// could not be put back, at the end and in the saved order.
 	//
 	// Each mark is tried whole on the page as it is, and nearly all land there.
 	// One that did not used to be looked for on its own: every wording of it on
@@ -21585,11 +21589,12 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		miss: (mark: T, error: any) => void,
 	) {
 		const startedAt = Date.now();
+		const errors = new Map<T, any>();
 		const put = async (mark: T, highlighted: any) => {
 			try {
 				await place(mark, highlighted);
 			} catch (error) {
-				miss(mark, error);
+				errors.set(mark, error);
 			}
 		};
 		const optionsFor = (mark: T) => ({ scrollIntoView: false, pdfAnchor: mark.pdfAnchor, anchor: mark.anchor });
@@ -21601,7 +21606,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				try {
 					await put(mark, await highlightTextWithReplayCandidates(tabId, mark.matchedText, { ...optionsFor(mark), scanPage: true }));
 				} catch (error) {
-					miss(mark, error);
+					errors.set(mark, error);
 				}
 				continue;
 			}
@@ -21652,7 +21657,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			// A reader who has moved the page since keeps it where they have it.
 			if (places && !readerMoved) await restoreScrollPlaces(tabId, places);
 		}
-		for (const { mark, error } of missing) miss(mark, (await replayMissingSourceError(tabId, mark.matchedText)) || error);
+		for (const { mark, error } of missing) errors.set(mark, (await replayMissingSourceError(tabId, mark.matchedText)) || error);
+		for (const mark of marks) if (errors.has(mark)) miss(mark, errors.get(mark));
 	}
 
 	// What stood before and after a saved mark, when both are known.

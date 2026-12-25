@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 // is scrolled through once for all the marks still missing. These tests count
 // tries, questions and scrolls on a small stand-in page whose text depends on
 // where it is scrolled to, and check that every mark that was found is found.
+// No mark or note may bring the page to itself, and the page ends where it was.
 export async function runLostMarksRestoreRegressions({ installChromeStorageStub, createReplayHost }) {
 	installChromeStorageStub();
 	const { createOnhandBrowserRuntime } = await import("../../packages/browser-extension/onhand-runtime.bundle.js");
@@ -31,9 +32,9 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 	// page is first scrolled. "markable(text, y)": false for text the page holds
 	// and cannot mark there. "answer(args, all)": the page's answer to a
 	// question, when it is not the plain one.
-	const restore = async ({ marks, showsAt, markable = () => true, answer = null, metrics = TALL, artifact = false, breaksAfter = Infinity }) => {
+	const restore = async ({ marks, showsAt, markable = () => true, answer = null, metrics = TALL, artifact = false, breaksAfter = Infinity, readersPage = false }) => {
 		installChromeStorageStub();
-		const page = { y: null, placed: [] };
+		const page = { y: null, placed: [], at: START.y };
 		const holds = (text) => compact(showsAt(page.y)).includes(compact(text));
 		const host = createReplayHost({
 			tabs: [tab],
@@ -51,9 +52,12 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 				const call = { name: "run_js", args };
 				if (expressionOf(call).includes("visible-replay-text-candidates")) return { candidates: [] };
 				if (expressionOf(call).includes("replay-source-presence")) return { present: false, reason: "empty" };
-				if (isPlacesRestore(call)) return { x: START.x, y: START.y };
+				if (isPlacesRestore(call)) {
+					page.at = JSON.parse(/const saved = (\{.*\});/.exec(expressionOf(call))[1]).y;
+					return { x: START.x, y: page.at };
+				}
 				if (isPlacesRead(call)) return START;
-				if (isScroll(call)) page.y = scrolledTo(call);
+				if (isScroll(call)) page.at = page.y = scrolledTo(call);
 				return isMeasure(call) ? metrics : { scrollY: page.y };
 			},
 		});
@@ -86,9 +90,16 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 				artifact_article: { id: "artifact_article", sessionId: session.id, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), tab, page: { title: tab.title, url: tab.url, annotations: marks.map((mark, index) => ({ annotationId: ids[index], kind: "inline", matchedText: mark.text, ...(mark.anchor ? { anchor: mark.anchor } : {}) })) } },
 			};
 		}
-		const from = host.calls.length;
-		const result = await runtime.restoreSession();
-		return { page: result.restoredPages[0], placed: page.placed, calls: host.calls.slice(from) };
+		const run = async () => {
+			const from = host.calls.length;
+			const result = await runtime.restoreSession();
+			const calls = host.calls.slice(from);
+			for (const call of calls.filter((entry) => isTry(entry) || entry.name === "show_note")) assert.equal(call.args.scrollIntoView, false, `${call.name} must not move the page`);
+			return { page: result.restoredPages[0], restored: result.restored[0], placed: page.placed, calls, endedAt: page.at };
+		};
+		const first = await run();
+		if (!readersPage && breaksAfter === Infinity) assert.equal(first.endedAt, START.y, "the page ends where it was");
+		return { ...first, again: async () => { page.y = null; page.placed = []; answer = null; return await run(); } };
 	};
 	const count = (calls, is) => calls.filter(is).length;
 
@@ -111,6 +122,8 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 	];
 	const article = SENTENCES.join(" ");
 	const marksOf = (texts, more = {}) => texts.map((text) => ({ text, ...more }));
+	// A page that holds text only near the window.
+	const near = (y) => SENTENCES.filter((_sentence, index) => Math.abs(index * 800 - (y ?? START.y)) <= 500).join(" ");
 
 	// Nothing is lost: one try for each mark, and nothing else is asked of the page.
 	{
@@ -137,8 +150,7 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 		assert.equal(count(calls, isPlacesRestore), 1, "and the page is put back");
 		assert.ok(calls.findLastIndex(isPlacesRestore) > calls.findLastIndex(isScroll), "after the last scroll");
 		assert.ok(expressionOf(calls.findLast(isPlacesRestore)).includes(JSON.stringify(START)), "to where it was");
-		assert.equal(page.failures.length, 3);
-		for (const failure of page.failures) assert.match(failure, /^Saved source text is not currently loaded in this page: /);
+		assert.deepEqual(page.failures, LOST.map((text) => `Saved source text is not currently loaded in this page: ${text.length > 96 ? `${text.slice(0, 95)}…` : text}`), "in the order they were saved");
 	}
 
 	// All of them are gone, and more wordings than one question can hold.
@@ -166,7 +178,6 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 	// A page that holds text only near the window. Every mark is found in one
 	// look through it, with its note, and the page is put back.
 	{
-		const near = (y) => SENTENCES.filter((_sentence, index) => Math.abs(index * 800 - (y ?? START.y)) <= 500).join(" ");
 		const { page, calls, placed } = await restore({ marks: marksOf([...SENTENCES, LOST[0]], { note: "Why it matters." }), showsAt: near });
 		assert.equal(page.restoredAnnotations, SENTENCES.length);
 		assert.equal(page.restoredNotes, SENTENCES.length);
@@ -174,6 +185,14 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 		assert.deepEqual(placed.map((entry) => entry.text).sort(), [...SENTENCES].sort(), "each is marked whole");
 		assert.ok(count(calls, isScroll) <= 21);
 		assert.equal(count(calls, isPlacesRestore), 1);
+	}
+	// A mark found late keeps its place among the results.
+	{
+		const saved = [SENTENCES[9], SENTENCES[1], LOST[0], SENTENCES[6], SENTENCES[0]];
+		const { restored, placed } = await restore({ marks: marksOf(saved), showsAt: near, artifact: true });
+		assert.notEqual(placed[0].text, saved[0], "the first one is found late");
+		assert.deepEqual(restored.annotationResults.map((entry) => entry.matchedText), saved);
+		assert.deepEqual(restored.restoredTargets.map((entry) => entry.matchedText), saved.filter((text) => text !== LOST[0]));
 	}
 	// Once the last one is found, the look ends.
 	{
@@ -214,16 +233,19 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 	}
 
 	// The reader scrolls while the page is looked through: it is theirs from
-	// then on. It is not scrolled again, and not put back.
+	// then on. It is not scrolled again, and not put back. The marks further
+	// down are reported as missing, and restoring once more finds them.
 	{
 		const answer = (_args, all, page) => ({ ...all(), pageMove: page.y !== null && page.y > 2000 ? { pageMoved: false, pageHeld: "reader" } : { pageMoved: true } });
-		const { page, calls } = await restore({ marks: marksOf([LOST[0], SENTENCES[0]]), showsAt: () => article, answer });
+		const { page, calls, endedAt, again } = await restore({ marks: marksOf([SENTENCES[0], SENTENCES[5]]), showsAt: near, answer, readersPage: true });
 		assert.equal(page.restoredAnnotations, 1);
-		assert.equal(page.failedCount, 1);
-		const last = calls.filter(isScroll).at(-1);
-		assert.ok(scrolledTo(last) > 2000 && count(calls, isScroll) < 10, "the look stops at that place");
+		assert.deepEqual(page.failures, [`Saved source text is not currently loaded in this page: ${SENTENCES[5]}`], "the panel says which one is missing");
+		assert.ok(endedAt > 2000 && count(calls, isScroll) < 10, "the look stops at that place");
 		assert.equal(count(calls, isPlacesRestore), 0);
 		for (const question of calls.filter(isQuestion)) assert.ok(question.args.pageMove.since > 0, "each question says since when");
+		const second = await again();
+		assert.equal(second.page.restoredAnnotations, 2);
+		assert.equal(second.page.failedCount, 0);
 	}
 
 	// A PDF's mark goes by its own anchor, and is not asked about.

@@ -4759,11 +4759,6 @@ async function assertConstitutionPromptContract() {
 		/highlightParams\.scrollIntoView = targetedParams|scrollIntoView: targetedParams\?\.scrollIntoView/,
 		"turn highlights and notes must not honor model-provided scrollIntoView:false",
 	);
-	assert.match(
-		runtimeSourceForHighlightPolicy,
-		/highlightTextWithReplayCandidates\(tabId, text, \{\s*scrollIntoView: false/,
-		"session-restore replays must stay still instead of yanking the page on load",
-	);
 	assert.doesNotMatch(
 		runtimeSourceForHighlightPolicy,
 		/STRUCTURED_SOURCE_HIGHLIGHT_MAX/,

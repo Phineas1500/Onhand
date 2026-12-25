@@ -103339,8 +103339,8 @@ ${notice}` : text;
     let restoredAnnotations = 0;
     let recoveredAnnotations = 0;
     let restoredNotes = 0;
-    const restoredTargets = [];
-    const annotationResults = [];
+    const targetsByMark = annotations.map(() => []);
+    const resultsByMark = annotations.map(() => []);
     await placeSavedMarks(
       tabId,
       annotations.filter((annotation) => String(annotation?.matchedText || "").trim()),
@@ -103350,7 +103350,7 @@ ${notice}` : text;
         const restoredFallback = String(highlighted?.annotation?.fallback || "");
         const recovered = restoredFallback === "context";
         if (recovered) recoveredAnnotations += 1;
-        annotationResults.push({
+        resultsByMark[annotations.indexOf(annotation)].push({
           annotationId: String(annotation?.annotationId || ""),
           matchedText: truncate2(text, 200),
           status: recovered ? "recovered" : "restored",
@@ -103358,7 +103358,7 @@ ${notice}` : text;
         });
         const noteText = String(annotation?.note?.text || "").trim();
         const annotationId = highlighted?.annotation?.annotationId;
-        restoredTargets.push({
+        targetsByMark[annotations.indexOf(annotation)].push({
           annotationId: String(annotation?.annotationId || ""),
           matchedText: text,
           noteText,
@@ -103382,7 +103382,7 @@ ${notice}` : text;
         const text = String(annotation.matchedText).trim();
         host.log?.("artifact restore highlight failed", artifactEffectiveUrl(artifact), text.slice(0, 60), error2?.message || String(error2));
         failures.push(error2?.message || String(error2));
-        annotationResults.push({
+        resultsByMark[annotations.indexOf(annotation)].push({
           annotationId: String(annotation?.annotationId || ""),
           matchedText: truncate2(text, 200),
           status: "failed",
@@ -103390,6 +103390,8 @@ ${notice}` : text;
         });
       }
     );
+    const restoredTargets = targetsByMark.flat();
+    const annotationResults = resultsByMark.flat();
     if (annotations.length > 0 && (typeof artifact.page?.scrollY === "number" || typeof artifact.page?.scrollX === "number" || artifact.page?.scrollContainer)) {
       await restoreReplayScrollPosition(tabId, artifact.page?.scrollX, artifact.page?.scrollY, artifact.page?.scrollContainer, pdfScroll).catch((error2) => {
         host.log?.("artifact scroll restore failed", error2);
@@ -104037,11 +104039,12 @@ ${notice}` : text;
   }
   async function placeSavedMarks(tabId, marks, place, miss) {
     const startedAt = Date.now();
+    const errors = /* @__PURE__ */ new Map();
     const put = async (mark, highlighted) => {
       try {
         await place(mark, highlighted);
       } catch (error2) {
-        miss(mark, error2);
+        errors.set(mark, error2);
       }
     };
     const optionsFor = (mark) => ({ scrollIntoView: false, pdfAnchor: mark.pdfAnchor, anchor: mark.anchor });
@@ -104051,7 +104054,7 @@ ${notice}` : text;
         try {
           await put(mark, await highlightTextWithReplayCandidates(tabId, mark.matchedText, { ...optionsFor(mark), scanPage: true }));
         } catch (error2) {
-          miss(mark, error2);
+          errors.set(mark, error2);
         }
         continue;
       }
@@ -104093,7 +104096,8 @@ ${notice}` : text;
       }
       if (places && !readerMoved) await restoreScrollPlaces(tabId, places);
     }
-    for (const { mark, error: error2 } of missing) miss(mark, await replayMissingSourceError(tabId, mark.matchedText) || error2);
+    for (const { mark, error: error2 } of missing) errors.set(mark, await replayMissingSourceError(tabId, mark.matchedText) || error2);
+    for (const mark of marks) if (errors.has(mark)) miss(mark, errors.get(mark));
   }
   function savedMarkSurroundings(anchor) {
     const quote = anchor?.textQuote;
