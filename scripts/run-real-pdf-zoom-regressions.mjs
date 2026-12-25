@@ -622,14 +622,9 @@ async function assertUndrawnTextIsLaidOutWhenNeeded(viewer) {
 		"every page of the long PDF should have its text");
 	const undrawn = JSON.parse(await viewer.evaluate(`JSON.stringify([...document.querySelectorAll('.page[data-onhand-pdf-pending]')].map((page) => Number(page.dataset.pageNumber)))`));
 	assert.ok(undrawn.length >= 20, `some pages should not be drawn (${undrawn.length} are not)`);
-	await viewer.cdp.send("Performance.enable", {}, viewer.sessionId);
-	const { metrics } = await viewer.cdp.send("Performance.getMetrics", {}, viewer.sessionId);
-	const boxes = metrics.find((metric) => metric.name === "LayoutObjects").value;
-	const runs = LONG_TEXT_PAGES * TEXT_LINES;
-	const drawnRuns = runs - undrawn.length * TEXT_LINES;
-	log("long text", { undrawn: undrawn.length, boxes, runs, drawnRuns });
-	// A run of text is two boxes: its element and its words.
-	assert.ok(boxes > drawnRuns * 2 && boxes < drawnRuns * 2 + undrawn.length * TEXT_LINES, `the text of undrawn pages should not be laid out: ${boxes} boxes for ${drawnRuns} runs of text on drawn pages and ${runs - drawnRuns} on the others`);
+	const skipped = JSON.parse(await viewer.evaluate(`JSON.stringify([...document.querySelectorAll('.textLayer span')].filter((run) => !run.checkVisibility({ contentVisibilityAuto: true })).map((run) => Number(run.closest('.page').dataset.pageNumber)))`));
+	assert.deepEqual([...new Set(skipped)], undrawn, "the text of the pages that are not drawn, and no other, waits for its layout");
+	assert.equal(skipped.length, undrawn.length * TEXT_LINES, "with all of its runs");
 
 	// A selection that ends on a page that is not drawn has all its words, and a
 	// place for each of them.
@@ -656,7 +651,7 @@ async function assertUndrawnTextIsLaidOutWhenNeeded(viewer) {
 	})()`));
 	assert.deepEqual(found, { found: true, inView: true });
 	await waitForViewerCondition(viewer, `Boolean(document.querySelector('.page[data-page-number="${lastPage}"]:not([data-onhand-pdf-pending]) canvas'))`, "the page that was found should be drawn");
-	console.log(`Real PDF text of ${undrawn.length} undrawn pages: PASS (${boxes} boxes for ${runs} runs of text)`);
+	console.log(`Real PDF text of ${undrawn.length} undrawn pages: PASS (${skipped.length} of ${LONG_TEXT_PAGES * TEXT_LINES} runs of text not laid out)`);
 }
 
 async function main() {
