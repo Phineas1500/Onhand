@@ -6025,6 +6025,11 @@ const createPageToolkit = (options = {}) => {
 			  transition: background 150ms ease-out !important;
 			}
 
+			/* A display formula drawn inside a mark is a block: the mark's own wash does not reach it */
+			span[data-onhand-highlight-kind="inline"] :is(mjx-container[display="true"], .MathJax_Display, .katex-display) {
+			  background: var(--onhand-hl-bg) !important;
+			}
+
 			/* Block highlight — left gold rail + faint wash, preserves surrounding text */
 			[data-onhand-highlight-kind="block"] {
 			  background: var(--onhand-hl-bg) !important;
@@ -9460,6 +9465,45 @@ const createPageToolkit = (options = {}) => {
 		};
 	};
 
+	// An engine draws a formula only when it finds it whole in one text node. A
+	// mark that begins or ends inside raw TeX would split it, and the reader would
+	// never see that formula drawn. So the mark takes the whole formula in.
+	const RAW_FORMULA = /\\\([^]*?\\\)|\\\[[^]*?\\\]|\\begin\{(\w+\*?)\}[^]*?\\end\{\1\}|\$\$[^]*?\$\$/g;
+	const takeInRawFormulas = (range) => {
+		// A shell's "$$" can stand on both sides of a few words or of a sentence.
+		const isFormula = (tex) => {
+			const inner = tex.replace(/^\$\$|\$\$$/g, "");
+			if (!isMathLikeHighlightQuery(inner) && /\p{L}{2}/u.test(inner)) return false;
+			return !isProseDominantHighlightQuery(inner.replace(/\\[a-z]+\*?(?:\{[^{}]*\})?/gi, " "));
+		};
+		const formulaAround = (node, offset) => {
+			if (node.nodeType !== Node.TEXT_NODE || node.parentElement?.closest("pre, code")) return null;
+			for (const { 0: tex, index } of node.data.matchAll(RAW_FORMULA)) {
+				if (offset <= index) return null;
+				if (offset < index + tex.length) return isFormula(tex) ? { start: index, end: index + tex.length } : null;
+			}
+			return null;
+		};
+		const { startContainer, startOffset, endContainer, endOffset } = range;
+		const first = formulaAround(startContainer, startOffset);
+		const last = formulaAround(endContainer, endOffset);
+		if (first) range.setStart(startContainer, first.start);
+		if (last) range.setEnd(endContainer, last.end);
+		return {
+			before: first ? startContainer.data.slice(first.start, startOffset) : "",
+			after: last ? endContainer.data.slice(endOffset, last.end) : "",
+		};
+	};
+
+	// The context was read around the quote: what the mark took in is no longer beside it.
+	const trimAnchorContext = (context, takenIn) => {
+		const letters = (text) => compactHighlightSearchText(text).length;
+		return {
+			prefix: context.prefix?.replace(new RegExp(`(?:[a-z0-9][^a-z0-9]*){0,${letters(takenIn.before)}}$`, "i"), ""),
+			suffix: context.suffix?.replace(new RegExp(`^(?:[^a-z0-9]*[a-z0-9]){0,${letters(takenIn.after)}}`, "i"), ""),
+		};
+	};
+
 	const wrapRangeInHighlight = (range, annotationId) => {
 		const highlight = document.createElement("span");
 		highlight.setAttribute("data-onhand-highlight-kind", "inline");
@@ -9900,6 +9944,8 @@ const createPageToolkit = (options = {}) => {
 				fallback: options.fallback || "block-range",
 			});
 		}
+		const takenIn = takeInRawFormulas(range);
+		if (options.anchorContext) options = { ...options, anchorContext: trimAnchorContext(options.anchorContext, takenIn) };
 		const annotationId = nextAnnotationId();
 		const highlight = wrapRangeInHighlight(range, annotationId);
 		const matchedText = getElementText(highlight).slice(0, 500) || normalizeText(options.fallbackText || rawQuery);

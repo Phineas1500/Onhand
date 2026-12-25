@@ -4584,6 +4584,61 @@ async function assertMathWaitKeepsLateTypesetting() {
 	await checkTypesetMark(app, () => article.firstElementChild, "an article put in without a load");
 }
 
+// An engine draws a formula only when it finds it whole in one text node. A mark
+// placed before it comes must not split it, wherever the quote begins or ends.
+async function assertMarkLeavesRawFormulaWhole() {
+	const drawWholeFormulas = (doc) => {
+		const walker = doc.createTreeWalker(doc.getElementById("tex"), 4);
+		const nodes = [];
+		while (walker.nextNode()) nodes.push(walker.currentNode);
+		for (const node of nodes) {
+			const template = doc.createElement("template");
+			template.innerHTML = node.data.replace(/\\\(.+?\\\)|\\\[.+?\\\]|\$\$.+?\$\$|\\begin\{(\w+)\}.+?\\end\{\1\}/g, '<mjx-container class="MathJax">drawn</mjx-container>');
+			node.replaceWith(template.content);
+		}
+	};
+	const formula = "The density is \\(p(\\theta \\mid x)\\) for every value.";
+	const display = "Then \\[ E = mc^2 + \\frac{p^2}{2m} \\label{eq:energy} \\] holds.";
+	const lines = "So \\begin{align} a_1 = b + c \\\\[2pt] d_1 = e + f \\end{align} holds.";
+	for (const [text, quote, marked, drawn] of [
+		// Quoted without the delimiters.
+		[formula, "p(\\theta \\mid x)", "\\(p(\\theta \\mid x)\\)", "drawn"],
+		[formula, "The density is $p(\\theta \\mid x)$", "The density is \\(p(\\theta \\mid x)\\)", "The density is drawn"],
+		["Then $$ E = mc^2 $$ holds.", "$$E = mc^2$$", "$$ E = mc^2 $$", "drawn"],
+		["Pay $$ and see \\(x + yz\\) there.", "x + yz", "\\(x + yz\\)", "drawn"],
+		["We have \\(a_1\\), \\(b_2\\) and \\(c_3\\) here.", "a_1, b_2 and c_3", "\\(a_1\\), \\(b_2\\) and \\(c_3\\)", "drawn, drawn and drawn"],
+		// Quoted from or up to the middle of the formula.
+		[formula, "The density is \\(p(\\theta", "The density is \\(p(\\theta \\mid x)\\)", "The density is drawn"],
+		[formula, "x)\\) for every value", "\\(p(\\theta \\mid x)\\) for every value", "drawn for every value"],
+		[display, "E = mc^2", "\\[ E = mc^2 + \\frac{p^2}{2m} \\label{eq:energy} \\]", "drawn"],
+		[lines, "d_1 = e + f", "\\begin{align} a_1 = b + c \\\\[2pt] d_1 = e + f \\end{align}", "drawn"],
+		// Nothing to take in: no pair, words or a sentence between two shell "$$", prices, code.
+		["Run echo $$ and compare it.", "and compare it", "and compare it"],
+		["Run echo $$ twice, and then ps $$ again.", "twice, and then", "twice, and then"],
+		["Run echo $$ in both of these shells (old and new), compare the numbers, then run ps $$ again.", "compare the numbers", "compare the numbers"],
+		["A coffee is $5 and $10 with cake.", "5 and", "5 and"],
+		["In sed <code>\\(abc\\)</code> is a group.", "abc", "abc"],
+	]) {
+		const page = await createToolkitOnPageLoaded(60000, `<main><p id="tex">${text}</p></main>`);
+		const { result, element } = await page.mark(quote);
+		assert.equal(element.textContent, marked, `the mark for ${quote}`);
+		assert.equal(result.matchedText, marked, `${quote}: the saved words are those of the mark`);
+		if (!drawn) continue;
+		drawWholeFormulas(page.dom.window.document);
+		assert.ok(element.isConnected, `${quote}: the mark stays when the formula is drawn`);
+		assert.equal(element.textContent, drawn, `${quote}: the formula is drawn inside the mark`);
+	}
+
+	// Saved with the words around the mark, not with those around the quote: the same
+	// formula in another row, further up by then, is not taken for it.
+	const rows = (...names) => `<main>${names.map((name) => `<p>The ${name} case gives ${lines} That is the ${name} rule.</p>`).join("")}</main>`;
+	const { result: saved } = await (await createToolkitOnPageLoaded(60000, rows("southern"))).mark("d_1 = e + f");
+	const later = await createToolkitOnPageLoaded(60000, rows("northern", "southern"));
+	const { annotationId } = await later.toolkit.highlightText(saved.matchedText, { scrollIntoView: false, exactOnly: true, anchor: saved.anchor });
+	const paragraph = later.dom.window.document.querySelector(`[data-onhand-annotation-id="${annotationId}"]`).closest("p");
+	assert.match(paragraph.textContent, /^The southern case/, "the saved mark goes back to its own row");
+}
+
 async function assertHiddenTabAnnotationCommandsSkipThrottledWaits() {
 	const { dom, toolkit } = await createToolkit(
 		`<main><p>Hidden tab throttling target sentence for the note placement path.</p></main>`,
@@ -7939,6 +7994,7 @@ async function main() {
 	await assertMathWaitIgnoresScriptSource();
 	await assertMathWaitEndsWhenNothingIsComing();
 	await assertMathWaitKeepsLateTypesetting();
+	await assertMarkLeavesRawFormulaWhole();
 	await assertVisibleRegionMatchFindsNamedFigure();
 	await assertVisibleRegionClipUsesDocumentCoordinates();
 	await assertReadableContentPagesThroughLongPages();
