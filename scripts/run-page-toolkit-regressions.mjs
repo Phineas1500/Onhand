@@ -1422,7 +1422,6 @@ async function assertPdfViewerHandoffHelpers() {
 
 async function assertPdfViewerShowNoteKeepsExpandedLayoutOrder() {
 	const source = await readFile(join(PROJECT_ROOT, "packages/browser-extension/src/pdf-viewer.ts"), "utf8");
-	const htmlSource = await readFile(join(PROJECT_ROOT, "packages/browser-extension/pdf-viewer.html"), "utf8");
 	const start = source.indexOf("async function pdfShowNote");
 	const end = source.indexOf("\nasync function pdfScrollToAnnotation", start);
 	assert.notEqual(start, -1, "pdfShowNote declaration not found");
@@ -1474,8 +1473,6 @@ async function assertPdfViewerShowNoteKeepsExpandedLayoutOrder() {
 	assert.match(source, /function makePdfHighlightPassive/, "PDF viewer highlights should have a shared passive-overlay helper");
 	assert.match(source, /pointerEvents:\s*"none"/, "PDF viewer highlight containers should not intercept text selection or clicks");
 	assert.doesNotMatch(source, /annotation\.setAttribute\("role",\s*"button"\)/, "PDF viewer highlights should not become note trigger buttons");
-	assert.match(htmlSource, /--scale-factor:\s*1/, "PDF viewer text layer should define a default PDF.js scale factor");
-	assert.match(source, /viewer\.style\.setProperty\("--scale-factor",\s*String\(committedScale\)\)/, "PDF viewer should set the PDF.js scale factor on the viewer to match the committed canvas scale");
 	assert.match(source, /options\.reuseExisting === true/, "PDF viewer highlight replay should honor reuseExisting");
 	assert.match(source, /findExistingPdfHighlight/, "PDF viewer highlight replay should find existing PDF annotations before creating new ones");
 	assert.match(source, /removeDuplicatePdfHighlights/, "PDF viewer highlight replay should consolidate duplicate saved-artifact overlays");

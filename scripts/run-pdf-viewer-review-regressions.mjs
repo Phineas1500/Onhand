@@ -1134,6 +1134,50 @@ function assertZoomStretchesTextLayers() {
 	assert.deepEqual(state(), [["1.5", "scale(1)"], ["1.5", "scale(1)"]], "a page about to be read or marked is laid out at the current scale");
 }
 
+// PDF.js sizes the text by the --scale-factor it finds, and stretches each run by
+// the scale of the viewport it is given. If the two differ, words and their marks
+// sit beside the page's picture. Both places that make a text layer are run here.
+async function assertTextLayersCarryTheirScale() {
+	const dom = new JSDOM('<main id="viewer"></main>');
+	const { document } = dom.window;
+	dom.window.HTMLCanvasElement.prototype.getContext = () => ({});
+	const viewer = document.querySelector("#viewer");
+	const laidOut = [];
+	class TextLayer {
+		constructor({ container, viewport }) {
+			laidOut.push({ page: container.parentElement.dataset.pageNumber, viewport: viewport.scale, layer: Number(container.style.getPropertyValue("--scale-factor")) });
+		}
+		async render() {}
+	}
+	const open = (drawing = () => {}) => {
+		viewer.innerHTML = [1, 2].map((number) => `<section class="page" data-page-number="${number}" data-onhand-pdf-pending="true" style="width: 720px; height: 960px"></section>`).join("");
+		const functions = loadFunctions(["createTextLayer", "scaleTextLayerForZoom", "canvasOutputScale", "renderPageContent", "renderPageTextOnly", "textFromPdfTextItems", "normalizeText", "hasTransientZoom", "centeredTransientZoomAnchor", "commitTransientZoom"], {
+			document, window: { scrollX: 0, scrollY: 0, devicePixelRatio: 1 }, viewer, TextLayer, renderSequence: 1, currentScale: 1.8, committedScale: 1.2, MAX_CANVAS_PIXELS: 1e9, MAX_CANVAS_DIMENSION: 1e5,
+			pageTextContentCache: new Map(), pageRenderPromises: new Map(), transientZoomAnchor: null, transientZoomGeometry: null, transientZoomCentersHorizontally: false, transientZoomScroll: null,
+			getPdfPages: () => [...viewer.children], scaleAnnotationLayerForZoom() {}, restoreZoomAnchor() {},
+			pdfDocument: { getPage: async () => ({
+				getViewport: ({ scale }) => ({ scale, width: 600 * scale, height: 800 * scale }),
+				render: () => ({ promise: Promise.resolve().then(() => drawing(functions)) }),
+				getTextContent: async () => ({ items: [] }),
+			}) },
+		});
+		return functions;
+	};
+	const transform = (page) => page.querySelector(".textLayer").style.transform;
+
+	const opened = open();
+	await opened.renderPageContent(viewer.children[0], 1, 1);
+	await opened.renderPageTextOnly(viewer.children[1], 2, 1);
+	assert.deepEqual(laidOut.splice(0), [{ page: "1", viewport: 1.2, layer: 1.2 }, { page: "2", viewport: 1.2, layer: 1.2 }], "a drawn page and a page with text only both carry the scale their text is laid out at");
+	assert.deepEqual([...viewer.children].map(transform), ["scale(1)", "scale(1)"], "and are not stretched before a zoom");
+
+	// The reader zooms while the page is being drawn: its text comes after.
+	await open((functions) => functions.commitTransientZoom()).renderPageContent(viewer.children[0], 1, 1);
+	assert.deepEqual(laidOut.splice(0), [{ page: "1", viewport: 1.2, layer: 1.2 }], "text that arrives after a zoom keeps to the scale its page was drawn for");
+	assert.equal(viewer.children[0].style.width, "1080px");
+	assert.equal(Number(/^scale\((.+)\)$/.exec(transform(viewer.children[0]))?.[1]).toFixed(6), "1.500000", "and is stretched over the page's new size");
+}
+
 // A window resize refits through a zoom preview. A citation jump during the
 // preview must survive the commit instead of snapping back to where the
 // preview began (the "citation 2 reaches its PDF note" CI flake).
@@ -1283,6 +1327,7 @@ function assertSelectionStaysNearThePointerInBlankSpace() {
 
 assertZoomCommitKeepsScrollFromPreview();
 assertZoomStretchesTextLayers();
+await assertTextLayersCarryTheirScale();
 assertSelectionStaysNearThePointerInBlankSpace();
 assertNarrowPdfNotesFoldToTabs();
 assertPdfPagesSlideForOneNoteColumn();
