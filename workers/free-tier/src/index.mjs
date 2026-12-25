@@ -13,6 +13,7 @@
 
 import { fetchOpenRouterGenerationMetadata, reportedGenerationCost } from "./generation-metadata.mjs";
 import { ALLOWED_CLIENT_MODELS, OPENAI_CHAT_URL, OPENAI_DECISIONS_URL, decisionsUsageCost, prepareDecisionsRequestBody, prepareOpenAIRequestBody, openAIUsageCost } from "./openai-upstream.mjs";
+import { FIXED_TEXTS } from "./fixed-texts.mjs";
 import { OPENROUTER_CHAT_URL, REGION_UNAVAILABLE_MESSAGE, isOpenAIRegionRefusal, openRouterUsageCost, prepareRegionFallbackRequestBody, regionFallbackModel, regionUnavailable } from "./region-fallback.mjs";
 
 // Of a body's text, unpacked: see readBodyText.
@@ -127,10 +128,12 @@ const TELEMETRY_EVENT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 const TELEMETRY_FEATURE_NAME_PATTERN = /^[a-z][a-z0-9_]{1,39}$/;
 const ERROR_REPORT_TYPES = new Set(["prompt_error", "runtime_error", "voice_error", "options_error"]);
 
+const FIXED_TEXTS_HEADER = "X-Onhand-Fixed-Texts";
 const CORS_HEADERS = {
 	"Access-Control-Allow-Origin": "*",
 	"Access-Control-Allow-Methods": "POST, OPTIONS",
 	"Access-Control-Allow-Headers": `Authorization, Content-Type, Content-Encoding, X-Onhand-Turn-Id, X-Onhand-Session-Id, ${ACCOUNT_HEADER}, ${QUOTA_BYPASS_HEADER}`,
+	"Access-Control-Expose-Headers": FIXED_TEXTS_HEADER,
 	"Access-Control-Max-Age": "86400",
 };
 
@@ -895,6 +898,33 @@ async function readBodyText(request, maxLength) {
 	return failed ? null : text;
 }
 
+const FIXED_TEXT_LENGTHS = new Map(Object.entries(FIXED_TEXTS).map(([id, value]) => [id, JSON.stringify(value).length]));
+// The ids this Worker can take, for a client that packs its bodies and sent
+// this one whole. One that has never been told sends no ids.
+const fixedTextsOffer = (request) => (request.headers.has("Content-Encoding") ? { [FIXED_TEXTS_HEADER]: [...FIXED_TEXT_LENGTHS.keys()].join(",") } : {});
+
+// A chat request may come as {"fixed": request}, with the instructions and
+// tools that every call of an answer repeats given as {"id": ...} each. Puts
+// the texts back (fixed-texts.mjs: Onhand's own, from this repo, never a
+// client's) and returns the request as it would have come whole, with that
+// length. Null when this Worker does not have one of them.
+function withFixedTexts(sent, length) {
+	const body = sent?.fixed;
+	if (!body || typeof body !== "object") return { body: sent, length };
+	length -= '{"fixed":}'.length;
+	let missing = false;
+	const whole = (value) => {
+		if (typeof value?.id !== "string") return value;
+		if (!FIXED_TEXT_LENGTHS.has(value.id)) { missing = true; return value; }
+		length += FIXED_TEXT_LENGTHS.get(value.id) - JSON.stringify(value).length;
+		return FIXED_TEXTS[value.id];
+	};
+	const first = body.messages?.[0];
+	if (first && typeof first === "object") first.content = whole(first.content);
+	if (Array.isArray(body.tools)) body.tools = body.tools.map(whole);
+	return missing ? null : { body, length };
+}
+
 async function handleChatCompletions(request, env, ctx) {
 	const startedAt = Date.now();
 	const accountingDay = new Date(startedAt).toISOString().slice(0, 10);
@@ -965,14 +995,14 @@ async function handleChatCompletions(request, env, ctx) {
 		}, request);
 		return json(415, { error: { message: UNREADABLE_BODY_MESSAGE } });
 	}
-	if (raw.length > MAX_BODY_BYTES) {
+	const tooLarge = (bodyBytes) => {
 		writeAnalytics(ctx, env, "chat_request_rejected", {
 			...telemetryIds,
 			source,
 			result: "denied",
 			status: 413,
 			durationMs: Date.now() - startedAt,
-			bodyBytes: raw.length,
+			bodyBytes,
 			deviceHash,
 			current: usage.current,
 			cap: dailyRequestCap,
@@ -980,7 +1010,8 @@ async function handleChatCompletions(request, env, ctx) {
 			errorCode: "body_too_large",
 		}, request);
 		return json(413, { error: { message: "Request too large for the free tier." } });
-	}
+	};
+	if (raw.length > MAX_BODY_BYTES) return tooLarge(raw.length);
 	let body;
 	try {
 		body = JSON.parse(raw);
@@ -1000,6 +1031,27 @@ async function handleChatCompletions(request, env, ctx) {
 		}, request);
 		return json(400, { error: { message: "Request body must be JSON." } });
 	}
+	const whole = withFixedTexts(body, raw.length);
+	if (!whole) {
+		writeAnalytics(ctx, env, "chat_request_rejected", {
+			...telemetryIds,
+			source,
+			result: "denied",
+			status: 409,
+			durationMs: Date.now() - startedAt,
+			bodyBytes: raw.length,
+			deviceHash,
+			current: usage.current,
+			cap: dailyRequestCap,
+			actionCount: turnUsage.current,
+			errorCode: "unknown_fixed_text",
+		}, request);
+		return json(409, { error: { message: "Please send the whole request.", code: "unknown_fixed_text" } });
+	}
+	const sentWhole = whole.body === body;
+	body = whole.body;
+	const bodyBytes = whole.length;
+	if (bodyBytes > MAX_BODY_BYTES) return tooLarge(bodyBytes);
 	if (!body || typeof body !== "object" || !ALLOWED_CLIENT_MODELS.has(String(body.model || ""))) {
 		writeAnalytics(ctx, env, "chat_request_rejected", {
 			...telemetryIds,
@@ -1007,7 +1059,7 @@ async function handleChatCompletions(request, env, ctx) {
 			result: "denied",
 			status: 400,
 			durationMs: Date.now() - startedAt,
-			bodyBytes: raw.length,
+			bodyBytes,
 			deviceHash,
 			current: usage.current,
 			cap: dailyRequestCap,
@@ -1146,7 +1198,7 @@ async function handleChatCompletions(request, env, ctx) {
 	stopEarlyDisconnect();
 	const metricBase = {
 		...baseFields, status: upstream.status, durationMs: Date.now() - startedAt,
-		bodyBytes: raw.length, model: upstreamBody.model, provider: upstreamProvider,
+		bodyBytes, model: upstreamBody.model, provider: upstreamProvider,
 		providerRequestId: upstream.headers.get("x-request-id") || "",
 	};
 	// OpenAI's 403 for a place it doesn't serve reads "Country, region, or
@@ -1167,7 +1219,7 @@ async function handleChatCompletions(request, env, ctx) {
 		return json(403, { error: { message: REGION_UNAVAILABLE_MESSAGE, code: "region_unavailable" } });
 	}
 
-	const headers = new Headers(CORS_HEADERS);
+	const headers = new Headers({ ...CORS_HEADERS, ...(sentWhole ? fixedTextsOffer(request) : {}) });
 	const contentType = upstream.headers.get("Content-Type");
 	if (contentType) headers.set("Content-Type", contentType);
 	if (!upstream.body) {
@@ -1343,7 +1395,7 @@ async function handleDecisions(request, env, ctx) {
 		promptTokens: Number(usage?.input_tokens) || 0, providerRequestId: upstream.headers.get("x-request-id") || "",
 		errorCode: upstream.ok ? "" : `upstream_${upstream.status}`,
 	}), request);
-	return new Response(text, { status: upstream.status, headers: { "Content-Type": "application/json", ...CORS_HEADERS } });
+	return new Response(text, { status: upstream.status, headers: { "Content-Type": "application/json", ...CORS_HEADERS, ...fixedTextsOffer(request) } });
 }
 
 function telemetryData(payload) {

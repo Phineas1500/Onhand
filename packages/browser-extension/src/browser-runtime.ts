@@ -3551,6 +3551,51 @@ async function refusedPackedBody(response: Response) {
 	return data?.error?.message === "Request body must be JSON.";
 }
 
+// The instructions and the tools are the same in every call: 78 KB of its JSON,
+// 18 KB packed. The server has those of released versions and says which ones
+// in its replies. Those go as {"id": ...}. A server that has not said so, or
+// not since the extension's worker started, gets every text whole.
+const FIXED_TEXTS_HEADER = "X-Onhand-Fixed-Texts";
+let freeTierFixedTexts = new Set<string>();
+const fixedTextIds = new Map<string, string>();
+
+async function fixedTextId(value: unknown) {
+	const text = JSON.stringify(value);
+	const known = fixedTextIds.get(text);
+	if (known) return known;
+	const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
+	const id = [...digest.subarray(0, 8)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+	fixedTextIds.set(text, id);
+	return id;
+}
+
+// The request with those texts named, or "" when it has none the server knows.
+// It is wrapped, so that a server without the texts finds no model in it and
+// refuses it instead of handing the model an id for its instructions.
+async function withFixedTextsNamed(json: string) {
+	if (!freeTierFixedTexts.size) return "";
+	const body = JSON.parse(json);
+	let named = 0;
+	const name = async (value: unknown) => {
+		const id = await fixedTextId(value);
+		if (!freeTierFixedTexts.has(id)) return value;
+		named += 1;
+		return { id };
+	};
+	const first = body.messages?.[0];
+	if (first?.role === "system") first.content = await name(first.content);
+	if (Array.isArray(body.tools)) body.tools = await Promise.all(body.tools.map(name));
+	return named ? JSON.stringify({ fixed: body }) : "";
+}
+
+// Refused for the names alone: the server lacks one of them (409), or was put
+// back to one without fixed texts, which finds no model. Neither has counted it.
+async function refusedFixedTexts(response: Response) {
+	if (response.status !== 409 && response.status !== 400) return false;
+	const error: any = (await response.clone().json().catch(() => null))?.error;
+	return error?.code === "unknown_fixed_text" || String(error?.message || "").startsWith("The free tier serves ");
+}
+
 async function fetchFreeTierPacked(input: RequestInfo | URL, init: RequestInit = {}, send: typeof fetch = fetch): Promise<Response> {
 	const json = init.body;
 	if (freeTierPacking === "no" || typeof json !== "string" || json.length < FREE_TIER_PACK_MIN_CHARS) return await send(input, init);
@@ -3560,13 +3605,23 @@ async function fetchFreeTierPacked(input: RequestInfo | URL, init: RequestInit =
 		freeTierPacking = "no";
 		return response;
 	}
-	const packed = await new Response(new Blob([json]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer();
-	const headers = new Headers(init.headers);
-	headers.set("Content-Encoding", "gzip");
-	const response = await send(input, { ...init, headers, body: packed }).catch((error) => {
-		if (freeTierPacking === "untried" && !init.signal?.aborted) freeTierPacking = "doubtful";
-		throw error;
-	});
+	const sendPacked = async (text: string) => {
+		const packed = await new Response(new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer();
+		const headers = new Headers(init.headers);
+		headers.set("Content-Encoding", "gzip");
+		return await send(input, { ...init, headers, body: packed }).catch((error) => {
+			if (freeTierPacking === "untried" && !init.signal?.aborted) freeTierPacking = "doubtful";
+			throw error;
+		});
+	};
+	const named = await withFixedTextsNamed(json);
+	let response = await sendPacked(named || json);
+	if (named && (await refusedFixedTexts(response))) {
+		freeTierFixedTexts = new Set();
+		response = await sendPacked(json);
+	}
+	const offered = response.headers.get(FIXED_TEXTS_HEADER);
+	if (offered) freeTierFixedTexts = new Set(offered.split(","));
 	const refused = await refusedPackedBody(response);
 	freeTierPacking = refused ? "no" : "yes";
 	return refused ? await send(input, init) : response;
@@ -14967,6 +15022,8 @@ export const __browserRuntimeTest = {
 		};
 		return selectToolsForPrompt(createTools(host, artifactHooks), prompt, [], learningMode, learnerState, options).map((tool) => tool.name);
 	},
+	// Every tool of this version, whatever the prompt and settings (scripts/lib/free-tier-fixed-texts.mjs).
+	allToolsForTest: () => createTools({} as RuntimeHost, {} as RuntimeArtifactHooks),
 	missingToolRetryToolNamesForTest: missingToolRetryToolNamesForPrompt,
 	findMissingKnownBrowserToolTraceForTest: findMissingKnownBrowserToolTrace,
 	findAnsweredOpenLearningCheckForTest(learnerState: unknown, prompt: string) {

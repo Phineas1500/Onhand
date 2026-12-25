@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { gunzipSync } from "node:zlib";
+import { fixedTextId } from "./free-tier-fixed-texts.mjs";
 
 // Onhand Free's model calls and Decisions calls go gzipped. Every call carries
 // the whole conversation, so sending it plain is most of the wait on a slow
@@ -120,6 +121,61 @@ export async function runFreeUploadRegressions({ installChromeStorageStub, creat
 		assert.deepEqual(encodings(), ["gzip"], "a call that was stopped says nothing about packing");
 		assert.deepEqual([await long(), await long()], [{ text: "Done." }, { text: "Done." }]);
 		assert.deepEqual(encodings(), ["gzip", null, null], "plain from then on");
+
+		// Fixed texts. The instructions and each tool are named by id, inside a
+		// packed and wrapped request, once the server has said that it has them.
+		const { __browserRuntimeTest: naming } = await load("fixed-texts");
+		const tools = naming.allToolsForTest();
+		const asked = (systemPrompt = naming.systemPromptForTest, target = free) => call(naming, target, { ...conversation(3000), systemPrompt, tools });
+		serve(reply);
+		await asked();
+		await asked();
+		const wholeText = requests[0].text;
+		assert.equal(requests[1].text, wholeText, "a server that offers no ids gets the whole request");
+		const wholeBody = JSON.parse(wholeText);
+		const ids = [wholeBody.messages[0].content, ...wholeBody.tools].map(fixedTextId);
+		const offering = (list) => (request, made = reply()) => { if (request.encoding) made.headers.set("X-Onhand-Fixed-Texts", list.join(",")); return made; };
+		serve(offering(ids));
+		await asked();
+		assert.equal(requests[0].text, wholeText);
+		serve(reply);
+		assert.deepEqual(await asked(), { text: "Done." });
+		assert.equal(encodings()[0], "gzip");
+		const { fixed, ...unwrapped } = JSON.parse(requests[0].text);
+		assert.deepEqual(unwrapped, {}, "a server without the texts finds no model and no messages");
+		assert.deepEqual([fixed.messages[0].content, ...fixed.tools], ids.map((id) => ({ id })));
+		assert.deepEqual({ ...fixed, messages: fixed.messages.slice(1), tools: null }, { ...wholeBody, messages: wholeBody.messages.slice(1), tools: null }, "all else is as it was");
+		assert.ok(requests[0].bytes < 4000, `${requests[0].bytes} bytes for a request of ${wholeText.length}`);
+		// Text that is not a release's goes whole: other instructions, a tool the server lacks, another provider.
+		serve(offering(ids.slice(0, -1)));
+		await asked("Other instructions.");
+		assert.equal(JSON.parse(requests[0].text).fixed.messages[0].content, "Other instructions.");
+		await asked(undefined, model("openrouter", "https://openrouter.ai/api/v1"));
+		assert.deepEqual([requests[1].encoding, JSON.parse(requests[1].text).messages[0].content], [null, naming.systemPromptForTest]);
+		await call(naming, free, conversation(3000));
+		assert.ok(JSON.parse(requests[2].text).messages, "a request with no such text is not wrapped");
+		// Refused for the names: whole at once, packed, and no more names until they are offered again.
+		// 409 is a server that has lost one, the 400s are what it was before fixed texts and before packed bodies.
+		const withoutTexts = (request) => (JSON.parse(request.text).model ? reply() : refusal(400, "The free tier serves gpt-6-luna only."));
+		const lostOne = (request) => (JSON.parse(request.text).model ? reply() : Response.json({ error: { message: "Please send the whole request.", code: "unknown_fixed_text" } }, { status: 409 }));
+		const offer = async () => { serve(offering(ids)); await asked(); serve(offering(ids)); await asked(); assert.ok(JSON.parse(requests[0].text).fixed); };
+		for (const [name, server] of [["lost one", lostOne], ["before fixed texts", withoutTexts]]) {
+			await offer();
+			serve(server);
+			assert.deepEqual(await asked(), { text: "Done." }, name);
+			assert.deepEqual(encodings(), ["gzip", "gzip"], name);
+			assert.equal(requests[1].text, wholeText, `${name}: the whole request`);
+			await asked();
+			assert.deepEqual([requests.length, requests[2].text], [3, wholeText], `${name}: remembered`);
+		}
+		await offer();
+		serve(() => refusal(400, "Invalid schema for function."));
+		assert.match((await asked()).error, /Invalid schema/);
+		assert.equal(requests.length, 1, "any other 400 is not asked twice");
+		serve(olderServer);
+		assert.deepEqual(await asked(), { text: "Done." });
+		assert.deepEqual(encodings(), ["gzip", null]);
+		assert.equal(requests[1].text, wholeText, "a plain body never carries an id");
 
 		// Decisions, and a whole turn on a server from before packed bodies.
 		const { __browserRuntimeTest: classifier, createOnhandBrowserRuntime } = await load("older-server-turn");
