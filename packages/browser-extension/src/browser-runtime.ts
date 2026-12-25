@@ -13794,6 +13794,7 @@ export const __browserRuntimeTest = {
 	compressFreeTierVisualContextMessagesForTest: compressVisualContextMessages,
 	transformContextForModelForTest: transformContextForModel,
 	messagesContainImageForTest: messagesContainImage,
+	markedTabsForTest: markedTabs,
 	getMissingApiKeyError,
 	getApiKeyForProvider,
 	getProviderModelOptions,
@@ -15632,6 +15633,38 @@ function isReviewableAnnotationAction(action: PageAction | null | undefined) {
 	if (!action || typeof action !== "object") return false;
 	if (action.type === "note") return true;
 	return action.type === "annotation" && (String(action.key || "").startsWith("highlight:") || action.label === "Highlighted text");
+}
+
+// Which page a tab shows. A place in it (#part) and the page in view of a PDF, which Onhand's viewer
+// writes into its address, are the same page. An app's view (#inbox/2) is another one.
+function pageAddress(url: unknown) {
+	return (onhandPdfViewerSourceUrl(url) || String(url || "")).replace(/#[^/]*$/, "");
+}
+
+// The open tabs that an answer marked, the one to keep a copy of first: the tab in front if it is one of
+// them, else the tab marked last.
+function markedTabs(state: any, marks: PageAction[], targetWindowId?: number) {
+	const tabIds = marks.map((mark) => mark.tabId);
+	const inFront = pickActiveTab(state, targetWindowId)?.id;
+	const rank = (tab: any) => (tab.id === inFront ? tabIds.length : tabIds.lastIndexOf(tab.id));
+	return flattenTabs(state).filter((tab: any) => tabIds.includes(tab.id)).sort((a: any, b: any) => rank(b) - rank(a));
+}
+
+function holdsMarks(page: any, marks: PageAction[]) {
+	const markIds = new Set((page?.annotations || []).map((annotation: any) => annotation?.annotationId));
+	return marks.some((mark) => mark.annotationId && markIds.has(mark.annotationId));
+}
+
+// Whether a tab's HTML is Onhand's PDF viewer or the browser's. Seen in the HTML, as a site's own page can
+// have an address like a PDF's.
+function holdsOnlyPdfViewer(tab: any, html: string | null) {
+	return Boolean(onhandPdfViewerSourceUrl(tab?.url))
+		|| /^<html\b[^>]*\sdata-onhand-inline-pdf-viewer=|<body\b[^>]*>\s*<embed\b[^>]*\stype="application\/pdf"[^>]*>\s*<\/body>/i.test(html || "");
+}
+
+// Its marks or its address: a site may change its own address under the marks, and a reload loses the marks.
+function showsMarkedPage(tab: any, page: any, marks: PageAction[]) {
+	return holdsMarks(page, marks) || marks.some((mark) => mark.url && pageAddress(mark.url) === pageAddress(tab?.url));
 }
 
 function getPublicActivities(activities: UiActivity[] = []) {
@@ -18304,13 +18337,24 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		if (finalError || !shouldAutoPersistReviewSnapshot(request)) return;
 		try {
 			const labelBase = session.name || request.displayPrompt || "Onhand review snapshot";
-			const result = await captureArtifact({
-				persist: true,
-				includeHtml: true,
-				includeScreenshot: true,
-				label: `Review snapshot: ${truncate(labelBase, 96)}`,
-			});
-			appendUniquePageAction(request.pageActions, buildPageAction("browser_capture_state", { details: result }));
+			const marks: PageAction[] = request.pageActions.filter(isReviewableAnnotationAction);
+			for (const tab of markedTabs(await host.snapshotState(), marks, request.targetWindowId)) {
+				const result = await captureArtifact({
+					persist: true,
+					includeHtml: true,
+					includeScreenshot: true,
+					label: `Review snapshot: ${truncate(labelBase, 96)}`,
+					tabId: tab.id,
+					windowId: tab.windowId,
+					bringToFront: false,
+				}, marks.filter((mark) => mark.tabId === tab.id)).catch((error) => {
+					// Closed by now, or on a page Onhand cannot read: the next marked page may still be there.
+					host.log?.("automatic review snapshot of one tab failed", error);
+				});
+				if (!result?.persistedArtifact) continue;
+				appendUniquePageAction(request.pageActions, buildPageAction("browser_capture_state", { details: result }));
+				return;
+			}
 		} catch (error) {
 			host.log?.("automatic review snapshot capture failed", error);
 		}
@@ -19680,13 +19724,15 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		return `artifact_${stamp}_${title}_${crypto.randomUUID().slice(0, 8)}`;
 	}
 
-	async function captureArtifact(params: any = {}) {
-		const captureParams = withDefaultBrowserTarget(params);
+	// marks: only for the copy Onhand makes by itself. Nothing is saved unless the tab in params
+	// shows the page they were made on.
+	async function captureArtifact(params: any = {}, marks: PageAction[] | null = null) {
+		const captureParams = marks ? params : withDefaultBrowserTarget(params);
 		const capture = await host.runCommand("capture_state", captureParams);
 		const tab = capture?.tab || null;
 		const page = capture?.page || null;
 		let persistedArtifact: any = null;
-		if (params?.persist) {
+		if (params?.persist && (!marks || showsMarkedPage(tab, page, marks))) {
 			let outerHTML: string | null = null;
 			let screenshotDataUrl: string | null = null;
 			if (params.includeHtml === true) {
@@ -19707,6 +19753,14 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					host.log?.("artifact screenshot capture failed", error);
 				}
 			}
+			if (marks) {
+				// The reader may have followed a link in the meantime. A site that only changed its own address
+				// still holds the marks. A page that is still loading is not asked: the answer would wait for it.
+				const shown = flattenTabs(await host.snapshotState()).find((entry: any) => entry.id === tab.id);
+				const samePage = shown && (pageAddress(shown.url) === pageAddress(tab.url)
+					|| (shown.status !== "loading" && holdsMarks((await host.runCommand("capture_state", captureParams))?.page, marks)));
+				if (!samePage) return { tab, page, persistedArtifact };
+			}
 			const now = nowIso();
 			const artifact: BrowserArtifact = {
 				id: buildArtifactId(tab, page),
@@ -19719,6 +19773,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				outerHTML,
 				screenshotDataUrl,
 			};
+			// A PDF viewer's HTML holds no page of the PDF: alone, Review would show it as a PDF that never loads.
+			if (marks && !screenshotDataUrl && holdsOnlyPdfViewer(tab, outerHTML)) artifact.outerHTML = null;
 			await putBrowserArtifact(artifact);
 			if (activeRequest) {
 				activeRequest.artifactIds = Array.from(new Set([...(activeRequest.artifactIds || []), artifact.id]));

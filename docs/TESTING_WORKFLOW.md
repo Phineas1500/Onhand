@@ -57,7 +57,7 @@ The fixture matrix uses `npm run serve:fixture` and `http://127.0.0.1:8765/`. Th
 - Artifact save/list/restore paths work for browser-only artifacts.
 - The three-dot menu session selector still switches saved sessions, and its Restore pages action reports restored pages, annotations, notes, and failures.
 - The Review view opens saved snapshots/transcripts, and transcript source buttons target the reviewed saved session rather than only the current live session.
-- Successful annotated turns auto-save a Review snapshot with HTML and screenshot data when no explicit artifact capture happened.
+- Successful annotated turns auto-save a Review snapshot with HTML and screenshot data when no explicit artifact capture happened. It is of a page the answer marked, wherever the reader is by then, and has no screenshot when that tab is not in front.
 - Network collection with reload and `ignoreCache` captures the expected document or API request.
 - The session list, new session, switch session, rename, stop, and learning mode controls still work.
 
