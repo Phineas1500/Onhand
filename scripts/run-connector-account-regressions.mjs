@@ -1468,6 +1468,11 @@ try {
 		assert.equal(await ask(laptop.browserId, laptopProof), null);
 		assert.deepEqual(await ask(desktop.browserId, await usageProof(await keyHash(desktop.browserKey), desktop.browserId, today)), answer);
 
+		// No address on the internet answers this question.
+		for (const path of ["/account/usage", "/usage", "/account/browser/usage-pass"]) {
+			const response = await call(path, { body: { browserId: desktop.browserId, proof: laptopProof }, headers: { origin: EXTENSION_ORIGIN } });
+			assert.equal(response.status, 404);
+		}
 	});
 
 	await test("a sign-in started only for the higher limit says so, and says that no chat app can read the pages", async () => {
@@ -1503,6 +1508,7 @@ try {
 		}
 		assert.ok(account.some((point) => point.blobs[4] === "claude" && point.blobs[2] === "read_open_page"));
 		for (const point of all) {
+			assert.equal(point.doubles.length, 1);
 			const written = JSON.stringify(point);
 			for (const secret of neverCounted) assert.equal(written.includes(secret), false, "a data point holds something it must not");
 		}

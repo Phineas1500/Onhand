@@ -453,6 +453,11 @@ async function assertExtractionCoverage() {
 	const uncheckable = await scanRead({ describePdfTextLayer: async () => { throw new Error("check failed"); } });
 	assert.equal("textLayer" in uncheckable, false, "a check that fails leaves the read as it was");
 	assert.equal(uncheckable.charCount, 0);
+	const unavailable = loadFunctions(["normalizeText", "textFromPdfTextItems", "getPageTextContent"], {
+		...dependencies, pageTextContentCache: new Map(),
+		pdfDocument: { async getPage() { throw new Error("Page unavailable"); } },
+	});
+	await assert.rejects(unavailable.getPageTextContent(1), /Page unavailable/);
 }
 
 async function assertZoomPreservesLiveEdits(pendingPages) {
@@ -817,6 +822,7 @@ function assertFirstAnnotationCreatedDuringTransientZoom() {
 		viewer.refreshPdfAnnotationLayers();
 		assert.deepEqual(JSON.parse(mark.getAttribute("painted")), [{ left: 20, top: 40, width: 60, height: 20 }],
 			"the first mark created during a gesture must scale from its committed-layout coordinates");
+		assert.equal(layer.firstElementChild, mark, "settling preserves the mark identity");
 	} finally { dom.window.close(); }
 }
 

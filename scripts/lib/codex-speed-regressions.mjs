@@ -37,6 +37,13 @@ export async function runCodexSpeedRegressions({ installChromeStorageStub, creat
 
 	// The tier one request carries.
 	const tier = test.codexServiceTierForTest;
+	assert.equal(tier("gpt-6.2-sol", "ultrafast"), "ultrafast");
+	assert.equal(tier("gpt-6.2-sol", "fast"), "priority");
+	assert.equal(tier("gpt-6.2-sol", "standard"), undefined);
+	assert.equal(tier("gpt-6-luna", "ultrafast"), "priority", "a model without Ultrafast gets Fast");
+	assert.equal(tier("gpt-6.3-astra", "ultrafast"), "priority", "GPT-6.3 Astra has Fast and no Ultrafast");
+	assert.equal(tier("gpt-6.3-astra", "fast"), "priority");
+	assert.equal(tier("gpt-6.3-astra", "standard"), undefined);
 	assert.equal(tier("gpt-6.1-sol", "fast"), "priority");
 	for (const unset of [undefined, null, "", true, "priority", "ULTRAFAST"]) assert.equal(tier("gpt-6.2-sol", unset), undefined, `${JSON.stringify(unset)} is Standard`);
 
@@ -45,6 +52,7 @@ export async function runCodexSpeedRegressions({ installChromeStorageStub, creat
 	assert.equal(speed("fast"), "fast");
 	assert.equal(speed("standard", true), "standard", "a saved choice wins over the old checkbox");
 	assert.equal(speed(undefined, false), "standard");
+	assert.equal(speed("turbo"), "standard");
 
 	globalThis.chrome.storage.local.data.onhandBrowserRuntime.settings.codexFastModeEnabled = true;
 	const runtime = createOnhandBrowserRuntime(createReplayHost());
@@ -100,12 +108,14 @@ export async function runCodexSpeedRegressions({ installChromeStorageStub, creat
 		assert.equal(ultrafast.reasoning?.effort, "low", "GPT-6.2 Sol rejects effort none, so Onhand asks for low");
 		assert.equal((await requestBody("gpt-6.2-sol", "fast")).service_tier, "priority");
 		assert.equal("service_tier" in (await requestBody("gpt-6.2-sol", "standard")), false, "Standard sends no tier");
+		assert.equal("service_tier" in (await requestBody("gpt-6.2-sol", undefined)), false);
 		assert.equal((await requestBody("gpt-6-luna", "ultrafast")).service_tier, "priority", "Luna calls under an Ultrafast choice run on Fast");
 		assert.equal("service_tier" in (await requestBody("gpt-6-luna", "standard")), false);
 		const astraFast = await requestBody("gpt-6.3-astra", "fast");
 		assert.equal(astraFast.service_tier, "priority");
 		assert.equal(astraFast.reasoning?.effort, "low", "GPT-6.3 Astra has no effort none, so Onhand asks for low");
 		assert.equal((await requestBody("gpt-6.3-astra", "ultrafast")).service_tier, "priority", "an Ultrafast choice runs GPT-6.3 Astra on Fast");
+		assert.equal("service_tier" in (await requestBody("gpt-6.3-astra", "standard")), false);
 	} finally {
 		globalThis.fetch = originalFetch;
 		globalThis.WebSocket = originalWebSocket;

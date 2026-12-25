@@ -125,6 +125,10 @@ async function assertDetachedPdfViewerOpenRouting() {
 
 	const backgroundSource = await readSourceFile("packages/browser-extension/background.js");
 	assert.ok(
+		backgroundSource.includes("if (shouldDetachPdfViewerOpenFromSourceTab(args)) {"),
+		"open_pdf_in_onhand_viewer command must route detached opens before resolving a source tab",
+	);
+	assert.ok(
 		backgroundSource.includes("newTab: false,\n\t\t\t\t\t\t\t\tdetachedNewTab: true,\n\t\t\t\t\t\t\t\tdisableSelectionHandoff: true,"),
 		"detached opens must convert the fresh tab in place and skip selection handoff",
 	);
@@ -1333,6 +1337,11 @@ async function assertPdfViewerHandoffHelpers() {
 	assert.match(backgroundSource, /pageLocationDiagnostics:\s*diagnostics/, "PDF handoff results should include page-location diagnostics when requested");
 	assert.match(
 		backgroundSource,
+		/existingPageNumber !== initialPageNumber[\s\S]*Reusing inline Onhand PDF viewer without reload; requested page differs/,
+		"Inline PDF handoff should preserve an existing viewer when the source reader reports a different page",
+	);
+	assert.match(
+		backgroundSource,
 		/initialSelectionHandoff\?\.pageNumber[\s\S]*source:\s*`\$\{initialSelectionHandoff\.source[\s\S]*:selection`[\s\S]*inferInitialPdfViewerPageLocation/,
 		"PDF handoff should use the selected native PDF page before generic page inference",
 	);
@@ -1451,6 +1460,7 @@ async function assertPdfViewerShowNoteKeepsExpandedLayoutOrder() {
 	assert.match(source, /const textLayer = !blocks\.length && readPageNumbers\.length && !failedPageNumbers\.length \? await describePdfTextLayer\(\)\.catch\(\(\) => null\) : null;/, "a page read with no text says whether the PDF has any");
 	assert.match(source, /if \(textLayer\?\.likelyScanned === true\) throw new Error\(`No visible text matched: \$\{rawQuery\} \(\$\{PDF_SCAN_MISS_NOTE\}\)`\);/, "a missed highlight on a scan says it is a scan");
 	assert.match(source, /const PDF_SCAN_MISS_NOTE = "[^"]*scanned image without an extractable text layer[^"]*";/, "in the words the runtime looks for");
+	assert.match(await readFile(new URL("../packages/browser-extension/src/browser-runtime.ts", import.meta.url), "utf8"), /const PDF_SCAN_PATTERN = \/scanned image without an extractable text layer\/i;/, "the runtime's pattern for that message");
 	assert.match(source, /This page has extractable text; anchor with an exact text quote instead of a region\./, "region marks must be refused on text pages so citations stay verifiable");
 	assert.match(source, /if \(regionRect\) return await pdfHighlightRegion\(rawQuery, regionRect, options\);/, "region anchors must replay through the normal highlight path for zoom rebuilds and restores");
 	assert.match(source, /case "searchPdf":/, "PDF toolkit bridge should route full-document search");
@@ -3132,6 +3142,7 @@ async function assertSelectionCopyPreservesClipboardFormats() {
 		try {
 			const { document } = dom.window;
 			const clipboard = { ...fixture };
+			const original = structuredClone(clipboard);
 			document.execCommand = (command) => {
 				assert.equal(command, "paste", "format inspection must never copy");
 				const event = new dom.window.Event("paste", { cancelable: true });
@@ -3160,6 +3171,7 @@ async function assertSelectionCopyPreservesClipboardFormats() {
 					assert.match((result.browserClipboardSelectionFallback || result.googleDocsSelectionFallback).error, /preserve/);
 				}
 			}
+			assert.deepEqual(clipboard, original, fixture.name);
 			assert.equal(document.querySelector("textarea"), null);
 		} finally { dom.window.close(); }
 	}
@@ -4035,6 +4047,7 @@ async function assertVisibleRegionMatchFindsNamedFigure() {
 		return { left: 100, top: 100, right: 100 + width, bottom: 100 + height, width, height, x: 100, y: 100 };
 	};
 	const resolve = window.eval(`(${declaration})`);
+	const { document } = window;
 
 	const zscheme = await resolve("", "Z-scheme diagram", false);
 	assert.equal(zscheme.targetError, undefined);
@@ -4072,6 +4085,7 @@ async function assertVisibleRegionMatchFindsNamedFigure() {
 
 	const missingSelector = await resolve("#nope", "", false);
 	assert.match(missingSelector.targetError, /No element matched selector: #nope/, "a selector miss is an error, not a viewport capture");
+	assert.ok(document.querySelector("#zscheme"));
 }
 
 async function assertMathWaitIgnoresScriptSource() {

@@ -80,8 +80,10 @@ const firefoxTestDevices = findLikelyTestDevices([
 	worker("w-firefox", "session_f", "turn_f", 7, { event: "decisions_response", user_agent: "firefox/windows" }),
 	worker("w-firefox-linked", "session_g", "turn_g", 8, { user_agent: "other" }),
 	{ ...extension("e-firefox-linked", "extension", "prompt_succeeded", "session_g", "turn_g"), user_agent: "firefox/windows" },
+	worker("w-script", "", "unknown", 1, { event: "chat_response_complete", user_agent: "other" }),
 ]);
 for (const hash of ["w-firefox", "w-firefox-linked", "e-firefox-linked"]) assert.ok(!firefoxTestDevices.has(hash), `${hash} is a real Firefox device`);
+assert.ok(firefoxTestDevices.has("w-script"));
 
 // A known hash still marks its install, and the cap hits of tagged test devices are not health alerts.
 assert.ok(findLikelyTestDevices(rows, ["e-user"]).has("w-user"));

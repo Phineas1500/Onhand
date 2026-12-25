@@ -59,6 +59,7 @@ const withFeatures = buildDigest(rows, {
 	],
 }).text;
 assert.match(withFeatures, /Features used \(installs, times\):\n- used right-click Explain: 2 installs, 4 times\n- copied notes: 1 install, 1 time\n\n/);
+assert.doesNotMatch(withFeatures, /starter question|started voice/, "test devices are left out of feature use");
 
 // The daily "still installed" event: such an install is seen but did nothing.
 // An unpacked build's events are marked and left out with its Worker rows.

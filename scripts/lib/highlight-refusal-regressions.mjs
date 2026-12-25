@@ -66,6 +66,16 @@ export async function runHighlightRefusalRegressions({ installChromeStorageStub 
 	const stillLoading = backgroundSource.match(/const TAB_STILL_LOADING_MESSAGE =\s+"([^"]+)";/)?.[1] || "";
 	assert.ok(stillLoading, "the still-loading message is defined");
 	assert.equal(reasons([failed("browser_open_pdf_in_onhand_viewer", stillLoading)]), "open_pdf_in_onhand_viewer:tab_loading*1");
+	assert.match(
+		backgroundSource,
+		/const sourceTab = await settlePendingPdfSourceTab\(await resolveTargetTab\(args\), args, openStartedAt\);/,
+		"the open step settles a tab that is mid-navigation before any step that reads it",
+	);
+	assert.match(
+		backgroundSource,
+		/if \(pdfTabLoadGaveUpRecently\(namedTab, targetArgs\)\) throw new Error\(TAB_STILL_LOADING_MESSAGE\);\s+\}\s+const tab = await resolveTargetTab\(targetArgs\);\s+if \(pdfTabLoadGaveUpRecently\(tab, targetArgs\)\) throw/,
+		"a second open of the same waiting tab is refused before another wait for it to load",
+	);
 	// The model hears it once, before its first call, with the tab named.
 	const unloaded = test.buildUnloadedPdfTabContextForTest({ message: stillLoading, tabId: 41 });
 	assert.match(unloaded, /\(tabId 41\) did not load: its site has not answered yet/);

@@ -280,6 +280,7 @@ export async function runChangedPageRegressions({ installChromeStorageStub, crea
 	assert.equal(otherAsked.items.length, 0, "only text read at this page's address is checked against this page");
 
 	// ---- The notice ----
+	assert.equal(test.buildPageChangedNoticeForTest({ goneAnnotationIds: new Set(), goneSections: new Set(), earlierContent: [], changedSinceLastUse: false }), "");
 	const notice = test.buildPageChangedNoticeForTest(movedOn);
 	assert.match(notice, /^The page in front has changed since earlier in this session: it has the same address, but it no longer shows what was read or highlighted on it before\./);
 	assert.match(notice, /3 earlier highlights are no longer on it and are not listed\./);
@@ -347,6 +348,7 @@ export async function runChangedPageRegressions({ installChromeStorageStub, crea
 	assert.match(earlier, /^Read earlier in this session at this page's address, and no longer shown on the page \(for a question about it; it cannot be highlighted\):\n/);
 	assert.match(earlier, /Segundo a lei de Boyle/);
 	assert.doesNotMatch(earlier, /already read from the active page|Use this cached extract/);
+	assert.equal(test.buildEarlierPageContentForTest({ goneAnnotationIds: new Set(), goneSections: new Set(), earlierContent: [], changedSinceLastUse: false }), "");
 	assert.equal(test.buildEarlierPageContentForTest({ ...movedOn, changedSinceLastUse: false }), "");
 	{
 		// A follow-up that shares no word with the earlier read still gets it.
@@ -442,6 +444,8 @@ export async function runChangedPageRegressions({ installChromeStorageStub, crea
 		const reasons = (error, args = {}) => test.summarizeToolReliabilityForTest([], [], [{ toolName: "browser_highlight_text", state: "error", error, args, duration_ms: 20 }]).tool_failure_reasons;
 		const goneError = "No visible text matched: a private sentence\nThat passage was on this page earlier in this session, but the page no longer shows it: its content has changed under the same address.\nDo not try other wordings of it. Quote only text the page shows now (read the page again if you have not this turn), or answer without that highlight.";
 		assert.equal(reasons(goneError, { text: "理想气体的内能只取决于温度" }), "highlight_text:gone_nl*1");
+		assert.equal(reasons("No visible text matched: a private sentence"), "highlight_text:no_match*1", "a quote that was never on the page is still a plain miss");
+		assert.equal(reasons("No visible text matched: x. The closest text only shares part of it."), "highlight_text:weak*1");
 		const scrollGone = "Annotation not found: onhand-1-abc. That highlight was on content this page no longer shows: the page has changed under the same address since it was made. Do not highlight its text again and do not call browser_scroll_to_annotation for it again. If the answer needs a source, mark a passage of the page as it is now.";
 		assert.equal(test.summarizeToolReliabilityForTest([], [], [{ toolName: "browser_scroll_to_annotation", state: "error", error: scrollGone, duration_ms: 20 }]).tool_failure_reasons, "scroll_to_annotation:stale_mark*1", "a scroll to a highlight of the earlier content is still a lost mark");
 	}

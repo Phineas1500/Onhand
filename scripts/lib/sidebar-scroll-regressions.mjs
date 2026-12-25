@@ -122,6 +122,7 @@ async function assertFollowingAndJumpControl({ renderSidebar, createState }) {
 		assert.equal(button.hidden, true);
 		assert.equal(h.scroll.tabIndex, -1, "the reading area must accept programmatic focus without adding a tab stop");
 		assert.equal(h.shadow.activeElement, h.scroll, "jumping must leave keyboard focus in the reading area rather than a hidden button");
+		assert.equal(h.runtimeMessages.some((message) => message.type === "sidebar:submit-prompt"), false, "jumping must not send a prompt");
 	} finally { h.dom.window.close(); }
 }
 

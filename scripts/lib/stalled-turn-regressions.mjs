@@ -165,5 +165,10 @@ export async function runStalledTurnRegressions({ installChromeStorageStub }) {
 	]).tool_failure_reasons;
 	assert.equal(reasons, "click_text:no_match*2,find_elements:guard_stall*1,navigate:guard_stall*1,get_visible_text:guard_noaccess*1,get_visible_text:restricted*1");
 
+	// Being steered is not a page failure: neither rule's refusals count
+	// toward the repeated-failure limit.
+	const steering = Array.from({ length: 8 }, () => refused("find_elements", "no_progress_answer_now"));
+	assert.equal(test.buildRepeatedToolFailureAnswerNowGuardResultForTest("browser_navigate", "navigate", { toolTraces: steering }), null);
+
 	console.log("A turn that only looks around is told to answer, and a closed tab is asked for once passed");
 }
