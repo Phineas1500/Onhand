@@ -11397,6 +11397,120 @@ async function assertSuccessfulAnnotatedTurnAutoPersistsReviewSnapshot() {
 	assert.equal(replay.session.artifactCount, 1);
 }
 
+// The answer is complete before its review snapshot is taken. The panel is told
+// so and opens the composer; whatever must not run beside the snapshot waits.
+async function assertNextQuestionWaitsForTheReviewSnapshot() {
+	installChromeStorageStub();
+	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+	const replay = createReplayHost();
+	const order = [];
+	let takeScreenshot;
+	const screenshot = new Promise((resolve) => { takeScreenshot = resolve; });
+	const runtime = createOnhandBrowserRuntime({
+		...replay,
+		async runCommand(name, args) {
+			if (name === "capture_screenshot" && !order.includes("snapshot")) {
+				await screenshot;
+				order.push("snapshot");
+			} else if (name === "capture_screenshot") await new Promise((resolve) => setTimeout(resolve, 100));
+			else if (order.includes("asked")) order.push(name);
+			return await replay.runCommand(name, args);
+		},
+	});
+	await runtime.updateSettings({ aiProvider: "onhand-smoke", aiModel: "onhand-smoke-1", aiApiKey: "test", authMode: "api-key" });
+	const ask = (displayPrompt) => runtime.submitPrompt({ prompt: "Highlight Alpha smoke content and answer briefly.", displayPrompt, attachments: [], learningMode: false, targetWindowId: 3 });
+	const { requestId } = await ask("first question");
+	await waitForCondition(async () => (await runtime.getState()).answeredRequestId === requestId, "the answer to be complete");
+	const answered = await runtime.getState();
+	assert.equal(answered.activeRequestId, requestId, "the request itself goes on until its snapshot is saved");
+	assert.equal(answered.messages.at(-1).pending, false);
+	assert.ok(answered.messages.at(-1).text, "the complete answer is there");
+	await new Promise((resolve) => setTimeout(resolve, 50));
+
+	// Asked again, and a new session wanted, while the snapshot is taken.
+	order.push("asked");
+	const second = ask("second question").then(() => order.push("second question"));
+	await new Promise((resolve) => setTimeout(resolve, 200));
+	assert.deepEqual(order, ["asked"], "nothing touches the page before the snapshot is taken");
+	takeScreenshot();
+	await second;
+	assert.equal(order[1], "snapshot");
+	assert.equal((await waitForRuntimeCompletion(runtime)).activeRequestId, null);
+	const store = getStoredStore();
+	const turns = store.sessions[store.currentSessionId].turns;
+	assert.deepEqual(turns.map((turn) => turn.userPrompt), ["first question", "second question"]);
+	const snapshots = turns.map((turn) => turn.pageActions.filter((action) => action.type === "artifact" || /capture_state/.test(action.toolName || "")).length);
+	assert.deepEqual(snapshots, [1, 1], "each turn keeps its own snapshot");
+
+	const third = await ask("third question");
+	await waitForCondition(async () => (await runtime.getState()).answeredRequestId === third.requestId, "the third answer");
+	await runtime.startNewSession();
+	assert.equal(getStoredStore().sessions[store.currentSessionId].turns.length, 3, "a new session waits until the answer is saved");
+}
+
+// What a reader can do with a complete answer whose request still takes its
+// review snapshot: it works at once, or waits until the answer is recorded.
+async function assertCompleteAnswerCanBeUsedBeforeItIsRecorded() {
+	installChromeStorageStub();
+	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+	const replay = createReplayHost();
+	let takeScreenshot;
+	const screenshot = new Promise((resolve) => { takeScreenshot = resolve; });
+	const runtime = createOnhandBrowserRuntime({
+		...replay,
+		async runCommand(name, args) {
+			if (name === "capture_screenshot") await screenshot;
+			return await replay.runCommand(name, args);
+		},
+	});
+	await runtime.updateSettings({ aiProvider: "onhand-smoke", aiModel: "onhand-smoke-1", aiApiKey: "test", authMode: "api-key" });
+	const { requestId } = await runtime.submitPrompt({ prompt: "Highlight Alpha smoke content and answer briefly.", displayPrompt: "first question", attachments: [], learningMode: false, targetWindowId: 3 });
+	await waitForCondition(async () => (await runtime.getState()).answeredRequestId === requestId, "the answer to be complete");
+	const complete = await runtime.getState();
+	assert.ok(complete.activities.length, "the answer has steps");
+
+	const mark = complete.pageActions.find((action) => action.type === "annotation");
+	const calls = replay.calls.length;
+	await runtime.activateAction(mark.key);
+	assert.ok(replay.calls.slice(calls).some((call) => call.name === "scroll_to_annotation" && call.args.annotationId === mark.annotationId), "its marks open");
+
+	await runtime.renameSession("Renamed meanwhile");
+	await runtime.updateSettings({ learningMode: true });
+	const switched = await runtime.getState();
+	assert.equal(switched.preferences.learningMode, true);
+	assert.equal(switched.learnerState.mode, "learning");
+	for (const key of ["currentTurnId", "activeRequestId", "answeredRequestId", "messages", "activities", "pageActions"]) {
+		assert.deepEqual(switched[key], complete[key], `Learning Mode leaves the answer on screen (${key})`);
+	}
+
+	let recorded = false;
+	const afterRecording = async (action) => {
+		const result = await action;
+		assert.equal(recorded, true, "it waits for the answer to be recorded");
+		return result;
+	};
+	const waiting = Promise.all([
+		afterRecording(runtime.exportSessionNotes()),
+		afterRecording(runtime.getSessionReplay()),
+		afterRecording(runtime.restoreSession()),
+	]);
+	waiting.catch(() => {});
+	await new Promise((resolve) => setTimeout(resolve, 200));
+	recorded = true;
+	takeScreenshot();
+	const [notes, review, restored] = await waiting;
+	assert.match(notes.markdown, /first question/, "the notes have the answer");
+	assert.deepEqual(review.turns.map((turn) => turn.id), [requestId], "the review view has the answer");
+	assert.ok(restored.restoredCount, "its page is restored");
+
+	const store = getStoredStore();
+	const session = store.sessions[store.currentSessionId];
+	assert.equal(session.name, "Renamed meanwhile");
+	assert.deepEqual(session.turns[0].activities.map((activity) => activity.id), complete.activities.map((activity) => activity.id), "the recorded answer keeps its steps");
+	assert.ok((await runtime.previewAnswerFeedback({ turnId: requestId })).report, "it can be reported");
+	await runtime.deleteSession(store.currentSessionId);
+}
+
 async function assertReplayActionActivationCanTargetSavedSession() {
 	installChromeStorageStub();
 	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
@@ -15772,6 +15886,8 @@ async function main() {
 	await assertRestoreSessionFallsBackToReplayWhenArtifactRestoreFails();
 	await assertSessionReplaySnapshotPayload();
 	await assertSuccessfulAnnotatedTurnAutoPersistsReviewSnapshot();
+	await assertNextQuestionWaitsForTheReviewSnapshot();
+	await assertCompleteAnswerCanBeUsedBeforeItIsRecorded();
 	await assertReplayActionActivationCanTargetSavedSession();
 	await assertConnectorMarksBecomeAHistorySession();
 	await assertConnectorMarksStayWithTheirConversation();

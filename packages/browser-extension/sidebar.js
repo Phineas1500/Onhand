@@ -187,6 +187,8 @@
 	let manualReconnectPending = false;
 	let actionFeedbackSequence = 0;
 	let sending = false;
+	// The question on its way to the background, until its request is in the state.
+	let sentQuestion = null;
 	let progressExpanded = null;
 	let lastActiveRequestId = null;
 	let katexModule = null;
@@ -5000,7 +5002,9 @@
 			reply,
 			activities,
 			pageActions,
-			pending: Boolean(state?.activeRequestId === currentTurnId || assistantMessage?.pending),
+			pending: Boolean((state?.activeRequestId === currentTurnId && state.answeredRequestId !== currentTurnId) || assistantMessage?.pending),
+			// Not in the saved turns yet: no buttons that look it up there.
+			unrecorded: true,
 			revising: Boolean(assistantMessage?.revising),
 			error: Boolean(assistantMessage?.error),
 			createdAt: userMessage?.createdAt || assistantMessage?.createdAt || new Date().toISOString(),
@@ -7189,7 +7193,7 @@
 		}
 
 		function renderErrorReportButton(turn) {
-			if (!turn?.error || turn?.pending) return "";
+			if (!turn?.error || turn?.pending || turn?.unrecorded) return "";
 			// An expired sign-in is fixed by signing in again, not by a bug report.
 			if (SIGN_IN_EXPIRED_PATTERN.test(String(turn?.reply || ""))) return "";
 			// The day's Onhand Free limit is not a fault to report either.
@@ -7222,8 +7226,7 @@
 			return `
 				<div class="onhand-copy-row">
 					<button class="onhand-copy-button" data-copy-turn-id="${escapeAttribute(turnId)}" type="button" aria-label="Copy Onhand response">Copy</button>
-					${renderAnswerFeedbackControl(turn, turnId)}
-					${renderWebSearchButton(turn, turnId)}
+					${turn?.unrecorded ? "" : renderAnswerFeedbackControl(turn, turnId) + renderWebSearchButton(turn, turnId)}
 				</div>
 			`;
 		}
@@ -8079,6 +8082,7 @@
 		if (currentTurn && !displayTurns.some((turn) => turn?.id === currentTurn.id)) {
 			displayTurns.push(currentTurn);
 		}
+		if (sentQuestion && sentQuestion.after === (state?.currentTurnId || null)) displayTurns.push(sentQuestion.turn);
 		currentState = state;
 		if (liveVoice) liveVoice.updateState(state);
 		if (!liveVoice && liveTranscriptSession !== nextSessionPath) void loadLiveTranscript(nextSessionPath);
@@ -8188,6 +8192,12 @@
 			noteStateDrawn(askedAt);
 			return;
 		}
+		// The answer is complete, and what is left of its request (the review
+		// snapshot, saving it) does not hold the reader up: the next question waits
+		// for that in the background. Voice goes by the request itself.
+		if (response.state?.activeRequestId && response.state.activeRequestId === response.state.answeredRequestId && !liveVoice) {
+			response.state = { ...response.state, activeRequestId: null };
+		}
 		sidebarConnectionError = "";
 		lastAcceptedSidebarState = response.state;
 		// A session can appear without this panel asking for one (a chat app's
@@ -8258,6 +8268,11 @@
 		const learningMode =
 			learningModeToggle instanceof HTMLInputElement ? Boolean(learningModeToggle.checked) : Boolean(currentState?.preferences?.learningMode);
 		sending = true;
+		// Shown at once: the background may still be saving the answer before it.
+		sentQuestion = {
+			after: currentState?.currentTurnId || null,
+			turn: { id: "sent", userPrompt: displayPrompt, reply: "", activities: [], pageActions: [], pending: true, createdAt: new Date().toISOString() },
+		};
 		lastRestoreResult = null;
 		resetReplayState();
 		renderState(currentState || {});
@@ -8283,6 +8298,7 @@
 			await Promise.all([requestState(), requestSessions()]);
 		} finally {
 			sending = false;
+			sentQuestion = null;
 			renderState(currentState || {});
 		}
 	}
