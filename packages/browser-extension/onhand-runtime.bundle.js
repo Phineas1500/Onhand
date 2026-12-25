@@ -91292,7 +91292,7 @@ function buildSessionNotesMarkdown(session, exportedAt = /* @__PURE__ */ new Dat
 var EARLIER_PAGE_CHECK_TIMEOUT_MS = 2500;
 var EARLIER_PAGE_CHECK_MARK_LIMIT = 40;
 var STILL_SHOWN_ITEMS_PER_QUESTION = 60;
-var LATE_TEXT_WAITS_MS = { opened: 8e3, place: 1500, more: 300, page: 45e3 };
+var LATE_TEXT_LOOKS = { opened: 16, place: 10, more: 2, page: 200 };
 var STILL_SHOWN_PIECE_WORDS = 7;
 var STILL_SHOWN_PIECE_MIN_WORDS = 4;
 var STILL_SHOWN_PIECE_MIN_CHARS = 16;
@@ -104090,7 +104090,7 @@ ${notice}` : text;
       }
     };
     if (missing.length) await look(false);
-    while (justOpened && !done() && missing.length === marks.length && Date.now() - startedAt < LATE_TEXT_WAITS_MS.opened) {
+    for (let looks = LATE_TEXT_LOOKS.opened; justOpened && looks > 0 && !done() && missing.length === marks.length; looks -= 1) {
       await new Promise((resolve) => setTimeout(resolve, 500));
       await look(true);
     }
@@ -104107,21 +104107,21 @@ ${notice}` : text;
     const first = positions.length ? await readPageText(tabId) : null;
     if (!metrics || !first) return;
     const places = await readScrollPlaces(tabId);
-    const until = Date.now() + LATE_TEXT_WAITS_MS.page;
+    let looksLeft = LATE_TEXT_LOOKS.page;
     const changed = (letters, since) => Math.abs(letters - since) > 40;
     let maxY = metrics.maxY;
     let gone = false;
     let over = false;
     const waitForText = async (letters) => {
       let came = false;
-      let end = Date.now() + LATE_TEXT_WAITS_MS.place;
-      while (!over && Date.now() < end) {
+      for (let looks = LATE_TEXT_LOOKS.place; !over && looks > 0 && looksLeft > 0; looks -= 1) {
+        looksLeft -= 1;
         await new Promise((resolve) => setTimeout(resolve, 150));
         const now = await readPageText(tabId);
         if (!now || !changed(now.letters, letters)) continue;
         came = true;
         letters = now.letters;
-        end = Date.now() + LATE_TEXT_WAITS_MS.more;
+        looks = LATE_TEXT_LOOKS.more + 1;
         over = await look();
       }
       if (!over) over = await look();
@@ -104131,7 +104131,7 @@ ${notice}` : text;
       let someChanged = false;
       let patience = round ? 2 : 0;
       for (const y of positions) {
-        if (round && Date.now() > until) break;
+        if (looksLeft <= 0) break;
         const at = await scrollPageTo(tabId, first.opened, metrics.scrollX, y);
         if (at === null) gone = true;
         over = gone || (at ? await look() : false);
@@ -104141,7 +104141,7 @@ ${notice}` : text;
         if (patience) patience = await waitForText(at.letters) ? 2 : patience - 1;
         if (over) break;
       }
-      const now = over || !someChanged || Date.now() > until ? null : await readReplayScrollMetrics(tabId).catch(() => null);
+      const now = over || !someChanged || looksLeft <= 0 ? null : await readReplayScrollMetrics(tabId).catch(() => null);
       if (!now) break;
       const all = replayScrollScanPositions({ innerHeight: now.innerHeight, maxY: now.maxY });
       positions = !round ? all : now.maxY > maxY + 200 ? all.filter((y) => y > maxY - now.innerHeight) : [];

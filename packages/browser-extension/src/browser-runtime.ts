@@ -4684,10 +4684,12 @@ const EARLIER_PAGE_CHECK_TIMEOUT_MS = 2500;
 const EARLIER_PAGE_CHECK_MARK_LIMIT = 40;
 // As many as the page answers at once (STILL_SHOWN_ITEM_LIMIT in the page toolkit).
 const STILL_SHOWN_ITEMS_PER_QUESTION = 60;
-// How long a restore waits for text that a page loads late (placeSavedMarks): on
-// a page it has just opened, at one place of a page that loads its text as it is
-// scrolled, there once some has come, and for the whole look through such a page.
-const LATE_TEXT_WAITS_MS = { opened: 8000, place: 1500, more: 300, page: 45000 };
+// How often a restore looks again for text that a page loads late
+// (placeSavedMarks). "opened": on a page it has just opened, every half second.
+// On a page that loads its text as it is scrolled, every 150 ms: "place" times at
+// one place, "more" times once some text has come there, and "page" times in all.
+// They are counted, not timed: a slow computer gets as many looks as a fast one.
+const LATE_TEXT_LOOKS = { opened: 16, place: 10, more: 2, page: 200 };
 const STILL_SHOWN_PIECE_WORDS = 7;
 const STILL_SHOWN_PIECE_MIN_WORDS = 4;
 const STILL_SHOWN_PIECE_MIN_CHARS = 16;
@@ -21657,7 +21659,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		if (missing.length) await look(false);
 		// A page that was just opened and holds nothing of any mark may not have
 		// its text yet.
-		while (justOpened && !done() && missing.length === marks.length && Date.now() - startedAt < LATE_TEXT_WAITS_MS.opened) {
+		for (let looks = LATE_TEXT_LOOKS.opened; justOpened && looks > 0 && !done() && missing.length === marks.length; looks -= 1) {
 			await new Promise((resolve) => setTimeout(resolve, 500));
 			await look(true);
 		}
@@ -21677,7 +21679,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		const first = positions.length ? await readPageText(tabId) : null;
 		if (!metrics || !first) return;
 		const places = await readScrollPlaces(tabId);
-		const until = Date.now() + LATE_TEXT_WAITS_MS.page;
+		let looksLeft = LATE_TEXT_LOOKS.page;
 		const changed = (letters: number, since: number) => Math.abs(letters - since) > 40;
 		let maxY = metrics.maxY;
 		let gone = false;
@@ -21685,14 +21687,14 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		// Waits at a place for text to come, and looks when some has.
 		const waitForText = async (letters: number) => {
 			let came = false;
-			let end = Date.now() + LATE_TEXT_WAITS_MS.place;
-			while (!over && Date.now() < end) {
+			for (let looks = LATE_TEXT_LOOKS.place; !over && looks > 0 && looksLeft > 0; looks -= 1) {
+				looksLeft -= 1;
 				await new Promise((resolve) => setTimeout(resolve, 150));
 				const now = await readPageText(tabId);
 				if (!now || !changed(now.letters, letters)) continue;
 				came = true;
 				letters = now.letters;
-				end = Date.now() + LATE_TEXT_WAITS_MS.more;
+				looks = LATE_TEXT_LOOKS.more + 1;
 				over = await look();
 			}
 			// The reader may have used the page meanwhile.
@@ -21704,7 +21706,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			// Once two places in a row brought nothing late, no more is waited for.
 			let patience = round ? 2 : 0;
 			for (const y of positions) {
-				if (round && Date.now() > until) break;
+				if (looksLeft <= 0) break;
 				const at = await scrollPageTo(tabId, first.opened, metrics.scrollX, y);
 				if (at === null) gone = true;
 				over = gone || (at ? await look() : false);
@@ -21714,7 +21716,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				if (patience) patience = (await waitForText(at.letters)) ? 2 : patience - 1;
 				if (over) break;
 			}
-			const now = over || !someChanged || Date.now() > until ? null : await readReplayScrollMetrics(tabId).catch(() => null);
+			const now = over || !someChanged || looksLeft <= 0 ? null : await readReplayScrollMetrics(tabId).catch(() => null);
 			if (!now) break;
 			const all = replayScrollScanPositions({ innerHeight: now.innerHeight, maxY: now.maxY });
 			positions = !round ? all : now.maxY > maxY + 200 ? all.filter((y) => y > maxY - now.innerHeight) : [];

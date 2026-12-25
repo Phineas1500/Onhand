@@ -251,16 +251,21 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 	}
 	// A page that adds text at its end when it is scrolled there, again and again.
 	{
-		const parts = (page) => {
-			if (page.due && Date.now() > page.due) Object.assign(page, { parts: Math.min(10, page.parts + 2), due: 0 });
+		const partsUpTo = (most) => (page) => {
+			if (page.due && Date.now() > page.due) Object.assign(page, { parts: Math.min(most, page.parts + 2), due: 0 });
 			page.parts ||= 2;
 			if (!page.due && page.y >= 1000 * page.parts - 800) page.due = Date.now() + 500;
 			return page.parts;
 		};
-		const { page, calls } = await restore({ marks: marksOf([...SENTENCES, LOST[0]]), showsAt: (_y, page) => SENTENCES.slice(0, parts(page)).join(" "), metrics: (page) => ({ ...TALL, scrollHeight: 1000 * parts(page), maxY: 1000 * parts(page) - 800 }) });
+		const feed = (parts) => ({ showsAt: (_y, page) => `${SENTENCES.slice(0, parts(page)).join(" ")}${" And so on.".repeat(20 * parts(page))}`, metrics: (page) => ({ ...TALL, scrollHeight: 1000 * parts(page), maxY: 1000 * parts(page) - 800 }) });
+		const { page, calls } = await restore({ marks: marksOf([...SENTENCES, LOST[0]]), ...feed(partsUpTo(10)) });
 		assert.equal(page.restoredAnnotations, SENTENCES.length, "it is followed down to its end");
 		assert.equal(page.failedCount, 1);
 		assert.equal(count(calls, isPlacesRestore), 1);
+		const endless = await restore({ marks: marksOf(LOST), ...feed(partsUpTo(Infinity)) });
+		assert.equal(endless.page.failedCount, 3, "one without an end is left after a while");
+		assert.ok(count(endless.calls, isTextRead) <= 201, `${count(endless.calls, isTextRead)} looks for late text`);
+		assert.equal(count(endless.calls, isPlacesRestore), 1);
 	}
 	// A page the restore has just opened gets its text after five seconds.
 	{
