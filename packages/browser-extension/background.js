@@ -565,13 +565,35 @@ function tabIsAsleep(tab) {
 // Waits for the page of a tab that was already open. The browser loads a
 // sleeping tab only when it is shown: waiting for one in the background without
 // reloading it ran out the whole limit (15 s) and returned it still asleep.
-// Not in Firefox, where a reload can leave such a tab blank.
 async function waitForOpenTab(tab, timeoutMs) {
-	if (!IS_FIREFOX && tabIsAsleep(tab)) {
+	if (tabIsAsleep(tab)) {
 		log("Reloading a discarded tab", tab.id);
+		if (IS_FIREFOX && (isHttpLikeUrl(tab.url) || isOwnExtensionPdfViewerUrl(tab.url))) return await wakeTabInFirefox(tab, timeoutMs);
 		await chrome.tabs.reload(tab.id);
 	}
 	return await waitForTabComplete(tab.id, timeoutMs);
+}
+
+// In Firefox a reload can leave a sleeping tab blank, its address gone, so the
+// tab is sent to its address, in place of the history entry it is on. It then
+// reads "complete" at that address twice: blank, and once its page is there.
+// Only the end of the load tells the two apart.
+async function wakeTabInFirefox(tab, timeoutMs) {
+	let ended = false;
+	const onEnd = (details) => {
+		if (details.tabId === tab.id && details.frameId === 0 && details.error !== FIREFOX_NAVIGATION_DROPPED) ended = true;
+	};
+	const { onCompleted, onErrorOccurred } = chrome.webNavigation;
+	onCompleted.addListener(onEnd);
+	onErrorOccurred.addListener(onEnd);
+	try {
+		await chrome.tabs.update(tab.id, { url: tab.url, loadReplace: true });
+		// A page that could not be opened is blank before its error page shows.
+		return await waitForTabComplete(tab.id, timeoutMs, { showing: ({ url }) => ended && url !== "about:blank" });
+	} finally {
+		onCompleted.removeListener(onEnd);
+		onErrorOccurred.removeListener(onEnd);
+	}
 }
 
 async function wakeTabForPageCommand(tab) {
@@ -580,11 +602,7 @@ async function wakeTabForPageCommand(tab) {
 	if (!tab?.id || (!unloaded && !stillOpening) || (unloaded && !tab.url)) return tab;
 	// Already found waiting on its site: the command is refused, not waited for.
 	if (tabIsStuckPending(tab)) return tab;
-	if (unloaded) {
-		log("Reloading a discarded tab for a page command", tab.id);
-		await chrome.tabs.reload(tab.id);
-	}
-	return await waitForTabComplete(tab.id, TAB_WAKE_TIMEOUT_MS);
+	return await waitForOpenTab(tab, TAB_WAKE_TIMEOUT_MS);
 }
 
 // loadsTab: the command shows the tab or sends it to another address, which
@@ -609,7 +627,7 @@ async function resolveTargetTab(args = {}, { loadsTab = false } = {}) {
 			throw new Error(`No tab matched ${titleNeedle ? `title "${args.titleContains}"` : ""}${titleNeedle && urlNeedle ? " and " : ""}${urlNeedle ? `URL "${args.urlContains}"` : ""}`);
 		}
 		const match = matches.find((tab) => tab.active) || matches[0];
-		if (loadsTab || IS_FIREFOX) return match;
+		if (loadsTab) return match;
 		const tab = await wakeTabForPageCommand(match);
 		// Its site did not answer: the command is refused, not waited for again.
 		if (tabIsAsleep(match)) markTabStuckPending(tab);
@@ -14312,7 +14330,7 @@ async function openPdfInOnhandViewer(args = {}) {
 		let created = false;
 		if (existing && isOwnExtensionPdfViewerUrl(existing.url)) {
 			// Woken, the viewer asks for the file again.
-			if (!IS_FIREFOX && tabIsAsleep(existing)) grantOnhandPdfViewerCredentialedSource(existing.id, pdfUrl);
+			if (tabIsAsleep(existing)) grantOnhandPdfViewerCredentialedSource(existing.id, pdfUrl);
 			viewerTab = args.active === false ? existing : await focusTab(existing.id);
 		} else if (ownsSourceTab) {
 			grantOnhandPdfViewerCredentialedSource(sourceTab.id, pdfUrl);
