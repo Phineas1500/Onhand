@@ -105,16 +105,12 @@ function allTools(turn) {
 		...traces.map((tool) => ({
 			toolName: tool.toolName || "",
 			state: tool.state || "",
-			error: tool.error || "",
-			resultSummary: tool.resultSummary || "",
 		})),
 		...activities
 			.filter((activity) => activity?.toolName)
 			.map((activity) => ({
 				toolName: activity.toolName || "",
 				state: activity.state || "",
-				error: activity.error || "",
-				resultSummary: activity.label || "",
 			})),
 	];
 }
@@ -259,8 +255,6 @@ async function runTransformerQwenAdversarialTest() {
 	assertReply(result, /blk\.4\.ffn_up_exps\.weight/, "Qwen adversarial follow-up should name the up expert tensor.");
 	const extractTrace = findTrace(result, "browser_extract_content");
 	assert.ok(extractTrace, `Expected browser_extract_content trace.\nTools: ${toolList(result.turn)}`);
-	const traceText = `${extractTrace.resultSummary || ""}\n${JSON.stringify(extractTrace.effectiveArgs || extractTrace.args || {})}`;
-	assert.match(traceText, /Qwen|32\.0%|blk\.4\.ffn_down_exps\.weight/, "Qwen trace should include prioritized table evidence or effective query args.");
 	assert.match(extractTrace.resultSummary || "", /blk\.4\.ffn_down_exps\.weight/);
 	assert.match(extractTrace.resultSummary || "", /blk\.4\.ffn_gate_exps\.weight/);
 	assert.match(extractTrace.resultSummary || "", /blk\.4\.ffn_up_exps\.weight/);

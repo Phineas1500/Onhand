@@ -265,7 +265,6 @@ export class ConnectorRelay extends DurableObject {
 	// What a connection must send before it is used, and the answer that
 	// proves this end to it. Returns the proof for the answer, or null.
 	async checkProof(state, message) {
-		if (message?.type !== "auth" || typeof message.nonce !== "string") return null;
 		if (state.mode === "account") {
 			// The key itself, over TLS: only its hash is kept on this side.
 			if (typeof message.key !== "string" || !state.keyHash || !sameText(await sha256Hex(message.key), state.keyHash)) return null;
@@ -372,24 +371,11 @@ export class ConnectorRelay extends DurableObject {
 	// Called by the Worker when a browser is signed out or removed from its
 	// account (`browser` is its id), or when the account is deleted (no id).
 	async dropBrowsers(browser = "") {
-		let closed = 0;
 		for (const socket of this.openSockets()) {
 			const state = socket.deserializeAttachment() || {};
 			if (state.mode !== "account") continue;
 			if (browser && state.browser !== browser) continue;
 			this.closeSocket(socket, 4005, "Signed out", "signed_out");
-			closed += 1;
 		}
-		return closed;
-	}
-
-	// The ids of the account's browsers that are connected right now.
-	async connectedBrowsers() {
-		const ids = new Set();
-		for (const socket of this.openSockets()) {
-			const state = socket.deserializeAttachment() || {};
-			if (state.mode === "account" && state.ready && state.browser) ids.add(state.browser);
-		}
-		return [...ids];
 	}
 }

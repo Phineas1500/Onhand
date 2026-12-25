@@ -301,7 +301,6 @@ function buildQueries({ dataset, days, limit }) {
 	const sourceExpr = `if(blob2 = '', 'unknown', blob2)`;
 	const chatEvents = [
 		"chat_upstream_response",
-		"chat_upstream_retry",
 		"chat_stream_complete",
 		"chat_stream_error",
 		"chat_stream_cancelled",
@@ -416,27 +415,6 @@ WHERE ${where}
   AND blob1 IN ('chat_upstream_response', 'chat_stream_complete', 'chat_stream_error')
 GROUP BY source, event, model, provider, result
 ORDER BY source, event, events DESC
-LIMIT ${limit}`,
-		},
-		{
-			name: "upstream_retries",
-			description: "Recovered upstream model/provider failures that were retried before returning to the user.",
-			sql: `
-SELECT
-  ${sourceExpr} AS source,
-  blob4 AS model,
-  blob5 AS provider,
-  blob15 AS error_code,
-  if(blob16 = '', 'unknown', blob16) AS turn_id,
-  blob17 AS session_id,
-  blob14 AS device_hash,
-  SUM(_sample_interval) AS events,
-  MAX(timestamp) AS last_seen
-FROM ${dataset}
-WHERE ${where}
-  AND blob1 = 'chat_upstream_retry'
-GROUP BY source, model, provider, error_code, turn_id, session_id, device_hash
-ORDER BY events DESC, last_seen DESC
 LIMIT ${limit}`,
 		},
 		{
@@ -1046,36 +1024,18 @@ function renderMarkdown(report) {
 	addTable(lines, "Chat Cost By Source", report.sections.chat_cost, ["source", "completions", "prompt_tokens", "completion_tokens", "total_tokens", "total_cost", "avg_cost", "avg_tokens"]);
 	addTable(lines, "Chat Latency", report.sections.chat_latency, ["source", "event", "result", "events", "avg_ms", "p50_ms", "p95_ms", "avg_body_bytes"]);
 	addTable(lines, "Model Provider Health", report.sections.model_provider_health, ["source", "event", "model", "provider", "result", "events", "cost", "total_tokens", "avg_ms", "p95_ms"]);
-	addTable(lines, "Upstream Retries", report.sections.upstream_retries, ["source", "model", "provider", "error_code", "turn_id", "session_id", "device_hash", "events", "last_seen"]);
 	addTable(lines, "Turn Costs", report.sections.turn_costs, ["source", "turn_id", "session_id", "model", "provider", "model_calls", "cost", "total_tokens", "prompt_tokens", "completion_tokens", "total_ms", "last_seen"]);
 	addTable(lines, "Sign-ups By Day", report.sections.sign_up_days, ["day", "sign_ups", "other_client_sign_ups", "refused_other_clients", "refused_network", "refused_region", "top_country", "top_country_sign_ups"]);
 	addTable(lines, "Sign-ups", report.sections.sign_ups, ["day", "country", "user_agent", "event", "error_code", "events"]);
 	addTable(lines, "Quota Classification", report.sections.quota_classification, ["source", "event", "classification", "error_code", "turn_id", "session_id", "device_hash", "events", "max_current", "cap", "last_seen"]);
-	addTable(lines, "Quota And Rejections", report.sections.quota_and_rejections, ["source", "event", "error_code", "turn_id", "session_id", "device_hash", "events", "max_current", "cap", "last_seen"]);
 	addTable(lines, "Guardrail Events", report.sections.guardrail_events, ["source", "event", "result", "reason", "model", "provider", "events", "max_current", "cap", "cost", "total_tokens", "max_turn_model_calls"]);
 	addTable(lines, "Error Classification", report.sections.error_classification, ["source", "event", "classification", "model", "error_code", "provider", "status", "turn_id", "session_id", "device_hash", "events", "last_seen"]);
-	addTable(lines, "Top Errors", report.sections.top_errors, ["source", "event", "model", "error_code", "provider", "status", "turn_id", "session_id", "device_hash", "events", "last_seen"]);
 	addTable(lines, "Browser Run JS", report.sections.browser_run_js, ["source", "event", "result", "ai_model", "turn_id", "session_id", "events"]);
 	addTable(lines, "Extension Prompts", report.sections.extension_prompts, ["source", "event", "result", "ai_model", "error_code", "turn_id", "session_id", "events", "avg_ms"]);
 	addTable(lines, "Tool Reliability Classification", report.sections.tool_reliability_classification, [
 		"source",
 		"event",
 		"classification",
-		"result",
-		"ai_model",
-		"turn_id",
-		"session_id",
-		"prompts",
-		"tool_steps",
-		"tool_failures",
-		"recovered_tool_failures",
-		"final_tool_failures",
-		"avg_recovered_failures",
-		"avg_final_failures",
-	]);
-	addTable(lines, "Tool Reliability", report.sections.tool_reliability, [
-		"source",
-		"event",
 		"result",
 		"ai_model",
 		"turn_id",
@@ -1218,7 +1178,6 @@ function summarizeUsageDevices(rows, testDeviceHashes = [], days = 1) {
 		if (!deviceHash) continue;
 		const install = installOf(deviceHash);
 		const device = devices.get(install) || {
-			deviceHash: install,
 			isTest: false,
 			workerChatCompletions: 0,
 			extensionPromptSucceededEvents: 0,
@@ -1277,14 +1236,10 @@ function filterRowsBySource(rows, sources = DEFAULT_HEALTH_SOURCES) {
 function aggregateChatCost(rows) {
 	const selected = Array.isArray(rows) ? rows : [];
 	const completions = sumRows(selected, "completions");
-	const promptTokens = sumRows(selected, "prompt_tokens");
-	const completionTokens = sumRows(selected, "completion_tokens");
 	const totalTokens = sumRows(selected, "total_tokens");
 	const totalCost = sumRows(selected, "total_cost");
 	return {
 		completions,
-		prompt_tokens: promptTokens,
-		completion_tokens: completionTokens,
 		total_tokens: totalTokens,
 		total_cost: totalCost,
 		avg_cost: completions > 0 ? totalCost / completions : 0,

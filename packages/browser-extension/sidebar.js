@@ -1292,130 +1292,6 @@
 				font-family: var(--rm-font-serif);
 				pointer-events: auto;
 			}
-			.header {
-				display: flex;
-				align-items: center;
-				justify-content: space-between;
-				padding: 18px 18px 14px;
-				border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-			}
-			.brand {
-				display: flex;
-				flex-direction: column;
-				gap: 4px;
-			}
-			.eyebrow {
-				color: #c6b8a5;
-				font-size: 11px;
-				font-weight: 700;
-				letter-spacing: 0.12em;
-				text-transform: uppercase;
-			}
-			.title {
-				font-size: 18px;
-				font-weight: 620;
-				letter-spacing: -0.02em;
-			}
-			.status {
-				display: inline-flex;
-				align-items: center;
-				gap: 8px;
-				padding: 7px 10px;
-				border-radius: 999px;
-				background: rgba(255, 255, 255, 0.06);
-				color: #d8cec1;
-				font-size: 11px;
-			}
-			.status-dot {
-				width: 8px;
-				height: 8px;
-				border-radius: 999px;
-				background: #f67d50;
-				box-shadow: 0 0 0 4px rgba(246, 125, 80, 0.16);
-				flex-shrink: 0;
-			}
-			.status.ok .status-dot {
-				background: #7ccf8a;
-				box-shadow: 0 0 0 4px rgba(124, 207, 138, 0.16);
-			}
-			.status.error .status-dot {
-				background: #ff8e86;
-				box-shadow: 0 0 0 4px rgba(255, 142, 134, 0.16);
-			}
-			.close-button {
-				border: none;
-				background: rgba(255, 255, 255, 0.04);
-				color: #d8cec1;
-				border-radius: 999px;
-				padding: 8px 10px;
-				font-size: 12px;
-				cursor: pointer;
-			}
-			.close-button:hover {
-				background: rgba(255, 255, 255, 0.08);
-			}
-			.meta {
-				padding: 12px 18px;
-				color: #a99d90;
-				font-size: 12px;
-				border-bottom: 1px solid rgba(255, 255, 255, 0.05);
-			}
-			.body {
-				flex: 1;
-				min-height: 0;
-				overflow-y: auto;
-				padding: 16px 18px 18px;
-				display: flex;
-				flex-direction: column;
-				gap: 18px;
-			}
-			.session-toolbar {
-				display: flex;
-				align-items: center;
-				gap: 8px;
-			}
-			.session-actions {
-				display: flex;
-				align-items: center;
-				gap: 8px;
-				flex-wrap: wrap;
-			}
-			.mode-toggle {
-				display: inline-flex;
-				align-items: center;
-				gap: 6px;
-				padding: 7px 10px;
-				border-radius: 999px;
-				border: 1px solid rgba(255, 255, 255, 0.08);
-				background: rgba(255, 255, 255, 0.035);
-				color: #b9ad9d;
-				font-size: 12px;
-				font-weight: 600;
-				white-space: nowrap;
-				user-select: none;
-			}
-			.mode-toggle.active {
-				color: #c9f0d1;
-				border-color: rgba(201, 240, 209, 0.18);
-				background: rgba(201, 240, 209, 0.08);
-			}
-			.mode-toggle input {
-				margin: 0;
-				accent-color: #c9f0d1;
-			}
-			.session-select {
-				flex: 1;
-				min-width: 0;
-				border: 1px solid rgba(255, 255, 255, 0.08);
-				background: rgba(255, 255, 255, 0.05);
-				color: #f6f1e8;
-				border-radius: 12px;
-				padding: 10px 12px;
-				font-size: 12px;
-			}
-			.session-select:disabled {
-				opacity: 0.6;
-			}
 			.session-button {
 				border: 1px solid rgba(255, 255, 255, 0.1);
 				background: rgba(255, 255, 255, 0.05);
@@ -1450,189 +1326,10 @@
 			.delete-button:hover {
 				background: rgba(255, 142, 134, 0.14);
 			}
-			.section {
-				display: flex;
-				flex-direction: column;
-				gap: 10px;
-			}
-			.section-title {
-				color: #c6b8a5;
-				font-size: 11px;
-				font-weight: 700;
-				letter-spacing: 0.12em;
-				text-transform: uppercase;
-			}
 			.message-list {
 				display: flex;
 				flex-direction: column;
 				gap: 18px;
-			}
-			.turn-card {
-				display: flex;
-				flex-direction: column;
-				gap: 12px;
-				padding-bottom: 18px;
-				border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-			}
-			.turn-card:last-child {
-				padding-bottom: 0;
-				border-bottom: none;
-			}
-			.turn-subtitle {
-				color: #b9ad9d;
-				font-size: 11px;
-				font-weight: 700;
-				letter-spacing: 0.08em;
-				text-transform: uppercase;
-			}
-			.message-card {
-				padding: 12px 14px;
-				border-radius: 16px;
-				background: rgba(255, 255, 255, 0.04);
-				border: 1px solid rgba(255, 255, 255, 0.07);
-			}
-			.message-card.user {
-				background: rgba(246, 125, 80, 0.12);
-				border-color: rgba(246, 125, 80, 0.22);
-			}
-			.message-role {
-				color: #b9ad9d;
-				font-size: 11px;
-				margin-bottom: 8px;
-				text-transform: uppercase;
-				letter-spacing: 0.08em;
-			}
-			.message-body {
-				color: #f6f1e8;
-				font-size: 13px;
-				line-height: 1.55;
-				white-space: pre-wrap;
-			}
-			.reply-rich {
-				color: #f7f1e8;
-				font-size: 16px;
-				line-height: 1.72;
-				letter-spacing: -0.01em;
-			}
-			.reply-rich.pending {
-				opacity: 0.9;
-			}
-			.reply-rich .message-role {
-				margin-bottom: 12px;
-			}
-			.reply-rich .message-body {
-				color: inherit;
-				font-size: inherit;
-				line-height: inherit;
-				white-space: normal;
-			}
-			.reply-rich .message-body > * {
-				overflow-wrap: anywhere;
-			}
-			.reply-rich > :first-child {
-				margin-top: 0;
-			}
-			.reply-rich > :last-child {
-				margin-bottom: 0;
-			}
-			.reply-rich p,
-			.reply-rich ul,
-			.reply-rich ol,
-			.reply-rich pre,
-			.reply-rich .reply-table-wrap,
-			.reply-rich blockquote,
-			.reply-rich h1,
-			.reply-rich h2,
-			.reply-rich h3,
-			.reply-rich h4,
-			.reply-rich .katex-display,
-			.reply-rich .reply-math-block {
-				margin: 0 0 14px;
-			}
-			.reply-rich h1,
-			.reply-rich h2,
-			.reply-rich h3,
-			.reply-rich h4 {
-				color: #fff8ef;
-				line-height: 1.3;
-				font-weight: 700;
-			}
-			.reply-rich h1 {
-				font-size: 24px;
-			}
-			.reply-rich h2 {
-				font-size: 21px;
-			}
-			.reply-rich h3 {
-				font-size: 18px;
-			}
-			.reply-rich h4 {
-				font-size: 16px;
-			}
-			.reply-rich ul,
-			.reply-rich ol {
-				padding-left: 22px;
-			}
-			.reply-rich li + li {
-				margin-top: 6px;
-			}
-			.reply-rich .reply-table-wrap {
-				max-width: 100%;
-				overflow-x: auto;
-			}
-			.reply-rich .reply-table {
-				width: 100%;
-				border-collapse: collapse;
-				font-size: 0.9em;
-				line-height: 1.45;
-			}
-			.reply-rich .reply-table th,
-			.reply-rich .reply-table td {
-				border-bottom: 1px solid rgba(255, 255, 255, 0.1);
-				padding: 7px 8px;
-				text-align: left;
-				vertical-align: top;
-			}
-			.reply-rich .reply-table th {
-				background: rgba(255, 255, 255, 0.05);
-				color: #fff3e5;
-				font-weight: 700;
-			}
-			.reply-rich .reply-table td {
-				color: #f7f1e8;
-			}
-			.reply-rich strong {
-				color: #fff3e5;
-				font-weight: 620;
-			}
-			.reply-rich em {
-				color: #f1dcc5;
-			}
-			.reply-rich a {
-				color: #ffb590;
-				text-decoration: underline;
-				text-decoration-color: rgba(255, 181, 144, 0.45);
-			}
-			.reply-rich .reply-citations {
-				display: inline-flex;
-				gap: 4px;
-				margin-left: 6px;
-				vertical-align: super;
-			}
-			.reply-rich .onhand-cite {
-				border: none;
-				background: rgba(246, 125, 80, 0.16);
-				color: #ffd4ba;
-				border-radius: 999px;
-				padding: 0 6px;
-				min-height: 18px;
-				font-size: 11px;
-				font-weight: 700;
-				line-height: 18px;
-				cursor: pointer;
-			}
-			.reply-rich .onhand-cite:hover {
-				background: rgba(246, 125, 80, 0.28);
 			}
 			.reply-inline-code,
 			.reply-code-block code {
@@ -1659,11 +1356,6 @@
 				line-height: 1.6;
 				white-space: pre;
 			}
-			.reply-rich blockquote {
-				border-left: 3px solid rgba(246, 125, 80, 0.55);
-				padding-left: 14px;
-				color: #e2d8ca;
-			}
 			.reply-placeholder {
 				color: #a99d90;
 			}
@@ -1679,183 +1371,6 @@
 				font-family: var(--rm-font-serif);
 				font-style: italic;
 			}
-			.empty-card,
-			.activity-card,
-			.reasoning-card {
-				padding: 12px 14px;
-				border-radius: 16px;
-				background: rgba(255, 255, 255, 0.03);
-				border: 1px solid rgba(255, 255, 255, 0.06);
-			}
-			.turn-actions {
-				display: flex;
-				flex-wrap: wrap;
-				gap: 8px;
-			}
-			.empty-card {
-				color: #b9ad9d;
-				font-size: 13px;
-				line-height: 1.5;
-			}
-			.activity-card {
-				display: flex;
-				align-items: center;
-				gap: 10px;
-				color: #e4ddd2;
-				font-size: 13px;
-			}
-			.activity-dot {
-				width: 9px;
-				height: 9px;
-				border-radius: 999px;
-				background: #a99d90;
-				flex-shrink: 0;
-			}
-			.activity-card.running .activity-dot {
-				background: #f67d50;
-			}
-			.activity-card.complete .activity-dot {
-				background: #7ccf8a;
-			}
-			.activity-card.error .activity-dot {
-				background: #ff8e86;
-			}
-			.reasoning-card summary {
-				cursor: pointer;
-				list-style: none;
-				color: #f2dfc8;
-				font-size: 13px;
-				font-weight: 600;
-			}
-			.reasoning-card summary::-webkit-details-marker {
-				display: none;
-			}
-			.reasoning-body {
-				margin-top: 10px;
-				color: #d9d1c4;
-				font-size: 12px;
-				line-height: 1.5;
-				white-space: pre-wrap;
-			}
-			.action-list {
-				display: flex;
-				flex-wrap: wrap;
-				gap: 8px;
-			}
-			.action-button {
-				border: 1px solid rgba(255, 255, 255, 0.09);
-				background: rgba(255, 255, 255, 0.04);
-				color: #f6f1e8;
-				border-radius: 999px;
-				padding: 9px 12px;
-				font-size: 12px;
-				cursor: pointer;
-			}
-			.action-button:hover {
-				background: rgba(255, 255, 255, 0.08);
-			}
-			.composer {
-				padding: 14px 18px 18px;
-				border-top: 1px solid rgba(255, 255, 255, 0.08);
-				display: flex;
-				flex-direction: column;
-				gap: 10px;
-			}
-			.composer-top {
-				display: flex;
-				align-items: center;
-				justify-content: space-between;
-				gap: 10px;
-			}
-			.attach-button {
-				border: 1px solid rgba(255, 255, 255, 0.1);
-				background: rgba(255, 255, 255, 0.05);
-				color: #f2e6d8;
-				border-radius: 999px;
-				padding: 8px 12px;
-				font-size: 12px;
-				font-weight: 600;
-				cursor: pointer;
-			}
-			.attach-button:hover {
-				background: rgba(255, 255, 255, 0.08);
-			}
-			.attach-button:disabled {
-				opacity: 0.6;
-				cursor: not-allowed;
-			}
-			.attachment-list {
-				display: flex;
-				flex-wrap: wrap;
-				gap: 8px;
-			}
-			.attachment-chip {
-				display: inline-flex;
-				align-items: center;
-				gap: 8px;
-				max-width: 100%;
-				padding: 8px 10px;
-				border-radius: 999px;
-				background: rgba(255, 255, 255, 0.06);
-				border: 1px solid rgba(255, 255, 255, 0.08);
-				color: #e7ddd1;
-				font-size: 12px;
-			}
-			.attachment-chip span {
-				max-width: 240px;
-				overflow: hidden;
-				text-overflow: ellipsis;
-				white-space: nowrap;
-			}
-			.attachment-remove {
-				border: none;
-				background: transparent;
-				color: #d8cec1;
-				font-size: 14px;
-				line-height: 1;
-				cursor: pointer;
-				padding: 0;
-			}
-			.input {
-				width: 100%;
-				min-height: 92px;
-				border-radius: 16px;
-				border: 1px solid rgba(255, 255, 255, 0.08);
-				background: rgba(255, 255, 255, 0.03);
-				color: #f6f1e8;
-				padding: 12px 14px;
-				font: 13px/1.45 var(--rm-font-serif);
-				resize: vertical;
-				outline: none;
-			}
-			.input::placeholder {
-				color: #948879;
-			}
-			.actions-row {
-				display: flex;
-				align-items: center;
-				justify-content: space-between;
-				gap: 12px;
-			}
-			.helper {
-				color: #a99d90;
-				font-size: 12px;
-			}
-			.send-button {
-				border: none;
-				background: linear-gradient(135deg, #f67d50, #e55633);
-				color: white;
-				border-radius: 999px;
-				padding: 10px 14px;
-				font-size: 12px;
-				font-weight: 700;
-				cursor: pointer;
-			}
-			.send-button:disabled,
-			.input:disabled {
-				opacity: 0.6;
-				cursor: not-allowed;
-			}
 
 			:host {
 				color-scheme: light;
@@ -1870,10 +1385,7 @@
 				--rm-love: #b4637a;
 				--rm-pine: #286983;
 				--rm-foam: #56949f;
-				--rm-iris: #907aa9;
 				--rm-gold: #ea9d34;
-				--rm-rose: #d6817d;
-				--rm-hl-bg: rgba(234, 157, 52, 0.32);
 				--rm-font-serif: "New York", "Iowan Old Style", Charter, Georgia, serif;
 				--rm-font-mono: "Ioskeley Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 			}
@@ -1892,10 +1404,7 @@
 					--rm-love: #eb6f92;
 					--rm-pine: #31748f;
 					--rm-foam: #9ccfd8;
-					--rm-iris: #c4a7e7;
 					--rm-gold: #f6c177;
-					--rm-rose: #ebbcba;
-					--rm-hl-bg: rgba(246, 193, 119, 0.28);
 				}
 			}
 
@@ -1913,10 +1422,7 @@
 				--rm-love: #b4637a;
 				--rm-pine: #286983;
 				--rm-foam: #56949f;
-				--rm-iris: #907aa9;
 				--rm-gold: #ea9d34;
-				--rm-rose: #d6817d;
-				--rm-hl-bg: rgba(234, 157, 52, 0.32);
 			}
 
 			:host([data-onhand-theme="dark"]),
@@ -1933,10 +1439,7 @@
 				--rm-love: #eb6f92;
 				--rm-pine: #31748f;
 				--rm-foam: #9ccfd8;
-				--rm-iris: #c4a7e7;
 				--rm-gold: #f6c177;
-				--rm-rose: #ebbcba;
-				--rm-hl-bg: rgba(246, 193, 119, 0.28);
 			}
 
 			.onhand-sidebar {
@@ -2121,9 +1624,6 @@
 			.onhand-menu-account-row .session-button {
 				flex: 0 0 auto;
 			}
-			.onhand-menu-account-row .session-button[hidden] {
-				display: none;
-			}
 			.onhand-menu-account-status {
 				flex: 1 1 9rem;
 				min-width: 0;
@@ -2144,9 +1644,6 @@
 				letter-spacing: 0;
 				text-decoration: underline;
 				cursor: pointer;
-			}
-			.onhand-menu-account-guide[hidden] {
-				display: none;
 			}
 			.onhand-menu-actions .session-button {
 				border: 1px solid var(--rm-surface-2);
@@ -2171,9 +1668,6 @@
 			.onhand-menu-actions .delete-button {
 				color: var(--rm-love);
 				border-color: color-mix(in srgb, var(--rm-love) 38%, var(--rm-surface-2));
-			}
-			.onhand-auth-panel[hidden] {
-				display: none;
 			}
 			.onhand-auth-panel {
 				border-bottom: 1px solid var(--rm-surface-1);
@@ -2261,22 +1755,6 @@
 				color: var(--rm-subtext);
 				font: 11px/1.4 var(--rm-font-serif);
 			}
-			.onhand-auth-button {
-				border: 0;
-				border-radius: 3px;
-				background: var(--rm-pine);
-				color: var(--rm-base);
-				font: 700 11px/1 var(--rm-font-mono);
-				padding: 8px 10px;
-				cursor: pointer;
-			}
-			.onhand-auth-button:hover {
-				background: var(--rm-foam);
-			}
-			.onhand-auth-button:disabled {
-				opacity: 0.62;
-				cursor: wait;
-			}
 			.onhand-auth-status {
 				min-width: 0;
 				color: var(--rm-subtext);
@@ -2313,7 +1791,6 @@
 				font: 11px/1.4 var(--rm-font-mono);
 			}
 			.onhand-connection-notice[hidden] { display: none; }
-			.onhand-whats-new[hidden] { display: none; }
 			.onhand-whats-new {
 				border-bottom: 1px solid var(--rm-surface-2);
 				background: color-mix(in srgb, var(--rm-gold) 12%, transparent);
@@ -2405,9 +1882,6 @@
 			.onhand-jump-latest:focus-visible {
 				background: var(--rm-surface-2);
 			}
-			.onhand-jump-latest[hidden] {
-				display: none;
-			}
 			.onhand-scroll {
 				flex: 1;
 				min-height: 0;
@@ -2432,9 +1906,6 @@
 				justify-content: space-between;
 				gap: 8px;
 				margin-bottom: 8px;
-			}
-			.onhand-menu-restore-result[hidden] {
-				display: none;
 			}
 			.onhand-restore-result {
 				margin-top: 10px;
@@ -2472,9 +1943,6 @@
 				white-space: nowrap;
 				overflow: hidden;
 				text-overflow: ellipsis;
-			}
-			.onhand-index[hidden] {
-				display: none;
 			}
 			.onhand-rating-prompt[hidden] {
 				display: none;
@@ -2606,9 +2074,6 @@
 			.onhand-review-nudge [data-review-start]:hover {
 				background: color-mix(in srgb, var(--rm-pine) 88%, var(--rm-text));
 			}
-			.onhand-learner-panel[hidden] {
-				display: none;
-			}
 			.onhand-learner-panel {
 				border-top: 1px solid var(--rm-surface-2);
 				background: color-mix(in srgb, var(--rm-mantle) 58%, transparent);
@@ -2638,9 +2103,6 @@
 			.onhand-learner-toggle:hover {
 				color: var(--rm-foam);
 				text-decoration: underline;
-			}
-			.onhand-learner-body[hidden] {
-				display: none;
 			}
 			.onhand-learner-grid {
 				display: grid;
@@ -2721,14 +2183,6 @@
 			.onhand-learner-feedback.error {
 				color: var(--rm-love);
 			}
-			.onhand-learner-more {
-				color: var(--rm-subtext);
-				font: 10.5px/1.3 var(--rm-font-mono);
-				padding: 1px 7px;
-			}
-			.onhand-replay[hidden] {
-				display: none;
-			}
 			.onhand-replay {
 				padding: 10px 16px 12px;
 				border-bottom: 1px solid var(--rm-surface-1);
@@ -2769,9 +2223,6 @@
 				overflow: hidden;
 				text-overflow: ellipsis;
 				white-space: nowrap;
-			}
-			.onhand-replay-body[hidden] {
-				display: none;
 			}
 			.onhand-replay-body {
 				margin-top: 10px;
@@ -3541,7 +2992,6 @@
 				row-gap: 6px;
 				width: 100%;
 				min-width: 0;
-				overflow: visible;
 				font: 10.5px var(--rm-font-mono);
 				color: var(--rm-subtext);
 			}
@@ -3584,7 +3034,6 @@
 			.onhand-voice-control {
 				display: inline-flex;
 				align-items: center;
-				flex: 0 0 auto;
 				height: 28px;
 				border-radius: 4px;
 				overflow: hidden;
@@ -3632,9 +3081,7 @@
 				color: #fffaf3;
 			}
 			.onhand-realtime-status {
-				flex: 1 1 82px;
 				min-width: 0;
-				max-width: none;
 				overflow: hidden;
 				text-overflow: ellipsis;
 				white-space: nowrap;
@@ -3665,9 +3112,6 @@
 				color: var(--rm-text);
 				box-shadow: 0 8px 24px color-mix(in srgb, var(--rm-shadow) 16%, transparent);
 				font: 10.5px/1.45 var(--rm-font-mono);
-			}
-			.onhand-realtime-error-bubble[hidden] {
-				display: none;
 			}
 			.onhand-realtime-error-bubble::before {
 				content: "";
@@ -3742,9 +3186,6 @@
 				stroke-linecap: round;
 				stroke-linejoin: round;
 			}
-			.onhand-mic-label {
-				display: none;
-			}
 			.onhand-row .mic {
 				position: absolute;
 				inset: 0;
@@ -3813,7 +3254,6 @@
 				cursor: pointer;
 				padding: 3px 4px;
 				border-radius: 2px;
-				flex: 0 0 auto;
 				white-space: nowrap;
 				position: relative;
 			}
@@ -3867,9 +3307,6 @@
 			.onhand-row .learn.on .sw::after {
 				transform: translateX(10px);
 			}
-			.onhand-row .spacer {
-				display: none;
-			}
 			.onhand-send {
 				font: 11px var(--rm-font-mono);
 				background: var(--rm-pine);
@@ -3882,7 +3319,6 @@
 				align-items: center;
 				gap: 6px;
 				justify-self: end;
-				margin-left: 0;
 				max-width: 100%;
 			}
 			.onhand-send:hover {
@@ -3933,7 +3369,6 @@
 				}
 				.onhand-realtime-status {
 					grid-column: 3;
-					min-width: 0;
 				}
 				.onhand-send .kbd {
 					display: none;
@@ -3946,7 +3381,6 @@
 			}
 			@media (max-width: 360px) {
 				.onhand-row {
-					grid-template-columns: auto auto minmax(0, 1fr) auto;
 					column-gap: 3px;
 				}
 				.onhand-send {
@@ -3959,14 +3393,6 @@
 				text-align: center;
 				letter-spacing: 0.04em;
 				margin-top: 2px;
-			}
-			.onhand-action-notice {
-				margin: 8px 0;
-				padding: 6px 10px;
-				border-radius: 6px;
-				background: var(--onhand-surface-muted, rgba(180, 99, 122, 0.12));
-				color: var(--onhand-text-muted, inherit);
-				font-size: 12px;
 			}
 			.onhand-empty {
 				padding: 20px 22px;
@@ -4097,7 +3523,6 @@
 						<button id="realtimeVoiceButton" class="ctl voice" type="button" aria-label="Start GPT-Live voice tutor" title="Start GPT-Live voice tutor"><svg class="onhand-voice-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Z" /><path d="M5 10v2a7 7 0 0 0 14 0v-2" /><path d="M12 19v3" /><path d="M8 22h8" /></svg><span class="onhand-sr-only">Voice</span></button>
 						<button id="realtimeMuteButton" class="ctl voice-mute" type="button" aria-pressed="false" aria-label="Mute your mic — Onhand keeps speaking" title="Mute your mic — Onhand keeps speaking" hidden><svg class="onhand-voice-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Z" /><path d="M5 10v2a7 7 0 0 0 14 0v-2" /><path d="M12 19v3" /><path d="M8 22h8" /><path d="M4 4l16 16" /></svg><span class="onhand-sr-only">Mute mic</span></button>
 						<label id="realtimeMicPicker" class="onhand-mic-picker" title="Realtime microphone input" hidden>
-							<span id="realtimeMicLabel" class="onhand-mic-label">Mic</span>
 							<select id="realtimeMicSelect" class="mic" aria-label="Realtime microphone input" title="Realtime microphone input" hidden></select>
 							<svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m4 6 4 4 4-4" /></svg>
 						</label>
@@ -4108,7 +3533,6 @@
 						<input id="learningModeToggle" type="checkbox" aria-label="Learning Mode" />
 						<span>Learning</span>
 					</label>
-					<span class="spacer"></span>
 					<button id="sendButton" class="onhand-send" type="submit">Ask <span class="kbd">&#8617;</span></button>
 				</div>
 				<details id="liveTranscriptPanel" hidden style="margin: 8px 14px; font-size: 12px;">
@@ -4210,7 +3634,6 @@
 	const realtimeErrorOptionsButton = shadow.getElementById("realtimeErrorOptionsButton");
 	const realtimeErrorDismissButton = shadow.getElementById("realtimeErrorDismissButton");
 	const realtimeMicPicker = shadow.getElementById("realtimeMicPicker");
-	const realtimeMicLabel = shadow.getElementById("realtimeMicLabel");
 	const realtimeMicSelect = shadow.getElementById("realtimeMicSelect");
 	const attachmentList = shadow.getElementById("attachmentList");
 	const input = shadow.getElementById("input");
@@ -4642,8 +4065,6 @@
 			sessionOverview = {
 				currentSession: response.currentSession || null,
 				sessions: Array.isArray(response.sessions) ? response.sessions : [],
-				totalCount: typeof response.totalCount === "number" ? response.totalCount : null,
-				hasMore: Boolean(response.hasMore),
 			};
 			renderState(currentState || {});
 		} finally {
@@ -7921,44 +7342,6 @@
 		});
 	}
 
-	function collectActionsThroughTurn(state, sourceTurnId = "") {
-		const turns = Array.isArray(state?.turns) ? state.turns : [];
-		const actions = [];
-		const id = String(sourceTurnId || "").trim();
-		for (const turn of turns) {
-			actions.push(...(Array.isArray(turn?.pageActions) ? turn.pageActions : []));
-			if (id && String(turn?.id || "") === id) break;
-		}
-		if (!id) actions.push(...(Array.isArray(state?.pageActions) ? state.pageActions : []));
-		return dedupePageActions(actions);
-	}
-
-	function scoreCitationActionAgainstText(action, text) {
-		if (!action || (action.type !== "annotation" && action.type !== "note")) return 0;
-		const actionText = [action.citationText, action.detail, action.label].filter(Boolean).join(" ");
-		const actionTokens = new Set(tokenizeCitationText(actionText));
-		const textTokens = new Set(tokenizeCitationText(text));
-		if (!actionTokens.size || !textTokens.size) return 0;
-		let score = 0;
-		for (const token of actionTokens) {
-			if (textTokens.has(token)) score += /^\d+$/.test(token) ? 2 : 1;
-		}
-		const actionPhrase = normalizeCitationText(action.citationText || action.detail || "");
-		const textPhrase = normalizeCitationText(text);
-		if (actionPhrase && actionPhrase.length >= 18 && textPhrase.includes(actionPhrase)) score += 6;
-		return score;
-	}
-
-	function selectRelevantCitationActions(actions, text, limit = 3) {
-		return dedupePageActions(
-			(Array.isArray(actions) ? actions : [])
-				.map((action) => ({ action, score: scoreCitationActionAgainstText(action, text) }))
-				.filter((entry) => entry.score >= 2)
-				.sort((left, right) => right.score - left.score)
-				.map((entry) => entry.action),
-		).slice(0, limit);
-	}
-
 	function sourceDisclosureKey(actions, preferredKey = "") {
 		const key = String(preferredKey || "").trim();
 		if (key) return key;
@@ -8147,8 +7530,6 @@
 		renderRatingPrompt(state);
 		renderReviewNudge(state);
 		renderLearnerPanel(state, false);
-		pageIndexEl.hidden = true;
-		messagesEl.hidden = false;
 		const annotationCount = renderPageIndex(state);
 		renderMessages(displayTurns, annotationCount);
 		renderLatestReply(state, currentTurn);
@@ -8158,7 +7539,6 @@
 		const activeRequest = Boolean(state?.activeRequestId);
 		if (activeRequest) refusedReason = "";
 		const changingSession = creatingSession || sessionSwitching || deletingSession || restoringSession;
-		composer.hidden = false;
 		input.disabled = (activeRequest && !liveVoice) || sending || changingSession;
 		sendButton.disabled = activeRequest ? stoppingRequest : sending || changingSession;
 		sendButton.classList.toggle("stop-button", activeRequest);
@@ -8647,12 +8027,6 @@
 		throw new Error(`Open chrome://extensions, find Onhand, click Details, then Extension options.${details}`);
 	}
 
-	function isRealtimeMicDiagnosticStatus(status = realtimeStatus) {
-		return /^(Voice ready · (checking mic|mic silent|mic level)|Chrome mic silent|Mic monitor suspended|Mic monitor unavailable|Mic monitor failed)/i.test(
-			String(status || ""),
-		);
-	}
-
 	// Input-only mute: the mic tracks stop feeding the voice session (so
 	// side conversation cannot trigger or interrupt a turn), while Onhand's
 	// spoken answers keep playing. Visible only during a live session so the
@@ -8681,19 +8055,6 @@
 		renderRealtimeMuteButton();
 		if (liveVoice) setRealtimeStatus(realtimeMicMuted ? "Mic muted locally · confirming Live" : "Mic enabled · confirming Live");
 		else if (realtimeMicMuted) setRealtimeStatus("Mic muted — still speaking");
-		else if (realtimeConnected) setRealtimeReadyStatus();
-	}
-
-	function setRealtimeReadyStatus(status = "Live · listening") {
-		if (realtimeMicMuted && (realtimeConnected || realtimeConnecting)) {
-			setRealtimeStatus("Mic muted — still speaking");
-			return;
-		}
-		if (isRealtimeMicDiagnosticStatus()) {
-			renderRealtimeControls();
-			return;
-		}
-		setRealtimeStatus(status);
 	}
 
 	function isRealtimeVoiceEnabledInPreferences(state = currentState) {
@@ -8842,9 +8203,6 @@
 		if (realtimeMicPicker instanceof HTMLElement) {
 			realtimeMicPicker.title = pickerTitle;
 			realtimeMicPicker.classList.toggle("disabled", realtimeConnecting);
-		}
-		if (realtimeMicLabel instanceof HTMLElement) {
-			realtimeMicLabel.textContent = getRealtimeMicCompactLabel(selectedLabel, selectedId);
 		}
 	}
 
@@ -9028,10 +8386,6 @@
 			const timer = setTimeout(finish, timeoutMs);
 			peerConnection.addEventListener("icegatheringstatechange", onChange);
 		});
-	}
-
-	function sendRealtimeSessionUpdate() {
-		if (liveVoice) liveVoice.updateState({ ...currentState, preferences: { ...currentState?.preferences, learningMode: Boolean(learningModeToggle.checked) } });
 	}
 
 	function renderLiveTranscript() {
@@ -9377,11 +8731,6 @@
 		realtimeRestartAfterMicPermission = false;
 		realtimeOutputAudioPlaying = false;
 		setRealtimeStatus(status);
-	}
-
-	async function sendRealtimeTextPrompt(prompt) {
-		if (!liveVoice) throw new Error("Start Voice before sending a voice-chat message.");
-		liveVoice.text(prompt);
 	}
 
 	function setMenuOpen(nextOpen) {
@@ -9861,11 +9210,6 @@
 	}
 
 	learningModeToggle.addEventListener("change", () => {
-		queueMicrotask(() => {
-			try {
-				if (realtimeConnected && realtimeDataChannel?.readyState === "open") sendRealtimeSessionUpdate();
-			} catch {}
-		});
 		const nextValue = Boolean(learningModeToggle.checked);
 		trackFeature(nextValue ? "learning_on" : "learning_off");
 		void updateLearningMode(nextValue).catch((error) => {
@@ -10015,17 +9359,6 @@
 				renderState(currentState || {});
 			});
 			return;
-		}
-		const actionButton = target.closest("[data-action-key]");
-		if (actionButton instanceof HTMLElement) {
-			const sessionPath = replayState.sessionPath || replayState.session?.path || replayState.session?.id || replayState.session?.sessionId || "";
-			void activateAction(actionButton.dataset.actionKey || "", { sessionPath }).catch((error) => {
-				replayState = {
-					...replayState,
-					error: error?.message || String(error),
-				};
-				renderState(currentState || {});
-			});
 		}
 	});
 
@@ -10238,42 +9571,6 @@
 		submitComposerInput();
 	});
 
-	actionsEl.addEventListener("click", (event) => {
-		const target = event.target instanceof Element ? event.target : null;
-		const button = target?.closest("[data-action-key]");
-		if (!(button instanceof HTMLElement)) return;
-		void activateAction(button.dataset.actionKey || "").catch((error) => {
-			renderState({
-				...(currentState || {}),
-				status: error?.message || String(error),
-			});
-		});
-	});
-
-	messagesEl.addEventListener("click", (event) => {
-		const target = event.target instanceof Element ? event.target : null;
-		const button = target?.closest("[data-action-key]");
-		if (!(button instanceof HTMLElement)) return;
-		void activateAction(button.dataset.actionKey || "").catch((error) => {
-			renderState({
-				...(currentState || {}),
-				status: error?.message || String(error),
-			});
-		});
-	});
-
-	replyEl.addEventListener("click", (event) => {
-		const target = event.target instanceof Element ? event.target : null;
-		const button = target?.closest("[data-action-key]");
-		if (!(button instanceof HTMLElement)) return;
-		void activateAction(button.dataset.actionKey || "").catch((error) => {
-			renderState({
-				...(currentState || {}),
-				status: error?.message || String(error),
-			});
-		});
-	});
-
 	chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 		if (message?.target === "sidebar" && message?.type === "sidebar:clipboard-read") {
 			(async () => {
@@ -10354,21 +9651,15 @@
 			createRealtimeInputMediaStream,
 			refreshRealtimeMicDevices,
 			requestState,
-			sendRealtimeTextPrompt,
 			getRealtimeDebugState() {
 				return {
 					micMuted: realtimeMicMuted,
-					outputAudioPlaying: realtimeOutputAudioPlaying,
 					muteButtonHidden: realtimeMuteButtonEl ? realtimeMuteButtonEl.hidden : true,
 					connected: realtimeConnected,
 					connecting: realtimeConnecting,
 					status: realtimeStatus,
 					error: realtimeError,
-					micCurrentRms: realtimeMicCurrentRms,
-					micPeakRms: realtimeMicPeakRms,
 					micDeviceId: realtimeMicDeviceId,
-					micDevices: realtimeMicDevices,
-					activeMicLabel: realtimeActiveMicLabel,
 					micTrackDetails: realtimeMicTrackDetails,
 				};
 			},

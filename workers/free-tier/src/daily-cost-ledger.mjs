@@ -216,7 +216,6 @@ export class DailyCostLedger {
 	// Worker dies before finalization, the existing lease/intent can reconcile it.
 	async observe({ day, id, generationId }) {
 		await this.initialize(day);
-		if (!generationId || typeof generationId !== "string" || generationId.length > 160) throw new Error("Invalid generation id");
 		await this.storage.transaction(async (txn) => {
 			const row = await txn.get(`request:${id}`);
 			if (!row) throw new Error("Unknown admission");
@@ -292,7 +291,6 @@ export class DailyCostLedger {
 	// does not go through an admission.
 	async record({ day, id, generationId = "", cost, reconcile = false, adjustmentPoint = null, newDevice = false }) {
 		await this.initialize(day);
-		if (!id || typeof id !== "string" || id.length > 160) throw new Error("Invalid accounting id");
 		const amount = typeof cost === "number" && Number.isFinite(cost) && cost >= 0 ? cost : 0;
 		return await this.storage.transaction(async (txn) => {
 			const key = `charge:${id}`;
