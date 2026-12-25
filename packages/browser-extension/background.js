@@ -114,6 +114,11 @@ function getOnhandBrowserRuntime() {
 			// Signed in to an Onhand account, this browser gets Onhand Free's
 			// higher daily limit: its requests carry a signature, never its key.
 			getFreeTierAccountHeader: async () => globalThis.OnhandConnector.usageHeader(await connectorAccount()),
+			// Says only that something changed. An open side panel asks for its
+			// state then (sidebar.js: noteStateChange); with none open, no one hears it.
+			onSidebarStateChanged: ({ now }) => {
+				chrome.runtime.sendMessage({ type: "sidebar:state-changed", now }).catch(() => {});
+			},
 		});
 	}
 	return onhandBrowserRuntime;

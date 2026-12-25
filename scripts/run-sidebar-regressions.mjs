@@ -8,6 +8,7 @@ import { runSidebarAnswerFeedbackRegressions } from "./lib/sidebar-answer-feedba
 import { runSidebarWebSearchRegressions } from "./lib/sidebar-web-search-regressions.mjs";
 import { runSidebarReviewRegressions } from "./lib/onhand-review-regressions.mjs";
 import { runLiveSidebarRegressions } from "./lib/sidebar-live-regressions.mjs";
+import { runSidebarStateChangeRegressions } from "./lib/sidebar-state-change-regressions.mjs";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { JSDOM } from "jsdom";
@@ -2905,6 +2906,7 @@ await runSidebarScrollRegressions({ renderSidebar, createState });
 await runSidebarHistoryRegressions({ renderSidebar, createState });
 await runSidebarAnswerFeedbackRegressions({ renderSidebar, createState });
 await runSidebarWebSearchRegressions({ renderSidebar, createState });
+await runSidebarStateChangeRegressions({ renderSidebar, createState });
 await assertNativePanelAnnouncesOpened();
 await assertProgressDistinguishesNewAndReusedSources();
 await assertFinishedStepLogCollapses();

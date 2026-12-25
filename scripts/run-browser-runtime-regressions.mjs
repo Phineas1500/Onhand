@@ -1,6 +1,7 @@
 import { inRealTime } from "./lib/skip-idle-time.mjs"; // first, so everything after it uses the test clock
 import { runRuntimeReviewRegressions } from "./lib/onhand-review-regressions.mjs";
 import { runSidebarPollRegressions } from "./lib/onhand-sidebar-poll-regressions.mjs";
+import { runSidebarToldOfChangesRegressions } from "./lib/sidebar-told-of-changes-regressions.mjs";
 import { runVoiceTranscriptRegressions } from "./lib/voice-transcript-regressions.mjs";
 import { runSessionPageActionRestoreRegressions } from "./lib/session-page-action-restore-regressions.mjs";
 import { runPdfViewerTabRegressions } from "./lib/pdf-viewer-tab-regressions.mjs";
@@ -15624,6 +15625,7 @@ async function main() {
 	await runVoiceTranscriptRegressions({ createOnhandBrowserRuntime: voiceRuntime.createOnhandBrowserRuntime,
 		buildRecentConversationContext: voiceRuntime.__browserRuntimeTest.buildRecentConversationContextForTest });
 	await runSidebarPollRegressions({ createOnhandBrowserRuntime: (await import("../packages/browser-extension/onhand-runtime.bundle.js")).createOnhandBrowserRuntime });
+	await runSidebarToldOfChangesRegressions({ installChromeStorageStub, configureSmokeRuntime, createReplayHost, waitForRuntimeCompletion });
 	await assertPdfScrollRestoreUsesViewerCoordinates();
 	await assertMarkupWithMarginNotesBypassesOptionalNoteBudget();
 	await assertPdfMarkupRequestDoesNotRequireExistingSelection();

@@ -4,6 +4,8 @@
 
 	const SIDEBAR_WIDTH = 420;
 	const POLL_INTERVAL_MS = 900;
+	const STATE_CHANGE_GAP_MS = 80;
+	const STATE_CHANGE_REST_FACTOR = 4;
 	const ACTION_ACTIVATION_DEDUP_MS = 900;
 	const PAGE_OPEN_CLASS = "onhand-extension-sidebar-open";
 	const PAGE_STYLE_ID = "onhand-extension-sidebar-layout";
@@ -174,6 +176,11 @@
 	let pollingTimer = null;
 	let stateRequestSequence = 0;
 	let stateRequestsInFlight = 0;
+	// See noteStateChange.
+	let stateChangeWaiting = false;
+	let stateChangeUrgent = false;
+	let stateChangeTimer = null;
+	let nextStateChangeReadAt = 0;
 	let sidebarHistory = null;
 	let lastAcceptedSidebarState = null;
 	let sidebarConnectionError = "";
@@ -4233,6 +4240,7 @@
 	}
 
 	function stopPolling() {
+		clearTimeout(stateChangeTimer);
 		if (!pollingTimer) return;
 		clearInterval(pollingTimer);
 		pollingTimer = null;
@@ -4243,6 +4251,50 @@
 		pollingTimer = setInterval(() => {
 			void requestState({ poll: true });
 		}, POLL_INTERVAL_MS);
+	}
+
+	// The background says when what the panel shows has changed, and the panel
+	// asks for its state then instead of at its next poll. Every state it gets is
+	// drawn in full, which takes milliseconds in a short conversation and far
+	// longer in a long one or on a slow computer, so the panel then rests for four
+	// times as long as that took. Where the rest is longer than the time between
+	// two polls, the polls are all there is, as before. An urgent change
+	// (onSidebarStateChanged in browser-runtime.ts) does not wait for the rest.
+	function noteStateChange(urgent) {
+		if (!open) return;
+		stateChangeWaiting = true;
+		stateChangeUrgent ||= urgent;
+		scheduleStateChangeRead();
+	}
+
+	function scheduleStateChangeRead() {
+		// Infinity: a state is on its way. What changed since is asked for after it.
+		if (!stateChangeWaiting || nextStateChangeReadAt === Infinity) return;
+		clearTimeout(stateChangeTimer);
+		stateChangeTimer = setTimeout(() => {
+			if (document.hidden || readerHasHoldOfAnswer()) return;
+			startPolling();
+			void requestState();
+		}, stateChangeUrgent ? 0 : Math.max(0, nextStateChangeReadAt - performance.now()));
+	}
+
+	function noteStateDrawn(askedAt) {
+		const now = performance.now();
+		nextStateChangeReadAt = now + Math.max(STATE_CHANGE_GAP_MS, (now - askedAt) * STATE_CHANGE_REST_FACTOR);
+		scheduleStateChangeRead();
+	}
+
+	// An answer being written is drawn as new elements each time it changes, so a
+	// button being pressed in it, its focus and its selected text are lost. A
+	// reader who has hold of one keeps it until the next poll, as before.
+	function readerHasHoldOfAnswer() {
+		if (!currentState?.activeRequestId) return false;
+		if (host.matches(":active")) return true;
+		const answer = messageTurnCache.at(-1)?.node;
+		if (!answer) return false;
+		if (answer.contains(shadow.activeElement)) return true;
+		const selection = shadow.getSelection?.() || document.getSelection();
+		return Boolean(selection && !selection.isCollapsed && (answer.contains(selection.anchorNode) || answer.contains(selection.focusNode)));
 	}
 
 	function getSessionDraftKey(state) {
@@ -8087,6 +8139,12 @@
 		// (voice, status notices, and session controls can render interim state).
 		const historyBase = forceFull || afterSessionChange ? null : sidebarHistory;
 		stateRequestsInFlight += 1;
+		// The state holds every change the panel was told of so far.
+		clearTimeout(stateChangeTimer);
+		stateChangeWaiting = false;
+		stateChangeUrgent = false;
+		nextStateChangeReadAt = Infinity;
+		const askedAt = performance.now();
 		let response;
 		try {
 			response = await chrome.runtime.sendMessage({
@@ -8127,6 +8185,7 @@
 				activities: [],
 				pageActions: [],
 			});
+			noteStateDrawn(askedAt);
 			return;
 		}
 		sidebarConnectionError = "";
@@ -8148,6 +8207,7 @@
 			}
 			: null;
 		renderState(response.state);
+		noteStateDrawn(askedAt);
 	}
 
 	// Counts one use of a named Onhand feature (ONHAND_FEATURE_NAMES in
@@ -10168,6 +10228,10 @@
 		}
 		if (message?.type === "sidebar:quick-open") {
 			void handleQuickOpenRequest(message.request || message);
+			return;
+		}
+		if (message?.type === "sidebar:state-changed") {
+			noteStateChange(Boolean(message.now));
 			return;
 		}
 		if (message?.type !== "sidebar:mic-permission-result") return;

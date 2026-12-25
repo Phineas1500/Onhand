@@ -81,6 +81,10 @@ interface RuntimeHost {
 	// requests, for the higher daily limit an account gives; "" when it is
 	// not signed in (background.js, connector.js: usageHeader).
 	getFreeTierAccountHeader?: () => Promise<string>;
+	// What a side panel shows has changed, so an open one can ask for it before
+	// its next poll. "now" marks the changes a reader waits for: a question was
+	// taken, its answer is complete, the next question can be asked.
+	onSidebarStateChanged?: (change: { now: boolean }) => void;
 }
 
 interface RuntimeSession {
@@ -17063,6 +17067,10 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	let sidebarHistoryInputs: unknown[] | null = null;
 	let persistedStateRevision = 0;
 	let assistantDraftRevision = 0;
+	// Set once the panels were told of a change, until one asks for the state: so
+	// words that arrive faster than a panel draws them, and an answer that no panel
+	// is open for, do not send a message each.
+	let sidebarToldOfChange = false;
 	let dueReviewRevision = 0;
 	const DUE_REVIEW_CACHE_TTL_MS = 60_000;
 	let dueReviewCache: { key: string; expiresAt: number; promise: Promise<DueReview[]> } | null = null;
@@ -18117,6 +18125,12 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		return uiState;
 	}
 
+	function tellSidebarOfChange(now = false) {
+		if (sidebarToldOfChange && !now) return;
+		sidebarToldOfChange = true;
+		host.onSidebarStateChanged?.({ now });
+	}
+
 	async function publishState(partial: Record<string, unknown> = {}) {
 		const state = await ensureUiState();
 		uiState = {
@@ -18124,6 +18138,10 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			...partial,
 			updatedAt: Date.now(),
 		};
+		// The same status is published again for every piece of an answer.
+		if (Object.keys(partial).some((key) => key !== "status" || partial.status !== state.status)) {
+			tellSidebarOfChange("activeRequestId" in partial && partial.activeRequestId !== state.activeRequestId);
+		}
 		return uiState;
 	}
 
@@ -19423,6 +19441,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		Object.assign(message, extra);
 		assistantDraftRevision += 1;
 		uiState.updatedAt = Date.now();
+		tellSidebarOfChange(extra.pending === false);
 	}
 
 	function blankSupersededAssistantDraft(requestId: string) {
@@ -19446,6 +19465,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			uiState.activities.push(activity);
 		}
 		uiState.updatedAt = Date.now();
+		tellSidebarOfChange();
 	}
 
 	function toolTraceKey(toolCallId: string, toolName: string) {
@@ -20018,6 +20038,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			status: "Starting Onhand...",
 			activeRequestId: requestId,
 		};
+		tellSidebarOfChange(true);
 	}
 
 	async function finalizeRequest(
@@ -22750,6 +22771,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		},
 
 		async getSidebarState(params: { knownHistoryRevision?: string; activeUrl?: string; now?: number } = {}) {
+			sidebarToldOfChange = false;
 			await notePanelSeen(typeof params.now === "number" ? params.now : Date.now());
 			const state = await getPublicState(params);
 			const inputs = [state.currentSession?.sessionId, state.turns, state.messages, persistedStateRevision, assistantDraftRevision];
