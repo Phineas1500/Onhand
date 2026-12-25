@@ -3576,16 +3576,21 @@ async function buildFreeTierModel() {
 // two either way and goes as it is.
 const FREE_TIER_PACK_MIN_CHARS = 2_000;
 // Whether packed bodies get through, until the extension's worker next starts.
-// "no" once the server has turned one down, or when none had been answered yet,
-// one got no reply at all ("doubtful") and the plain request after it did:
-// something on the way may drop them.
-let freeTierPacking: "untried" | "yes" | "doubtful" | "no" = "untried";
+// "no" once one was turned down for it. One that got no reply at all, or a
+// gateway's error, leaves a doubt: something on the way may not let them
+// through. So the next request goes plain, and if that one is answered, "yes"
+// becomes "untried" and "untried" becomes "no".
+let freeTierPacking: "untried" | "yes" | "no" = "untried";
+let freeTierPackingDoubted = false;
+// The question in which "yes" became "untried" goes on plain: a second packed
+// call that failed in it would end it, since a failed call is asked again once.
+let freeTierPlainTurn = "";
 
 // Whether the server could not read a packed body: one from before packed
 // bodies takes it for broken JSON, a newer one says 415. Either way it refused
 // before counting the request or sending it on, so asking again costs nothing.
 async function refusedPackedBody(response: Response) {
-	if (response.status === 415) return true;
+	if (response.status === 415 || (await answeredOnTheWay(response))) return true;
 	if (response.status !== 400) return false;
 	const data: any = await response.clone().json().catch(() => null);
 	return data?.error?.message === "Request body must be JSON.";
@@ -3636,13 +3641,33 @@ async function refusedFixedTexts(response: Response) {
 	return error?.code === "unknown_fixed_text" || String(error?.message || "").startsWith("The free tier serves ");
 }
 
-async function fetchFreeTierPacked(input: RequestInfo | URL, init: RequestInit = {}, send: typeof fetch = fetch): Promise<Response> {
+// Whether something on the way answered in the server's place, as a school's or
+// a company's web filter does: with a page, or with an error that is not in the
+// server's form. One that cannot read a packed body may turn it down for that.
+async function answeredOnTheWay(response: Response) {
+	if (/^text\/html\b/i.test(response.headers.get("Content-Type") || "")) return true;
+	return !response.ok && !(await response.clone().json().catch(() => null))?.error?.message;
+}
+
+async function fetchFreeTierPacked(input: RequestInfo | URL, init: RequestInit = {}, send: typeof fetch = fetch, callSignal?: AbortSignal): Promise<Response> {
 	const json = init.body;
-	if (freeTierPacking === "no" || typeof json !== "string" || json.length < FREE_TIER_PACK_MIN_CHARS) return await send(input, init);
-	if (freeTierPacking === "doubtful") {
-		freeTierPacking = "untried";
-		const response = await send(input, init);
-		freeTierPacking = "no";
+	const turn = new Headers(init.headers).get(ONHAND_FREE_TURN_ID_HEADER) || "";
+	if (freeTierPacking === "no" || typeof json !== "string" || json.length < FREE_TIER_PACK_MIN_CHARS || (turn && turn === freeTierPlainTurn)) return await send(input, init);
+	// Stopped by the reader, or by the short limit of a Decisions call: that says
+	// nothing about packing. A model call's own limit does (a firewall may have
+	// swallowed the request). The client library's signal does not tell them apart.
+	const cutShort = () => Boolean(init.signal?.aborted) && callSignal?.reason !== MODEL_CALL_WENT_SILENT;
+	if (freeTierPackingDoubted) {
+		const response = await send(input, init).catch((error) => {
+			if (!cutShort()) freeTierPackingDoubted = false;
+			throw error;
+		});
+		// A packed request may have been answered in the meantime.
+		if (freeTierPackingDoubted && !(await answeredOnTheWay(response))) {
+			if (freeTierPacking === "yes") freeTierPlainTurn = turn;
+			freeTierPacking = freeTierPacking === "yes" ? "untried" : "no";
+		}
+		freeTierPackingDoubted = false;
 		return response;
 	}
 	const sendPacked = async (text: string) => {
@@ -3650,7 +3675,7 @@ async function fetchFreeTierPacked(input: RequestInfo | URL, init: RequestInit =
 		const headers = new Headers(init.headers);
 		headers.set("Content-Encoding", "gzip");
 		return await send(input, { ...init, headers, body: packed }).catch((error) => {
-			if (freeTierPacking === "untried" && !init.signal?.aborted) freeTierPacking = "doubtful";
+			if (!cutShort()) freeTierPackingDoubted = true;
 			throw error;
 		});
 	};
@@ -3662,9 +3687,21 @@ async function fetchFreeTierPacked(input: RequestInfo | URL, init: RequestInit =
 	}
 	const offered = response.headers.get(FIXED_TEXTS_HEADER);
 	if (offered) freeTierFixedTexts = new Set(offered.split(","));
-	const refused = await refusedPackedBody(response);
-	freeTierPacking = refused ? "no" : "yes";
-	return refused ? await send(input, init) : response;
+	// The server may have counted this one before the gateway gave up on it, so
+	// asking again is the caller's to decide.
+	if (response.status >= 500 && (await answeredOnTheWay(response))) {
+		freeTierPackingDoubted = true;
+		return response;
+	}
+	if (!(await refusedPackedBody(response))) {
+		freeTierPacking = "yes";
+		freeTierPackingDoubted = false;
+		return response;
+	}
+	// Something that turns the plain request down too has nothing against packing.
+	response = await send(input, init);
+	if (!(await answeredOnTheWay(response))) freeTierPacking = "no";
+	return response;
 }
 
 async function readReviewSnoozes(): Promise<Record<string, string>> {
@@ -15367,6 +15404,7 @@ function summarizeModelCalls(request: any) {
 // without a single provider event means the call is stuck. The "timed out"
 // error is retried once by finalizeRequest's transient-provider retry.
 const MODEL_STREAM_IDLE_TIMEOUT_MS = 90_000;
+const MODEL_CALL_WENT_SILENT = new Error("model stream idle timeout");
 
 // A call that has heard nothing at all (no response, no event) is a different
 // case from a reply that stalls, and waiting 90 seconds for it helps nobody.
@@ -15484,7 +15522,7 @@ function withModelStreamIdleTimeout(
 		const limitMs = !replied && firstReplyMs > 0 ? Math.min(firstReplyMs, idleTimeoutMs) : idleTimeoutMs;
 		timer = setTimeout(() => {
 			wentSilent = true;
-			controller.abort(new Error("model stream idle timeout"));
+			controller.abort(MODEL_CALL_WENT_SILENT);
 			const seconds = Math.round(limitMs / 1000);
 			fail(replied ? `The model stopped responding: no data for ${seconds}s, so the request timed out.` : `${NO_MODEL_REPLY}: nothing came back for ${seconds}s, so the request timed out.`);
 		}, limitMs);
@@ -15577,7 +15615,7 @@ function streamOnhandProvider(model: any, context: any, options: any = {}) {
 	const baseOptions = {
 		...telemetryOptions,
 		identity: ONHAND_CLIENT_IDENTITY,
-		...(effectiveModel?.provider === ONHAND_FREE_PROVIDER ? { fetch: fetchFreeTierPacked } : {}),
+		...(effectiveModel?.provider === ONHAND_FREE_PROVIDER ? { fetch: (input: RequestInfo | URL, init?: RequestInit) => fetchFreeTierPacked(input, init, fetch, streamOptions.signal) } : {}),
 		// "short" lets pi-ai pass the session id as the prompt cache key so
 		// providers route the loop's repeated prefixes to the same cache
 		// shard; tool loops are mostly cache hits.
