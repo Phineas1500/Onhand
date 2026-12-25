@@ -1538,6 +1538,16 @@ function registerOnhandPdfViewerPort(port, sourceUrl) {
 	return record;
 }
 
+// Whether Onhand's own viewer shows this tab's PDF and has its port open.
+function isOnhandPdfViewerConnected(tab) {
+	try {
+		return onhandPdfViewerPortRecords.has(onhandPdfViewerPortKey(tab.id, resolvePdfSourceUrlForViewer({}, tab)));
+	} catch {
+		// The tab's address names no PDF.
+		return false;
+	}
+}
+
 function createBridgeToken() {
 	const bytes = new Uint8Array(24);
 	crypto.getRandomValues(bytes);
@@ -12919,8 +12929,27 @@ async function runPageToolkitMethod(tabId, methodName, ...args) {
 		if (mainFrameScriptingRestricted) {
 			log("Page toolkit main-frame scripting was restricted; trying PDF viewer frame", methodName, tab?.url, scriptError?.message || String(scriptError));
 		}
+		const askOnhandPdfViewerFrame = () =>
+			withOperationTimeout(
+				executePageToolkitMethodViaOnhandPdfViewerFrame(tabId, methodName, args, toolkitOptions),
+				pageToolkitFrameTimeoutMs,
+				`Onhand PDF viewer frame toolkit timed out: ${methodName}`,
+			);
+		// A connected viewer is asked first. Looking for the Scholar reader's
+		// frame attaches the debugger twice and waits for frames to report, and
+		// doing that before every command took most of the time of a run of
+		// marks. A viewer that gives no answer (its port just closed) leaves
+		// the tab to the Scholar reader, as when none is connected.
+		let onhandFrameFallbackError = null;
+		if (shouldTryOnhandPdfViewerFrameForTab(tab) && isOnhandPdfViewerConnected(tab)) {
+			try {
+				return await askOnhandPdfViewerFrame();
+			} catch (frameError) {
+				onhandFrameFallbackError = frameError;
+			}
+		}
 		let readerFrameFallbackError = null;
-		if (shouldTryGoogleScholarReaderFrameForTab(tab)) {
+		if (shouldTryGoogleScholarReaderFrameForTab(tab) && !isOnhandPdfViewerAnswer(onhandFrameFallbackError)) {
 			try {
 				return await withOperationTimeout(
 					executePageToolkitMethodViaGoogleScholarReaderFrame(tabId, methodName, args, toolkitOptions),
@@ -12931,14 +12960,9 @@ async function runPageToolkitMethod(tabId, methodName, ...args) {
 				readerFrameFallbackError = frameError;
 			}
 		}
-		let onhandFrameFallbackError = null;
-		if (shouldTryOnhandPdfViewerFrameForTab(tab)) {
+		if (!onhandFrameFallbackError && shouldTryOnhandPdfViewerFrameForTab(tab)) {
 			try {
-				return await withOperationTimeout(
-					executePageToolkitMethodViaOnhandPdfViewerFrame(tabId, methodName, args, toolkitOptions),
-					pageToolkitFrameTimeoutMs,
-					`Onhand PDF viewer frame toolkit timed out: ${methodName}`,
-				);
+				return await askOnhandPdfViewerFrame();
 			} catch (frameError) {
 				onhandFrameFallbackError = frameError;
 			}
