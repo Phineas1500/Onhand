@@ -48,6 +48,7 @@
     "free-tier:bypass": "node ./scripts/free-tier-bypass.mjs",
     "debug:sessions": "node ./scripts/dump-onhand-sessions.mjs",
     "debug:reload-extension": "node ./scripts/reload-onhand-extension.mjs",
+    "test": "node ./scripts/run-suites.mjs",
     "test:fixtures": "node ./scripts/show-test-fixtures.mjs",
     "test:preflight": "node ./scripts/test-preflight.mjs",
     "test:page-toolkit-regressions": "node ./scripts/run-page-toolkit-regressions.mjs",
