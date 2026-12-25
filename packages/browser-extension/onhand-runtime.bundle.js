@@ -87876,6 +87876,7 @@ function buildEmptyHighlightTextGuardResult(toolName2, commandName, params) {
 }
 
 // packages/browser-extension/src/browser-runtime.ts
+var STAY_AWAKE_MS = 2e4;
 var TOOL_TRACE_RESULT_SUMMARY_MAX_CHARS = 2e4;
 var STORAGE_KEY = "onhandBrowserRuntime";
 var ARTIFACTS_STORAGE_KEY = "onhandBrowserArtifacts";
@@ -90269,8 +90270,10 @@ async function buildFreeTierModel() {
 }
 var FREE_TIER_PACK_MIN_CHARS = 2e3;
 var freeTierPacking = "untried";
+var freeTierPackingDoubted = false;
+var freeTierPlainTurn = "";
 async function refusedPackedBody(response) {
-  if (response.status === 415) return true;
+  if (response.status === 415 || await answeredOnTheWay(response)) return true;
   if (response.status !== 400) return false;
   const data = await response.clone().json().catch(() => null);
   return data?.error?.message === "Request body must be JSON.";
@@ -90307,13 +90310,25 @@ async function refusedFixedTexts(response) {
   const error2 = (await response.clone().json().catch(() => null))?.error;
   return error2?.code === "unknown_fixed_text" || String(error2?.message || "").startsWith("The free tier serves ");
 }
-async function fetchFreeTierPacked(input, init2 = {}, send = fetch) {
+async function answeredOnTheWay(response) {
+  if (/^text\/html\b/i.test(response.headers.get("Content-Type") || "")) return true;
+  return !response.ok && !(await response.clone().json().catch(() => null))?.error?.message;
+}
+async function fetchFreeTierPacked(input, init2 = {}, send = fetch, callSignal) {
   const json2 = init2.body;
-  if (freeTierPacking === "no" || typeof json2 !== "string" || json2.length < FREE_TIER_PACK_MIN_CHARS) return await send(input, init2);
-  if (freeTierPacking === "doubtful") {
-    freeTierPacking = "untried";
-    const response2 = await send(input, init2);
-    freeTierPacking = "no";
+  const turn = new Headers(init2.headers).get(ONHAND_FREE_TURN_ID_HEADER) || "";
+  if (freeTierPacking === "no" || typeof json2 !== "string" || json2.length < FREE_TIER_PACK_MIN_CHARS || turn && turn === freeTierPlainTurn) return await send(input, init2);
+  const cutShort = () => Boolean(init2.signal?.aborted) && callSignal?.reason !== MODEL_CALL_WENT_SILENT;
+  if (freeTierPackingDoubted) {
+    const response2 = await send(input, init2).catch((error2) => {
+      if (!cutShort()) freeTierPackingDoubted = false;
+      throw error2;
+    });
+    if (freeTierPackingDoubted && !await answeredOnTheWay(response2)) {
+      if (freeTierPacking === "yes") freeTierPlainTurn = turn;
+      freeTierPacking = freeTierPacking === "yes" ? "untried" : "no";
+    }
+    freeTierPackingDoubted = false;
     return response2;
   }
   const sendPacked = async (text) => {
@@ -90321,7 +90336,7 @@ async function fetchFreeTierPacked(input, init2 = {}, send = fetch) {
     const headers = new Headers(init2.headers);
     headers.set("Content-Encoding", "gzip");
     return await send(input, { ...init2, headers, body: packed }).catch((error2) => {
-      if (freeTierPacking === "untried" && !init2.signal?.aborted) freeTierPacking = "doubtful";
+      if (!cutShort()) freeTierPackingDoubted = true;
       throw error2;
     });
   };
@@ -90333,9 +90348,18 @@ async function fetchFreeTierPacked(input, init2 = {}, send = fetch) {
   }
   const offered = response.headers.get(FIXED_TEXTS_HEADER);
   if (offered) freeTierFixedTexts = new Set(offered.split(","));
-  const refused = await refusedPackedBody(response);
-  freeTierPacking = refused ? "no" : "yes";
-  return refused ? await send(input, init2) : response;
+  if (response.status >= 500 && await answeredOnTheWay(response)) {
+    freeTierPackingDoubted = true;
+    return response;
+  }
+  if (!await refusedPackedBody(response)) {
+    freeTierPacking = "yes";
+    freeTierPackingDoubted = false;
+    return response;
+  }
+  response = await send(input, init2);
+  if (!await answeredOnTheWay(response)) freeTierPacking = "no";
+  return response;
 }
 async function readReviewSnoozes() {
   const stored = await chrome.storage.local.get({ [REVIEW_SNOOZE_STORAGE_KEY]: {} });
@@ -91280,6 +91304,25 @@ async function listBrowserArtifacts(params = {}) {
     }));
   }
   return Object.values(await readFallbackArtifacts()).filter(matches).sort((left, right) => String(right.createdAt || "").localeCompare(String(left.createdAt || ""))).slice(0, limit3);
+}
+var SAVED_PICTURE_MAX_EDGE_PX = 800;
+var SAVED_PICTURE_QUALITY = 0.75;
+async function smallSavedPicture(dataUrl) {
+  let image = null;
+  try {
+    image = await loadImageForFreeTierCompression(dataUrl);
+    const size = scaledImageDimensions(image?.width, image?.height, SAVED_PICTURE_MAX_EDGE_PX);
+    if (!size) return dataUrl;
+    for (const type of ["image/webp", "image/jpeg"]) {
+      const small = await encodeImageAsDataUrl(image, size.width, size.height, SAVED_PICTURE_QUALITY, type);
+      if (small.startsWith(`data:${type};`) && small.length < dataUrl.length) return small;
+    }
+    return dataUrl;
+  } catch {
+    return dataUrl;
+  } finally {
+    image?.close?.();
+  }
 }
 function artifactSummary(artifact) {
   return {
@@ -94744,6 +94787,9 @@ async function loadImageForFreeTierCompression(dataUrl) {
   });
 }
 async function encodeImageAsJpegDataUrl(image, width, height, quality) {
+  return await encodeImageAsDataUrl(image, width, height, quality, "image/jpeg");
+}
+async function encodeImageAsDataUrl(image, width, height, quality, type) {
   const canvas = typeof OffscreenCanvas === "function" ? new OffscreenCanvas(width, height) : typeof document !== "undefined" ? document.createElement("canvas") : null;
   if (!canvas) return "";
   canvas.width = width;
@@ -94754,12 +94800,12 @@ async function encodeImageAsJpegDataUrl(image, width, height, quality) {
   context.fillRect(0, 0, width, height);
   context.drawImage(image, 0, 0, width, height);
   if (typeof canvas.convertToBlob === "function") {
-    const blob2 = await canvas.convertToBlob({ type: "image/jpeg", quality });
-    return await blobToDataUrl(blob2, "image/jpeg");
+    const blob2 = await canvas.convertToBlob({ type, quality });
+    return await blobToDataUrl(blob2, type);
   }
   if (typeof canvas.toBlob !== "function") return "";
-  const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", quality));
-  return blob ? await blobToDataUrl(blob, "image/jpeg") : "";
+  const blob = await new Promise((resolve) => canvas.toBlob(resolve, type, quality));
+  return blob ? await blobToDataUrl(blob, type) : "";
 }
 async function compressImageDataUrlForFreeTier(dataUrl) {
   const raw = String(dataUrl || "").trim();
@@ -95032,6 +95078,28 @@ function pickActiveTab(state2, targetWindowId) {
     if (targetWindowTab) return targetWindowTab;
   }
   return tabs.find((tab) => tab.active && tab.windowFocused) || tabs.find((tab) => tab.active) || tabs[0] || null;
+}
+function shownPageAddress(tab) {
+  const address = String(tab?.nextUrl || tab?.url || "");
+  return (onhandPdfViewerSourceUrl(address) || address).replace(/#[^/]*$/, "");
+}
+var ASKED_TAB_CLOSED_MESSAGE = "The tab you asked about was closed before Onhand had read it.";
+function hostAskedOnTab(host, tabId) {
+  return {
+    ...host,
+    runCommand: async (name, args) => {
+      if (name !== "open_pdf_in_onhand_viewer") return await host.runCommand(name, { tabId, ...args });
+      const left = flattenTabs(await host.snapshotState()).some((tab) => tab.id === tabId ? !tab.active : tab.active && tab.windowFocused);
+      const result = await host.runCommand(name, { tabId, ...args, ...left ? { active: false } : {} });
+      tabId = Number(result?.tab?.id) || tabId;
+      return result;
+    },
+    snapshotState: async (args) => {
+      const state2 = await host.snapshotState(args);
+      if (!flattenTabs(state2).some((tab) => tab.id === tabId)) throw new Error(ASKED_TAB_CLOSED_MESSAGE);
+      return { ...state2, windows: state2.windows.map((entry) => ({ ...entry, tabs: (entry.tabs || []).map((tab) => ({ ...tab, active: tab.id === tabId })) })) };
+    }
+  };
 }
 function isPrivilegedUrl(url) {
   return /^(?:chrome|edge|brave|about):\/\//i.test(String(url || ""));
@@ -95417,6 +95485,13 @@ async function renderBrowserContextDetails(host, options = {}) {
         selection = await runBrowserContextCommand(host, "get_selection", { tabId: activeTab.id });
       } catch (error2) {
         warning = error2?.message || String(error2);
+      }
+      const earlier = options.earlier;
+      if (getSelectionText(earlier?.selection) && earlier?.activeTab?.id === activeTab.id) {
+        if (!selection) selection = { selection: earlier.selection };
+        else if (selection.selection?.viewer === "onhand-pdf-viewer" && !getSelectionText(selection.selection)) {
+          selection = { ...selection, selection: { ...earlier.selection, viewer: "onhand-pdf-viewer" } };
+        }
       }
       if (!isGoogleDocsDocument) {
         try {
@@ -98672,6 +98747,7 @@ function summarizeModelCalls(request2) {
   };
 }
 var MODEL_STREAM_IDLE_TIMEOUT_MS = 9e4;
+var MODEL_CALL_WENT_SILENT = new Error("model stream idle timeout");
 var MODEL_FIRST_REPLY_TIMEOUT_MS = 3e4;
 var MODEL_FIRST_REPLY_BESIDES_UPLOAD_MS = 15e3;
 var MODEL_FIRST_REPLY_UPLOAD_BYTES_PER_SECOND = 4e3;
@@ -98755,7 +98831,7 @@ function withModelStreamIdleTimeout(model2, options, startStream, idleTimeoutMs 
     const limitMs = !replied && firstReplyMs > 0 ? Math.min(firstReplyMs, idleTimeoutMs) : idleTimeoutMs;
     timer = setTimeout(() => {
       wentSilent = true;
-      controller.abort(new Error("model stream idle timeout"));
+      controller.abort(MODEL_CALL_WENT_SILENT);
       const seconds = Math.round(limitMs / 1e3);
       fail2(replied ? `The model stopped responding: no data for ${seconds}s, so the request timed out.` : `${NO_MODEL_REPLY}: nothing came back for ${seconds}s, so the request timed out.`);
     }, limitMs);
@@ -98836,7 +98912,7 @@ function streamOnhandProvider(model2, context, options = {}) {
   const baseOptions = {
     ...telemetryOptions,
     identity: ONHAND_CLIENT_IDENTITY,
-    ...effectiveModel?.provider === ONHAND_FREE_PROVIDER ? { fetch: fetchFreeTierPacked } : {},
+    ...effectiveModel?.provider === ONHAND_FREE_PROVIDER ? { fetch: (input, init2) => fetchFreeTierPacked(input, init2, fetch, streamOptions.signal) } : {},
     // "short" lets pi-ai pass the session id as the prompt cache key so
     // providers route the loop's repeated prefixes to the same cache
     // shard; tool loops are mostly cache hits.
@@ -100136,6 +100212,7 @@ function createOnhandBrowserRuntime(host) {
   let activeAgent = null;
   let activeDevelopmentAgentObserver = null;
   let activeRequest = null;
+  let stayAwakeTimer;
   let submissionInProgress = false;
   let sessionTransitionInProgress = false;
   async function endOfAnsweredRequest() {
@@ -100469,6 +100546,7 @@ function createOnhandBrowserRuntime(host) {
       return true;
     }
     if (/daily_request_cap|today's onhand free limit|region_unavailable|unsupported_country_region_territory|onhand free isn't available in your region|the browser is shutting down|extension context invalidated/.test(message)) return true;
+    if (/the tab you asked about was closed|the page you asked about has changed/.test(message)) return true;
     if (/voice needs an openai|runs on your own openai api key|this is a local file tab|asking the reader to choose|this tab is the chrome web store|no saved pages or highlights to restore/.test(message)) return true;
     if (kind !== "runtime_exception") return false;
     if (messageType === "sidebar:submit-prompt" && /already responding|already processing|wait for the current reply/.test(message)) return true;
@@ -102509,7 +102587,11 @@ ${notice}` : text;
   async function runPdfVisualCapturePreflight(prompt, details, targetWindowId, pdfHandoff, requestHost = host) {
     if (!activeRequest || !promptAsksAboutVisualRegion(prompt)) return null;
     if (!browserContextLooksLikePdf(details) && !pdfHandoff) return null;
-    const pageLocation = inferPdfVisualPageNumberFromBrowserContextDetails(details) || inferPdfVisualPageNumberFromPdfHandoffResult(pdfHandoff);
+    const located = inferPdfVisualPageNumberFromBrowserContextDetails(details);
+    const viewerPage = inferPdfVisualPageNumberFromPdfHandoffResult(pdfHandoff);
+    const pagesInView = details?.visible?.pagesInView;
+    const passageOutOfView = located?.source === "selection" && Array.isArray(pagesInView) && !pagesInView.includes(located.pageNumber);
+    const pageLocation = passageOutOfView ? viewerPage : located || viewerPage;
     if (!pageLocation?.pageNumber) return null;
     const commandName = "pdf_capture_page_image";
     const toolName2 = "browser_pdf_capture_page_image";
@@ -102994,6 +103076,7 @@ ${notice}` : text;
     const followUpSettings = activeRequest.settings;
     const suggestFollowUp = !persistenceError && shouldSuggestFollowUp(reply, activeRequest, finalError);
     activeRequest = null;
+    clearInterval(stayAwakeTimer);
     if (suggestFollowUp) void suggestFollowUpForTurn(session.id, turn, followUpSettings);
   }
   function handleAgentEvent(session, requestId, event) {
@@ -103459,6 +103542,7 @@ ${notice}` : text;
         try {
           const screenshot = await host.runCommand("capture_screenshot", { ...captureParams, tabId: tab?.id || captureParams.tabId });
           screenshotDataUrl = typeof screenshot?.dataUrl === "string" ? screenshot.dataUrl : null;
+          if (screenshotDataUrl && outerHTML?.trim()) screenshotDataUrl = await smallSavedPicture(screenshotDataUrl);
         } catch (error2) {
           host.log?.("artifact screenshot capture failed", error2);
         }
@@ -105654,10 +105738,22 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
       });
     },
     async submitPrompt(request2) {
-      await endOfAnsweredRequest();
+      const [askedOn] = await Promise.all([
+        activeRequest?.answered && request2?.source !== "live-voice" ? host.snapshotState().then((state2) => pickActiveTab(state2, request2?.targetWindowId)).catch(() => null) : null,
+        endOfAnsweredRequest()
+      ]);
       if (activeRequest || activeAgent || submissionInProgress || sessionTransitionInProgress) throw new Error("Onhand is already responding. Please wait for the current reply to finish.");
       submissionInProgress = true;
       try {
+        if (askedOn) {
+          const tab = flattenTabs(await host.snapshotState()).find((entry) => entry.id === askedOn.id);
+          if (!tab) throw new Error("Not sent: the tab you asked about was closed.");
+          const wasOpening = askedOn.nextUrl || !askedOn.url || askedOn.url === "about:blank";
+          if (!wasOpening && shownPageAddress(tab) !== shownPageAddress(askedOn)) {
+            throw new Error("Not sent: the page you asked about has changed. Send again to ask about the new one.");
+          }
+          request2 = { ...request2, targetWindowId: tab.windowId };
+        }
         const store2 = await loadStore();
         let session = store2.sessions[store2.currentSessionId];
         if (request2.source === "live-voice" && request2.sessionId !== session.id) throw new Error("The voice conversation changed. Start Voice again in this session.");
@@ -105694,6 +105790,7 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
         }
         const followsEarlierTurn = (Array.isArray(session.turns) ? session.turns : []).some((turn) => !turn.pending && !turn.error && turn.id !== requestId);
         beginRequest(session, requestSettings, requestId, displayPrompt);
+        if (host.stayAwake) stayAwakeTimer = setInterval(host.stayAwake, STAY_AWAKE_MS);
         activeRequest = {
           id: requestId,
           followsEarlierTurn,
@@ -105722,7 +105819,8 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
           provisionalAnswerExposed: false
         };
         const requestContext = activeRequest;
-        const preparationHost = requestHostFor(requestContext);
+        const requestHost = requestHostFor(requestContext);
+        const preparationHost = askedOn ? hostAskedOnTab(requestHost, askedOn.id) : requestHost;
         const prepare = (run) => withAbortSignal(requestContext.abortController.signal, run);
         const preparationTiming = {};
         const preparationStartedAt = Date.now();
@@ -105817,6 +105915,7 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
             learningMode
           });
           requestContext.abortController.signal.throwIfAborted();
+          if (browserContextDetails.warning === ASKED_TAB_CLOSED_MESSAGE) throw new Error(ASKED_TAB_CLOSED_MESSAGE);
           for (const feature of askFeatureNames({
             entry: request2?.entry,
             learningMode,
@@ -105843,7 +105942,8 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
                 targetWindowId,
                 includeVisualRegionImage: promptAsksAboutVisualRegion(prompt),
                 prompt,
-                learningMode
+                learningMode,
+                earlier: browserContextDetails
               });
               requestContext.abortController.signal.throwIfAborted();
               if (unknownPdfSelectionHandoffNeedsReselect(unknownSelectionHandoff, browserContextDetails)) {
@@ -105859,7 +105959,8 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
               targetWindowId,
               includeVisualRegionImage: true,
               prompt,
-              learningMode
+              learningMode,
+              earlier: browserContextDetails
             });
           }
           preparationTiming.captureMs = Date.now() - preparationStartedAt;

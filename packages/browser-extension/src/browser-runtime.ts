@@ -85,7 +85,12 @@ interface RuntimeHost {
 	// its next poll. "now" marks the changes a reader waits for: a question was
 	// taken, its answer is complete, the next question can be asked.
 	onSidebarStateChanged?: (change: { now: boolean }) => void;
+	// Called every STAY_AWAKE_MS while the runtime works on an answer, in a browser
+	// that would otherwise stop the background under it.
+	stayAwake?: () => void;
 }
+
+const STAY_AWAKE_MS = 20_000;
 
 interface RuntimeSession {
 	id: string;
@@ -3576,16 +3581,21 @@ async function buildFreeTierModel() {
 // two either way and goes as it is.
 const FREE_TIER_PACK_MIN_CHARS = 2_000;
 // Whether packed bodies get through, until the extension's worker next starts.
-// "no" once the server has turned one down, or when none had been answered yet,
-// one got no reply at all ("doubtful") and the plain request after it did:
-// something on the way may drop them.
-let freeTierPacking: "untried" | "yes" | "doubtful" | "no" = "untried";
+// "no" once one was turned down for it. One that got no reply at all, or a
+// gateway's error, leaves a doubt: something on the way may not let them
+// through. So the next request goes plain, and if that one is answered, "yes"
+// becomes "untried" and "untried" becomes "no".
+let freeTierPacking: "untried" | "yes" | "no" = "untried";
+let freeTierPackingDoubted = false;
+// The question in which "yes" became "untried" goes on plain: a second packed
+// call that failed in it would end it, since a failed call is asked again once.
+let freeTierPlainTurn = "";
 
 // Whether the server could not read a packed body: one from before packed
 // bodies takes it for broken JSON, a newer one says 415. Either way it refused
 // before counting the request or sending it on, so asking again costs nothing.
 async function refusedPackedBody(response: Response) {
-	if (response.status === 415) return true;
+	if (response.status === 415 || (await answeredOnTheWay(response))) return true;
 	if (response.status !== 400) return false;
 	const data: any = await response.clone().json().catch(() => null);
 	return data?.error?.message === "Request body must be JSON.";
@@ -3636,13 +3646,33 @@ async function refusedFixedTexts(response: Response) {
 	return error?.code === "unknown_fixed_text" || String(error?.message || "").startsWith("The free tier serves ");
 }
 
-async function fetchFreeTierPacked(input: RequestInfo | URL, init: RequestInit = {}, send: typeof fetch = fetch): Promise<Response> {
+// Whether something on the way answered in the server's place, as a school's or
+// a company's web filter does: with a page, or with an error that is not in the
+// server's form. One that cannot read a packed body may turn it down for that.
+async function answeredOnTheWay(response: Response) {
+	if (/^text\/html\b/i.test(response.headers.get("Content-Type") || "")) return true;
+	return !response.ok && !(await response.clone().json().catch(() => null))?.error?.message;
+}
+
+async function fetchFreeTierPacked(input: RequestInfo | URL, init: RequestInit = {}, send: typeof fetch = fetch, callSignal?: AbortSignal): Promise<Response> {
 	const json = init.body;
-	if (freeTierPacking === "no" || typeof json !== "string" || json.length < FREE_TIER_PACK_MIN_CHARS) return await send(input, init);
-	if (freeTierPacking === "doubtful") {
-		freeTierPacking = "untried";
-		const response = await send(input, init);
-		freeTierPacking = "no";
+	const turn = new Headers(init.headers).get(ONHAND_FREE_TURN_ID_HEADER) || "";
+	if (freeTierPacking === "no" || typeof json !== "string" || json.length < FREE_TIER_PACK_MIN_CHARS || (turn && turn === freeTierPlainTurn)) return await send(input, init);
+	// Stopped by the reader, or by the short limit of a Decisions call: that says
+	// nothing about packing. A model call's own limit does (a firewall may have
+	// swallowed the request). The client library's signal does not tell them apart.
+	const cutShort = () => Boolean(init.signal?.aborted) && callSignal?.reason !== MODEL_CALL_WENT_SILENT;
+	if (freeTierPackingDoubted) {
+		const response = await send(input, init).catch((error) => {
+			if (!cutShort()) freeTierPackingDoubted = false;
+			throw error;
+		});
+		// A packed request may have been answered in the meantime.
+		if (freeTierPackingDoubted && !(await answeredOnTheWay(response))) {
+			if (freeTierPacking === "yes") freeTierPlainTurn = turn;
+			freeTierPacking = freeTierPacking === "yes" ? "untried" : "no";
+		}
+		freeTierPackingDoubted = false;
 		return response;
 	}
 	const sendPacked = async (text: string) => {
@@ -3650,7 +3680,7 @@ async function fetchFreeTierPacked(input: RequestInfo | URL, init: RequestInit =
 		const headers = new Headers(init.headers);
 		headers.set("Content-Encoding", "gzip");
 		return await send(input, { ...init, headers, body: packed }).catch((error) => {
-			if (freeTierPacking === "untried" && !init.signal?.aborted) freeTierPacking = "doubtful";
+			if (!cutShort()) freeTierPackingDoubted = true;
 			throw error;
 		});
 	};
@@ -3662,9 +3692,21 @@ async function fetchFreeTierPacked(input: RequestInfo | URL, init: RequestInit =
 	}
 	const offered = response.headers.get(FIXED_TEXTS_HEADER);
 	if (offered) freeTierFixedTexts = new Set(offered.split(","));
-	const refused = await refusedPackedBody(response);
-	freeTierPacking = refused ? "no" : "yes";
-	return refused ? await send(input, init) : response;
+	// The server may have counted this one before the gateway gave up on it, so
+	// asking again is the caller's to decide.
+	if (response.status >= 500 && (await answeredOnTheWay(response))) {
+		freeTierPackingDoubted = true;
+		return response;
+	}
+	if (!(await refusedPackedBody(response))) {
+		freeTierPacking = "yes";
+		freeTierPackingDoubted = false;
+		return response;
+	}
+	// Something that turns the plain request down too has nothing against packing.
+	response = await send(input, init);
+	if (!(await answeredOnTheWay(response))) freeTierPacking = "no";
+	return response;
 }
 
 async function readReviewSnoozes(): Promise<Record<string, string>> {
@@ -4729,6 +4771,29 @@ async function listBrowserArtifacts(params: any = {}): Promise<BrowserArtifact[]
 	return Object.values(await readFallbackArtifacts()).filter(matches)
 		.sort((left, right) => String(right.createdAt || "").localeCompare(String(left.createdAt || "")))
 		.slice(0, limit);
+}
+
+// Review shows the picture 220 px high and about 300 px wide: this many are sharp there on a 2x screen.
+const SAVED_PICTURE_MAX_EDGE_PX = 800;
+const SAVED_PICTURE_QUALITY = 0.75;
+
+async function smallSavedPicture(dataUrl: string) {
+	let image: any | null = null;
+	try {
+		image = await loadImageForFreeTierCompression(dataUrl);
+		const size = scaledImageDimensions(image?.width, image?.height, SAVED_PICTURE_MAX_EDGE_PX);
+		if (!size) return dataUrl;
+		// A browser that cannot write WebP answers with a PNG.
+		for (const type of ["image/webp", "image/jpeg"]) {
+			const small = await encodeImageAsDataUrl(image, size.width, size.height, SAVED_PICTURE_QUALITY, type);
+			if (small.startsWith(`data:${type};`) && small.length < dataUrl.length) return small;
+		}
+		return dataUrl;
+	} catch {
+		return dataUrl;
+	} finally {
+		image?.close?.();
+	}
 }
 
 function artifactSummary(artifact: BrowserArtifact) {
@@ -10295,6 +10360,10 @@ async function loadImageForFreeTierCompression(dataUrl: string): Promise<any | n
 }
 
 async function encodeImageAsJpegDataUrl(image: any, width: number, height: number, quality: number) {
+	return await encodeImageAsDataUrl(image, width, height, quality, "image/jpeg");
+}
+
+async function encodeImageAsDataUrl(image: any, width: number, height: number, quality: number, type: string) {
 	const canvas =
 		typeof OffscreenCanvas === "function"
 			? new OffscreenCanvas(width, height)
@@ -10310,12 +10379,12 @@ async function encodeImageAsJpegDataUrl(image: any, width: number, height: numbe
 	context.fillRect(0, 0, width, height);
 	context.drawImage(image, 0, 0, width, height);
 	if (typeof (canvas as any).convertToBlob === "function") {
-		const blob = await (canvas as any).convertToBlob({ type: "image/jpeg", quality });
-		return await blobToDataUrl(blob, "image/jpeg");
+		const blob = await (canvas as any).convertToBlob({ type, quality });
+		return await blobToDataUrl(blob, type);
 	}
 	if (typeof (canvas as HTMLCanvasElement).toBlob !== "function") return "";
-	const blob = await new Promise<Blob | null>((resolve) => (canvas as HTMLCanvasElement).toBlob(resolve, "image/jpeg", quality));
-	return blob ? await blobToDataUrl(blob, "image/jpeg") : "";
+	const blob = await new Promise<Blob | null>((resolve) => (canvas as HTMLCanvasElement).toBlob(resolve, type, quality));
+	return blob ? await blobToDataUrl(blob, type) : "";
 }
 
 async function compressImageDataUrlForFreeTier(dataUrl: string) {
@@ -10631,6 +10700,38 @@ function pickActiveTab(state: any, targetWindowId?: number | null) {
 		if (targetWindowTab) return targetWindowTab;
 	}
 	return tabs.find((tab: any) => tab.active && tab.windowFocused) || tabs.find((tab: any) => tab.active) || tabs[0] || null;
+}
+
+// What a tab shows, or is on its way to: is it still the page a question was
+// asked on? Onhand's viewer writes the page in view into its own address, so
+// there the PDF counts. A place in a page (#part) is the same page; an app's
+// view (#inbox/2) is another one.
+function shownPageAddress(tab: any) {
+	const address = String(tab?.nextUrl || tab?.url || "");
+	return (onhandPdfViewerSourceUrl(address) || address).replace(/#[^/]*$/, "");
+}
+
+const ASKED_TAB_CLOSED_MESSAGE = "The tab you asked about was closed before Onhand had read it.";
+
+// For preparing a question on the tab it was asked on, which the reader may
+// have left: that tab stands for the active one. A PDF opened for the question
+// takes its place, behind the page the reader has gone to.
+function hostAskedOnTab(host: RuntimeHost, tabId: number): RuntimeHost {
+	return {
+		...host,
+		runCommand: async (name, args) => {
+			if (name !== "open_pdf_in_onhand_viewer") return await host.runCommand(name, { tabId, ...args });
+			const left = flattenTabs(await host.snapshotState()).some((tab: any) => (tab.id === tabId ? !tab.active : tab.active && tab.windowFocused));
+			const result = await host.runCommand(name, { tabId, ...args, ...(left ? { active: false } : {}) });
+			tabId = Number(result?.tab?.id) || tabId;
+			return result;
+		},
+		snapshotState: async (args) => {
+			const state = await host.snapshotState(args);
+			if (!flattenTabs(state).some((tab: any) => tab.id === tabId)) throw new Error(ASKED_TAB_CLOSED_MESSAGE);
+			return { ...state, windows: state.windows.map((entry: any) => ({ ...entry, tabs: (entry.tabs || []).map((tab: any) => ({ ...tab, active: tab.id === tabId })) })) };
+		},
+	};
 }
 
 function isPrivilegedUrl(url: unknown) {
@@ -11131,6 +11232,8 @@ async function renderBrowserContextDetails(
 		includeVisualRegionImage?: boolean;
 		prompt?: string;
 		learningMode?: boolean;
+		// What an earlier read for the same question found.
+		earlier?: { activeTab?: any; selection?: any };
 	} = {},
 ) {
 	try {
@@ -11148,6 +11251,16 @@ async function renderBrowserContextDetails(
 				selection = await runBrowserContextCommand(host, "get_selection", { tabId: activeTab.id });
 			} catch (error: any) {
 				warning = error?.message || String(error);
+			}
+			// The question is still about the passage selected before, when Onhand's
+			// viewer has opened over the PDF since and nothing is selected in it, or
+			// when this read failed.
+			const earlier = options.earlier;
+			if (getSelectionText(earlier?.selection) && earlier?.activeTab?.id === activeTab.id) {
+				if (!selection) selection = { selection: earlier.selection };
+				else if (selection.selection?.viewer === "onhand-pdf-viewer" && !getSelectionText(selection.selection)) {
+					selection = { ...selection, selection: { ...earlier.selection, viewer: "onhand-pdf-viewer" } };
+				}
 			}
 			if (!isGoogleDocsDocument) {
 				try {
@@ -15368,6 +15481,7 @@ function summarizeModelCalls(request: any) {
 // without a single provider event means the call is stuck. The "timed out"
 // error is retried once by finalizeRequest's transient-provider retry.
 const MODEL_STREAM_IDLE_TIMEOUT_MS = 90_000;
+const MODEL_CALL_WENT_SILENT = new Error("model stream idle timeout");
 
 // A call that has heard nothing at all (no response, no event) is a different
 // case from a reply that stalls, and waiting 90 seconds for it helps nobody.
@@ -15485,7 +15599,7 @@ function withModelStreamIdleTimeout(
 		const limitMs = !replied && firstReplyMs > 0 ? Math.min(firstReplyMs, idleTimeoutMs) : idleTimeoutMs;
 		timer = setTimeout(() => {
 			wentSilent = true;
-			controller.abort(new Error("model stream idle timeout"));
+			controller.abort(MODEL_CALL_WENT_SILENT);
 			const seconds = Math.round(limitMs / 1000);
 			fail(replied ? `The model stopped responding: no data for ${seconds}s, so the request timed out.` : `${NO_MODEL_REPLY}: nothing came back for ${seconds}s, so the request timed out.`);
 		}, limitMs);
@@ -15578,7 +15692,7 @@ function streamOnhandProvider(model: any, context: any, options: any = {}) {
 	const baseOptions = {
 		...telemetryOptions,
 		identity: ONHAND_CLIENT_IDENTITY,
-		...(effectiveModel?.provider === ONHAND_FREE_PROVIDER ? { fetch: fetchFreeTierPacked } : {}),
+		...(effectiveModel?.provider === ONHAND_FREE_PROVIDER ? { fetch: (input: RequestInfo | URL, init?: RequestInit) => fetchFreeTierPacked(input, init, fetch, streamOptions.signal) } : {}),
 		// "short" lets pi-ai pass the session id as the prompt cache key so
 		// providers route the loop's repeated prefixes to the same cache
 		// shard; tool loops are mostly cache hits.
@@ -17108,6 +17222,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	let activeAgent: Agent | null = null;
 	let activeDevelopmentAgentObserver: DevelopmentAgentObserver | null = null;
 	let activeRequest: any | null = null;
+	let stayAwakeTimer: ReturnType<typeof setInterval> | undefined;
 	let submissionInProgress = false;
 	let sessionTransitionInProgress = false;
 
@@ -17508,6 +17623,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		// doesn't serve the user's region (the Worker's usage events count both),
 		// and the browser closing mid-operation.
 		if (/daily_request_cap|today's onhand free limit|region_unavailable|unsupported_country_region_territory|onhand free isn't available in your region|the browser is shutting down|extension context invalidated/.test(message)) return true;
+		// The reader closed or changed the page while the question waited.
+		if (/the tab you asked about was closed|the page you asked about has changed/.test(message)) return true;
 		// Setup steps the message already walks the user through: Voice without an
 		// OpenAI key, a local file or Web Store tab Chrome won't let Onhand read,
 		// a local PDF the viewer asks the reader to choose, and Restore pages in a
@@ -19913,7 +20030,13 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	async function runPdfVisualCapturePreflight(prompt: string, details: any, targetWindowId?: number, pdfHandoff?: any, requestHost: RuntimeHost = host) {
 		if (!activeRequest || !promptAsksAboutVisualRegion(prompt)) return null;
 		if (!browserContextLooksLikePdf(details) && !pdfHandoff) return null;
-		const pageLocation = inferPdfVisualPageNumberFromBrowserContextDetails(details) || inferPdfVisualPageNumberFromPdfHandoffResult(pdfHandoff);
+		const located = inferPdfVisualPageNumberFromBrowserContextDetails(details);
+		const viewerPage = inferPdfVisualPageNumberFromPdfHandoffResult(pdfHandoff);
+		// The reader may have scrolled away from the selected passage since: "this
+		// figure" is on a page they see now. Only Onhand's viewer says which those are.
+		const pagesInView = details?.visible?.pagesInView;
+		const passageOutOfView = located?.source === "selection" && Array.isArray(pagesInView) && !pagesInView.includes(located.pageNumber);
+		const pageLocation = passageOutOfView ? viewerPage : located || viewerPage;
 		if (!pageLocation?.pageNumber) return null;
 		const commandName = "pdf_capture_page_image";
 		const toolName = "browser_pdf_capture_page_image";
@@ -20497,6 +20620,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		const followUpSettings = activeRequest.settings as RuntimeSettings;
 		const suggestFollowUp = !persistenceError && shouldSuggestFollowUp(reply, activeRequest, finalError);
 		activeRequest = null;
+		clearInterval(stayAwakeTimer);
 		if (suggestFollowUp) void suggestFollowUpForTurn(session.id, turn, followUpSettings);
 	}
 
@@ -21051,6 +21175,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				try {
 					const screenshot = await host.runCommand("capture_screenshot", { ...captureParams, tabId: tab?.id || captureParams.tabId });
 					screenshotDataUrl = typeof screenshot?.dataUrl === "string" ? screenshot.dataUrl : null;
+					// Without the HTML the picture is all there is to read of the page: that one stays as it is.
+					if (screenshotDataUrl && outerHTML?.trim()) screenshotDataUrl = await smallSavedPicture(screenshotDataUrl);
 				} catch (error) {
 					host.log?.("artifact screenshot capture failed", error);
 				}
@@ -23595,10 +23721,26 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		},
 
 		async submitPrompt(request: any) {
-			await endOfAnsweredRequest();
+			// A question that waits for the answer before it is about the page it was
+			// asked on. Voice speaks about the page in front.
+			const [askedOn] = await Promise.all([
+				activeRequest?.answered && request?.source !== "live-voice"
+					? host.snapshotState().then((state) => pickActiveTab(state, request?.targetWindowId)).catch(() => null)
+					: null,
+				endOfAnsweredRequest(),
+			]);
 			if (activeRequest || activeAgent || submissionInProgress || sessionTransitionInProgress) throw new Error("Onhand is already responding. Please wait for the current reply to finish.");
 			submissionInProgress = true;
 			try {
+				if (askedOn) {
+					const tab = flattenTabs(await host.snapshotState()).find((entry: any) => entry.id === askedOn.id);
+					if (!tab) throw new Error("Not sent: the tab you asked about was closed.");
+					const wasOpening = askedOn.nextUrl || !askedOn.url || askedOn.url === "about:blank";
+					if (!wasOpening && shownPageAddress(tab) !== shownPageAddress(askedOn)) {
+						throw new Error("Not sent: the page you asked about has changed. Send again to ask about the new one.");
+					}
+					request = { ...request, targetWindowId: tab.windowId };
+				}
 				const store = await loadStore();
 				let session = store.sessions[store.currentSessionId] as RuntimeSession;
 				if (request.source === "live-voice" && request.sessionId !== session.id) throw new Error("The voice conversation changed. Start Voice again in this session.");
@@ -23643,6 +23785,10 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 				}
 				const followsEarlierTurn = (Array.isArray(session.turns) ? session.turns : []).some((turn) => !turn.pending && !turn.error && turn.id !== requestId);
 				beginRequest(session, requestSettings, requestId, displayPrompt);
+				// Not for a voice call's own answers (liveResponses): the open panel
+				// works on those, and one that closes can leave its answer unfinished,
+				// which must not keep the background awake for good.
+				if (host.stayAwake) stayAwakeTimer = setInterval(host.stayAwake, STAY_AWAKE_MS);
 				activeRequest = {
 					id: requestId,
 					followsEarlierTurn,
@@ -23671,7 +23817,8 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 					provisionalAnswerExposed: false,
 				};
 				const requestContext = activeRequest;
-				const preparationHost = requestHostFor(requestContext);
+				const requestHost = requestHostFor(requestContext);
+				const preparationHost = askedOn ? hostAskedOnTab(requestHost, askedOn.id) : requestHost;
 				const prepare = <T>(run: () => Promise<T>) => withAbortSignal(requestContext.abortController.signal, run);
 				// Kick the classification off concurrently with PDF handoff and page
 				// capture below; its first consumers (the reasoning profile and
@@ -23769,6 +23916,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 						learningMode,
 					});
 					requestContext.abortController.signal.throwIfAborted();
+					if (browserContextDetails.warning === ASKED_TAB_CLOSED_MESSAGE) throw new Error(ASKED_TAB_CLOSED_MESSAGE);
 					for (const feature of askFeatureNames({
 						entry: request?.entry,
 						learningMode,
@@ -23795,6 +23943,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 								includeVisualRegionImage: promptAsksAboutVisualRegion(prompt),
 								prompt,
 								learningMode,
+								earlier: browserContextDetails,
 							});
 							requestContext.abortController.signal.throwIfAborted();
 							if (unknownPdfSelectionHandoffNeedsReselect(unknownSelectionHandoff, browserContextDetails)) {
@@ -23811,6 +23960,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 							includeVisualRegionImage: true,
 							prompt,
 							learningMode,
+							earlier: browserContextDetails,
 						});
 					}
 					preparationTiming.captureMs = Date.now() - preparationStartedAt;
