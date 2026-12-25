@@ -15,6 +15,11 @@ than the shipped extension performs.
    empty list when nothing visible changed. Packaging refuses a version without
    an entry. Run `npm run website:sync-store` after the store serves it (the
    badge lags until then — `website:check-store` tells you).
+   Then `npm run free-tier:fixed-texts`, and commit what it changes: the new
+   version's instructions and tools, for the Onhand Free Worker. Deploy that
+   Worker before the store submission, so that Free answers of this version
+   stay fast on slow connections ([FREE_TIER.md](FREE_TIER.md)). Packaging
+   refuses a version whose texts are not in the file.
 3. Deploy the website (privacy.html changes go live here) **with or before**
    the store submission — over-disclosing during the review window is fine,
    the reverse is not.

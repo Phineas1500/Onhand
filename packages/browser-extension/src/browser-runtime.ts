@@ -81,6 +81,10 @@ interface RuntimeHost {
 	// requests, for the higher daily limit an account gives; "" when it is
 	// not signed in (background.js, connector.js: usageHeader).
 	getFreeTierAccountHeader?: () => Promise<string>;
+	// What a side panel shows has changed, so an open one can ask for it before
+	// its next poll. "now" marks the changes a reader waits for: a question was
+	// taken, its answer is complete, the next question can be asked.
+	onSidebarStateChanged?: (change: { now: boolean }) => void;
 }
 
 interface RuntimeSession {
@@ -101,6 +105,23 @@ interface RuntimeSession {
 	// chat: the code that names the conversation in the chat app (see
 	// recordConnectorMarks).
 	connector?: { client: string; titled?: boolean; chat?: string };
+}
+
+// What is known of a stored session without reading it: enough to list it, to
+// find its due reviews and to tell whether it holds a given mark. It has no
+// turns or messages, so it cannot be taken for the session or saved as one.
+interface SessionSummary {
+	id: string;
+	updatedAt: string;
+	connector?: RuntimeSession["connector"];
+	// Left out while no concept has been learned.
+	learnerState?: LearnerState;
+	listItem: ReturnType<typeof buildSessionListItem>;
+	// Every saved page the session refers to.
+	artifactIds: string[];
+	// The ids and page addresses of its marks, for jumpToLearnerSource.
+	markIds: string[];
+	markUrls: string[];
 }
 
 interface RuntimeSettings {
@@ -472,6 +493,17 @@ const RUNTIME_DB_NAME = "onhandBrowserRuntime";
 const RUNTIME_DB_VERSION = 2;
 const ARTIFACT_STORE_NAME = "browserArtifacts";
 const SESSION_STORE_NAME = "runtimeSessions";
+// Session summaries are kept in the saved pages' store. A store of their own
+// needs a higher database version, and the browser refuses to open such a
+// database for an older Onhand: after a rollback every conversation would be
+// out of reach. Older versions pass over these records: they list saved pages
+// by createdAt, which a summary does not have, and delete whatever carries a
+// deleted session's id, which it does.
+const SESSION_SUMMARY_KEY_PREFIX = "session-summary:";
+// Raise it when summarizeSession or buildSessionListItem gives another result:
+// stored summaries of another version are made again.
+const SESSION_SUMMARY_VERSION = 1;
+const SESSION_SUMMARY_GROUP = 50;
 const OPENAI_API_PROVIDER = "openai";
 const OPENAI_API_MODEL = "gpt-6-luna";
 const OPENAI_CODEX_PROVIDER = "openai-codex";
@@ -1805,6 +1837,14 @@ function formatVisibleTextForModel(visible: any, maxChars = VISIBLE_TEXT_TOOL_MA
 	const text = String(visible?.text || "").trim();
 	const primaryText = text || unsupportedDiagnostic;
 	return truncateStructuredText([primaryText, ...diagnostics.filter((diagnostic) => diagnostic !== primaryText)].filter(Boolean).join("\n"), maxChars);
+}
+
+// A page read before it had finished loading may lack any part of its text.
+// Said with the read, so that the part is not taken for the whole.
+function unfinishedPageNote(read: any, lead = "") {
+	return read?.unfinished === true
+		? `${lead}(Note: this page had not finished loading when it was read, so text may be missing from it. If you need what is not here, read the page again; if it is still missing, tell the user that the page has not loaded in full.)`
+		: "";
 }
 
 // The buttons and answer choices in view, on a line of their own: they are not
@@ -3530,6 +3570,103 @@ async function buildFreeTierModel() {
 	};
 }
 
+// Every Onhand Free model call uploads the whole conversation, and on a slow
+// connection that was most of an answer's wait (ONH-78). So the JSON goes
+// gzipped, about a quarter of its size. A body this short fits in a packet or
+// two either way and goes as it is.
+const FREE_TIER_PACK_MIN_CHARS = 2_000;
+// Whether packed bodies get through, until the extension's worker next starts.
+// "no" once the server has turned one down, or when none had been answered yet,
+// one got no reply at all ("doubtful") and the plain request after it did:
+// something on the way may drop them.
+let freeTierPacking: "untried" | "yes" | "doubtful" | "no" = "untried";
+
+// Whether the server could not read a packed body: one from before packed
+// bodies takes it for broken JSON, a newer one says 415. Either way it refused
+// before counting the request or sending it on, so asking again costs nothing.
+async function refusedPackedBody(response: Response) {
+	if (response.status === 415) return true;
+	if (response.status !== 400) return false;
+	const data: any = await response.clone().json().catch(() => null);
+	return data?.error?.message === "Request body must be JSON.";
+}
+
+// The instructions and the tools are the same in every call: 78 KB of its JSON,
+// 18 KB packed. The server has those of released versions and says which ones
+// in its replies. Those go as {"id": ...}. A server that has not said so, or
+// not since the extension's worker started, gets every text whole.
+const FIXED_TEXTS_HEADER = "X-Onhand-Fixed-Texts";
+let freeTierFixedTexts = new Set<string>();
+const fixedTextIds = new Map<string, string>();
+
+async function fixedTextId(value: unknown) {
+	const text = JSON.stringify(value);
+	const known = fixedTextIds.get(text);
+	if (known) return known;
+	const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
+	const id = [...digest.subarray(0, 8)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+	fixedTextIds.set(text, id);
+	return id;
+}
+
+// The request with those texts named, or "" when it has none the server knows.
+// It is wrapped, so that a server without the texts finds no model in it and
+// refuses it instead of handing the model an id for its instructions.
+async function withFixedTextsNamed(json: string) {
+	if (!freeTierFixedTexts.size) return "";
+	const body = JSON.parse(json);
+	let named = 0;
+	const name = async (value: unknown) => {
+		const id = await fixedTextId(value);
+		if (!freeTierFixedTexts.has(id)) return value;
+		named += 1;
+		return { id };
+	};
+	const first = body.messages?.[0];
+	if (first?.role === "system") first.content = await name(first.content);
+	if (Array.isArray(body.tools)) body.tools = await Promise.all(body.tools.map(name));
+	return named ? JSON.stringify({ fixed: body }) : "";
+}
+
+// Refused for the names alone: the server lacks one of them (409), or was put
+// back to one without fixed texts, which finds no model. Neither has counted it.
+async function refusedFixedTexts(response: Response) {
+	if (response.status !== 409 && response.status !== 400) return false;
+	const error: any = (await response.clone().json().catch(() => null))?.error;
+	return error?.code === "unknown_fixed_text" || String(error?.message || "").startsWith("The free tier serves ");
+}
+
+async function fetchFreeTierPacked(input: RequestInfo | URL, init: RequestInit = {}, send: typeof fetch = fetch): Promise<Response> {
+	const json = init.body;
+	if (freeTierPacking === "no" || typeof json !== "string" || json.length < FREE_TIER_PACK_MIN_CHARS) return await send(input, init);
+	if (freeTierPacking === "doubtful") {
+		freeTierPacking = "untried";
+		const response = await send(input, init);
+		freeTierPacking = "no";
+		return response;
+	}
+	const sendPacked = async (text: string) => {
+		const packed = await new Response(new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer();
+		const headers = new Headers(init.headers);
+		headers.set("Content-Encoding", "gzip");
+		return await send(input, { ...init, headers, body: packed }).catch((error) => {
+			if (freeTierPacking === "untried" && !init.signal?.aborted) freeTierPacking = "doubtful";
+			throw error;
+		});
+	};
+	const named = await withFixedTextsNamed(json);
+	let response = await sendPacked(named || json);
+	if (named && (await refusedFixedTexts(response))) {
+		freeTierFixedTexts = new Set();
+		response = await sendPacked(json);
+	}
+	const offered = response.headers.get(FIXED_TEXTS_HEADER);
+	if (offered) freeTierFixedTexts = new Set(offered.split(","));
+	const refused = await refusedPackedBody(response);
+	freeTierPacking = refused ? "no" : "yes";
+	return refused ? await send(input, init) : response;
+}
+
 async function readReviewSnoozes(): Promise<Record<string, string>> {
 	const stored = await chrome.storage.local.get({ [REVIEW_SNOOZE_STORAGE_KEY]: {} });
 	const snoozes = stored[REVIEW_SNOOZE_STORAGE_KEY];
@@ -3557,7 +3694,7 @@ function parseReviewTimestamp(value: unknown, fallbackMs: number) {
 }
 
 function computeDueReviews(
-	sessions: RuntimeSession[],
+	sessions: Array<Pick<RuntimeSession, "id"> & { learnerState?: LearnerState }>,
 	options: { now?: number | string; limit?: number; activeUrl?: string; snoozes?: Record<string, string> } = {},
 ): DueReview[] {
 	const nowMs = typeof options.now === "number" ? options.now : parseReviewTimestamp(options.now, Date.now());
@@ -3817,6 +3954,59 @@ function requiresDiagnostics(authMode: RuntimeSettings["authMode"], provider: st
 
 function normalizeDiagnosticsEnabled(value: unknown, authMode: RuntimeSettings["authMode"], provider: string) {
 	return requiresDiagnostics(authMode, provider) || Boolean(value);
+}
+
+// The settings as they are used, from what is stored.
+function readStoredSettings(rawSettings: any): RuntimeSettings {
+	const authMode = normalizeAuthMode(rawSettings.authMode ?? DEFAULT_SETTINGS.authMode);
+	const rawProvider = String(rawSettings.aiProvider || DEFAULT_SETTINGS.aiProvider).trim();
+	const aiProvider = normalizeProviderForAuthMode(
+		rawProvider,
+		authMode,
+	);
+	const rawModel =
+		authMode === "api-key" && aiProvider === OPENAI_API_PROVIDER && rawProvider !== OPENAI_API_PROVIDER
+			? OPENAI_API_MODEL
+			: String(rawSettings.aiModel || DEFAULT_SETTINGS.aiModel);
+	// A stored experimentalModelLaneClassifier=false is a legacy artifact of
+	// the old default unless this marker confirms it is authoritative.
+	const classifierPreviouslyMigrated = rawSettings.modelLaneClassifierDefaultMigrated === true;
+	// Stored voice values from before the Live default were persisted
+	// defaults as often as choices, so they adopt the new defaults once.
+	const voicePreviouslyMigrated = rawSettings.voiceDefaultsMigrated === true;
+	const settings: RuntimeSettings = {
+		...DEFAULT_SETTINGS,
+		...rawSettings,
+		learningMode: Boolean(rawSettings.learningMode),
+		realtimeVoiceEnabled: Boolean(rawSettings.realtimeVoiceEnabled),
+		liveDelegation: voicePreviouslyMigrated && rawSettings.liveDelegation === "responses" ? "responses" : "client",
+		liveInterruptionEnabled: Boolean(rawSettings.liveInterruptionEnabled),
+		liveNativeDecisions: rawSettings.liveNativeDecisions !== false,
+		liveResponsesModel: rawSettings.liveResponsesModel === "gpt-5.6-luna" ? "gpt-5.6-luna" : "gpt-5.6-terra",
+		aiProvider,
+		aiModel: normalizeModelForProvider(rawModel, aiProvider, authMode),
+		aiApiKey: typeof rawSettings.aiApiKey === "string" ? rawSettings.aiApiKey : "",
+		aiApiKeys: normalizeApiKeys(rawSettings.aiApiKeys, rawSettings.aiApiKey),
+		authMode,
+		oauthCredentials: normalizeOAuthCredentials(rawSettings.oauthCredentials),
+		diagnosticsEnabled: normalizeDiagnosticsEnabled(rawSettings.diagnosticsEnabled, authMode, aiProvider),
+		diagnosticsClientId: typeof rawSettings.diagnosticsClientId === "string" ? rawSettings.diagnosticsClientId : "",
+		advancedRuntimeInspectionEnabled: RUNTIME_JS_ALLOWED && rawSettings.advancedRuntimeInspectionEnabled !== false,
+		// On by default (see DEFAULT_SETTINGS). Once migrated, a stored false
+		// is an authoritative opt-out (`!== false`); before migration, a
+		// stored false is a legacy artifact of the old default, so adopt the
+		// new default. The marker is always set so the next load is settled.
+		experimentalModelLaneClassifier: classifierPreviouslyMigrated
+			? rawSettings.experimentalModelLaneClassifier !== false
+			: DEFAULT_SETTINGS.experimentalModelLaneClassifier,
+		modelLaneClassifierDefaultMigrated: true,
+		voiceDefaultsMigrated: true,
+		codexSpeed: normalizeCodexSpeed(rawSettings.codexSpeed, rawSettings.codexFastModeEnabled),
+		followUpSuggestionsEnabled: rawSettings.followUpSuggestionsEnabled !== false,
+	};
+	// Retired with the Realtime engine (October 2026); Live is the only engine.
+	delete (settings as any).voiceEngine;
+	return settings;
 }
 
 function buildPublicSettings(settings: RuntimeSettings) {
@@ -4252,20 +4442,160 @@ async function writeFallbackSessions(sessions: Record<string, any>) {
 	await chrome.storage.local.set({ [SESSIONS_FALLBACK_STORAGE_KEY]: sessions });
 }
 
-async function getAllSessionRecords(): Promise<RuntimeSession[]> {
-	if (canUseIndexedDb()) {
-		const all = await withRuntimeStore(SESSION_STORE_NAME, "readonly", async (store) => await requestToPromise<RuntimeSession[]>(store.getAll()));
-		return Array.isArray(all) ? all : [];
+function summarizeSession(session: RuntimeSession): SessionSummary {
+	let listItem: SessionSummary["listItem"];
+	let actions: PageAction[] = [];
+	try {
+		listItem = buildSessionListItem(session, "");
+		actions = collectSessionPageActions(session);
+	} catch {
+		// A damaged turn or mark must not keep a session from being saved or listed.
+		listItem = buildSessionListItem({ ...session, messages: [], turns: [], pageActions: [] }, "");
 	}
-	return Object.values(await readFallbackSessions());
+	const markIds = new Set<string>();
+	const markUrls = new Set<string>();
+	for (const action of actions) {
+		if (!action) continue;
+		if (action.type === "annotation" || action.type === "note") markUrls.add(compactActionText(action.url).split("#")[0]);
+		// The key keeps the id a mark was made with; annotationId changes when it is put back.
+		const madeWith = compactActionText(action.key).match(/^(?:highlight|note):(.+)$/)?.[1];
+		for (const id of [compactActionText(action.annotationId), madeWith]) if (id) markIds.add(id);
+	}
+	return {
+		id: session.id,
+		updatedAt: session.updatedAt,
+		...(session.connector ? { connector: session.connector } : {}),
+		...(session.learnerState?.conceptsIntroduced?.length ? { learnerState: session.learnerState } : {}),
+		listItem,
+		artifactIds: sessionArtifactReferences(session),
+		markIds: Array.from(markIds),
+		markUrls: Array.from(markUrls),
+	};
 }
 
+function putSessionSummary(artifacts: any, summary: SessionSummary) {
+	return requestToPromise(
+		artifacts.put({ id: `${SESSION_SUMMARY_KEY_PREFIX}${summary.id}`, sessionId: summary.id, version: SESSION_SUMMARY_VERSION, summary }),
+	);
+}
+
+// When each session was last saved, from the index alone: no session is read.
+async function readUpdatedAt(sessions: any): Promise<Map<string, unknown>> {
+	const updatedAt = new Map<string, unknown>();
+	await new Promise<void>((resolve, reject) => {
+		const request = sessions.index("updatedAt").openKeyCursor();
+		request.onerror = () => reject(request.error);
+		request.onsuccess = () => {
+			const cursor = request.result;
+			if (!cursor) { resolve(); return; }
+			updatedAt.set(cursor.primaryKey, cursor.key);
+			cursor.continue();
+		};
+	});
+	return updatedAt;
+}
+
+// The ids of all sessions, and the summaries that can be relied on: made by
+// this version, from the record as it is now. An older Onhand saves a session
+// without its summary, but never a change the summary shows without a new
+// updatedAt, and the index gives that for every session without reading one.
+async function readSessionSummaries(sessions: any, artifacts: any) {
+	const [ids, stored, updatedAt] = await Promise.all([
+		requestToPromise<string[]>(sessions.getAllKeys()),
+		requestToPromise<any[]>(artifacts.getAll(IDBKeyRange.bound(SESSION_SUMMARY_KEY_PREFIX, `${SESSION_SUMMARY_KEY_PREFIX}\uffff`))),
+		readUpdatedAt(sessions),
+	]);
+	const summaries = new Map<string, SessionSummary>();
+	const known = new Set(ids);
+	const orphans: string[] = [];
+	for (const { id, sessionId, version, summary } of stored) {
+		if (!known.has(sessionId)) orphans.push(id);
+		else if (version === SESSION_SUMMARY_VERSION && summary?.updatedAt === updatedAt.get(sessionId)) summaries.set(sessionId, summary);
+	}
+	return { ids, summaries, orphans };
+}
+
+// Makes the summaries that are missing or behind their session. Each group is
+// saved by itself, so a browser closed half way goes on from there next time.
+async function repairSessionSummaries(ids: string[], log?: (message: string, error: unknown) => void) {
+	const made = new Map<string, SessionSummary>();
+	let mode: "readwrite" | "readonly" = "readwrite";
+	const repair = (group: string[]) =>
+		withRuntimeStore([SESSION_STORE_NAME, ARTIFACT_STORE_NAME], mode, async (store, transaction) => {
+			const artifacts = transaction.objectStore(ARTIFACT_STORE_NAME);
+			await Promise.all(group.map(async (id) => {
+				const record = await requestToPromise<any>(store.get(id));
+				if (!record) return;
+				// Learner state as stored: what a damaged one lacks is filled in when it is used.
+				const summary = summarizeSession({ ...normalizeSession(record), learnerState: record.learnerState });
+				made.set(id, summary);
+				if (mode === "readwrite") await putSessionSummary(artifacts, summary);
+			}));
+		});
+	for (let start = 0; start < ids.length; start += SESSION_SUMMARY_GROUP) {
+		const group = ids.slice(start, start + SESSION_SUMMARY_GROUP);
+		try {
+			await repair(group);
+		} catch (error) {
+			if (group.every((id) => made.has(id))) {
+				// All were read, so it was the saving that failed (a full disk):
+				// they are made again at the next start.
+				log?.("onhand could not save session summaries", error);
+				mode = "readonly";
+				continue;
+			}
+			// One record that cannot be read must not hide the others.
+			for (const id of group) await repair([id]).catch((failure) => log?.(`onhand could not read session ${id}`, failure));
+		}
+	}
+	return made;
+}
+
+// The current session whole, and the summaries of all.
+async function readStoredSessions(currentSessionId: string, log?: (message: string, error: unknown) => void) {
+	if (!canUseIndexedDb()) {
+		const records = await readFallbackSessions();
+		return { ids: Object.keys(records), records: Object.values(records), summaries: [] as SessionSummary[] };
+	}
+	const { ids, summaries, orphans, current } = await withRuntimeStore([SESSION_STORE_NAME, ARTIFACT_STORE_NAME], "readonly", async (store, transaction) => {
+		const [known, current] = await Promise.all([
+			readSessionSummaries(store, transaction.objectStore(ARTIFACT_STORE_NAME)),
+			currentSessionId ? requestToPromise<any>(store.get(currentSessionId)) : undefined,
+		]);
+		return { ...known, current };
+	});
+	const made = await repairSessionSummaries(ids.filter((id) => !summaries.has(id)), log);
+	if (orphans.length) {
+		await withArtifactStore("readwrite", async (store) => {
+			await Promise.all(orphans.map((id) => requestToPromise(store.delete(id))));
+		}).catch((error) => log?.("onhand could not remove summaries of deleted sessions", error));
+	}
+	return {
+		ids,
+		records: current ? [current] : [],
+		summaries: ids.map((id) => summaries.get(id) || made.get(id)).filter((summary): summary is SessionSummary => Boolean(summary)),
+	};
+}
+
+async function getSessionRecord(sessionId: string): Promise<any> {
+	if (canUseIndexedDb()) {
+		return await withRuntimeStore(SESSION_STORE_NAME, "readonly", async (store) => await requestToPromise(store.get(sessionId)));
+	}
+	return (await readFallbackSessions())[sessionId];
+}
+
+// The only place that writes sessions. A record is replaced whole, so one
+// without its turns would erase the conversation: it is refused.
 async function putSessionRecords(sessions: RuntimeSession[]) {
 	const records = (Array.isArray(sessions) ? sessions : []).filter((session) => session && typeof session.id === "string" && session.id);
 	if (!records.length) return;
+	if (records.some((session) => ![session.turns, session.messages, session.pageActions].every(Array.isArray))) {
+		throw new Error("A conversation without its questions and answers was not saved.");
+	}
 	if (canUseIndexedDb()) {
-		await withRuntimeStore(SESSION_STORE_NAME, "readwrite", async (store) => {
-			await Promise.all(records.map((session) => requestToPromise(store.put(session))));
+		await withRuntimeStore([SESSION_STORE_NAME, ARTIFACT_STORE_NAME], "readwrite", async (store, transaction) => {
+			const artifacts = transaction.objectStore(ARTIFACT_STORE_NAME);
+			await Promise.all(records.flatMap((session) => [requestToPromise(store.put(session)), putSessionSummary(artifacts, summarizeSession(session))]));
 		});
 		return;
 	}
@@ -4283,7 +4613,9 @@ function sessionArtifactReferences(session: any): string[] {
 	].filter((id): id is string => typeof id === "string" && Boolean(id))));
 }
 
-async function deleteSessionRecords(sessionIds: string[]) {
+// inMemory: what the caller holds of each session. It says which saved pages
+// the other sessions use, so those need not be read.
+async function deleteSessionRecords(sessionIds: string[], inMemory: Record<string, RuntimeSession | SessionSummary> = {}) {
 	const ids = new Set((Array.isArray(sessionIds) ? sessionIds : []).map((id) => String(id || "").trim()).filter(Boolean));
 	if (!ids.size) return;
 	const deletionContext = (sessions: any[]) => {
@@ -4298,25 +4630,33 @@ async function deleteSessionRecords(sessionIds: string[]) {
 		// Session removal and artifact cleanup commit together. A failed cleanup
 		// must leave the session available so deletion can be retried.
 		await withRuntimeStore([SESSION_STORE_NAME, ARTIFACT_STORE_NAME], "readwrite", async (store, transaction) => {
-			const sessions = await requestToPromise<any[]>(store.getAll());
-			const { survivingIds, retainedArtifacts, candidateArtifacts } = deletionContext(sessions);
 			const artifacts = transaction.objectStore(ARTIFACT_STORE_NAME);
+			const read = (id: string) => requestToPromise<any>(store.get(id));
+			// A page the deleted session made is found by its key; reading it
+			// would load its whole text and screenshot.
+			const own = new Set<string>();
 			for (const sessionId of ids) {
-				await new Promise<void>((resolve, reject) => {
-					const request = artifacts.index("sessionId").openKeyCursor(IDBKeyRange.only(sessionId));
-					request.onerror = () => reject(request.error);
-					request.onsuccess = () => {
-						const cursor = request.result;
-						if (!cursor) { resolve(); return; }
-						candidateArtifacts.add(String(cursor.primaryKey));
-						cursor.continue();
-					};
-				});
+				for (const key of await requestToPromise<string[]>(artifacts.index("sessionId").getAllKeys(IDBKeyRange.only(sessionId)))) {
+					if (key.startsWith(SESSION_SUMMARY_KEY_PREFIX)) await requestToPromise(artifacts.delete(key));
+					else own.add(key);
+				}
 			}
-			await Promise.all([...candidateArtifacts].filter((id) => !retainedArtifacts.has(id)).map(async (id) => {
-				const artifact: any = await requestToPromise(artifacts.get(id));
-				if (artifact && !survivingIds.has(artifact.sessionId)) await requestToPromise(artifacts.delete(id));
-			}));
+			const deleted = (await Promise.all([...ids].map(read))).filter(Boolean);
+			if (own.size || deleted.some((session) => sessionArtifactReferences(session).length)) {
+				const [storedIds, updatedAt] = await Promise.all([requestToPromise<string[]>(store.getAllKeys()), readUpdatedAt(store)]);
+				const others = storedIds.filter((id) => !ids.has(id));
+				// One that is not in memory, or not as it is stored, is read: a page it uses must stay.
+				const sessions = await Promise.all(others.map((id) =>
+					inMemory[id]?.updatedAt && inMemory[id].updatedAt === updatedAt.get(id) ? inMemory[id] : read(id)));
+				const { survivingIds, retainedArtifacts, candidateArtifacts } = deletionContext([...sessions, ...deleted]);
+				await Promise.all([...new Set([...own, ...candidateArtifacts])].filter((id) => !retainedArtifacts.has(id)).map(async (id) => {
+					if (!own.has(id)) {
+						const artifact: any = await requestToPromise(artifacts.get(id));
+						if (!artifact || survivingIds.has(artifact.sessionId)) return;
+					}
+					await requestToPromise(artifacts.delete(id));
+				}));
+			}
 			await Promise.all([...ids].map((id) => requestToPromise(store.delete(id))));
 		});
 		return;
@@ -9560,6 +9900,7 @@ function readDecisionsIntentAnswers(body: any) {
 interface DecisionsEndpoint {
 	url: string;
 	headers: Record<string, string>;
+	freeTier?: boolean;
 }
 
 function openAIDecisionsEndpoint(apiKey: string): DecisionsEndpoint {
@@ -9569,12 +9910,13 @@ function openAIDecisionsEndpoint(apiKey: string): DecisionsEndpoint {
 async function postDecisions(endpoint: DecisionsEndpoint | string, body: unknown, timeoutMs: number, signal?: AbortSignal, fetcher: typeof fetch = decisionsFetchForTest || fetch) {
 	const target = typeof endpoint === "string" ? openAIDecisionsEndpoint(endpoint) : endpoint;
 	const timeout = AbortSignal.timeout(timeoutMs);
-	const response = await fetcher(target.url, {
+	const request = {
 		method: "POST",
 		headers: { ...target.headers, "Content-Type": "application/json" },
 		body: JSON.stringify(body),
 		signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-	});
+	};
+	const response = target.freeTier ? await fetchFreeTierPacked(target.url, request, fetcher) : await fetcher(target.url, request);
 	// Never copy the provider's error text: it is not needed and could echo request data.
 	if (!response.ok) throw new Error(`Decisions request failed (HTTP ${response.status})`);
 	return await response.json();
@@ -9674,7 +10016,7 @@ async function resolveDecisionsEndpoint(settings: RuntimeSettings): Promise<Deci
 	if (settings.aiProvider === ONHAND_FREE_PROVIDER) {
 		try {
 			const [baseUrl, token, quotaBypassSecret] = await Promise.all([getFreeTierBaseUrl(), getOrRegisterFreeTierToken(), getFreeTierQuotaBypassSecret()]);
-			return { url: `${baseUrl}/decisions`, headers: { Authorization: `Bearer ${token}`, ...(quotaBypassSecret ? { [ONHAND_FREE_QUOTA_BYPASS_HEADER]: quotaBypassSecret } : {}) } };
+			return { url: `${baseUrl}/decisions`, headers: { Authorization: `Bearer ${token}`, ...(quotaBypassSecret ? { [ONHAND_FREE_QUOTA_BYPASS_HEADER]: quotaBypassSecret } : {}) }, freeTier: true };
 		} catch {
 			return null;
 		}
@@ -10884,6 +11226,8 @@ async function renderBrowserContextDetails(
 			lines.push("Visible text snapshot:");
 			lines.push(visibleText);
 		}
+		const unfinishedNote = unfinishedPageNote(extracted?.content || visible?.visible);
+		if (unfinishedNote) lines.push(unfinishedNote);
 		const visibleControls = formatControlsForModel((visible?.visible || visible)?.controls);
 		if (visibleControls) lines.push(visibleControls);
 		const readableText = extractReadableContentText(extracted);
@@ -11078,6 +11422,8 @@ function shouldCaptureVisualRegionForPdfSelectionFallback(prompt: unknown, detai
 	if (!details || !promptReferencesVisiblePdfSelectionOrPage(prompt) || !browserContextLooksLikePdf(details)) return false;
 	const selectionText = getSelectionText(details.selection);
 	if (pdfSelectionReaderShouldUseOnhandViewer(details.selection)) return false;
+	// Onhand's own viewer knows when nothing is selected in it. A picture would not show more.
+	if (!selectionText && details.selection?.viewer === "onhand-pdf-viewer") return false;
 	if (promptAsksAboutPdfPagePosition(prompt)) {
 		return !getSelectionPageNumber(details.selection);
 	}
@@ -12576,7 +12922,7 @@ function toolResultTextForModelRaw(toolName: string, result: any) {
 			const heading = `Visible text from ${formatCompactTab(tab || visible)}:`;
 			const links = `${formatSearchResultLinksForModel(visible.searchResults)}${formatCollapsedSectionLinksForModel(visible.collapsedLinks)}`;
 			const controls = formatControlsForModel(visible.controls);
-			return [heading, text || "(No visible text returned.)", controls].filter(Boolean).join("\n") + links;
+			return [heading, text || "(No visible text returned.)", unfinishedPageNote(visible), controls].filter(Boolean).join("\n") + links;
 		}
 		case "browser_get_visible_region_image": {
 			const region = details.region || {};
@@ -12625,13 +12971,14 @@ function toolResultTextForModelRaw(toolName: string, result: any) {
 					? `Source frame: ${[content.frameTitle || content.title, content.contextOrigin || content.frameUrl].filter(Boolean).join(" · ")}.\n`
 					: "";
 			const page = pageReadableExcerptForModel(content, text, startBlock);
+			const unfinished = unfinishedPageNote(content, "\n\n");
 			const links = startBlock > 0 ? "" : `${formatSearchResultLinksForModel(content.searchResults)}${formatCollapsedSectionLinksForModel(content.collapsedLinks)}`;
 			if (!page.text) {
 				return startBlock > 0 && content.pagingSupported
-					? `${heading}\n${frameSource}(No readable content after block ${startBlock}: this is the end of the page.)`
-					: `${heading}\n${frameSource}${outline || "(No readable content returned.)"}${links}`;
+					? `${heading}\n${frameSource}(No readable content after block ${startBlock}: this is the end of the page.)${unfinished}`
+					: `${heading}\n${frameSource}${outline || "(No readable content returned.)"}${unfinished}${links}`;
 			}
-			return `${heading}\n${frameSource}${outline}${startBlock > 0 ? `Readable body excerpt (continuing from block ${startBlock}):` : "Readable body excerpt:"}\n${page.text}${page.note}${links}`;
+			return `${heading}\n${frameSource}${outline}${startBlock > 0 ? `Readable body excerpt (continuing from block ${startBlock}):` : "Readable body excerpt:"}\n${page.text}${page.note}${unfinished}${links}`;
 		}
 		case "browser_textbook_search": {
 			const search = details.search || details || {};
@@ -14496,7 +14843,9 @@ export const __browserRuntimeTest = {
 	buildCitedSourceRetryPrompt,
 	buildRecentConversationContextForTest: buildRecentConversationContext,
 	withRuntimeStoreForTest: withRuntimeStore,
+	putSessionRecordsForTest: putSessionRecords,
 	deleteSessionRecordsForTest: deleteSessionRecords,
+	summarizeSessionForTest: summarizeSession,
 	listBrowserArtifactsForTest: listBrowserArtifacts,
 	onhandPdfViewerSourceUrlForTest: onhandPdfViewerSourceUrl,
 	buildSessionNotesMarkdownForTest: buildSessionNotesMarkdown,
@@ -14923,6 +15272,8 @@ export const __browserRuntimeTest = {
 		};
 		return selectToolsForPrompt(createTools(host, artifactHooks), prompt, [], learningMode, learnerState, options).map((tool) => tool.name);
 	},
+	// Every tool of this version, whatever the prompt and settings (scripts/lib/free-tier-fixed-texts.mjs).
+	allToolsForTest: () => createTools({} as RuntimeHost, {} as RuntimeArtifactHooks),
 	missingToolRetryToolNamesForTest: missingToolRetryToolNamesForPrompt,
 	findMissingKnownBrowserToolTraceForTest: findMissingKnownBrowserToolTrace,
 	findAnsweredOpenLearningCheckForTest(learnerState: unknown, prompt: string) {
@@ -15046,7 +15397,9 @@ function firstReplyLimitFor(model: any): ((requestBytes: number) => number) | nu
 	return model?.provider === ONHAND_FREE_PROVIDER ? modelFirstReplyTimeoutMs : null;
 }
 
-// The bytes a request will put on the wire, near enough: its JSON as UTF-8.
+// The bytes a request puts on the wire at most: its JSON as UTF-8. An Onhand
+// Free call goes packed, at about a quarter of this, but one that a server
+// turns down is sent again whole (fetchFreeTierPacked) within the same limit.
 // A request that cannot be measured counts as too large to hurry.
 function modelRequestBytes(payload: unknown) {
 	try {
@@ -15224,6 +15577,7 @@ function streamOnhandProvider(model: any, context: any, options: any = {}) {
 	const baseOptions = {
 		...telemetryOptions,
 		identity: ONHAND_CLIENT_IDENTITY,
+		...(effectiveModel?.provider === ONHAND_FREE_PROVIDER ? { fetch: fetchFreeTierPacked } : {}),
 		// "short" lets pi-ai pass the session id as the prompt cache key so
 		// providers route the loop's repeated prefixes to the same cache
 		// shard; tool loops are mostly cache hits.
@@ -16697,7 +17051,13 @@ function redactedEmailAddresses(addresses: string) {
 
 export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	freeTierAccountHeaderSource = typeof host.getFreeTierAccountHeader === "function" ? host.getFreeTierAccountHeader : null;
+	// The one store. Only loadStore makes it, and nothing copies or replaces it:
+	// a session read into one of two stores would be in memory twice, and the
+	// older of the two, saved last, would undo what was added to the other.
 	let storePromise: Promise<any> | null = null;
+	// Deleted since the background started. A read that began before that must
+	// not bring one back.
+	const deletedSessions = new Set<string>();
 	let uiState: any | null = null;
 	// A worker-local epoch prevents a sidebar's cached history from matching a
 	// different runtime after MV3 suspension/restart. Only the most recent input
@@ -16707,6 +17067,10 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	let sidebarHistoryInputs: unknown[] | null = null;
 	let persistedStateRevision = 0;
 	let assistantDraftRevision = 0;
+	// Set once the panels were told of a change, until one asks for the state: so
+	// words that arrive faster than a panel draws them, and an answer that no panel
+	// is open for, do not send a message each.
+	let sidebarToldOfChange = false;
 	let dueReviewRevision = 0;
 	const DUE_REVIEW_CACHE_TTL_MS = 60_000;
 	let dueReviewCache: { key: string; expiresAt: number; promise: Promise<DueReview[]> } | null = null;
@@ -16721,7 +17085,15 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	let submissionInProgress = false;
 	let sessionTransitionInProgress = false;
 
+	// The panel lets the reader go on as soon as the answer is complete, while the
+	// request still takes its review snapshot and is saved (finalizeRequest). What
+	// must not run beside that waits here until it is done.
+	async function endOfAnsweredRequest() {
+		while (activeRequest?.answered) await new Promise((resolve) => setTimeout(resolve, 10));
+	}
+
 	async function runSessionTransition<T>(run: () => Promise<T>): Promise<T> {
+		await endOfAnsweredRequest();
 		if (activeRequest || activeAgent || submissionInProgress || sessionTransitionInProgress) {
 			throw new Error("Wait for the current Onhand operation to finish before changing sessions.");
 		}
@@ -16920,69 +17292,35 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			const stored = await chrome.storage.local.get({ [STORAGE_KEY]: null });
 			const raw = stored[STORAGE_KEY] || {};
 			const rawSettings = raw.settings && typeof raw.settings === "object" ? raw.settings : {};
-			const authMode = normalizeAuthMode(rawSettings.authMode ?? DEFAULT_SETTINGS.authMode);
-			const rawProvider = String(rawSettings.aiProvider || DEFAULT_SETTINGS.aiProvider).trim();
-			const aiProvider = normalizeProviderForAuthMode(
-				rawProvider,
-				authMode,
-			);
-			const rawModel =
-				authMode === "api-key" && aiProvider === OPENAI_API_PROVIDER && rawProvider !== OPENAI_API_PROVIDER
-					? OPENAI_API_MODEL
-					: String(rawSettings.aiModel || DEFAULT_SETTINGS.aiModel);
-			// A stored experimentalModelLaneClassifier=false is a legacy artifact of
-			// the old default unless this marker confirms it is authoritative.
-			const classifierPreviouslyMigrated = rawSettings.modelLaneClassifierDefaultMigrated === true;
-			// Stored voice values from before the Live default were persisted
-			// defaults as often as choices, so they adopt the new defaults once.
-			const voicePreviouslyMigrated = rawSettings.voiceDefaultsMigrated === true;
-			const settings: RuntimeSettings = {
-				...DEFAULT_SETTINGS,
-				...rawSettings,
-				learningMode: Boolean(rawSettings.learningMode),
-				realtimeVoiceEnabled: Boolean(rawSettings.realtimeVoiceEnabled),
-				liveDelegation: voicePreviouslyMigrated && rawSettings.liveDelegation === "responses" ? "responses" : "client",
-				liveInterruptionEnabled: Boolean(rawSettings.liveInterruptionEnabled),
-				liveNativeDecisions: rawSettings.liveNativeDecisions !== false,
-				liveResponsesModel: rawSettings.liveResponsesModel === "gpt-5.6-luna" ? "gpt-5.6-luna" : "gpt-5.6-terra",
-				aiProvider,
-				aiModel: normalizeModelForProvider(rawModel, aiProvider, authMode),
-				aiApiKey: typeof rawSettings.aiApiKey === "string" ? rawSettings.aiApiKey : "",
-				aiApiKeys: normalizeApiKeys(rawSettings.aiApiKeys, rawSettings.aiApiKey),
-				authMode,
-				oauthCredentials: normalizeOAuthCredentials(rawSettings.oauthCredentials),
-				diagnosticsEnabled: normalizeDiagnosticsEnabled(rawSettings.diagnosticsEnabled, authMode, aiProvider),
-				diagnosticsClientId: typeof rawSettings.diagnosticsClientId === "string" ? rawSettings.diagnosticsClientId : "",
-				advancedRuntimeInspectionEnabled: RUNTIME_JS_ALLOWED && rawSettings.advancedRuntimeInspectionEnabled !== false,
-				// On by default (see DEFAULT_SETTINGS). Once migrated, a stored false
-				// is an authoritative opt-out (`!== false`); before migration, a
-				// stored false is a legacy artifact of the old default, so adopt the
-				// new default. The marker is always set so the next load is settled.
-				experimentalModelLaneClassifier: classifierPreviouslyMigrated
-					? rawSettings.experimentalModelLaneClassifier !== false
-					: DEFAULT_SETTINGS.experimentalModelLaneClassifier,
-				modelLaneClassifierDefaultMigrated: true,
-				voiceDefaultsMigrated: true,
-				codexSpeed: normalizeCodexSpeed(rawSettings.codexSpeed, rawSettings.codexFastModeEnabled),
-				followUpSuggestionsEnabled: rawSettings.followUpSuggestionsEnabled !== false,
-			};
-			// Retired with the Realtime engine (October 2026); Live is the only engine.
-			delete (settings as any).voiceEngine;
+			const settings = readStoredSettings(rawSettings);
+			// Whole sessions: the current one, and any other from when it is first
+			// used. The rest are known by their summaries.
 			const sessions: Record<string, RuntimeSession> = {};
+			const summaries: Record<string, SessionSummary> = {};
 			// For one day in December 2026, development builds kept the pages a
 			// chat app read as a session of its own ("<App>: pages it read").
 			// That list is in Onhand's settings now, and those sessions go.
 			const retiredReadSessionIds: string[] = [];
-			for (const record of await getAllSessionRecords()) {
-				if ((record as any)?.connector?.reads === true) {
-					retiredReadSessionIds.push(String((record as any).id || ""));
+			let currentSessionId = typeof raw.currentSessionId === "string" ? raw.currentSessionId : "";
+			const { ids: storedIds, records, summaries: storedSummaries } = await readStoredSessions(currentSessionId, (message, error) => host.log?.(message, error));
+			for (const summary of storedSummaries) {
+				if ((summary.connector as any)?.reads === true) {
+					retiredReadSessionIds.push(summary.id);
+					continue;
+				}
+				if (summary.learnerState) summary.learnerState = normalizeLearnerState(summary.learnerState);
+				summaries[summary.id] = summary;
+			}
+			for (const record of records) {
+				if (record?.connector?.reads === true) {
+					retiredReadSessionIds.push(String(record.id || ""));
 					continue;
 				}
 				const session = normalizeSession(record);
 				sessions[session.id] = session;
 			}
 			if (retiredReadSessionIds.length) {
-				await deleteSessionRecords(retiredReadSessionIds).catch((error) => host.log?.("onhand could not remove a retired read list", error));
+				await deleteSessionRecords(retiredReadSessionIds, { ...summaries, ...sessions }).catch((error) => host.log?.("onhand could not remove a retired read list", error));
 			}
 			// Migrate sessions out of the legacy single-blob layout. Existing
 			// per-session records win so a stale legacy blob cannot clobber
@@ -16992,13 +17330,12 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			if (legacySessions) {
 				for (const legacy of Object.values(legacySessions)) {
 					const session = normalizeSession(legacy);
-					if (!sessions[session.id]) {
+					if (!storedIds.includes(session.id) && !sessions[session.id]) {
 						sessions[session.id] = session;
 						migratedSessions.push(session);
 					}
 				}
 			}
-			let currentSessionId = typeof raw.currentSessionId === "string" ? raw.currentSessionId : "";
 			let createdSession: RuntimeSession | null = null;
 			if (!currentSessionId || !sessions[currentSessionId]) {
 				const session = createSession();
@@ -17021,7 +17358,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			// reader (options.js) and future loads see the adopted default. Idempotent
 			// via the marker. Merge over the current stored value so a legacy sessions blob
 			// the session migration kept for retry (putSessionRecords failure) is not lost.
-			if (!classifierPreviouslyMigrated || !voicePreviouslyMigrated) {
+			if (rawSettings.modelLaneClassifierDefaultMigrated !== true || rawSettings.voiceDefaultsMigrated !== true) {
 				try {
 					const currentStored = (await chrome.storage.local.get({ [STORAGE_KEY]: {} }))[STORAGE_KEY] || {};
 					await chrome.storage.local.set({ [STORAGE_KEY]: { ...currentStored, settings, currentSessionId } });
@@ -17029,7 +17366,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					host.log?.("onhand classifier default migration failed", error);
 				}
 			}
-			return { settings, sessions, currentSessionId };
+			return { settings, sessions, summaries, currentSessionId };
 		})();
 		const loading = storePromise;
 		try { return await loading; } catch (error) {
@@ -17038,15 +17375,24 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		}
 	}
 
+	// The settings without the sessions, for what every start of the background
+	// does: none of it waits for them.
+	async function loadSettings(): Promise<{ settings: RuntimeSettings; currentSessionId: string }> {
+		if (storePromise) return await storePromise;
+		const raw = (await chrome.storage.local.get({ [STORAGE_KEY]: null }))[STORAGE_KEY];
+		// New, or from an older version: loadStore brings it up to date, once.
+		if (raw?.sessions || raw?.settings?.modelLaneClassifierDefaultMigrated !== true || raw.settings.voiceDefaultsMigrated !== true) return await loadStore();
+		return { settings: readStoredSettings(raw.settings), currentSessionId: String(raw.currentSessionId || "") };
+	}
+
 	async function saveStore(store: any, changed: { sessions?: RuntimeSession[]; deletedSessionIds?: string[] }) {
 		// Invalidate before awaiting persistence: in-memory annotations and learner
 		// state may already have changed, even when a subsequent disk write fails.
 		persistedStateRevision += 1;
 		invalidateDueReviewCache();
-		storePromise = Promise.resolve(store);
 		try {
 			await putSessionRecords(changed?.sessions || []);
-			await deleteSessionRecords(changed?.deletedSessionIds || []);
+			await deleteSessionRecords(changed?.deletedSessionIds || [], { ...store.summaries, ...store.sessions });
 			await chrome.storage.local.set({ [STORAGE_KEY]: { settings: store.settings, currentSessionId: store.currentSessionId } });
 		} catch (error: any) {
 			host.log?.("onhand store save failed", error);
@@ -17646,9 +17992,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			const queue = await readDiagnosticsQueue();
 			if (!queue.events.length) return { sent: 0, waiting: 0 };
 			await firefoxTechnicalDataConsentReady;
-			const store = await loadStore();
 			// Events wait only while the reader still shares diagnostics.
-			if (!diagnosticsSharingAllowed(store.settings as RuntimeSettings)) {
+			if (!diagnosticsSharingAllowed((await loadSettings()).settings)) {
 				await writeDiagnosticsQueue({ events: [], failures: 0, retryAt: 0 });
 				return { sent: 0, waiting: 0 };
 			}
@@ -17690,15 +18035,14 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		// Firefox's answer on sharing technical data is read when the runtime
 		// starts; an event from the first moments (install, start) waits for it.
 		await firefoxTechnicalDataConsentReady;
-		const store = await loadStore();
-		const settings = store.settings as RuntimeSettings;
+		const { settings, currentSessionId: openSessionId } = await loadSettings();
 		if (!diagnosticsSharingAllowed(settings)) return false;
-		const clientId = await ensureDiagnosticsClientId(store);
+		const clientId = settings.diagnosticsClientId || (await ensureDiagnosticsClientId(await loadStore()));
 		const baseUrl = await getFreeTierBaseUrl();
 		const manifest = chrome.runtime?.getManifest?.() || {};
 		const freeTierBypassActive = settings.aiProvider === ONHAND_FREE_PROVIDER && Boolean(await getFreeTierQuotaBypassSecret().catch(() => ""));
 		const currentTurnId = (data as any).turn_id ?? (data as any).turnId ?? activeRequest?.id ?? "";
-		const currentSessionId = (data as any).session_id ?? (data as any).sessionId ?? store.currentSessionId ?? "";
+		const currentSessionId = (data as any).session_id ?? (data as any).sessionId ?? openSessionId;
 		const requestSource = compactTelemetryValue(activeRequest?.source || "", 32);
 		const telemetrySource =
 			(data as any).source ||
@@ -17728,18 +18072,46 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		return store.sessions[store.currentSessionId] as RuntimeSession;
 	}
 
+	// All sessions, in the order they are stored: whole where that is in memory,
+	// and otherwise the summary.
+	function knownSessions(store: any): Array<RuntimeSession | SessionSummary> {
+		return Object.keys({ ...store.summaries, ...store.sessions }).map((id) => store.sessions[id] || store.summaries[id]);
+	}
+
+	const isSessionSummary = (session: RuntimeSession | SessionSummary): session is SessionSummary => "listItem" in session;
+
+	// A whole session to look something up in. One that is not in memory is read
+	// and not kept: whatever changes a session goes through ensureSessionLoaded.
+	async function readWholeSession(store: any, sessionId: string): Promise<RuntimeSession | null> {
+		if (!sessionId || store.sessions[sessionId]) return store.sessions[sessionId] || null;
+		const record = await getSessionRecord(sessionId);
+		return record && record.connector?.reads !== true ? normalizeSession(record) : null;
+	}
+
+	// Puts a session in store.sessions, without clobbering live in-memory state.
 	async function ensureSessionLoaded(store: any, sessionId: string) {
 		if (!sessionId || store.sessions[sessionId]) return;
-		// Sessions are cached in memory; pick up records written by another
-		// context without clobbering live in-memory state.
 		try {
-			for (const record of await getAllSessionRecords()) {
-				if ((record as any)?.connector?.reads === true) continue;
-				const session = normalizeSession(record);
-				if (!store.sessions[session.id]) store.sessions[session.id] = session;
-			}
+			const session = await readWholeSession(store, sessionId);
+			if (store.sessions[sessionId] || deletedSessions.has(sessionId)) return;
+			if (session) store.sessions[sessionId] = session;
+			else delete store.summaries[sessionId];
 		} catch (error) {
 			host.log?.("onhand session reload failed", error);
+			// It is there but could not be read, which is not "no such session".
+			if (store.summaries[sessionId]) throw error;
+		}
+	}
+
+	// The sessions whose summary matches, whole, one at a time.
+	async function* readMatchingSessions(store: any, matches: (summary: SessionSummary) => boolean) {
+		for (const known of knownSessions(store)) {
+			if (!isSessionSummary(known)) {
+				yield known;
+			} else if (matches(known)) {
+				const session = await readWholeSession(store, known.id).catch((error) => host.log?.("onhand session read failed", error));
+				if (session) yield session;
+			}
 		}
 	}
 
@@ -17761,6 +18133,12 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		return uiState;
 	}
 
+	function tellSidebarOfChange(now = false) {
+		if (sidebarToldOfChange && !now) return;
+		sidebarToldOfChange = true;
+		host.onSidebarStateChanged?.({ now });
+	}
+
 	async function publishState(partial: Record<string, unknown> = {}) {
 		const state = await ensureUiState();
 		uiState = {
@@ -17768,6 +18146,10 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			...partial,
 			updatedAt: Date.now(),
 		};
+		// The same status is published again for every piece of an answer.
+		if (Object.keys(partial).some((key) => key !== "status" || partial.status !== state.status)) {
+			tellSidebarOfChange("activeRequestId" in partial && partial.activeRequestId !== state.activeRequestId);
+		}
 		return uiState;
 	}
 
@@ -17856,6 +18238,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			};
 		}
 		if (input.operation === "begin") {
+			await endOfAnsweredRequest();
 			if (activeRequest || activeAgent || submissionInProgress || sessionTransitionInProgress) throw new Error("Onhand is already responding.");
 			if (!/^[0-9a-f-]{36}$/i.test(String(input.requestId || ""))) throw new Error("Invalid voice request ID.");
 			const prompt = String(input.prompt || "Voice request").slice(0, 20000);
@@ -18055,13 +18438,21 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	const newConnectorChatCode = () =>
 		Array.from(crypto.getRandomValues(new Uint8Array(8)), (value) => CONNECTOR_CHAT_CODE_ALPHABET[value % CONNECTOR_CHAT_CODE_ALPHABET.length]).join("");
 
-	function findConnectorSession(store: any, call: { client: string; chat: string; question: string }) {
+	async function findConnectorSession(store: any, call: { client: string; chat: string; question: string }): Promise<RuntimeSession | null> {
 		// The list of pages an app read is a session of its own and takes no marks.
-		const sessions = (Object.values(store.sessions) as RuntimeSession[]).filter((candidate) => candidate?.connector);
-		if (call.chat) return sessions.find((candidate) => candidate.connector!.chat === call.chat) || null;
-		const latest = sessions
-			.filter((candidate) => candidate.connector!.client === call.client)
-			.sort((left, right) => String(right.updatedAt || "").localeCompare(String(left.updatedAt || "")))[0];
+		const sessions = knownSessions(store).filter((candidate) => candidate.connector);
+		const known = call.chat
+			? sessions.find((candidate) => candidate.connector!.chat === call.chat)
+			: sessions
+				.filter((candidate) => candidate.connector!.client === call.client)
+				.sort((left, right) => String(right.updatedAt || "").localeCompare(String(left.updatedAt || "")))[0];
+		if (known && isSessionSummary(known)) {
+			await ensureSessionLoaded(store, known.id);
+			// It is whole now, unless it was deleted while it was read: look again.
+			return await findConnectorSession(store, call);
+		}
+		const latest = known || null;
+		if (call.chat) return latest;
 		const last = latest?.turns[latest.turns.length - 1];
 		// Two questions that differ are two answers, and so two conversations.
 		const sameAnswer =
@@ -18195,7 +18586,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			const client = compactActionText(input.client).slice(0, 40) || CONNECTOR_GENERIC_CLIENT;
 			const question = truncate(compactActionText(input.question), 200);
 			const given = cleanConnectorChatCode(input.chat);
-			const session = findConnectorSession(await loadStore(), { client, chat: given, question });
+			const session = await findConnectorSession(await loadStore(), { client, chat: given, question });
 			let chat = session?.connector?.chat || given;
 			if (!chat) {
 				const opening = connectorOpeningCode;
@@ -18590,7 +18981,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			const store = await loadStore();
 			const now = Date.now();
 			const age = (iso: string) => now - (Date.parse(iso) || 0);
-			let session = findConnectorSession(store, { client, chat: given, question }) as RuntimeSession;
+			let session = (await findConnectorSession(store, { client, chat: given, question })) as RuntimeSession;
 			const chat = session?.connector?.chat || given || newConnectorChatCode();
 			const firstPage = compactActionText(placed[0].highlight.title) || compactActionText(placed[0].highlight.url);
 			if (!session) {
@@ -18826,6 +19217,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			const suggestion = parseFollowUpSuggestion(raw, turn.userPrompt);
 			if (!suggestion) return;
 			const store = await loadStore();
+			await ensureSessionLoaded(store, sessionId);
 			const session = store.sessions[sessionId] as RuntimeSession | undefined;
 			if (!session?.turns?.some((entry) => entry.id === turn.id)) return;
 			session.turns = session.turns.map((entry) => (entry.id === turn.id ? { ...entry, suggestedFollowUp: suggestion } : entry));
@@ -19058,6 +19450,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		Object.assign(message, extra);
 		assistantDraftRevision += 1;
 		uiState.updatedAt = Date.now();
+		tellSidebarOfChange(extra.pending === false);
 	}
 
 	function blankSupersededAssistantDraft(requestId: string) {
@@ -19081,6 +19474,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			uiState.activities.push(activity);
 		}
 		uiState.updatedAt = Date.now();
+		tellSidebarOfChange();
 	}
 
 	function toolTraceKey(toolCallId: string, toolName: string) {
@@ -19653,6 +20047,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			status: "Starting Onhand...",
 			activeRequestId: requestId,
 		};
+		tellSidebarOfChange(true);
 	}
 
 	async function finalizeRequest(
@@ -19912,6 +20307,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		// the reply hostage. Both still run before the turn record is built, so
 		// the recorded pageActions stay accurate.
 		updateAssistantDraft(requestId, reply, { pending: false, error: Boolean(finalError) });
+		activeRequest.answered = true;
+		await publishState({ answeredRequestId: requestId });
 		const uncitedMarkRemovals =
 			!finalError && !activeRequest.aborted ? collectUncitedTurnMarkRemovals(activeRequest, reply) : [];
 		if (uncitedMarkRemovals.length) {
@@ -20534,8 +20931,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	}
 
 	async function getPublicSettings() {
-		const store = await loadStore();
-		return buildPublicSettings(store.settings);
+		return buildPublicSettings((await loadSettings()).settings);
 	}
 
 	async function getDueReviews(params: any = {}, useCache = false) {
@@ -20548,7 +20944,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				activeUrl = String(activeTab?.url || "");
 			} catch {}
 		}
-		const compute = async () => computeDueReviews(Object.values(store.sessions) as RuntimeSession[], {
+		const compute = async () => computeDueReviews(knownSessions(store), {
 			now: params?.now,
 			limit: params?.limit,
 			activeUrl,
@@ -22386,6 +22782,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		},
 
 		async getSidebarState(params: { knownHistoryRevision?: string; activeUrl?: string; now?: number } = {}) {
+			sidebarToldOfChange = false;
 			await notePanelSeen(typeof params.now === "number" ? params.now : Date.now());
 			const state = await getPublicState(params);
 			const inputs = [state.currentSession?.sessionId, state.turns, state.messages, persistedStateRevision, assistantDraftRevision];
@@ -22502,10 +22899,15 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			return await sendQueuedDiagnostics();
 		},
 
+		// The panel's messages and its list of sessions wait for this. Read when
+		// the background starts, it is there before the panel is opened.
+		async prepareSessions() {
+			await loadStore();
+		},
+
 		async startErrorReporting() {
 			await firefoxTechnicalDataConsentReady;
-			const store = await loadStore();
-			syncSentryDiagnostics(store.settings as RuntimeSettings);
+			syncSentryDiagnostics((await loadSettings()).settings);
 			return { enabled: sentryEventsAllowed() };
 		},
 
@@ -22734,8 +23136,15 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			session.learnerState = setLearnerStateMode(session.learnerState, store.settings.learningMode ? "learning" : "answer");
 			store.sessions[session.id] = session;
 			await saveStore(store, { sessions: [session] });
-			uiState = createEmptyState(session, store.settings);
-			uiState.messages = buildConversationMessages(session.messages);
+			const nextState = createEmptyState(session, store.settings);
+			if (activeRequest?.answered) {
+				// The answer on screen, and the steps it is recorded with, are only
+				// in the UI state until its request ends.
+				await publishState({ learnerState: nextState.learnerState, preferences: nextState.preferences });
+			} else {
+				uiState = nextState;
+				uiState.messages = buildConversationMessages(session.messages);
+			}
 			if (!wasDiagnosticsEnabled && store.settings.diagnosticsEnabled) {
 				void trackExtensionEvent("diagnostics_enabled", { result: "ok" }).catch(() => {});
 			}
@@ -22746,6 +23155,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		},
 
 		async signIn(request: any = {}) {
+			await endOfAnsweredRequest();
 			if (activeRequest) throw new Error("Wait for the current Onhand reply to finish before changing sign-in.");
 			const providerId = String(request.providerId || "").trim();
 			const provider = getBrowserOAuthProvider(providerId);
@@ -22795,6 +23205,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		},
 
 		async removeApiKey(providerId: string) {
+			await endOfAnsweredRequest();
 			if (activeRequest) throw new Error("Wait for the current Onhand reply to finish before changing API keys.");
 			const store = await loadStore();
 			const targetProviderId = normalizeProviderForAuthMode(String(providerId || store.settings.aiProvider || OPENAI_API_PROVIDER).trim(), "api-key", true);
@@ -22813,6 +23224,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		},
 
 		async signOut(providerId?: string) {
+			await endOfAnsweredRequest();
 			if (activeRequest) throw new Error("Wait for the current Onhand reply to finish before changing sign-in.");
 			const store = await loadStore();
 			const targetProviderId = String(providerId || store.settings.aiProvider || "").trim();
@@ -22849,12 +23261,12 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 
 		async listSessions(limit?: number) {
 			const store = await loadStore();
-			const sortedSessions = Object.values(store.sessions).sort((left: any, right: any) =>
-				String(right.updatedAt || "").localeCompare(String(left.updatedAt || "")),
-			);
+			const sortedSessions = knownSessions(store).sort((left, right) => String(right.updatedAt || "").localeCompare(String(left.updatedAt || "")));
 			const normalizedLimit = typeof limit === "number" && Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 0;
 			const listedSessions = normalizedLimit ? sortedSessions.slice(0, normalizedLimit) : sortedSessions;
-			const sessions = listedSessions.map((session: any) => buildSessionListItem(session as RuntimeSession, store.currentSessionId));
+			const sessions = listedSessions.map((session) =>
+				isSessionSummary(session) ? { ...session.listItem, isCurrent: session.id === store.currentSessionId } : buildSessionListItem(session, store.currentSessionId),
+			);
 			return {
 				currentSession: buildSessionState(store.sessions[store.currentSessionId]),
 				sessions,
@@ -22864,10 +23276,10 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		},
 
 		async getSessionReplay(sessionId?: string) {
+			await endOfAnsweredRequest();
 			const store = await loadStore();
 			const targetSessionId = String(sessionId || store.currentSessionId || "").trim();
-			await ensureSessionLoaded(store, targetSessionId);
-			const session = store.sessions[targetSessionId] as RuntimeSession;
+			const session = await readWholeSession(store, targetSessionId);
 			if (!session) throw new Error("Session not found.");
 			const artifactIds = Array.isArray(session.artifactIds) ? session.artifactIds : [];
 			const artifacts = [];
@@ -22889,10 +23301,10 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		},
 
 		async exportSessionNotes(sessionId?: string) {
+			await endOfAnsweredRequest();
 			const store = await loadStore();
 			const targetSessionId = String(sessionId || store.currentSessionId || "").trim();
-			await ensureSessionLoaded(store, targetSessionId);
-			const session = store.sessions[targetSessionId] as RuntimeSession;
+			const session = await readWholeSession(store, targetSessionId);
 			if (!session) throw new Error("Session not found.");
 			return buildSessionNotesMarkdown(session);
 		},
@@ -22952,26 +23364,35 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		async deleteSession(sessionId?: string, options: any = {}) {
 			return await runSessionTransition(async () => {
 				if (activeRequest) throw new Error("Wait for the current Onhand reply to finish before deleting a session.");
-				const loadedStore = await loadStore();
-				const store = { ...loadedStore, sessions: { ...loadedStore.sessions } };
+				const store = await loadStore();
 				const targetSessionId = String(sessionId || store.currentSessionId || "").trim();
-				await ensureSessionLoaded(store, targetSessionId);
-				const targetSession = store.sessions[targetSessionId] as RuntimeSession;
-				if (!targetSession) throw new Error("Session not found.");
+				if (!store.summaries[targetSessionId]) await ensureSessionLoaded(store, targetSessionId);
+				if (!store.sessions[targetSessionId] && !store.summaries[targetSessionId]) throw new Error("Session not found.");
 				const wasCurrentSession = targetSessionId === store.currentSessionId;
 				if (wasCurrentSession) {
 					const targetWindowId = typeof options?.targetWindowId === "number" && Number.isFinite(options.targetWindowId) ? options.targetWindowId : undefined;
 					await clearActivePageAnnotations(targetWindowId);
 				}
-				delete store.sessions[targetSessionId];
-				let currentSession = store.sessions[store.currentSessionId] as RuntimeSession | undefined;
-				if (wasCurrentSession || !currentSession) {
-					currentSession = Object.values(store.sessions)
-						.sort((left: any, right: any) => String(right.updatedAt || "").localeCompare(String(left.updatedAt || "")))[0] as RuntimeSession | undefined;
-					if (!currentSession) {
-						currentSession = createSession();
-						store.sessions[currentSession.id] = currentSession;
+				let currentSession = wasCurrentSession ? undefined : (store.sessions[store.currentSessionId] as RuntimeSession | undefined);
+				const openNext = !currentSession;
+				let created: RuntimeSession | undefined;
+				if (openNext) {
+					const others = knownSessions(store)
+						.filter((session) => session.id !== targetSessionId)
+						.sort((left, right) => String(right.updatedAt || "").localeCompare(String(left.updatedAt || "")));
+					for (const { id } of others) {
+						// One that cannot be read is not opened, and does not stop the deletion.
+						await ensureSessionLoaded(store, id).catch(() => {});
+						currentSession = store.sessions[id];
+						if (currentSession) break;
 					}
+					if (!currentSession) currentSession = created = createSession();
+				}
+				const before = { session: store.sessions[targetSessionId], summary: store.summaries[targetSessionId], currentSessionId: store.currentSessionId };
+				deletedSessions.add(targetSessionId);
+				delete store.sessions[targetSessionId];
+				delete store.summaries[targetSessionId];
+				if (openNext && currentSession) {
 					currentSession.learnerState = setLearnerStateMode(currentSession.learnerState, store.settings.learningMode ? "learning" : "answer");
 					store.sessions[currentSession.id] = currentSession;
 					store.currentSessionId = currentSession.id;
@@ -22979,9 +23400,17 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 				try {
 					await saveStore(store, { sessions: currentSession ? [currentSession] : [], deletedSessionIds: [targetSessionId] });
 				} catch (error) {
-					// Reload the committed records after a failed transaction, rather
-					// than keep an optimistic in-memory deletion that never committed.
-					storePromise = null;
+					// It is back in memory if it is still stored: the deletion may have
+					// been saved, and only the step after it have failed.
+					const isStored = await getSessionRecord(targetSessionId).then(Boolean, () => true);
+					const createdIsStored = created && (await getSessionRecord(created.id).then(Boolean, () => false));
+					if (isStored) {
+						deletedSessions.delete(targetSessionId);
+						if (before.session) store.sessions[targetSessionId] ||= before.session;
+						if (before.summary) store.summaries[targetSessionId] = before.summary;
+						if (openNext && store.currentSessionId === currentSession?.id) store.currentSessionId = before.currentSessionId;
+						if (created && !createdIsStored) delete store.sessions[created.id];
+					}
 					uiState = null;
 					throw error;
 				}
@@ -23120,6 +23549,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		},
 
 		async submitPrompt(request: any) {
+			await endOfAnsweredRequest();
 			if (activeRequest || activeAgent || submissionInProgress || sessionTransitionInProgress) throw new Error("Onhand is already responding. Please wait for the current reply to finish.");
 			submissionInProgress = true;
 			try {
@@ -23814,7 +24244,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 				let recoveredPdfAnchor: any = null;
 				if (!matchedText && annotationId) {
 					const store = await loadStore();
-					for (const session of Object.values(store.sessions) as RuntimeSession[]) {
+					for await (const session of readMatchingSessions(store, (summary) => summary.markIds.includes(annotationId))) {
 						const action = collectSessionPageActions(session).find(
 							(candidate) =>
 								compactActionText(candidate?.annotationId) === annotationId ||
@@ -23844,7 +24274,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 						const store = await loadStore();
 						let best: { action: PageAction; score: number } | null = null;
 						const sameUrl = url.split("#")[0];
-						for (const session of Object.values(store.sessions) as RuntimeSession[]) {
+						for await (const session of readMatchingSessions(store, (summary) => summary.markUrls.includes(sameUrl))) {
 							const actions = collectSessionPageActions(session);
 							for (const action of actions) {
 								if (compactActionText(action.url).split("#")[0] !== sameUrl) continue;

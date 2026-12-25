@@ -322,8 +322,8 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 
 	const uniqueSelector = (selector, element) => {
 		try {
-			const matches = document.querySelectorAll(selector);
-			return matches.length === 1 && matches[0] === element;
+			// Most tries fail on the page's first match, which is quick to find.
+			return document.querySelector(selector) === element && document.querySelectorAll(selector).length === 1;
 		} catch {
 			return false;
 		}
@@ -661,6 +661,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		const maxResults = Math.max(1, Math.min(50, Number(options.maxResults || 10)));
 		const matches = [];
 		const seen = new Map();
+		const found = [];
 
 		for (const element of getSearchElements(interactiveOnly)) {
 			if (!(element instanceof Element)) continue;
@@ -697,7 +698,27 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 			if (element.tagName.toLowerCase() === "label") bestScore += 10;
 			if (includeHidden || isVisible(element)) bestScore += 5;
 
-			const summary = summarizeElement(element, { matchedBy, score: bestScore });
+			found.push({ element, matchedBy, score: bestScore, textLength: textSources[0][1].slice(0, 200).length });
+		}
+
+		// Naming an element searches the page, and "Reply" can match thousands:
+		// only the best are named. Where a name fits more than one element
+		// (an id used twice), which of them keeps it depends on all of them.
+		const summarize = ({ element, matchedBy, score }) => summarizeElement(element, { matchedBy, score });
+		const best = [];
+		for (const match of [...found].sort((a, b) => b.score - a.score || a.textLength - b.textLength)) {
+			if (best.length === maxResults) break;
+			const summary = summarize(match);
+			// The page's root has no name, so it cannot be given back.
+			if (!summary.selector) continue;
+			if (!uniqueSelector(summary.selector, match.element)) {
+				best.length = 0;
+				break;
+			}
+			best.push(summary);
+		}
+		if (best.length) return best;
+		for (const summary of found.map(summarize)) {
 			if (!summary.selector) continue;
 			const existing = seen.get(summary.selector);
 			if (!existing || existing.score < summary.score) {
@@ -2052,7 +2073,8 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		if (body instanceof HTMLElement) body.hidden = isCollapsed;
 		if (label instanceof HTMLElement) label.hidden = isCollapsed;
 		if (toggle instanceof HTMLButtonElement) {
-			toggle.textContent = isCollapsed ? "+" : "x";
+			const toggleText = isCollapsed ? "+" : "x";
+			if (toggle.textContent !== toggleText) toggle.textContent = toggleText;
 			toggle.setAttribute("aria-label", isCollapsed ? "Expand note" : "Collapse note");
 			toggle.setAttribute("title", isCollapsed ? "Expand note" : "Collapse note");
 			toggle.setAttribute("aria-expanded", isCollapsed ? "false" : "true");
@@ -2149,7 +2171,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		element.removeAttribute("tabindex");
 		element.removeAttribute("title");
 		element.removeAttribute("data-onhand-note-trigger-bound");
-		element.setAttribute("aria-hidden", "true");
+		if (element.getAttribute("aria-hidden") !== "true") element.setAttribute("aria-hidden", "true");
 		setPdfOverlayStyle(element, "pointer-events", "none");
 		setPdfOverlayStyle(element, "cursor", "default");
 		setPdfOverlayStyle(element, "user-select", "none");
@@ -2383,42 +2405,36 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		return true;
 	};
 
-	const removePdfHighlightSegments = (annotationId) => {
-		const rawAnnotationId = String(annotationId || "").trim();
-		if (!rawAnnotationId) return 0;
-		let removed = 0;
-		for (const segment of Array.from(document.querySelectorAll(`[data-onhand-pdf-segment-for="${attrEscape(rawAnnotationId)}"]`))) {
-			segment.remove();
-			removed += 1;
-		}
-		return removed;
-	};
-
+	// Moves the boxes a mark already has and adds or removes only the ones that
+	// differ: the page is watched for added and removed elements, so making the
+	// boxes again on every sync called for the next sync, without end.
 	const syncPdfHighlightSegments = (annotationId, pdfAnchor, primaryRectIndex = 0, options = {}) => {
 		const rawAnnotationId = String(annotationId || "").trim();
 		if (!rawAnnotationId || !pdfAnchor) return 0;
-		removePdfHighlightSegments(rawAnnotationId);
+		const unused = Array.from(document.querySelectorAll(`[data-onhand-pdf-segment-for="${attrEscape(rawAnnotationId)}"]`));
 		const rectEntries = getSanitizedPdfAnchorRectEntries(pdfAnchor, null, options);
-		let created = 0;
+		let placed = 0;
 		for (const { index, rect } of rectEntries) {
 			if (index === primaryRectIndex) continue;
 			const page = findPdfPageByNumber(rect.pageNumber);
 			if (!(page instanceof HTMLElement)) continue;
 			const overlayLayer = ensurePdfOverlayLayer(page);
 			if (!overlayLayer) continue;
-			const segment = document.createElement("div");
-			segment.setAttribute("data-onhand-pdf-segment-kind", "highlight");
-			segment.setAttribute("data-onhand-pdf-segment-for", rawAnnotationId);
-			segment.setAttribute("data-onhand-pdf-segment-index", String(index));
-			segment.setAttribute("data-onhand-matched-text", normalizeText(pdfAnchor.matchedText || pdfAnchor.textQuote?.exact || ""));
-			segment.setAttribute("aria-hidden", "true");
-			applyAnnotationThemeToElement(segment);
-			makePdfHighlightOverlayPassive(segment);
-			if (!positionPdfVisualRect(segment, page, rect)) continue;
-			overlayLayer.appendChild(segment);
-			created += 1;
+			const existingAt = unused.findIndex((candidate) => candidate.getAttribute("data-onhand-pdf-segment-index") === String(index));
+			const segment = existingAt >= 0 ? unused.splice(existingAt, 1)[0] : document.createElement("div");
+			if (existingAt < 0) {
+				segment.setAttribute("data-onhand-pdf-segment-kind", "highlight");
+				segment.setAttribute("data-onhand-pdf-segment-for", rawAnnotationId);
+				segment.setAttribute("data-onhand-pdf-segment-index", String(index));
+				segment.setAttribute("data-onhand-matched-text", normalizeText(pdfAnchor.matchedText || pdfAnchor.textQuote?.exact || ""));
+				applyAnnotationThemeToElement(segment);
+			}
+			positionPdfVisualRect(segment, page, rect);
+			if (segment.parentElement !== overlayLayer) overlayLayer.appendChild(segment);
+			placed += 1;
 		}
-		return created;
+		for (const segment of unused) segment.remove();
+		return placed;
 	};
 
 	const toPdfPageRect = (rect, page, pageRect) => {
@@ -2551,6 +2567,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		setPdfOverlayStyle(note, "z-index", "21");
 		if (wasCollapsed) setPdfNoteCollapsed(note, true);
 		else attachPdfNoteInteractions(note, annotationElement);
+		observePdfOverlaySize(note);
 		return true;
 	};
 
@@ -2622,29 +2639,52 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 			: window.setTimeout(runSync, 0);
 	};
 
-	const observePdfOverlayPage = (page) => {
-		if (!(page instanceof HTMLElement) || typeof window.ResizeObserver !== "function") return;
+	// A page, whose marks are placed by its size, or a note, whose place depends
+	// on its own height (a collapsed note, a font that arrives late).
+	const observePdfOverlaySize = (element) => {
+		if (!(element instanceof HTMLElement) || typeof window.ResizeObserver !== "function") return;
 		if (!window.__onhandPdfOverlayObservedPages) {
 			window.__onhandPdfOverlayObservedPages = new WeakSet();
 		}
-		if (window.__onhandPdfOverlayObservedPages.has(page)) return;
+		if (window.__onhandPdfOverlayObservedPages.has(element)) return;
 		if (!window.__onhandPdfOverlayResizeObserver) {
 			window.__onhandPdfOverlayResizeObserver = new window.ResizeObserver(schedulePdfOverlayPositionSync);
 			window.addEventListener("resize", schedulePdfOverlayPositionSync, { passive: true });
 		}
-		window.__onhandPdfOverlayObservedPages.add(page);
-		window.__onhandPdfOverlayResizeObserver.observe(page);
+		window.__onhandPdfOverlayObservedPages.add(element);
+		window.__onhandPdfOverlayResizeObserver.observe(element);
+	};
+
+	const PDF_OVERLAY_TEXT_LAYER_SELECTOR = ".textLayer, .gsr-text-ctn, [data-onhand-pdf-text-layer]";
+	const PDF_OVERLAY_SYNC_SELECTOR = [PDF_PAGE_CLOSEST_SELECTOR, PDF_OVERLAY_TEXT_LAYER_SELECTOR, ONHAND_ANNOTATION_DOM_SELECTOR].join(", ");
+
+	// Only a change to the PDF's pages, to their text or to Onhand's own marks
+	// (a viewer that draws a page again removes them with the rest) can ask for
+	// a mark to be placed again. A site may change the rest of its page all the
+	// time. The attributes watched are a page's number, which a viewer changes to
+	// use its page elements for other pages, and "hidden", by which PDF.js takes
+	// the text away while it draws.
+	const canMovePdfOverlay = (record) => {
+		if (record.target.closest?.(PDF_OVERLAY_TEXT_LAYER_SELECTOR)) return true;
+		if (record.type === "attributes") return record.attributeName !== "hidden";
+		return [...record.addedNodes, ...record.removedNodes].some(
+			(node) => node instanceof Element && (node.matches(PDF_OVERLAY_SYNC_SELECTOR) || node.querySelector(PDF_OVERLAY_SYNC_SELECTOR)),
+		);
 	};
 
 	const ensurePdfOverlayMutationObserver = () => {
 		if (window.__onhandPdfOverlayMutationObserver || typeof window.MutationObserver !== "function") return;
 		const root = document.body || document.documentElement;
 		if (!root) return;
-		window.__onhandPdfOverlayMutationObserver = new window.MutationObserver(() => {
-			if (!getPdfAnnotationRegistry().size) return;
-			schedulePdfOverlayPositionSync();
+		window.__onhandPdfOverlayMutationObserver = new window.MutationObserver((records) => {
+			if (!getPdfAnnotationRegistry().size || window.__onhandPdfOverlaySyncScheduled) return;
+			if (records.some(canMovePdfOverlay)) schedulePdfOverlayPositionSync();
 		});
-		window.__onhandPdfOverlayMutationObserver.observe(root, { childList: true, subtree: true });
+		window.__onhandPdfOverlayMutationObserver.observe(root, {
+			childList: true,
+			subtree: true,
+			attributeFilter: ["data-page-number", "data-pn", "data-page", "data-page-index", "hidden"],
+		});
 	};
 
 	const getRangeClientRects = (range, fallbackRect) => {
@@ -2742,7 +2782,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		if (!(page instanceof HTMLElement)) return null;
 		let layer = page.querySelector(":scope > [data-onhand-pdf-overlay-layer]");
 		if (layer instanceof HTMLElement) {
-			observePdfOverlayPage(page);
+			observePdfOverlaySize(page);
 			return layer;
 		}
 		const style = window.getComputedStyle(page);
@@ -2754,7 +2794,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		layer.style.pointerEvents = "none";
 		layer.style.zIndex = "20";
 		page.appendChild(layer);
-		observePdfOverlayPage(page);
+		observePdfOverlaySize(page);
 		return layer;
 	};
 
@@ -3311,6 +3351,9 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 
 	const collectHighlightTextNodes = (root, options = {}) => {
 		const accepted = [];
+		// One inline parent can hold thousands of these nodes (the <code> of a listing), and its box is
+		// measured over all its lines. The page does not change during the walk, so each is asked once.
+		const visibleParents = new Map();
 		const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
 			acceptNode(node) {
 				if (!(node instanceof Text)) return NodeFilter.FILTER_REJECT;
@@ -3334,7 +3377,8 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 					if (isInsideExcludedAnnotationAncestor(parent)) return NodeFilter.FILTER_REJECT;
 				if (parent.closest(EXCLUDED_HIGHLIGHT_TEXT_ANCESTOR_SELECTOR)) return NodeFilter.FILTER_REJECT;
 				if (isFootnoteReferenceMarker(parent)) return NodeFilter.FILTER_REJECT;
-				if (!isVisible(parent)) return NodeFilter.FILTER_REJECT;
+				if (!visibleParents.has(parent)) visibleParents.set(parent, isVisible(parent));
+				if (!visibleParents.get(parent)) return NodeFilter.FILTER_REJECT;
 				return NodeFilter.FILTER_ACCEPT;
 			},
 		});
@@ -3621,39 +3665,91 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		return /^[A-Z][A-Za-z0-9]{1,10}$/.test(compact);
 	};
 
+	// Raw TeX that a page still means to typeset is gone within seconds of the
+	// page's load, or of the text being added. What is left after that is text to
+	// read: a shell's "$$", the "\(" of a regular expression, a page about LaTeX.
+	const MATH_AFTER_LOAD_MS = 6000;
+	const MATH_WAIT_MS = 4500;
+	// The elements whose raw TeX was still there after a wait, with their text
+	// then: not waited for again until that text changes.
+	const waitedInVainForMath = window.__onhandWaitedInVainForMath || (window.__onhandWaitedInVainForMath = new WeakMap());
+
+	const INLINE_MARK_SELECTOR = '[data-onhand-highlight-kind="inline"]';
+
+	// The text straight in an element, whether or not a mark now holds part of it.
+	const ownText = (element) =>
+		Array.from(element.childNodes, (node) => {
+			if (node.nodeType === Node.TEXT_NODE) return node.data;
+			return node instanceof Element && node.matches(INLINE_MARK_SELECTOR) ? ownText(node) : "";
+		}).join("");
+
 	// Only text a reader can see counts: inline <script>/<style> source is full
 	// of "\(", "\[", and "$$" (regex literals, jQuery), and matching it made
 	// script-heavy pages with no math wait ~4.5s for a typesetter on every
 	// highlight (boxofficemojo.com). Math kept in <script type="math/tex"> is
-	// covered by pageHasRenderedMath instead.
-	const pageHasRawTexSource = () => {
+	// covered by pageHasRenderedMath instead. MathJax and KaTeX leave code alone.
+	// Gives each element with raw TeX in its text, and that text.
+	const rawTexByElement = () => {
 		const root = document.body;
-		if (!root) return false;
+		const elements = new Map();
+		if (!root) return elements;
 		const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
 			acceptNode(node) {
 				if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
-				return /^(?:SCRIPT|STYLE|NOSCRIPT|TEMPLATE|TEXTAREA)$/.test(node.nodeName) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
+				return /^(?:SCRIPT|STYLE|NOSCRIPT|TEMPLATE|TEXTAREA|PRE|CODE)$/.test(node.nodeName) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
 			},
 		});
 		for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-			if (/(?:\$\$|\\\(|\\\[|\\begin\{)/.test(node.nodeValue || "")) return true;
+			if (!/(?:\$\$|\\\(|\\\[|\\begin\{)/.test(node.nodeValue || "")) continue;
+			const element = node.parentElement.closest(`:not(${INLINE_MARK_SELECTOR})`);
+			if (!elements.has(element)) elements.set(element, ownText(element));
 		}
-		return false;
+		return elements;
 	};
 
 	const pageHasRenderedMath = () => Boolean(document.querySelector(`${MATH_CONTAINER_SELECTOR}, script[type^="math/tex"]`));
 
+	// Highlights run in the extension's own world, where the page's MathJax
+	// object cannot be seen. An engine also shows in the document, by its script
+	// or by its fonts (KaTeX_Main, MathJax_Main, MJXTEX).
+	const pageLoadsMathEngine = () => {
+		if (window.MathJax || document.querySelector('script[src*="mathjax" i], script[src*="katex" i]')) return true;
+		let found = false;
+		document.fonts?.forEach((face) => {
+			found ||= /katex|mathjax|mjx/i.test(face.family);
+		});
+		return found;
+	};
+
+	// The raw TeX on the page, and the time (performance.now) until which it is
+	// worth waiting for; 0 when it is not, or when there is none.
+	const rawTexToWaitFor = (now) => {
+		const load = performance.getEntriesByType?.("navigation")[0];
+		// 0 until the page has loaded.
+		const loadedAt = load?.loadEventEnd || 0;
+		const settledAt = loadedAt && loadedAt + MATH_AFTER_LOAD_MS;
+		// An app that put another article in without a load shows another address
+		// than the one it was loaded with.
+		const path = (url) => String(url).replace(/[?#].*$/s, "");
+		const mayComeLater = !loadedAt || path(load.name) !== path(location.href) || pageLoadsMathEngine();
+		if (!mayComeLater && now >= settledAt) return { rawTex: new Map(), deadline: 0 };
+		const rawTex = rawTexByElement();
+		const notYetWaitedFor = Array.from(rawTex).some(([element, text]) => waitedInVainForMath.get(element) !== text);
+		const deadline = Math.min(now + MATH_WAIT_MS, mayComeLater && notYetWaitedFor ? Infinity : settledAt);
+		return { rawTex, deadline: rawTex.size && deadline > now ? deadline : 0 };
+	};
+
 	const waitForMathTypesetting = async (rawQuery) => {
+		const startedAt = performance.now();
+		// No typesetting engine in sight. Pages that already expose rendered math
+		// (MathML, MathJax/KaTeX output) have nothing pending; only unrendered raw
+		// TeX justifies waiting for an engine to appear. Background tabs throttle
+		// timers to ~1s, so needless waiting here can burn the whole tool budget.
+		if (!window.MathJax && pageHasRenderedMath()) return;
+		const { rawTex, deadline } = rawTexToWaitFor(startedAt);
+		if (!window.MathJax && !deadline) return;
 		// Wait for MathJax's queue only for math-like queries. Prose highlights on math
 		// pages should not get stuck behind a long MathJax startup promise.
-		if (!window.MathJax) {
-			// No typesetting engine present. Pages that already expose rendered math
-			// (MathML, MathJax/KaTeX output) have nothing pending; only unrendered raw
-			// TeX justifies waiting for an engine to appear. Background tabs throttle
-			// timers to ~1s, so needless waiting here can burn the whole tool budget.
-			if (pageHasRenderedMath()) return;
-			if (!pageHasRawTexSource()) return;
-		}
 		const queryLooksMathLike = isMathLikeHighlightQuery(rawQuery);
 
 		const wait = (timeoutMs) => new Promise((resolve) => window.setTimeout(resolve, timeoutMs));
@@ -3686,18 +3782,21 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 			return queued;
 		};
 
-		const startedAt = Date.now();
-		while (!window.MathJax && pageHasRawTexSource() && Date.now() - startedAt < 2500) {
+		while (!window.MathJax && performance.now() < Math.min(startedAt + 2500, deadline) && rawTexByElement().size) {
 			await wait(100);
 		}
 		if (queryLooksMathLike) await waitForMathJaxQueue();
 		// Time-capped rather than iteration-capped: throttled background-tab timers
 		// stretch each wait to ~1s, so counting attempts could block for ~20s.
-		const renderWaitStartedAt = Date.now();
-		while (Date.now() - renderWaitStartedAt < 2000) {
+		const renderWaitUntil = Math.min(performance.now() + 2000, deadline);
+		while (performance.now() < renderWaitUntil) {
 			if (pageHasRenderedMath()) break;
-			if (!pageHasRawTexSource()) break;
+			if (!rawTexByElement().size) break;
 			await wait(100);
+		}
+		// Text that changed meanwhile has not had a wait of its own.
+		for (const [element, text] of rawTexByElement()) {
+			if (rawTex.get(element) === text) waitedInVainForMath.set(element, text);
 		}
 		await waitForLayout();
 	};
@@ -3770,7 +3869,73 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		return overlap;
 	};
 
-	const collectHighlightContainers = (queryLower, rawQuery) => {
+	// Which elements can hold a quote word for word, from one walk over the
+	// page's text, so that the exact passes read those and not every container
+	// on the page. The exact passes compare letters and digits at the very
+	// least, and the text they read is the page's text nodes with whole nodes
+	// left out (hidden text, footnote markers, scripts, notes). So wherever one
+	// of them can match, the quote's letters read on from text node to text
+	// node, with whole nodes skipped in between, and that is all this looks
+	// for: which nodes are left out would take a style and a box for each. An
+	// element too many costs one more look; there is never one too few.
+	// "asciiOnly": for a quote whose exact passes compare only its ASCII part.
+	const createQuoteFinder = (asciiOnly) => {
+		const lettersOf = (value) => {
+			if (!/[^\x00-\x7f]/.test(value)) return value.toLowerCase().replace(/[^a-z0-9]+/g, "");
+			// A capital "Σ" becomes "ς" or "σ" by its place in the word, which a
+			// text node on its own does not show.
+			return asciiOnly ? compactHighlightSearchText(value) : wideCompactHighlightSearchText(value).replace(/ς/g, "σ");
+		};
+		let pageLetters = null;
+		const readPageLetters = () => {
+			pageLetters = [];
+			const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+			for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+				const letters = lettersOf(String(node.nodeValue || ""));
+				if (letters) pageLetters.push({ node, letters });
+			}
+			return pageLetters;
+		};
+		// The elements that can hold any of these texts, or null for a text
+		// without letters, which can be anywhere.
+		return (texts) => {
+			const holders = new Set();
+			const addHolders = (first, last) => {
+				let element = first.parentElement;
+				while (element && !element.contains(last)) element = element.parentElement;
+				for (; element && !holders.has(element); element = element.parentElement) holders.add(element);
+			};
+			for (const text of texts) {
+				const wanted = lettersOf(text);
+				if (!wanted) return null;
+				const nodes = pageLetters || readPageLetters();
+				// How many of the wanted letters can have been read so far, each
+				// with the last node such a reading began in: every element that
+				// holds an earlier beginning and the end holds that one too.
+				const begun = new Map();
+				nodes.forEach(({ node, letters }, index) => {
+					if (letters.includes(wanted)) addHolders(node, node);
+					const readOn = [];
+					for (const [length, first] of begun) {
+						if (letters[0] !== wanted[length]) continue;
+						const total = length + letters.length;
+						if (total < wanted.length ? wanted.startsWith(letters, length) : letters.startsWith(wanted.slice(length))) readOn.push([total, first]);
+					}
+					for (const [total, first] of readOn) {
+						if (total >= wanted.length) addHolders(nodes[first].node, node);
+						else begun.set(total, Math.max(first, begun.get(total) ?? 0));
+					}
+					for (let at = letters.indexOf(wanted[0], Math.max(0, letters.length - wanted.length + 1)); at !== -1; at = letters.indexOf(wanted[0], at + 1)) {
+						if (wanted.startsWith(letters.slice(at))) begun.set(letters.length - at, index);
+					}
+				});
+			}
+			return holders;
+		};
+	};
+
+	// "holders" (from the finder above): only these elements are of interest.
+	const collectHighlightContainers = (queryLower, rawQuery, holders = null) => {
 		const root = document.body || document.documentElement;
 		const candidates = [];
 		const querySearch = normalizeHighlightSearchText(rawQuery);
@@ -3780,6 +3945,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		const minimumOverlap = Math.min(2, queryTokens.length);
 		for (const container of root.querySelectorAll(`${ANNOTATION_CONTAINER_SELECTOR}, ${MATH_CONTAINER_SELECTOR}`)) {
 			if (!(container instanceof Element)) continue;
+			if (holders && !holders.has(container)) continue;
 			if (!isVisible(container)) continue;
 			if (isInsideExcludedAnnotationAncestor(container)) continue;
 			if (container.closest('[data-onhand-highlight-kind]')) continue;
@@ -3840,12 +4006,13 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		return groups;
 	};
 
-	const collectLooseTextBlocks = (queries, rawQuery) => {
+	const collectLooseTextBlocks = (queries, rawQuery, holders = null) => {
 		const groups = collectLooseTextGroups();
 		const queryTokens = tokenizeApproximateQuery(rawQuery);
 		const minimumOverlap = Math.min(2, queryTokens.length);
 		const blocks = [];
 		for (const [block, text] of groups) {
+			if (holders && !holders.has(block)) continue;
 			// The joined text is only a cheap filter (spacing-blind where it
 			// can be); the exact passes run on the block's real text map.
 			const holdsQuery =
@@ -3861,9 +4028,10 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 
 	// Text that is in the page but not showing (a collapsed section, an
 	// inactive tab panel): the element holding the quote, or null.
-	const findHiddenHighlightText = (queries) => {
+	const findHiddenHighlightText = (queries, holders = null) => {
 		const groups = collectLooseTextGroups({ includeProseContainers: true });
 		for (const [block, text] of groups) {
+			if (holders && !holders.has(block)) continue;
 			const holdsQuery =
 				(queries.useCompactQuery && compactHighlightSearchText(text).includes(queries.compactQuery)) ||
 				(queries.useWideCompactQuery && wideCompactHighlightSearchText(text).includes(queries.wideCompactQuery)) ||
@@ -3876,11 +4044,14 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 	// Containers for context-anchored recovery: the highlighted text itself has
 	// drifted, so select containers by the anchor's surrounding context instead
 	// of the query.
-	const collectAnchorContextContainers = (compactPrefix, compactSuffix) => {
+	const collectAnchorContextContainers = (compactPrefix, compactSuffix, findHolders) => {
 		const root = document.body || document.documentElement;
 		const candidates = [];
+		const holders = [findHolders([compactPrefix]), findHolders([compactSuffix])];
+		if (holders.some((elements) => !elements.size)) return candidates;
 		for (const container of root.querySelectorAll(`${ANNOTATION_CONTAINER_SELECTOR}, ${MATH_CONTAINER_SELECTOR}`)) {
 			if (!(container instanceof Element)) continue;
+			if (holders.some((elements) => !elements.has(container))) continue;
 			if (!isVisible(container)) continue;
 			if (isInsideExcludedAnnotationAncestor(container)) continue;
 			if (container.closest('[data-onhand-highlight-kind]')) continue;
@@ -4341,6 +4512,24 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		const minimumOverlap = Math.min(3, queryTokens.length);
 		if (best.overlap < minimumOverlap && best.coverage < 0.6) return null;
 		return best;
+	};
+
+	// The elements that can hold a fuzzy match, by the least such a match needs
+	// above: three of the quote's words or most of them, and its first word or
+	// three quarters of them. "findHolders" says where each word can be.
+	const findNearQuoteHolders = (query, findHolders) => {
+		const queryTokens = tokenizeApproximateQuery(query);
+		if (queryTokens.length < 2) return new Set();
+		const holdersByToken = new Map(queryTokens.map((token) => [token, null]));
+		for (const token of holdersByToken.keys()) holdersByToken.set(token, findHolders([token]));
+		const canHold = (element, token) => holdersByToken.get(token)?.has(element) ?? true;
+		return {
+			has(element) {
+				const overlap = queryTokens.filter((token) => canHold(element, token)).length;
+				const coverage = overlap / queryTokens.length;
+				return (overlap >= Math.min(3, queryTokens.length) || coverage >= 0.6) && (canHold(element, queryTokens[0]) || coverage >= 0.75);
+			},
+		};
 	};
 
 	const wrapRangeInHighlight = (range, annotationId) => {
@@ -5099,6 +5288,11 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		}
 		if (clearExisting) clearAnnotations();
 
+		const findQuoteHolders = createQuoteFinder(useCompactQuery);
+		const quoteHolders = findQuoteHolders(citationStrippedQuery ? [rawQuery, citationStrippedRaw] : [rawQuery]);
+		const quoteIsNowhere = quoteHolders?.size === 0;
+		const exactContainers = collectHighlightContainers(normalizedQuery, rawQuery, quoteHolders);
+
 		// Anchored pass: with a stored text-quote anchor, score every exact
 		// occurrence against its prefix/suffix context and take the best-agreeing
 		// one — this is what lets restore survive repeated text and page edits.
@@ -5106,7 +5300,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		// absent or matches nowhere convincingly.
 		if (htmlAnchor && (htmlAnchor.compactPrefix || htmlAnchor.compactSuffix)) {
 			const anchoredCandidates = [];
-			for (const container of collectHighlightContainers(normalizedQuery, rawQuery)) {
+			for (const container of exactContainers) {
 				const textNodes = collectHighlightTextNodes(container);
 				if (!textNodes.length) continue;
 				const mappedText = buildNormalizedTextMap(textNodes);
@@ -5155,8 +5349,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		}
 
 		let matchIndex = 0;
-		let bestApproximateMatch = null;
-		for (const container of collectHighlightContainers(normalizedQuery, rawQuery)) {
+		for (const container of exactContainers) {
 			const textNodes = collectHighlightTextNodes(container);
 			if (!textNodes.length) continue;
 			const mappedText = buildNormalizedTextMap(textNodes);
@@ -5197,12 +5390,6 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 					searchFrom = foundAt + Math.max(mode.query.length, 1);
 				}
 			}
-
-			const approximate = exactOnly ? null : findBestApproximateHighlightRange(mappedText, rawQuery);
-			if (!approximate) continue;
-			if (!bestApproximateMatch || approximate.score > bestApproximateMatch.score) {
-				bestApproximateMatch = { ...approximate, mappedText, container };
-			}
 		}
 
 		// A request copied from a table row ("Adults 19–70 years 15 mcg (600 IU)",
@@ -5229,6 +5416,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 			// stays fast on pages with large tables.
 			const rowQueryTokens = tokenizeApproximateQuery(rowQueryText || rawQuery);
 			for (const row of document.querySelectorAll("tr")) {
+				if (quoteHolders && !quoteHolders.has(row)) continue;
 				const rowTokens = new Set(tokenizeApproximateQuery(Array.from(row.cells || [], (cell) => cell.textContent || "").join(" ")));
 				if (rowQueryTokens.some((token) => !rowTokens.has(token))) continue;
 				if (!isVisible(row) || row.querySelector("tr") || row.querySelectorAll("td, th").length < 2) continue;
@@ -5300,8 +5488,8 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		// loose text (words set in bare <div>s and <span>s, definition lists,
 		// labels) before any fuzzy match gets to settle for a paragraph that
 		// merely shares some of the quote's words.
-		if (matchIndex === 0 && occurrence === 1) {
-			for (const block of collectLooseTextBlocks(highlightQueries, rawQuery)) {
+		if (matchIndex === 0 && occurrence === 1 && !quoteIsNowhere) {
+			for (const block of collectLooseTextBlocks(highlightQueries, rawQuery, quoteHolders)) {
 				const textNodes = collectHighlightTextNodes(block);
 				if (!textNodes.length) continue;
 				const mappedText = buildNormalizedTextMap(textNodes, { blockBoundaries: true });
@@ -5321,10 +5509,6 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 						anchorContext: extractHighlightAnchorContext(mode.text, foundAt, mode.query.length),
 						anchorOccurrence: occurrence,
 					});
-				}
-				const approximate = exactOnly ? null : findBestApproximateHighlightRange(mappedText, rawQuery);
-				if (approximate && (!bestApproximateMatch || approximate.score > bestApproximateMatch.score)) {
-					bestApproximateMatch = { ...approximate, mappedText, container: block };
 				}
 			}
 		}
@@ -5369,7 +5553,25 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 			});
 		}
 
-		if (!exactOnly && bestApproximateMatch && occurrence === 1) {
+		// Nothing on the page is the quote word for word: take the closest passage.
+		let bestApproximateMatch = null;
+		if (!exactOnly && occurrence === 1) {
+			const nearHolders = findNearQuoteHolders(rawQuery, findQuoteHolders);
+			const consider = (container, mapOptions) => {
+				const textNodes = collectHighlightTextNodes(container);
+				if (!textNodes.length) return;
+				const mappedText = buildNormalizedTextMap(textNodes, mapOptions);
+				const approximate = findBestApproximateHighlightRange(mappedText, rawQuery);
+				if (approximate && (!bestApproximateMatch || approximate.score > bestApproximateMatch.score)) {
+					bestApproximateMatch = { ...approximate, mappedText, container };
+				}
+			};
+			for (const container of collectHighlightContainers(normalizedQuery, rawQuery, nearHolders)) consider(container);
+			if (matchIndex === 0) {
+				for (const block of collectLooseTextBlocks(highlightQueries, rawQuery, nearHolders)) consider(block, { blockBoundaries: true });
+			}
+		}
+		if (bestApproximateMatch) {
 			const start = bestApproximateMatch.mappedText.positions[bestApproximateMatch.startIndex];
 			const end = bestApproximateMatch.mappedText.positions[bestApproximateMatch.endIndex - 1];
 			if (start && end) {
@@ -5425,7 +5627,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 			const referenceLength = Math.max(compactQuery.length, compactHighlightSearchText(htmlAnchor.exact).length);
 			const maxSpan = Math.max(referenceLength * 2, referenceLength + 24, 16);
 			let bestRecovery = null;
-			for (const container of collectAnchorContextContainers(htmlAnchor.compactPrefix, htmlAnchor.compactSuffix)) {
+			for (const container of collectAnchorContextContainers(htmlAnchor.compactPrefix, htmlAnchor.compactSuffix, useCompactQuery ? findQuoteHolders : createQuoteFinder(true))) {
 				const textNodes = collectHighlightTextNodes(container);
 				if (!textNodes.length) continue;
 				const mappedText = buildNormalizedTextMap(textNodes);
@@ -5477,7 +5679,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		// The words may be in the page but not showing (a collapsed section, an
 		// inactive tab panel). Say so: asking again for the same passage can't
 		// work, and each retry costs the reader a model round.
-		const hiddenBlock = occurrence === 1 ? findHiddenHighlightText(highlightQueries) : null;
+		const hiddenBlock = occurrence === 1 && !quoteIsNowhere ? findHiddenHighlightText(highlightQueries, quoteHolders) : null;
 		if (hiddenBlock) {
 			// A closed <details> is the page's own "show more": open it and look again.
 			const closedDetails = [];
@@ -5656,6 +5858,8 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 			blocks,
 			text: visibleText.join("\n\n"),
 			...(controls.length ? { controls } : {}),
+			// Read before the page had finished loading (see readArrivalInPage).
+			...(performance.timing?.responseStart > 0 && !performance.timing.domContentLoadedEventStart ? { unfinished: true } : {}),
 		};
 	};
 
@@ -5733,24 +5937,25 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		const viewportHeight = window.innerHeight;
 		const activationThreshold = Math.max(80, Math.round(viewportHeight * 0.35));
 		const headings = [];
+		const elements = new Map();
 
 		for (const element of document.querySelectorAll("h1, h2, h3, h4, h5, h6")) {
 			if (!(element instanceof Element)) continue;
 			if (!isVisible(element)) continue;
 			const text = getElementText(element);
 			if (!text) continue;
-			const selector = buildSelector(element);
-			if (!selector) continue;
 			const rect = element.getBoundingClientRect();
-			headings.push({
+			const heading = {
 				level: Number(element.tagName.slice(1)) || undefined,
 				tag: element.tagName.toLowerCase(),
-				selector,
+				selector: "",
 				text: text.slice(0, 300),
 				top: rect.top,
 				bottom: rect.bottom,
 				isVisible: rect.bottom > 0 && rect.top < viewportHeight,
-			});
+			};
+			headings.push(heading);
+			elements.set(heading, element);
 		}
 
 		let currentHeading = null;
@@ -5768,10 +5973,10 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		const seen = new Set();
 		for (const heading of [currentHeading, ...visibleHeadings, ...upcomingHeadings]) {
 				if (!heading) continue;
+				heading.selector ||= buildSelector(elements.get(heading));
 				if (seen.has(heading.selector)) continue;
 				seen.add(heading.selector);
-				uniqueNearby.push(heading);
-				if (uniqueNearby.length >= maxHeadings) break;
+				if (uniqueNearby.length < maxHeadings) uniqueNearby.push(heading);
 		}
 
 		return {
