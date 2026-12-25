@@ -6025,6 +6025,11 @@ const createPageToolkit = (options = {}) => {
 			  transition: background 150ms ease-out !important;
 			}
 
+			/* A display formula drawn inside a mark is a block: the mark's own wash does not reach it */
+			span[data-onhand-highlight-kind="inline"] :is(.katex-display, mjx-container[display="true"], .MathJax_Display, .MathJax_SVG_Display, .MJXc-display) {
+			  background: var(--onhand-hl-bg) !important;
+			}
+
 			/* Block highlight — left gold rail + faint wash, preserves surrounding text */
 			[data-onhand-highlight-kind="block"] {
 			  background: var(--onhand-hl-bg) !important;
@@ -9460,6 +9465,53 @@ const createPageToolkit = (options = {}) => {
 		};
 	};
 
+	// An engine draws a formula only when it finds it whole in one text node. A
+	// mark that begins or ends inside raw TeX would split it, and the reader would
+	// never see that formula drawn. So the mark takes the whole formula in.
+	const RAW_FORMULA = /\\\([^]*?\\\)|\\\[[^]*?\\\]|\\begin\{(\w+\*?)\}[^]*?\\end\{\1\}|\$\$[^]*?\$\$/g;
+	const takeInRawFormulas = (range) => {
+		// A shell's "$$" can stand on both sides of a few words or of a sentence.
+		const isFormula = (tex) => {
+			const inner = tex.replace(/^\$\$|\$\$$/g, "");
+			if (!isMathLikeHighlightQuery(inner) && /\p{L}{2}/u.test(inner)) return false;
+			// The words of a command or in an index ("P_{total}") are no sentence.
+			return !isProseDominantHighlightQuery(inner.replace(/\\[a-z]+\*?(?:\{[^{}]*\})?|[_^]\{[^{}]*\}/gi, " "));
+		};
+		const formulaAround = (node, offset) => {
+			if (node.nodeType !== Node.TEXT_NODE || node.parentElement?.closest("pre, code")) return null;
+			for (const { 0: tex, index } of node.data.matchAll(RAW_FORMULA)) {
+				if (offset <= index) return null;
+				if (offset < index + tex.length) return isFormula(tex) ? { start: index, end: index + tex.length } : null;
+			}
+			return null;
+		};
+		// A mark that took a formula in can hold where another quote begins or ends:
+		// that quote's mark goes around it, for one cut in two would be there twice.
+		const markAround = (node, otherEnd) => {
+			let outermost = null;
+			for (let mark = node.parentElement; mark; mark = mark.parentElement) {
+				if (mark.hasAttribute("data-onhand-quote") && !mark.contains(otherEnd)) outermost = mark;
+			}
+			return outermost;
+		};
+		const { startContainer, startOffset, endContainer, endOffset } = range;
+		const first = formulaAround(startContainer, startOffset);
+		const last = formulaAround(endContainer, endOffset);
+		const markBefore = markAround(startContainer, endContainer);
+		const markAfter = markAround(endContainer, startContainer);
+		if (!first && !last && !markBefore && !markAfter) return null;
+		const whole = range.cloneRange();
+		if (markBefore) whole.setStartBefore(markBefore);
+		else if (first) whole.setStart(startContainer, first.start);
+		if (markAfter) whole.setEndAfter(markAfter);
+		else if (last) whole.setEnd(endContainer, last.end);
+		return whole;
+	};
+
+	// A mark that took a formula in is still the mark of its quote: two quotes from
+	// one formula are two marks, and each is saved and found again by its own words.
+	const getMarkText = (mark) => mark.getAttribute("data-onhand-quote") || getElementText(mark);
+
 	const wrapRangeInHighlight = (range, annotationId) => {
 		const highlight = document.createElement("span");
 		highlight.setAttribute("data-onhand-highlight-kind", "inline");
@@ -9626,7 +9678,7 @@ const createPageToolkit = (options = {}) => {
 		return {
 			annotationId,
 			kind,
-			matchedText: getElementText(annotationElement).slice(0, 500) || normalizeText(rawQuery),
+			matchedText: getMarkText(annotationElement).slice(0, 500) || normalizeText(rawQuery),
 			container: summarizeElement(findAnnotationContainer(annotationElement)),
 			rect: rectToObject(annotationElement.getBoundingClientRect()),
 			scrollY: window.scrollY,
@@ -9647,7 +9699,7 @@ const createPageToolkit = (options = {}) => {
 		for (const annotationElement of Array.from(document.querySelectorAll("[data-onhand-highlight-kind]"))) {
 			if (!(annotationElement instanceof Element)) continue;
 			if (!isVisible(annotationElement)) continue;
-			const text = getElementText(annotationElement);
+			const text = getMarkText(annotationElement);
 			if (!text) continue;
 			const lower = lowerText(text);
 			const searchText = normalizeHighlightSearchText(text);
@@ -9901,8 +9953,12 @@ const createPageToolkit = (options = {}) => {
 			});
 		}
 		const annotationId = nextAnnotationId();
-		const highlight = wrapRangeInHighlight(range, annotationId);
-		const matchedText = getElementText(highlight).slice(0, 500) || normalizeText(options.fallbackText || rawQuery);
+		const whole = takeInRawFormulas(range);
+		const quoted = document.createElement("span");
+		if (whole) quoted.appendChild(range.cloneContents());
+		const highlight = wrapRangeInHighlight(whole || range, annotationId);
+		if (whole) highlight.setAttribute("data-onhand-quote", getElementText(quoted));
+		const matchedText = getMarkText(highlight).slice(0, 500) || normalizeText(options.fallbackText || rawQuery);
 		applyHighlightAnchorAttributes(highlight, matchedText, options);
 		if (options.scrollIntoView !== false) {
 			highlight.scrollIntoView({ behavior: "auto", block: "center", inline: "nearest" });
