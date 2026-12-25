@@ -641,7 +641,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 
 // Every command on a PDF in Onhand's viewer used to look for the Google
 // Scholar reader's frame first: two debugger attaches and a fixed wait, about
-// 160 ms, before a viewer that answers in a few. 127 marks with notes took 43 s.
+// 160 ms, before a viewer that answers in a few. 127 marks with notes took 49 s.
 async function assertPdfCommandsAskTheConnectedViewerFirst() {
 	const names = ["isFileUrl", "isHttpLikeUrl", "isGoogleDocsDocumentUrl", "isRestrictedScriptingError", "isOwnExtensionPdfViewerUrl", "isOnhandPdfViewerLikeUrl", "isLikelyPdfResourceUrl", "isLikelyPdfTabUrl",
 		"normalizePdfUrlCandidate", "extractPdfSourceUrlFromViewerLikeUrl", "stripUrlHash", "resolvePdfSourceUrlForViewer", "resolveInlineOnhandPdfViewerSourceUrl",
