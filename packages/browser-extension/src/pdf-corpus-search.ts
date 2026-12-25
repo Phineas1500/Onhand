@@ -17,9 +17,9 @@ const DEFAULT_CORPUS_SEARCH_TIMEOUT_MS = 30000;
 // the page searches them again. Their text stays in memory for ten minutes after
 // the download, so a file replaced at the same address is not answered from old
 // text for longer than that. The download carries no sign-in, so the text is what
-// anyone with the link can read. A character takes at most two bytes.
+// anyone with the link can read.
 const KEPT_TEXT_LIFE_MS = 10 * 60 * 1000;
-const MAX_KEPT_TEXT_CHARS = 5_000_000;
+const MAX_KEPT_TEXT_BYTES = 5_000_000;
 
 const STOP_WORDS = new Set([
 	"a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "how", "in", "into", "is", "it", "of", "on", "or", "that", "the", "their", "this", "to", "using", "what", "when", "with",
@@ -244,29 +244,36 @@ async function readResponseBytes(response: Response, controller: AbortController
 type CorpusSearch = { controller: AbortController; deadlineAt: number; fetchTimeoutMs: number; maxPdfBytes: number; privateWindow: boolean };
 // One download, and the searches waiting for it.
 type PdfRead = { controller: AbortController; searches: Set<CorpusSearch>; whole: boolean; pages: Promise<PdfCorpusPage[]> };
-type KeptText = { pages: PdfCorpusPage[]; chars: number; readAt: number; dropTimer: ReturnType<typeof setTimeout> };
+type KeptText = { bytes: Uint8Array; readAt: number; dropTimer: ReturnType<typeof setTimeout> };
 
 const activeReads = new Map<string, PdfRead>();
 const keptTexts = new Map<string, KeptText>();
-let keptChars = 0;
+let keptBytes = 0;
+// Between two pages. compactText leaves none of these in a page.
+const PAGE_BREAK = "\f";
 
 function dropKeptText(key: string) {
 	const kept = keptTexts.get(key);
 	if (!kept) return;
 	clearTimeout(kept.dropTimer);
 	keptTexts.delete(key);
-	keptChars -= kept.chars;
+	keptBytes -= kept.bytes.length;
 }
 
 function keepText(key: string, pages: PdfCorpusPage[]) {
 	dropKeptText(key);
-	// A scanned page has no text, but is not free: count 100 for each page.
-	const chars = pages.reduce((sum, page) => sum + page.text.length + 100, 0);
+	// Bytes, not strings: one for most characters, where a string takes two for
+	// all of a page with a single bullet or curly quote in it.
+	const bytes = new TextEncoder().encode(pages.map((page) => page.text).join(PAGE_BREAK));
 	// Nothing makes room for new text. A page whose PDFs do not all fit would
 	// push out the first ones just before the next question asks for them.
-	if (keptChars + chars > MAX_KEPT_TEXT_CHARS) return;
-	keptChars += chars;
-	keptTexts.set(key, { pages, chars, readAt: Date.now(), dropTimer: setTimeout(() => dropKeptText(key), KEPT_TEXT_LIFE_MS) });
+	if (keptBytes + bytes.length > MAX_KEPT_TEXT_BYTES) return;
+	keptBytes += bytes.length;
+	keptTexts.set(key, { bytes, readAt: Date.now(), dropTimer: setTimeout(() => dropKeptText(key), KEPT_TEXT_LIFE_MS) });
+}
+
+function keptPages(kept: KeptText): PdfCorpusPage[] {
+	return new TextDecoder().decode(kept.bytes).split(PAGE_BREAK).map((text, index) => ({ pageNumber: index + 1, text }));
 }
 
 export function forgetLinkedPdfText() {
@@ -310,7 +317,7 @@ async function linkedPdfPages(source: PdfCorpusSource, search: CorpusSearch): Pr
 	if (search.privateWindow) return await waitForPdfRead(startPdfRead(key, source, search), search);
 	const kept = keptTexts.get(key);
 	// Timers stand still while the computer sleeps, so look at the time as well.
-	if (kept && Date.now() - kept.readAt < KEPT_TEXT_LIFE_MS) return kept.pages;
+	if (kept && Date.now() - kept.readAt < KEPT_TEXT_LIFE_MS) return keptPages(kept);
 	const shared = activeReads.get(key);
 	if (!shared) {
 		const read = startPdfRead(key, source, search);

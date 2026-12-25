@@ -84745,7 +84745,7 @@ var DEFAULT_PDF_FETCH_TIMEOUT_MS = 15e3;
 var DEFAULT_MAX_PDF_BYTES = 40 * 1024 * 1024;
 var DEFAULT_CORPUS_SEARCH_TIMEOUT_MS = 3e4;
 var KEPT_TEXT_LIFE_MS = 10 * 60 * 1e3;
-var MAX_KEPT_TEXT_CHARS = 5e6;
+var MAX_KEPT_TEXT_BYTES = 5e6;
 var STOP_WORDS = /* @__PURE__ */ new Set([
   "a",
   "an",
@@ -84955,20 +84955,24 @@ async function readResponseBytes(response, controller, maxPdfBytes) {
 }
 var activeReads = /* @__PURE__ */ new Map();
 var keptTexts = /* @__PURE__ */ new Map();
-var keptChars = 0;
+var keptBytes = 0;
+var PAGE_BREAK = "\f";
 function dropKeptText(key) {
   const kept = keptTexts.get(key);
   if (!kept) return;
   clearTimeout(kept.dropTimer);
   keptTexts.delete(key);
-  keptChars -= kept.chars;
+  keptBytes -= kept.bytes.length;
 }
 function keepText(key, pages) {
   dropKeptText(key);
-  const chars2 = pages.reduce((sum, page) => sum + page.text.length + 100, 0);
-  if (keptChars + chars2 > MAX_KEPT_TEXT_CHARS) return;
-  keptChars += chars2;
-  keptTexts.set(key, { pages, chars: chars2, readAt: Date.now(), dropTimer: setTimeout(() => dropKeptText(key), KEPT_TEXT_LIFE_MS) });
+  const bytes = new TextEncoder().encode(pages.map((page) => page.text).join(PAGE_BREAK));
+  if (keptBytes + bytes.length > MAX_KEPT_TEXT_BYTES) return;
+  keptBytes += bytes.length;
+  keptTexts.set(key, { bytes, readAt: Date.now(), dropTimer: setTimeout(() => dropKeptText(key), KEPT_TEXT_LIFE_MS) });
+}
+function keptPages(kept) {
+  return new TextDecoder().decode(kept.bytes).split(PAGE_BREAK).map((text, index) => ({ pageNumber: index + 1, text }));
 }
 function forgetLinkedPdfText() {
   for (const key of [...keptTexts.keys()]) dropKeptText(key);
@@ -85005,7 +85009,7 @@ async function linkedPdfPages(source, search) {
   const key = source.url.replace(/#.*$/, "");
   if (search.privateWindow) return await waitForPdfRead(startPdfRead(key, source, search), search);
   const kept = keptTexts.get(key);
-  if (kept && Date.now() - kept.readAt < KEPT_TEXT_LIFE_MS) return kept.pages;
+  if (kept && Date.now() - kept.readAt < KEPT_TEXT_LIFE_MS) return keptPages(kept);
   const shared = activeReads.get(key);
   if (!shared) {
     const read = startPdfRead(key, source, search);

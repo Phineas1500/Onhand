@@ -14,7 +14,7 @@ function pdfWith(...pages) {
 	const objects = [
 		"<< /Type /Catalog /Pages 2 0 R >>",
 		"",
-		"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 4 0 R >>",
+		"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /ToUnicode 4 0 R >>",
 		stream(`1 beginbfchar <7E> <${Buffer.from(LONG_WORDS, "utf16le").swap16().toString("hex")}> endbfchar`),
 	];
 	const firstPage = objects.length + 1;
@@ -79,6 +79,12 @@ export async function runLinkedPdfRegressions() {
 		const other = await requestsDuring(() => search([{ title: "Week 3", url: `${lectures[2].url}#page=2` }], "momentum technique"));
 		assert.equal(other.count, 0, "another question, link text and place in the file still use the kept text");
 		assert.equal(pagesFound(other.result)[0], "Week 3#2");
+
+		// Letters of every kind come back as they were, page by page.
+		const marks = serve("marks", pdfWith("Caf\\351 \\225 na\\357ve \\223quoted\\224 words", "", "Third page of caf\\351 words"));
+		const read = await search([marks], "words");
+		assert.match(read.retrievalCandidates[0].matches[0].excerpt, /[^\0-\xff]/);
+		assert.deepEqual(await search([marks], "words"), read);
 
 		// Old text goes ten minutes after the download, used in between or not.
 		await wait(9 * 60 * 1000);
@@ -179,7 +185,7 @@ export async function runLinkedPdfRegressions() {
 		await reading;
 		assert.equal((await requestsDuring(() => search([secret, lateSource], "entropy"))).count, 2, "forgetting drops what is kept and what was being read");
 
-		// Five million characters at most: four of these books, 1.2 million each.
+		// Five million bytes at most: four of these books, 1.2 million each.
 		const books = Array.from({ length: 5 }, (_, book) => serve(`book${book}`, pdfWith(...Array.from({ length: 50 }, (_, page) => `Chapter${page} ${"~".repeat(99)}`))));
 		for (const round of ["first", "after forgetting"]) {
 			forgetLinkedPdfText();
