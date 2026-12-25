@@ -800,6 +800,54 @@ async function assertPdfCommandsAskTheConnectedViewerFirst() {
 	assert.equal(page.state.attaches, 0);
 }
 
+// Before every question the selection is read. With Onhand's viewer over the
+// PDF, what it says is final: the readers for other viewers cost 0.5 s, and
+// one of them copies through the reader's clipboard.
+async function assertSelectionInTheConnectedViewerIsFinal() {
+	const backgroundSource = await readSourceFile("packages/browser-extension/background.js");
+	const start = backgroundSource.indexOf('\t\tcase "get_selection": {');
+	const end = backgroundSource.indexOf('\t\tcase "get_viewport_headings": {', start);
+	assert.ok(start >= 0 && end > start, "the get_selection command is found");
+	const run = async (pageAnswer) => {
+		const asked = [];
+		const reader = (name) => async (tab, selection) => {
+			asked.push(name);
+			return { ...selection, askedLast: name };
+		};
+		const deps = {
+			resolveReadTargetTab: async () => ({ id: 7, url: "https://papers.example.test/trial.pdf" }),
+			withTabCommand: async (tabId, command) => await command(),
+			simplifyTab: (tab) => ({ id: tab.id }),
+			isRestrictedScriptingError: () => true,
+			isLikelyNativeChromePdfSelectionTab: () => true,
+			runPageToolkitMethod: async () => {
+				if (pageAnswer instanceof Error) throw pageAnswer;
+				return pageAnswer;
+			},
+			maybeGetGoogleScholarReaderSelection: reader("scholar"),
+			maybeGetNativeChromePdfViewerSelection: reader("native"),
+			maybeGetBrowserClipboardPdfSelection: reader("clipboard"),
+			maybeGetGoogleDocsClipboardSelection: reader("docs"),
+			maybeGetDebuggerFrameSelection: reader("frames"),
+		};
+		const getSelection = new Function("deps", `with (deps) { return async (args) => { switch ("get_selection") {\n${backgroundSource.slice(start, end)}\n} }; }`)(deps);
+		return { result: await getSelection({}), asked };
+	};
+	for (const answer of [
+		{ surface: "pdf", viewer: "onhand-pdf-viewer", hasSelection: false, text: "" },
+		{ surface: "pdf", viewer: "onhand-pdf-viewer", hasSelection: true, text: "the rate doubles", pageNumber: 3 },
+	]) {
+		const { result, asked } = await run(answer);
+		assert.deepEqual(result, { tab: { id: 7 }, selection: answer });
+		assert.deepEqual(asked, [], "nobody else is asked what is selected in Onhand's viewer");
+	}
+	const everyReader = ["scholar", "native", "clipboard", "docs", "frames"];
+	const browserViewer = await run({ surface: "pdf", viewer: "unknown-pdf", unsupported: true, hasSelection: false, text: "" });
+	assert.deepEqual(browserViewer.asked, everyReader, "a PDF in another viewer is read as before");
+	assert.equal(browserViewer.result.selection.askedLast, "frames");
+	assert.deepEqual((await run(new Error("Cannot access contents of url"))).asked, everyReader);
+}
+
 async function assertProtectedPdfLoadsWhenDebuggerIsRefused() {
 	const names = ["isHttpLikeUrl", "isFileUrl", "isLikelyPdfResourceUrl", "normalizePdfUrlCandidate", "isRestrictedScriptingError", "isOwnExtensionPdfViewerUrl",
 		"isOnhandPdfViewerLikeUrl", "extractPdfSourceUrlFromViewerLikeUrl", "stripUrlHash", "pdfUrlForAuthorizedViewerTab",
@@ -7217,6 +7265,7 @@ async function main() {
 	await assertWebPageAtPdfAddressIsRecognised();
 	await assertCollapsedSectionLinksAreReported();
 	await assertPdfCommandsAskTheConnectedViewerFirst();
+	await assertSelectionInTheConnectedViewerIsFinal();
 	await assertProtectedPdfLoadsWhenDebuggerIsRefused();
 	await assertPageStepsRunWithoutTheDebugger();
 	await assertDownloadLinksOpenInOnhandViewer();

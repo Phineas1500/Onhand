@@ -17596,6 +17596,11 @@ async function handleCommandInner(name, args = {}) {
 						mainFrameSelectionError: error?.message || String(error),
 					};
 					}
+					// Onhand's viewer covers the tab and has said what is selected in
+					// it. The readers below look for a selection underneath, through
+					// the debugger and the clipboard, and cost every question about
+					// an open PDF half a second.
+					if (pageSelection?.viewer === "onhand-pdf-viewer") return { tab: simplifyTab(tab), selection: pageSelection };
 					let selection = await maybeGetGoogleScholarReaderSelection(tab, pageSelection);
 					selection = await maybeGetNativeChromePdfViewerSelection(tab, selection);
 					selection = await maybeGetBrowserClipboardPdfSelection(tab, selection);

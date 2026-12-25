@@ -95403,6 +95403,7 @@ function shouldCaptureVisualRegionForPdfSelectionFallback(prompt, details) {
   if (!details || !promptReferencesVisiblePdfSelectionOrPage(prompt) || !browserContextLooksLikePdf(details)) return false;
   const selectionText = getSelectionText(details.selection);
   if (pdfSelectionReaderShouldUseOnhandViewer(details.selection)) return false;
+  if (!selectionText && details.selection?.viewer === "onhand-pdf-viewer") return false;
   if (promptAsksAboutPdfPagePosition(prompt)) {
     return !getSelectionPageNumber(details.selection);
   }
