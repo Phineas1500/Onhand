@@ -103709,16 +103709,12 @@ ${notice}` : text;
     let restoredNotes = 0;
     const restoredTargets = [];
     const annotationResults = [];
+    const markSavedPassage = savedPassageMarker(tabId, annotations);
     for (const annotation of annotations) {
       const text = String(annotation?.matchedText || "").trim();
       if (!text) continue;
       try {
-        const highlighted = await highlightTextWithReplayCandidates(tabId, text, {
-          scrollIntoView: false,
-          pdfAnchor: annotation?.pdfAnchor,
-          anchor: annotation?.anchor,
-          scanPage: true
-        });
+        const highlighted = await markSavedPassage(annotation);
         restoredAnnotations += 1;
         const restoredFallback = String(highlighted?.annotation?.fallback || "");
         const recovered = restoredFallback === "context";
@@ -104389,6 +104385,7 @@ ${notice}` : text;
       lastError = initialAttempt.lastError || lastError;
     }
     if (options.scanPage) {
+      await options.beforeLook?.();
       if (options.visibleFirst !== false) {
         const visibleAttempt = await tryVisibleReplayTextCandidates(tabId, text, options);
         if (visibleAttempt.result) return visibleAttempt.result;
@@ -104401,6 +104398,47 @@ ${notice}` : text;
       if (missingSourceError) throw missingSourceError;
     }
     throw lastError || new Error(`No visible text matched: ${text}`);
+  }
+  function savedPassageMarker(tabId, annotations) {
+    const early = /* @__PURE__ */ new Map();
+    const used = /* @__PURE__ */ new Set();
+    let looked = false;
+    const removeMark = (id) => host.runCommand("remove_annotations", { tabId, annotationIds: [id] }).catch(() => {
+    });
+    const markThoseInPlace = async (lost) => {
+      if (looked) return;
+      looked = true;
+      const texts = annotations.map((annotation) => compactForStillShown(annotation?.matchedText));
+      for (let index = annotations.indexOf(lost) + 1; index < annotations.length; index += 1) {
+        const text = texts[index];
+        const { matchedText, kind, pdfAnchor, anchor } = annotations[index] || {};
+        if (!text || pdfAnchor || kind === "block" || texts.some((other, at) => at !== index && other && (other.includes(text) || text.includes(other)))) continue;
+        const made = await highlightTextWithReplayCandidates(tabId, matchedText, { scrollIntoView: false, anchor, wholeOnly: true }).catch(() => null);
+        const mark = made?.annotation;
+        if (!mark?.annotationId || mark.reusedExisting) continue;
+        if (mark.kind === "inline") early.set(annotations[index], String(mark.annotationId));
+        else await removeMark(mark.annotationId);
+      }
+    };
+    return async (annotation) => {
+      const text = String(annotation.matchedText || "").trim();
+      let id = "";
+      try {
+        const highlighted = await highlightTextWithReplayCandidates(tabId, text, {
+          scrollIntoView: false,
+          pdfAnchor: annotation.pdfAnchor,
+          anchor: annotation.anchor,
+          scanPage: true,
+          beforeLook: () => markThoseInPlace(annotation)
+        });
+        id = String(highlighted?.annotation?.annotationId || "");
+        used.add(id);
+        return highlighted;
+      } finally {
+        const made = early.get(annotation);
+        if (made && made !== id && !used.has(made)) await removeMark(made);
+      }
+    };
   }
   async function highlightExactReplaySource(tabId, text, options = {}) {
     const sourceText = stripReplayCitationMarkers(compactActionText(text));
@@ -104698,14 +104736,10 @@ ${notice}` : text;
       let recoveredAnnotations = 0;
       let restoredNotes = 0;
       const restoredIds = [];
+      const markSavedPassage = savedPassageMarker(tabId, annotations);
       for (const annotation of annotations) {
         try {
-          const highlighted = await highlightTextWithReplayCandidates(tabId, annotation.matchedText, {
-            scrollIntoView: false,
-            pdfAnchor: annotation.pdfAnchor,
-            anchor: annotation.anchor,
-            scanPage: true
-          });
+          const highlighted = await markSavedPassage(annotation);
           restoredAnnotations += 1;
           if (String(highlighted?.annotation?.fallback || "") === "context") recoveredAnnotations += 1;
           const annotationId = highlighted?.annotation?.annotationId;
