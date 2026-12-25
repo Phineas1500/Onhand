@@ -58,6 +58,7 @@ async function harness(renderSidebar, state, { submit } = {}) {
 	};
 }
 
+// GOOD TEST: fails on the side panel from before the fix, 2026-11.
 async function assertButtonOnlyOnFinishedAnswers({ renderSidebar, createState }) {
 	const state = createState();
 	state.turns = [

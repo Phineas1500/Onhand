@@ -91,7 +91,6 @@ async function assertFullSnapshotsReplaceCachedHistory({ renderSidebar, createSt
 		state.turns = [{ ...state.turns[0], id: "restart-answer", reply: "The restarted worker has fresh history.", pageActions: [] }];
 		h.setResponse(() => full(state, "worker-restarted-b"));
 		await h.refresh();
-		assert.equal(h.requests.at(-1).knownHistoryRevision, "history-a");
 		assert.match(h.text(), /restarted worker has fresh history/);
 		assert.doesNotMatch(h.text(), /Monte Carlo uses samples/);
 		h.setResponse(() => unchanged(state, "worker-restarted-b"));

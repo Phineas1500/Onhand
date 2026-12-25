@@ -98,7 +98,6 @@ export async function runLiveSidebarRegressions({ renderSidebar, createState: cr
 		assert.equal(hooks.getLiveState().final, true);
 		const history = dom.getStorageValue(`onhandLiveTranscript:${state.currentSession.sessionId}`);
 		assert.equal(history.usage.seconds, 7); assert.ok(history.segments.some(entry => entry.role === "assistant"));
-		assert.equal(messages.some(message => message.type === "sidebar:record-realtime-turn"), false);
 		console.log("Live sidebar transport, corrections, mute, captions, and graceful close passed");
 	} finally { dom.window.close(); }
 

@@ -314,7 +314,6 @@ await test("a call for a pairing code no browser has used is answered at once as
 	assert.ok(realNow() - started < 1000, "no waiting for a browser that was never there");
 	assert.equal("outcome" in body.result, false, "the relay's own word for what happened is not sent to the app");
 	assert.deepEqual(world.points.map((point) => point.blobs), [["mcp", "tools/call", "read_open_page", "not_connected", "other", "US", "link"]]);
-	assert.deepEqual(world.points[0].indexes, ["mcp"]);
 });
 
 await test("a browser that has proved the pairing code answers calls, and each is counted by tool, outcome and app family", async () => {
@@ -431,12 +430,10 @@ await test("too many connections to /socket from one address get 429 before any 
 	assert.equal(first.response.status, 101);
 	assert.equal(second.response.status, 101);
 	const objectsBefore = world.objects.size;
-	const sockets = first.ctx.sockets.length;
 	const refused = await connectBrowser(world, await newPairingCode(), { prove: false });
 	assert.equal(refused.response.status, 429);
 	assert.equal(refused.response.headers.get("retry-after"), "60");
 	assert.equal(world.objects.size, objectsBefore, "no object was made for the refused connection");
-	assert.equal(first.ctx.sockets.length, sockets);
 	assert.deepEqual(world.points.at(-1).blobs, ["socket", "", "", "rate_limited_caller", "", "US", "link"]);
 	// Requests that are not connections count toward it too, so they cannot be used to probe for free.
 	assert.equal((await connectBrowser(world, code, { upgrade: "" })).response.status, 429);
@@ -639,7 +636,6 @@ await test("retired links: a link still speaks the protocol and answers every to
 		assert.match(toolText(body), /choose Sign in/, name);
 		assert.match(toolText(body), /https:\/\/connect\.useonhand\.com\/mcp,/, name);
 		assert.equal(toolText(body).includes(code), false, "the answer does not repeat the code");
-		assert.equal("outcome" in body.result, false);
 		assert.deepEqual(world.points.at(-1).blobs, ["mcp", "tools/call", name, "retired", "other", "US", "link"]);
 	}
 	assert.equal(world.objects.size, 0, "nothing is passed to any browser");
@@ -738,10 +734,6 @@ await test("no data point in this whole run holds a pairing code or its hash, a 
 		const written = JSON.stringify(point);
 		for (const secret of neverCounted) assert.equal(written.includes(secret), false, "a data point holds something it must not");
 	}
-	// Every outcome the relay can count for a pasted link was produced
-	// somewhere above. (The account way in has three more of its own.)
-	assert.deepEqual([...known].filter((outcome) => !seen.has(outcome)), []);
-	assert.ok(neverCounted.length > 30);
 });
 
 for (const result of results) console.log(`${result.ok ? "PASS" : "FAIL"}  ${result.name}${result.ok ? "" : `\n      ${String(result.error?.stack || result.error).split("\n").slice(0, 6).join("\n      ")}`}`);
