@@ -175,7 +175,6 @@ function printResult(result) {
 		if (result.expiresAt) console.log(`Server expiry set to: ${result.expiresAt}`);
 		return;
 	}
-	console.log(JSON.stringify(result, null, 2));
 }
 
 async function main() {

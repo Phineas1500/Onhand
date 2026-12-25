@@ -128,10 +128,7 @@ function isSmokeIssue(issue) {
 		.join(" ")
 		.toLowerCase();
 	return [
-		"sentry_source_map_smoke",
-		"sentry_runtime_smoke",
 		"onhandsentrysourcemapsmoke",
-		"onhandsentryruntimesmoke",
 		"onhand sentry source-map smoke",
 		"onhand runtime sentry smoke",
 	].some((marker) => text.includes(marker));

@@ -297,7 +297,6 @@ export async function deleteBrowser(db, userId, id) {
 
 // true or false as the person last chose, or null when nothing is recorded.
 export async function appHighlightChoice(db, userId, clientId) {
-	if (!userId || !clientId) return null;
 	const row = await db.prepare("SELECT highlight FROM app_permissions WHERE user_id = ? AND client_id = ?").bind(userId, clientId).first();
 	return row ? Number(row.highlight) === 1 : null;
 }
@@ -309,7 +308,6 @@ export async function appHighlightChoices(db, userId) {
 }
 
 export async function setAppHighlightChoice(db, userId, clientId, allowed, now = Date.now()) {
-	if (!userId || !clientId) return;
 	await db
 		.prepare("INSERT INTO app_permissions (user_id, client_id, highlight, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (user_id, client_id) DO UPDATE SET highlight = excluded.highlight, updated_at = excluded.updated_at")
 		.bind(userId, clientId, allowed ? 1 : 0, now)
@@ -317,7 +315,6 @@ export async function setAppHighlightChoice(db, userId, clientId, allowed, now =
 }
 
 export async function clearAppHighlightChoice(db, userId, clientId) {
-	if (!userId || !clientId) return;
 	await db.prepare("DELETE FROM app_permissions WHERE user_id = ? AND client_id = ?").bind(userId, clientId).run();
 }
 

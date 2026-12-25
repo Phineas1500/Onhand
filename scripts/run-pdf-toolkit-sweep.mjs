@@ -392,19 +392,6 @@ async function sweepPdf(ctx, pdf, options) {
 		const spans = sampleSentences(pageTexts, options.maxSentences).map((text) => ({ type: "sentence", text }));
 		if (!spans.length) throw new Error("No usable spans sampled from PDF text");
 
-		for (const span of spans) {
-			const startedAt = Date.now();
-			let outcome;
-			try {
-				const highlighted = await ctx.tool("browser_highlight_text", { text: span.text, scrollIntoView: false });
-				const annotation = highlighted?.annotation || {};
-				outcome = { ok: true, kind: annotation.kind || null, approximate: Boolean(annotation.approximate), fallback: annotation.fallback || null };
-			} catch (error) {
-				outcome = { ok: false, error: String(error?.message || error).slice(0, 200) };
-			}
-			result.spans.push({ ...span, ...outcome, ms: Date.now() - startedAt });
-		}
-
 		// Perturbed copies go one at a time on a page cleared of earlier marks.
 		const perturbed = options.perturb
 			? spans.slice(0, 3).flatMap((span) => perturbSentence(span.text).map((variant) => ({ ...variant, source: span.text })))

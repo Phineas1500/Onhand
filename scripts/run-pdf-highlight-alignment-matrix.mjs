@@ -63,7 +63,6 @@ const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
 const OVERALL_TIMEOUT_MS = 900_000;
 const PAGE_WIDTH_PT = 612;
 const PAGE_HEIGHT_PT = 792;
-const VERBOSE = Boolean(process.env.ONHAND_TEST_VERBOSE);
 
 // How far a highlight's edge may sit from the ink of the words it marks, in
 // ems of the quoted text (so the limit means the same at every zoom), with a
@@ -100,7 +99,6 @@ const BROWSER_CANDIDATES = [
 ].filter(Boolean);
 
 const delay = (ms) => new Promise((done) => setTimeout(done, ms));
-const log = (...args) => VERBOSE && console.log(...args);
 
 // ---------------------------------------------------------------------------
 // The quotes. `[[...]]` marks the quoted words; `|` inside them is a line break.

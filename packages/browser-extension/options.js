@@ -159,7 +159,6 @@ function renderAuthProgress(event) {
 	const lines = [
 		event.status ? `${event.status}` : "",
 		event.detail ? `${event.detail}` : "",
-		event.userCode ? `Code: ${event.userCode}` : "",
 		event.url ? `${event.url}` : "",
 	].filter(Boolean);
 	authProgressEl.hidden = false;

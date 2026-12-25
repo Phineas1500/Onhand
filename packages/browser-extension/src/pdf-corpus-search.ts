@@ -2,8 +2,6 @@ import { getDocument, GlobalWorkerOptions } from "pdfjs-dist/legacy/build/pdf.mj
 import { WorkerMessageHandler } from "pdfjs-dist/legacy/build/pdf.worker.mjs";
 import type { PdfCorpusEvidenceSlot, PdfCorpusPage, PdfCorpusSource } from "./research/evidence-types";
 
-export type { PdfCorpusEvidenceSlot, PdfCorpusPage, PdfCorpusSource } from "./research/evidence-types";
-
 // MV3 extension service workers cannot start PDF.js's normal nested worker or
 // dynamically import its fallback worker reliably. Supplying the bundled
 // handler lets PDF.js use its in-process fake-worker path without opening tabs.

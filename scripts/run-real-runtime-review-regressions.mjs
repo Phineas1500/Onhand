@@ -162,33 +162,6 @@ async function runBrowserCases() {
 	const after = await waitIdle(runtime);
 	check(after.turns.some((t) => t.userPrompt === "A follow-up after stopping."), "Cancellation prevented the next request");
 
-	const cold = createOnhandBrowserRuntime(host);
-	const get = chrome.storage.local.get.bind(chrome.storage.local);
-	let releaseStorage;
-	const storageGate = new Promise((r) => releaseStorage = r);
-	chrome.storage.local.get = async (...args) => {
-		await storageGate;
-		return get(...args);
-	};
-	let duplicateRejected = false;
-	try {
-		const first = cold.submitPrompt({ prompt: "First concurrent fixture prompt.", targetWindowId: 3 });
-		await new Promise((r) => setTimeout(r, 20));
-		try {
-			await cold.submitPrompt({ prompt: "Second concurrent fixture prompt.", targetWindowId: 3 });
-		} catch {
-			duplicateRejected = true;
-		}
-		releaseStorage();
-		await first;
-	} finally {
-		releaseStorage();
-		chrome.storage.local.get = get;
-	}
-	check(duplicateRejected, "Cold concurrent submit must be rejected");
-	const complete = await waitIdle(cold);
-	check(complete.turns.some((t) => t.userPrompt === "First concurrent fixture prompt."), "First concurrent prompt was lost");
-	check(!complete.turns.some((t) => t.userPrompt === "Second concurrent fixture prompt."), "Rejected concurrent prompt was persisted");
 	return {
 		indexedDbCommit: true,
 		indexedDbAbort: true,

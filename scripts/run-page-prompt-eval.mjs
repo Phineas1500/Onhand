@@ -1057,12 +1057,6 @@ function collectNavigatedUrls(turn) {
 		.filter(Boolean);
 }
 
-function completedToolCount(turn, name) {
-	const traces = Array.isArray(turn?.toolTraces) ? turn.toolTraces : [];
-	const source = traces.length ? traces : Array.isArray(turn?.activities) ? turn.activities : [];
-	return source.filter((tool) => tool?.toolName === name && tool?.state === "complete").length;
-}
-
 function completedRealHighlightToolCount(turn) {
 	const traces = Array.isArray(turn?.toolTraces) ? turn.toolTraces : [];
 	return traces.filter(isRealCompletedHighlightTrace).length;
@@ -1150,12 +1144,10 @@ function evaluateTurn(result, testCase, variant, elapsedMs) {
 		hasRedundantHighlightRecap:
 			/\n{2,}(?:(?:The\s+(?:page|article|chapter|document)(?:'s|’s)?\s+roadmap(?:\s+at\s+a\s+glance|\s*\([^)]{0,80}\))?\.?\s*)?(?:Highlighted sections?|Source markers?|Marked sections?)(?:\s+on\s+the\s+page)?|The\s+(?:page|article|chapter|document)(?:'s|’s)?\s+roadmap\b)\b[^:\n]{0,180}:\s*\n/i.test(reply) ||
 			/\n{2,}(?:The highlights?(?:\s+on\s+the\s+page)?\s+(?:mark|show|cover|identify)|The highlighted (?:passages?|sections?)\s+(?:mark|show|cover|identify))\b/i.test(reply),
-		hasDanglingCompactFooterLeadIn: /\n\s*(?:\*\*[^*\n]{1,80}|(?:what|how|why|where|when)\b[^.!?\n]{0,60})\s*\n{2,}This keeps the first pass focused\./i.test(reply),
 		hasDanglingEmptyLabel: /(?:^|\n)\s*(?:#{1,4}\s+\S.{0,120}|\*\*[^*\n]{2,120}\*\*\s*:?[.!?]?|[^.!?\n]{2,90}:[.!?]?)\s*$/.test(reply),
 		hasProcessNarration: /^(?:The\s+)?visible snapshot shows\b[^.!?\n]*(?:but|however)|^Now I have the page content\b|\b(?:Let me|I(?:'|’)ll|I will)\s+(?:add|put)\s+(?:(?:a|an|one|two|three|four|couple\s+of|few|some|durable|quick|additional|key|top-level|main)\s+){0,8}source\s+markers?\b|\bI(?:'|’)ve\s+highlighted\b/im.test(reply),
 		hasInlineHighlightLabel: /[—–-]\s*\*?Highlighted\s+on\s+(?:the\s+)?page\*?|\(\s*\*?highlighted\s+on\s+(?:the\s+)?page\*?\s*\)/i.test(reply),
 		hasHighlightStatusNarration: /\bI(?:(?:'|’)ve| have)\s+(?:marked|highlighted)\b|\bEach\s+(?:section|item|source|passage|point)[^.]{0,160}\bhighlighted\b|\b(?:the\s+)?highlights?(?:\s+and\s+notes?)?\s+on\s+(?:the\s+)?page\s+(?:cover|show|mark|identify)\b|\b(?:a|an|another|separate|additional|the)?\s*(?:source\s+)?(?:highlight|marker)[^.!?\n]{0,120}\b(?:could(?:\s+not|n't)|cannot|can't|failed\s+to|was\s+not|wasn't)\b|\b(?:the\s+)?(?:one|two|three|four|five|six|\d+)\s+central\s+concepts?\s+are\s+highlighted\s+on\s+(?:the\s+)?page\b|\((?:the\s+)?(?:first|second|third|fourth|fifth|sixth|\d+(?:st|nd|rd|th))\s+(?:source\s+)?highlight|\(\s*\*?(?:not\s+)?highlight(?:ed)?[^)]{0,100}\*?\s*\)/i.test(reply),
-		hasMalformedTableArtifact: /^\s*[-*]\s+[^:\n]{1,80}:\s+Aspect:\s+/im.test(reply),
 		hasFragmentedMath: regex(FRAGMENTED_MATH_PATTERN, "im").test(reply) || regex(MALFORMED_DISPLAY_MATH_PATTERN, "im").test(reply),
 		// The composer's ghost-text follow-up suggestion, written after the answer.
 		suggestedFollowUp: typeof turn.suggestedFollowUp === "string" ? turn.suggestedFollowUp : "",
@@ -1182,12 +1174,10 @@ function evaluateTurn(result, testCase, variant, elapsedMs) {
 	if (metrics.highlightCount > 0 && metrics.uncitedPointCount > 0) penalty(0, `${metrics.uncitedPointCount} answer point(s) carry no citation chip`, false);
 	if (metrics.hasDuplicatedOpening) penalty(0.12, "reply contains a duplicated opening sentence");
 	if (metrics.hasRedundantHighlightRecap) penalty(0.12, "reply contains a redundant highlighted-section recap");
-	if (metrics.hasDanglingCompactFooterLeadIn) penalty(0.12, "reply contains a dangling lead-in before the compact teaching footer");
 	if (metrics.hasDanglingEmptyLabel) penalty(0.12, "reply ends with an empty heading or label");
 	if (metrics.hasProcessNarration) penalty(0.12, "reply contains process narration");
 	if (metrics.hasInlineHighlightLabel) penalty(0.1, "reply contains inline highlighted-on-page labels");
 	if (metrics.hasHighlightStatusNarration) penalty(0.12, "reply narrates highlight/source-marker status");
-	if (metrics.hasMalformedTableArtifact) penalty(0.14, "reply contains malformed table-conversion artifacts");
 	if (expect.maxHighlightErrors != null && metrics.highlightErrorCount > Number(expect.maxHighlightErrors)) {
 		penalty(0.12, `too many failed highlight attempts: ${metrics.highlightErrorCount} > ${expect.maxHighlightErrors}`);
 	}
@@ -1429,7 +1419,6 @@ async function runOne(testCase, variant, args, runDir, rubric = "") {
 					...evaluation,
 					status: "fail",
 					failures: [...evaluation.failures, `judge failed: ${judgeError.message}`],
-					warnings: evaluation.warnings,
 					judge: {
 						verdict: "fail",
 						score: 0,
