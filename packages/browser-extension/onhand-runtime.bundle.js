@@ -94833,30 +94833,27 @@ async function shrinkImageDataUrl(dataUrl, maxEdge = Infinity, maxChars = Infini
     const { width, height } = dimensions;
     const canvas = new OffscreenCanvas(width, height);
     const context = canvas.getContext("2d", { willReadFrequently: true });
-    const draw = (ground) => {
-      context.clearRect(0, 0, width, height);
+    const putOnWhite = () => {
+      context.globalCompositeOperation = "destination-over";
       context.fillStyle = "#fff";
-      if (ground) context.fillRect(0, 0, width, height);
-      context.drawImage(image, 0, 0, width, height);
-    };
-    const encode3 = (type, quality) => {
-      draw(type === "image/jpeg");
-      return canvas.convertToBlob({ type, quality });
+      context.fillRect(0, 0, width, height);
+      context.globalCompositeOperation = "source-over";
     };
     const chars = (blob) => blob.size * 4 / 3;
-    const jpeg = await encode3("image/jpeg", MODEL_IMAGE_JPEG_QUALITY);
+    context.drawImage(image, 0, 0, width, height);
+    const jpeg = await canvas.convertToBlob({ type: "image/jpeg", quality: MODEL_IMAGE_JPEG_QUALITY });
     if (size <= maxChars && chars(jpeg) > (png ? size / 2 : size)) return dataUrl;
-    if (png) {
-      draw(false);
-      if (await jpegLosesColors(context, width, height, jpeg)) {
-        if (size <= maxChars) return dataUrl;
-        for (const type of ["image/png", "image/jpeg"]) {
-          const exact = await encode3(type, 1);
-          if (chars(exact) <= maxChars) return await blobToDataUrl(exact, type);
-        }
-      }
+    if (png) putOnWhite();
+    if (!png || !await jpegLosesColors(context, width, height, jpeg)) return await blobToDataUrl(jpeg);
+    if (size <= maxChars) return dataUrl;
+    for (const type of ["image/png", "image/jpeg"]) {
+      context.clearRect(0, 0, width, height);
+      context.drawImage(image, 0, 0, width, height);
+      if (type === "image/jpeg") putOnWhite();
+      const exact = await canvas.convertToBlob({ type, quality: 1 });
+      if (chars(exact) <= maxChars) return await blobToDataUrl(exact, type);
     }
-    return await blobToDataUrl(jpeg);
+    return await blobToDataUrl(await canvas.convertToBlob({ type: "image/jpeg", quality: MODEL_IMAGE_JPEG_QUALITY }));
   } finally {
     image?.close?.();
   }

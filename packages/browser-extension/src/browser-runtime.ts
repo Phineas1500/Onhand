@@ -10367,8 +10367,7 @@ async function compressImageDataUrlForFreeTier(dataUrl: string) {
 // JPEG stores colours at half the resolution. Thin coloured lines and small coloured text lose
 // theirs that way, and the text also its shape. True when that shows: when in one tile of 64 x 16
 // pixels, about a word, 12 pixels are off by more than 96 in red, green and blue together.
-// In photos, scans and black print hardly any is. The context holds the picture without a ground, so
-// that see-through pixels, which the JPEG shows white, count as well.
+// In photos, scans and black print hardly any is. The context holds the picture.
 async function jpegLosesColors(context: any, width: number, height: number, blob: Blob) {
 	const jpeg = await createImageBitmap(blob);
 	context.globalCompositeOperation = "difference";
@@ -10401,31 +10400,29 @@ async function shrinkImageDataUrl(dataUrl: string, maxEdge = Infinity, maxChars 
 		const { width, height } = dimensions;
 		const canvas = new OffscreenCanvas(width, height);
 		const context: any = canvas.getContext("2d", { willReadFrequently: true });
-		const draw = (ground: boolean) => {
-			context.clearRect(0, 0, width, height);
+		const putOnWhite = () => {
+			context.globalCompositeOperation = "destination-over";
 			context.fillStyle = "#fff";
-			if (ground) context.fillRect(0, 0, width, height);
-			context.drawImage(image, 0, 0, width, height);
-		};
-		const encode = (type: string, quality: number) => {
-			draw(type === "image/jpeg");
-			return canvas.convertToBlob({ type, quality });
+			context.fillRect(0, 0, width, height);
+			context.globalCompositeOperation = "source-over";
 		};
 		const chars = (blob: Blob) => (blob.size * 4) / 3;
-		const jpeg = await encode("image/jpeg", MODEL_IMAGE_JPEG_QUALITY);
+		context.drawImage(image, 0, 0, width, height);
+		const jpeg = await canvas.convertToBlob({ type: "image/jpeg", quality: MODEL_IMAGE_JPEG_QUALITY });
 		if (size <= maxChars && chars(jpeg) > (png ? size / 2 : size)) return dataUrl;
-		if (png) {
-			draw(false);
-			if (await jpegLosesColors(context, width, height, jpeg)) {
-				if (size <= maxChars) return dataUrl;
-				// Too large for the provider. A PNG of fewer pixels keeps the colours, and so does a JPEG of quality 1.
-				for (const type of ["image/png", "image/jpeg"]) {
-					const exact = await encode(type, 1);
-					if (chars(exact) <= maxChars) return await blobToDataUrl(exact, type);
-				}
-			}
+		// See-through pixels are black in a JPEG. Compared with white they count as lost as well.
+		if (png) putOnWhite();
+		if (!png || !(await jpegLosesColors(context, width, height, jpeg))) return await blobToDataUrl(jpeg);
+		if (size <= maxChars) return dataUrl;
+		// Too large for the provider. A PNG of fewer pixels keeps the colours, and so does a JPEG of quality 1.
+		for (const type of ["image/png", "image/jpeg"]) {
+			context.clearRect(0, 0, width, height);
+			context.drawImage(image, 0, 0, width, height);
+			if (type === "image/jpeg") putOnWhite();
+			const exact = await canvas.convertToBlob({ type, quality: 1 });
+			if (chars(exact) <= maxChars) return await blobToDataUrl(exact, type);
 		}
-		return await blobToDataUrl(jpeg);
+		return await blobToDataUrl(await canvas.convertToBlob({ type: "image/jpeg", quality: MODEL_IMAGE_JPEG_QUALITY }));
 	} finally {
 		image?.close?.();
 	}

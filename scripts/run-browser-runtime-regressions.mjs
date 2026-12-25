@@ -1654,7 +1654,7 @@ function installPictureStubs(state) {
 				clearRect: () => { layers = []; },
 				fillRect: () => {
 					assert.equal(context.fillStyle, "#fff");
-					layers.push({ at: () => [255, 255, 255, 1] });
+					layers[context.globalCompositeOperation === "destination-over" ? "unshift" : "push"]({ at: () => [255, 255, 255, 1] });
 				},
 				drawImage: (image) => { layers.push({ at: image.at, mode: context.globalCompositeOperation }); },
 				getImageData: () => {
@@ -1741,8 +1741,8 @@ async function assertPicturesGoOutSmall() {
 
 		// What a JPEG would spoil stays exact, however large it is, unless the provider refuses it.
 		const line = (x, y) => (y === 41 && x < 200 ? [214, 39, 40, 1] : [255, 255, 255, 1]);
-		const words = (x, y) => (x >= 70 && x < 85 && y >= 82 && y < 90 && x % 3 === 0 ? [0, 220, 120, 1] : [60, 100, 170, 1]);
-		const seeThrough = (x, y) => [255, 255, 255, y % 20 < 8 && x % 3 === 0 ? 1 : 0];
+		const words = (x, y) => (x >= 70 && x < 85 && y >= 82 && y < 86 && x % 3 === 0 ? [0, 220, 120, 1] : [60, 100, 170, 1]);
+		const seeThrough = (x, y) => [255, 255, 255, y % 20 < 8 && x % 3 === 1 ? 1 : 0];
 		for (const [label, paint] of [
 			["a thin red line", line],
 			["one small green word on blue", words],
@@ -1774,6 +1774,9 @@ async function assertPicturesGoOutSmall() {
 		bytes.full = 6_000_000;
 		assert.deepEqual(await tooLarge(claude), ["image/jpeg", 8_000_000]);
 		assert.deepEqual(await tooLarge(routedClaude), ["image/jpeg", 80_000]);
+		state.paint = seeThrough;
+		assert.deepEqual(await tooLarge(routedClaude), ["image/jpeg", 80_000]);
+		assert.deepEqual(state.encoded.at(-1).corner, [255, 255, 255, 1], "a see-through picture should get a white ground, not a black one");
 
 		// 300,000 bytes are 400,000 characters.
 		Object.assign(state, { size: { width: 320, height: 200 }, paint: photo, bytes: () => 300_000 });
