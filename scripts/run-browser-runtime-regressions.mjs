@@ -18,6 +18,7 @@ import { runHighlightRefusalRegressions } from "./lib/highlight-refusal-regressi
 import { runStalledTurnRegressions } from "./lib/stalled-turn-regressions.mjs";
 import { runTurnLengthRegressions } from "./lib/turn-length-regressions.mjs";
 import { runModelCallTimingRegressions } from "./lib/model-call-timing-regressions.mjs";
+import { runFreeUploadRegressions } from "./lib/free-upload-regressions.mjs";
 import { runStaleHighlightRegressions } from "./lib/stale-highlight-regressions.mjs";
 import { runChangedPageRegressions } from "./lib/changed-page-regressions.mjs";
 import { runMissedQuoteRegressions } from "./lib/missed-quote-regressions.mjs";
@@ -725,15 +726,16 @@ async function assertDecisionsIntentClassifier() {
 	installChromeStorageStub();
 	Object.assign(globalThis.chrome.storage.local.data, { onhandFreeTierBaseUrl: "https://free.example.test/v1", onhandFreeTierToken: "oft_fixture_token" });
 	const freeEndpoint = await test.resolveDecisionsEndpointForTest({ aiProvider: "onhand-free", aiApiKeys: {} });
-	assert.deepEqual(freeEndpoint, { url: "https://free.example.test/v1/decisions", headers: { Authorization: "Bearer oft_fixture_token" } });
+	assert.deepEqual(freeEndpoint, { url: "https://free.example.test/v1/decisions", headers: { Authorization: "Bearer oft_fixture_token" }, freeTier: true });
 	const freeCalls = [];
 	await test.classifyPromptIntentWithDecisionsForTest(freeEndpoint, "summarize this", null, undefined, async (url, init) => {
 		freeCalls.push({ url, init });
 		return new Response(JSON.stringify(answers()), { status: 200 });
 	});
 	assert.equal(freeCalls[0].url, "https://free.example.test/v1/decisions");
-	assert.equal(freeCalls[0].init.headers.Authorization, "Bearer oft_fixture_token");
-	assert.equal(freeCalls[0].init.headers["OpenAI-Safety-Identifier"], undefined, "the free-tier server holds the OpenAI side");
+	const freeHeaders = new Headers(freeCalls[0].init.headers);
+	assert.equal(freeHeaders.get("Authorization"), "Bearer oft_fixture_token");
+	assert.equal(freeHeaders.get("OpenAI-Safety-Identifier"), null, "the free-tier server holds the OpenAI side");
 	assert.deepEqual(await test.resolveDecisionsEndpointForTest({ aiProvider: "openai-codex", aiApiKeys: { openai: "sk-platform" } }),
 		{ url: "https://api.openai.com/v1/decisions", headers: { Authorization: "Bearer sk-platform", "OpenAI-Safety-Identifier": "onhand-browser-extension" } });
 	assert.equal(await test.resolveDecisionsEndpointForTest({ aiProvider: "anthropic", aiApiKeys: { openai: "sk-platform" } }), null);
@@ -15659,6 +15661,7 @@ async function main() {
 	await assertRejectedKeysAndFreeTierRegionAreExplained();
 	await assertConcurrentFreeTierRegistrationsShareOneDevice();
 	await assertFreeTierUsageIsKeptForTheSidePanel();
+	await runFreeUploadRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
 	await assertOAuthSignInSharesOneTabAndRecordsTimeoutPage();
 	await assertSelectionFormatting();
 	await assertDocumentReviewMarkupLane();

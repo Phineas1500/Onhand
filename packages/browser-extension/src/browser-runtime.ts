@@ -3530,6 +3530,48 @@ async function buildFreeTierModel() {
 	};
 }
 
+// Every Onhand Free model call uploads the whole conversation, and on a slow
+// connection that was most of an answer's wait (ONH-78). So the JSON goes
+// gzipped, about a quarter of its size. A body this short fits in a packet or
+// two either way and goes as it is.
+const FREE_TIER_PACK_MIN_CHARS = 2_000;
+// Whether packed bodies get through, until the extension's worker next starts.
+// "no" once the server has turned one down, or when none had been answered yet,
+// one got no reply at all ("doubtful") and the plain request after it did:
+// something on the way may drop them.
+let freeTierPacking: "untried" | "yes" | "doubtful" | "no" = "untried";
+
+// Whether the server could not read a packed body: one from before packed
+// bodies takes it for broken JSON, a newer one says 415. Either way it refused
+// before counting the request or sending it on, so asking again costs nothing.
+async function refusedPackedBody(response: Response) {
+	if (response.status === 415) return true;
+	if (response.status !== 400) return false;
+	const data: any = await response.clone().json().catch(() => null);
+	return data?.error?.message === "Request body must be JSON.";
+}
+
+async function fetchFreeTierPacked(input: RequestInfo | URL, init: RequestInit = {}, send: typeof fetch = fetch): Promise<Response> {
+	const json = init.body;
+	if (freeTierPacking === "no" || typeof json !== "string" || json.length < FREE_TIER_PACK_MIN_CHARS) return await send(input, init);
+	if (freeTierPacking === "doubtful") {
+		freeTierPacking = "untried";
+		const response = await send(input, init);
+		freeTierPacking = "no";
+		return response;
+	}
+	const packed = await new Response(new Blob([json]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer();
+	const headers = new Headers(init.headers);
+	headers.set("Content-Encoding", "gzip");
+	const response = await send(input, { ...init, headers, body: packed }).catch((error) => {
+		if (freeTierPacking === "untried" && !init.signal?.aborted) freeTierPacking = "doubtful";
+		throw error;
+	});
+	const refused = await refusedPackedBody(response);
+	freeTierPacking = refused ? "no" : "yes";
+	return refused ? await send(input, init) : response;
+}
+
 async function readReviewSnoozes(): Promise<Record<string, string>> {
 	const stored = await chrome.storage.local.get({ [REVIEW_SNOOZE_STORAGE_KEY]: {} });
 	const snoozes = stored[REVIEW_SNOOZE_STORAGE_KEY];
@@ -9560,6 +9602,7 @@ function readDecisionsIntentAnswers(body: any) {
 interface DecisionsEndpoint {
 	url: string;
 	headers: Record<string, string>;
+	freeTier?: boolean;
 }
 
 function openAIDecisionsEndpoint(apiKey: string): DecisionsEndpoint {
@@ -9569,12 +9612,13 @@ function openAIDecisionsEndpoint(apiKey: string): DecisionsEndpoint {
 async function postDecisions(endpoint: DecisionsEndpoint | string, body: unknown, timeoutMs: number, signal?: AbortSignal, fetcher: typeof fetch = decisionsFetchForTest || fetch) {
 	const target = typeof endpoint === "string" ? openAIDecisionsEndpoint(endpoint) : endpoint;
 	const timeout = AbortSignal.timeout(timeoutMs);
-	const response = await fetcher(target.url, {
+	const request = {
 		method: "POST",
 		headers: { ...target.headers, "Content-Type": "application/json" },
 		body: JSON.stringify(body),
 		signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-	});
+	};
+	const response = target.freeTier ? await fetchFreeTierPacked(target.url, request, fetcher) : await fetcher(target.url, request);
 	// Never copy the provider's error text: it is not needed and could echo request data.
 	if (!response.ok) throw new Error(`Decisions request failed (HTTP ${response.status})`);
 	return await response.json();
@@ -9674,7 +9718,7 @@ async function resolveDecisionsEndpoint(settings: RuntimeSettings): Promise<Deci
 	if (settings.aiProvider === ONHAND_FREE_PROVIDER) {
 		try {
 			const [baseUrl, token, quotaBypassSecret] = await Promise.all([getFreeTierBaseUrl(), getOrRegisterFreeTierToken(), getFreeTierQuotaBypassSecret()]);
-			return { url: `${baseUrl}/decisions`, headers: { Authorization: `Bearer ${token}`, ...(quotaBypassSecret ? { [ONHAND_FREE_QUOTA_BYPASS_HEADER]: quotaBypassSecret } : {}) } };
+			return { url: `${baseUrl}/decisions`, headers: { Authorization: `Bearer ${token}`, ...(quotaBypassSecret ? { [ONHAND_FREE_QUOTA_BYPASS_HEADER]: quotaBypassSecret } : {}) }, freeTier: true };
 		} catch {
 			return null;
 		}
@@ -15046,7 +15090,9 @@ function firstReplyLimitFor(model: any): ((requestBytes: number) => number) | nu
 	return model?.provider === ONHAND_FREE_PROVIDER ? modelFirstReplyTimeoutMs : null;
 }
 
-// The bytes a request will put on the wire, near enough: its JSON as UTF-8.
+// The bytes a request puts on the wire at most: its JSON as UTF-8. An Onhand
+// Free call goes packed, at about a quarter of this, but one that a server
+// turns down is sent again whole (fetchFreeTierPacked) within the same limit.
 // A request that cannot be measured counts as too large to hurry.
 function modelRequestBytes(payload: unknown) {
 	try {
@@ -15224,6 +15270,7 @@ function streamOnhandProvider(model: any, context: any, options: any = {}) {
 	const baseOptions = {
 		...telemetryOptions,
 		identity: ONHAND_CLIENT_IDENTITY,
+		...(effectiveModel?.provider === ONHAND_FREE_PROVIDER ? { fetch: fetchFreeTierPacked } : {}),
 		// "short" lets pi-ai pass the session id as the prompt cache key so
 		// providers route the loop's repeated prefixes to the same cache
 		// shard; tool loops are mostly cache hits.
