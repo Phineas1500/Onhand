@@ -90261,6 +90261,25 @@ async function buildFreeTierModel() {
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
   };
 }
+var FREE_TIER_PACK_MIN_CHARS = 2e3;
+var freeTierReadsPacked = true;
+async function refusedPackedBody(response) {
+  if (response.status === 415) return true;
+  if (response.status !== 400) return false;
+  const data = await response.clone().json().catch(() => null);
+  return data?.error?.message === "Request body must be JSON.";
+}
+async function fetchFreeTierPacked(input, init2 = {}, send = fetch) {
+  const json2 = init2.body;
+  if (!freeTierReadsPacked || typeof json2 !== "string" || json2.length < FREE_TIER_PACK_MIN_CHARS) return await send(input, init2);
+  const packed = await new Response(new Blob([json2]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer();
+  const headers = new Headers(init2.headers);
+  headers.set("Content-Encoding", "gzip");
+  const response = await send(input, { ...init2, headers, body: packed });
+  if (!await refusedPackedBody(response)) return response;
+  freeTierReadsPacked = false;
+  return await send(input, init2);
+}
 async function readReviewSnoozes() {
   const stored = await chrome.storage.local.get({ [REVIEW_SNOOZE_STORAGE_KEY]: {} });
   const snoozes = stored[REVIEW_SNOOZE_STORAGE_KEY];
@@ -94221,12 +94240,13 @@ function openAIDecisionsEndpoint(apiKey) {
 async function postDecisions(endpoint, body, timeoutMs, signal, fetcher = decisionsFetchForTest || fetch) {
   const target = typeof endpoint === "string" ? openAIDecisionsEndpoint(endpoint) : endpoint;
   const timeout = AbortSignal.timeout(timeoutMs);
-  const response = await fetcher(target.url, {
+  const request2 = {
     method: "POST",
     headers: { ...target.headers, "Content-Type": "application/json" },
     body: JSON.stringify(body),
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout
-  });
+  };
+  const response = target.freeTier ? await fetchFreeTierPacked(target.url, request2, fetcher) : await fetcher(target.url, request2);
   if (!response.ok) throw new Error(`Decisions request failed (HTTP ${response.status})`);
   return await response.json();
 }
@@ -94292,7 +94312,7 @@ async function resolveDecisionsEndpoint(settings2) {
   if (settings2.aiProvider === ONHAND_FREE_PROVIDER) {
     try {
       const [baseUrl, token, quotaBypassSecret] = await Promise.all([getFreeTierBaseUrl(), getOrRegisterFreeTierToken(), getFreeTierQuotaBypassSecret()]);
-      return { url: `${baseUrl}/decisions`, headers: { Authorization: `Bearer ${token}`, ...quotaBypassSecret ? { [ONHAND_FREE_QUOTA_BYPASS_HEADER]: quotaBypassSecret } : {} } };
+      return { url: `${baseUrl}/decisions`, headers: { Authorization: `Bearer ${token}`, ...quotaBypassSecret ? { [ONHAND_FREE_QUOTA_BYPASS_HEADER]: quotaBypassSecret } : {} }, freeTier: true };
     } catch {
       return null;
     }
@@ -98575,6 +98595,7 @@ function streamOnhandProvider(model2, context, options = {}) {
   const baseOptions = {
     ...telemetryOptions,
     identity: ONHAND_CLIENT_IDENTITY,
+    ...effectiveModel?.provider === ONHAND_FREE_PROVIDER ? { fetch: fetchFreeTierPacked } : {},
     // "short" lets pi-ai pass the session id as the prompt cache key so
     // providers route the loop's repeated prefixes to the same cache
     // shard; tool loops are mostly cache hits.

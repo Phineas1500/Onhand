@@ -1,5 +1,6 @@
 import "./lib/skip-idle-time.mjs"; // first, so everything after it uses the test clock
 import assert from "node:assert/strict";
+import { brotliCompressSync, gzipSync } from "node:zlib";
 import worker, { __freeTierTest } from "../workers/free-tier/src/index.mjs";
 
 import { FREE_TIER_MODEL, OPENAI_CHAT_URL, OPENAI_DECISIONS_URL, MAX_OUTPUT_TOKENS, prepareOpenAIRequestBody, openAIUsageCost, prepareDecisionsRequestBody, decisionsUsageCost } from "../workers/free-tier/src/openai-upstream.mjs";
@@ -599,7 +600,96 @@ try {
 			assert.ok(upFront.events.some((event) => event.indexes[0] === name && event.blobs[14] === "region_unavailable"), name);
 		}
 	}
-	console.log("Free-tier worker regressions: PASS (routing, streaming/JSON/cancel/error accounting, concurrency, idempotency, reconciliation, midnight, bypass, binding failure, decisions, region fallback, region refusal)");
+	// Packed (gzip) bodies on the two routes the extension packs: read like the
+	// same body sent plain, held to the same limit, and refused before anything
+	// is counted or set aside when they cannot be read.
+	{
+		const f = fixture();
+		const ledger = f.env.FREE_TIER_COST_LEDGER.getByName(day);
+		const used = async () => [await ledger.usage({ day, dailyKey: `use:${token}:${day}`, accountKey: "", extraKey: "" }), await ledger.spend(day), (await ledger.storage.list({ prefix: "active" })).size];
+		const chat = (content) => JSON.stringify({ model: FREE_TIER_MODEL, stream: true, messages: [{ role: "user", content }] });
+		const decisions = JSON.stringify({ model: FREE_TIER_MODEL, input: "fixture ".repeat(400), questions: [{ type: "predicate", name: "teaching", instructions: "Is it?" }] });
+		let sent = [];
+		globalThis.fetch = async (url, init) => {
+			sent.push(init.body);
+			return String(url) === OPENAI_DECISIONS_URL ? Response.json({ answers: [], usage: { input_tokens: 10 } }) : providerResponse(completionPayload(0));
+		};
+		const post = async (path, body, encoding) => {
+			sent = [];
+			f.events.length = 0;
+			const response = await worker.fetch(new Request(`https://worker.test${path}`, { method: "POST", body,
+				headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", ...(encoding ? { "Content-Encoding": encoding } : {}) } }), f.env, f.ctx);
+			const text = await response.text();
+			await f.flush();
+			return { status: response.status, error: response.ok ? null : JSON.parse(text).error, sent, events: [...f.events] };
+		};
+		for (const [path, body, refusal, tooLong] of [
+			["/v1/chat/completions", chat("Page text, 日本語, 😀. ".repeat(6000)), "chat_request_rejected", chat("a".repeat(MAX_BODY_BYTES))],
+			["/v1/decisions", decisions, "decisions_denied", JSON.stringify({ input: "a".repeat(64_000) })],
+		]) {
+			const plain = await post(path, body);
+			const packed = await post(path, gzipSync(body), "gzip");
+			assert.deepEqual([plain.status, packed.status], [200, 200], path);
+			assert.deepEqual(packed.sent, plain.sent, `${path}: the provider gets the same request`);
+			const sizes = (events) => events.filter((event) => event.indexes[0] === "chat_upstream_response").map((event) => event.doubles[3]);
+			assert.deepEqual(sizes(packed.events), path === "/v1/decisions" ? [] : [body.length], "the recorded size is the unpacked one");
+			assert.deepEqual(sizes(packed.events), sizes(plain.events));
+			assert.equal((await post(path, body, "identity")).status, 200);
+
+			const before = await used();
+			const whole = gzipSync(body);
+			const damaged = Buffer.from(whole);
+			damaged[whole.length >> 1] ^= 0xff;
+			for (const [name, sentBody, encoding] of [
+				["nothing", new Uint8Array(0), "gzip"], ["cut in the header", whole.subarray(0, 5), "gzip"], ["cut in half", whole.subarray(0, whole.length >> 1), "gzip"],
+				["cut in the checksum", whole.subarray(0, -1), "gzip"], ["damaged", damaged, "gzip"], ["plain, called gzip", body, "gzip"],
+				["Brotli", brotliCompressSync(body), "br"], ["gzip in gzip", gzipSync(whole), "gzip, gzip"],
+			]) {
+				const refused = await post(path, sentBody, encoding);
+				assert.equal(refused.status, 415, `${path}: ${name}`);
+				assert.equal(refused.error.message, "Request body must be plain or gzipped JSON.");
+				assert.deepEqual(refused.sent, [], `${path}: ${name} never reaches the provider`);
+				assert.deepEqual(refused.events.map((event) => [event.indexes[0], event.doubles[1], event.blobs[14]]), [[refusal, 415, "body_encoding"]], name);
+			}
+			// Unpacked once and no more: what is inside is then not JSON.
+			for (const twice of [await post(path, gzipSync(whole), "gzip"), await post(path, gzipSync("{not json"), "gzip"), await post(path, "{not json")]) {
+				assert.deepEqual([twice.status, twice.error.message], [400, "Request body must be JSON."]);
+			}
+			// The limit is on the text, the same number either way.
+			const [longPlain, longPacked] = [await post(path, tooLong), await post(path, gzipSync(tooLong), "gzip")];
+			assert.deepEqual([longPlain.status, longPacked.status], [413, 413], path);
+			assert.deepEqual(longPacked.error, longPlain.error);
+			assert.deepEqual(await used(), before, `${path}: a refused body is not counted, sets nothing aside and holds no place`);
+			assert.equal((await post(path, gzipSync(body), "gzip")).status, 200, `${path}: the next good request goes through`);
+		}
+		const limit = chat("é".repeat(MAX_BODY_BYTES - chat("").length));
+		assert.equal(limit.length, MAX_BODY_BYTES);
+		assert.equal((await post("/v1/chat/completions", gzipSync(limit), "gzip")).status, 200, "counted in characters, not bytes, as a plain body is");
+		assert.equal((await post("/v1/chat/completions", gzipSync(`${limit} `), "gzip")).status, 413);
+
+		// A body that unpacks to far more than the limit is unpacked no further
+		// than the limit. workerd's unpacker does its work inside the write and
+		// keeps the result, so what counts is how much it is given: this one does
+		// the same, 1,000 bytes for each. (The runtime suite has a real one.)
+		const RealDecompressionStream = globalThis.DecompressionStream;
+		let given = 0;
+		globalThis.DecompressionStream = class {
+			constructor() {
+				let unpacked;
+				this.readable = new ReadableStream({ start(controller) { unpacked = controller; } });
+				this.writable = new WritableStream({ write(chunk) { given += chunk.length; unpacked.enqueue(new Uint8Array(chunk.length * 1000).fill(65)); }, close() { unpacked.close(); } });
+			}
+		};
+		try {
+			assert.equal((await post("/v1/chat/completions", new Uint8Array(200_000), "gzip")).status, 413);
+			assert.ok(given <= 8192, `only the start of it is unpacked: ${given} of 200000 bytes`);
+		} finally {
+			globalThis.DecompressionStream = RealDecompressionStream;
+		}
+		const preflight = await worker.fetch(new Request("https://worker.test/v1/decisions", { method: "OPTIONS" }), f.env, f.ctx);
+		assert.match(preflight.headers.get("Access-Control-Allow-Headers"), /\bContent-Encoding\b/);
+	}
+	console.log("Free-tier worker regressions: PASS (routing, streaming/JSON/cancel/error accounting, concurrency, idempotency, reconciliation, midnight, bypass, binding failure, decisions, region fallback, region refusal, packed bodies)");
 } finally {
 	globalThis.fetch = originalFetch;
 	Date.now = originalDateNow;

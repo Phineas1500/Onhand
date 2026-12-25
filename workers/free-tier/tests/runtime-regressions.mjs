@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { gzipSync } from "node:zlib";
 import { build } from "esbuild";
 
 export async function runLocalWorkerRegressions(modulePath) {
@@ -281,7 +282,25 @@ async function runLocalWorkerAttempt(modulePath, day) {
 		assert.equal(refusedDecision.status, 429);
 		assert.equal((await refusedDecision.json()).error.code, "new_device_cost_cap");
 		assert.equal((await decisions(request())).status, 200);
-		console.log("Local workerd SQLite Durable Object integration: PASS (parallel updates, idempotency, legacy import, restart persistence, RPC, cap enforcement, SSE/JSON accounting, HTTP disconnect accounting, repeated diagnostics events, new devices' part of the day, pre-header disconnect slot release, alarm reconciliation)");
+		// Packed bodies through workerd's own unpacker, over its own socket. 200 MB
+		// packed into 194 KB gets the answer a plain body over the limit gets, on
+		// a connection that then carries the next request.
+		const packed = (path, body) => fetch(new URL(path, directUrl), { method: "POST", body,
+			headers: { Authorization: "Bearer oft_fixture", "Content-Type": "application/json", "Content-Encoding": "gzip" } });
+		const chatText = chatBody(`free-usage-fixture ${"page text, 日本語 ".repeat(20_000)}`).body;
+		const decisionsText = JSON.stringify({ model: "gpt-6-luna", input: "fixture ".repeat(400), questions: [{ type: "predicate", name: "teaching", instructions: "Is it?" }] });
+		const bomb = gzipSync(Buffer.alloc(200_000_000, 65));
+		assert.ok(bomb.length < 200_000);
+		for (const [path, text] of [["/v1/chat/completions", chatText], ["/v1/decisions", decisionsText]]) {
+			const whole = gzipSync(text);
+			for (const [name, body, status] of [["a good one", whole, 200], ["cut in half", whole.subarray(0, whole.length >> 1), 415], ["cut in the checksum", whole.subarray(0, -1), 415],
+				["plain, called gzip", text, 415], ["200 MB in 194 KB", bomb, 413], ["the next good one", whole, 200]]) {
+				const answered = await packed(path, body);
+				assert.equal(answered.status, status, `${path}: ${name}: ${await answered.clone().text()}`);
+				await answered.text();
+			}
+		}
+		console.log("Local workerd SQLite Durable Object integration: PASS (parallel updates, idempotency, legacy import, restart persistence, RPC, cap enforcement, SSE/JSON accounting, HTTP disconnect accounting, repeated diagnostics events, new devices' part of the day, pre-header disconnect slot release, alarm reconciliation, packed bodies)");
 	} finally {
 		await mf.dispose();
 	}

@@ -42,6 +42,18 @@ key's OpenAI project and draws from its applicable API credits.
   loop. The Worker explicitly sets `reasoning_effort: "none"`, as required for
   GPT-6 Luna function calling on that endpoint. Reasoning with tools would
   require a separate Responses API migration.
+- Chat and Decisions bodies longer than 2,000 characters arrive gzipped
+  (`Content-Encoding: gzip`), because every model call of an answer carries the
+  whole conversation and sending it was most of the wait on a slow connection.
+  Plain bodies are read as before.
+  - **A body that cannot be unpacked** (another encoding, broken or cut-off
+    gzip) gets a 415 `body_encoding`, before anything is counted or set aside.
+  - **The extension's fallback:** after a 415, or the 400 "Request body must
+    be JSON." of a Worker from before packed bodies, it sends the same request
+    again plain, once, and packs nothing more until its own worker restarts.
+  - **Order:** deploy the Worker first, then release the extension. The other
+    way round still answers, with one wasted upload each time the extension's
+    worker starts.
 - Image compression, the two-image limit, and conservative 128K visual transcript
   budget remain as client resource controls, not model context limitations.
   The budget cuts material only: page text, tool results and earlier replies.
@@ -190,11 +202,13 @@ than to refuse them, and the calls are cheap (about $0.0004 each).
 - `TELEMETRY_EVENTS_PER_IP_PER_DAY` (default 1000 diagnostics events/day)
 - `ERROR_REPORTS_PER_IP_PER_DAY` (default 50 explicit error reports/day)
 - `ANSWER_FEEDBACK_PER_IP_PER_DAY` (default 30 "Not helpful" reports/day)
-- request body capped at ~2.5MB; either client output limit becomes
-  `max_completion_tokens`, clamped to 16384
+- request body capped at 2.5 million characters, counted after unpacking (a
+  gzipped body is unpacked no further than that); either client output limit
+  becomes `max_completion_tokens`, clamped to 16384
 - `POST /v1/decisions` (the extension's request classifier, about 3,500 input
   tokens or $0.0003 a turn, no output charge): text input and at most 16
-  predicate/choice/score questions for `gpt-6-luna` only, body capped at 64KB.
+  predicate/choice/score questions for `gpt-6-luna` only, body capped at 64,000
+  characters, counted the same way.
   It has its own per-device cap, `DAILY_DECISIONS_CAP` (default 400/day),
   instead of `DAILY_REQUEST_CAP`, so the classifier no longer spends one of a
   device's daily model calls per turn; it stops at `DAILY_COST_CAP_USD` and records
@@ -565,7 +579,10 @@ cost, action count, artifact count, tool step count, tool failure count,
 recovered tool failure count, final tool failure count, tool time,
 failed tool time, unpacked build (1 or 0) and earlier delivery tries
 (`double1` through `double20`; the two tool times are summed per call, so
-parallel calls can add up to more than the turn). Analytics Engine takes 20
+parallel calls can add up to more than the turn). Body bytes on
+`chat_upstream_response` and `chat_request_rejected` is the length of the
+request's JSON after unpacking, not what went over the network; for a gzipped
+body refused as too large it is how far the body was unpacked. Analytics Engine takes 20
 strings and 20 numbers per event, and both are now full.
 
 Extension prompt events also say what the turn's model calls cost, as the
