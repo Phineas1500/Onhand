@@ -1455,6 +1455,7 @@ async function assertPdfViewerShowNoteKeepsExpandedLayoutOrder() {
 	assert.match(source, /case "searchPdf":/, "PDF toolkit bridge should route full-document search");
 	assert.match(source, /case "readPdfPages":/, "PDF toolkit bridge should route page text reads");
 	assert.match(source, /case "getSelectionInfo":\s*return pdfGetSelectionInfo\(\);/, "PDF toolkit bridge should route selected-text reads");
+	assert.doesNotMatch(source, /parentBridgeToken/, "PDF viewer bridge must not trust a token supplied by an embedding page");
 	assert.match(source, /const expectedToken = await getBridgeToken\(\)/, "PDF viewer bridge commands should authorize against the session-stored token");
 	assert.match(source, /commandSourceUrl !== sourceUrl/, "PDF viewer bridge commands should be scoped to the loaded PDF URL");
 }
@@ -1558,6 +1559,7 @@ async function assertPdfMatchedTextKeepsLineBreakSpaces() {
 	range.setEnd(document.querySelector("#b").firstChild, 9);
 	assert.equal(range.toString(), "over the existing best results, includingensembles", "the raw range glues the lines");
 	assert.equal(viewer.rangeTextWithPdfBoundarySpaces(range), "over the existing best results, including ensembles", "the reported match keeps the line-break space");
+	const single = document.createRange();
 	single.setStart(document.querySelector("#a").firstChild, 0);
 	single.setEnd(document.querySelector("#a").firstChild, 9);
 	assert.equal(viewer.rangeTextWithPdfBoundarySpaces(single), "improving", "a match inside one span is unchanged");
