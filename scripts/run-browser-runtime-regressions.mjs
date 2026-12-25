@@ -10,6 +10,7 @@ import { runWelcomeOpenRegressions } from "./lib/welcome-open-regressions.mjs";
 import { runFeatureUsageRegressions } from "./lib/feature-usage-regressions.mjs";
 import { runDiagnosticsDeliveryRegressions } from "./lib/diagnostics-delivery-regressions.mjs";
 import { runSessionStorageRegressions } from "./lib/session-storage-regressions.mjs";
+import { createSessionSaveCheck, runSessionSummaryRegressions } from "./lib/session-summary-regressions.mjs";
 import { runContextMenuRegressions } from "./lib/context-menu-regressions.mjs";
 import { runSessionNotesRegressions } from "./lib/session-notes-regressions.mjs";
 import { runCodexSpeedRegressions } from "./lib/codex-speed-regressions.mjs";
@@ -30,7 +31,10 @@ import { rankPdfCorpusTextPages, searchPdfCorpus } from "../packages/browser-ext
 
 const GOOGLE_DOCS_FIXTURE_PDF_EXPORT_URL = "https://docs.google.com/document/d/onhand-fixture-doc-id/export?format=pdf";
 
+const sessionSaves = createSessionSaveCheck();
+
 function installChromeStorageStub() {
+	const checkSessionSave = sessionSaves.watch();
 	globalThis.chrome = {
 		runtime: {
 			getURL(path = "") {
@@ -52,6 +56,7 @@ function installChromeStorageStub() {
 				},
 				async set(values) {
 					Object.assign(this.data, values);
+					if (values.onhandBrowserSessions) checkSessionSave(values.onhandBrowserSessions);
 				},
 				async remove(keys) {
 					for (const key of [].concat(keys)) delete this.data[key];
@@ -15951,6 +15956,7 @@ async function assertDeletedSessionArtifactsAreRemovedWithoutDeletingSharedSourc
 
 async function main() {
 	const voiceRuntime = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+	sessionSaves.summarize = voiceRuntime.__browserRuntimeTest.summarizeSessionForTest;
 	await runSessionPageActionRestoreRegressions({ createOnhandBrowserRuntime: voiceRuntime.createOnhandBrowserRuntime });
 	await runVoiceTranscriptRegressions({ createOnhandBrowserRuntime: voiceRuntime.createOnhandBrowserRuntime,
 		buildRecentConversationContext: voiceRuntime.__browserRuntimeTest.buildRecentConversationContextForTest });
@@ -16021,6 +16027,7 @@ async function main() {
 	// After the Sentry gate check: choosing Onhand Free turns diagnostics on,
 	// and Sentry keeps the fetch it first starts with.
 	await runSessionStorageRegressions({ installChromeStorageStub, createReplayHost });
+	await runSessionSummaryRegressions({ installChromeStorageStub, createReplayHost });
 	await assertRejectedKeysAndFreeTierRegionAreExplained();
 	await assertConcurrentFreeTierRegistrationsShareOneDevice();
 	await assertFreeTierUsageIsKeptForTheSidePanel();
@@ -16126,6 +16133,7 @@ async function main() {
 	await assertExplicitPdfHandoffRunsBeforeAgentContext();
 	await assertAutomaticPdfHandoffRunsForDirectPdfBeforeAgentContext();
 	await assertFixtureResponses();
+	sessionSaves.finish();
 	console.log("Browser runtime regressions: PASS");
 }
 

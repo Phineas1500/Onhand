@@ -103,6 +103,23 @@ interface RuntimeSession {
 	connector?: { client: string; titled?: boolean; chat?: string };
 }
 
+// What is known of a stored session without reading it: enough to list it, to
+// find its due reviews and to tell whether it holds a given mark. It has no
+// turns or messages, so it cannot be taken for the session or saved as one.
+interface SessionSummary {
+	id: string;
+	updatedAt: string;
+	connector?: RuntimeSession["connector"];
+	// Left out while no concept has been learned.
+	learnerState?: LearnerState;
+	listItem: ReturnType<typeof buildSessionListItem>;
+	// Every saved page the session refers to.
+	artifactIds: string[];
+	// The ids and page addresses of its marks, for jumpToLearnerSource.
+	markIds: string[];
+	markUrls: string[];
+}
+
 interface RuntimeSettings {
 	learningMode: boolean;
 	realtimeVoiceEnabled: boolean;
@@ -472,6 +489,17 @@ const RUNTIME_DB_NAME = "onhandBrowserRuntime";
 const RUNTIME_DB_VERSION = 2;
 const ARTIFACT_STORE_NAME = "browserArtifacts";
 const SESSION_STORE_NAME = "runtimeSessions";
+// Session summaries are kept in the saved pages' store. A store of their own
+// needs a higher database version, and the browser refuses to open such a
+// database for an older Onhand: after a rollback every conversation would be
+// out of reach. Older versions pass over these records: they list saved pages
+// by createdAt, which a summary does not have, and delete whatever carries a
+// deleted session's id, which it does.
+const SESSION_SUMMARY_KEY_PREFIX = "session-summary:";
+// Raise it when summarizeSession or buildSessionListItem gives another result:
+// stored summaries of another version are made again.
+const SESSION_SUMMARY_VERSION = 1;
+const SESSION_SUMMARY_GROUP = 50;
 const OPENAI_API_PROVIDER = "openai";
 const OPENAI_API_MODEL = "gpt-6-luna";
 const OPENAI_CODEX_PROVIDER = "openai-codex";
@@ -3557,7 +3585,7 @@ function parseReviewTimestamp(value: unknown, fallbackMs: number) {
 }
 
 function computeDueReviews(
-	sessions: RuntimeSession[],
+	sessions: Array<Pick<RuntimeSession, "id"> & { learnerState?: LearnerState }>,
 	options: { now?: number | string; limit?: number; activeUrl?: string; snoozes?: Record<string, string> } = {},
 ): DueReview[] {
 	const nowMs = typeof options.now === "number" ? options.now : parseReviewTimestamp(options.now, Date.now());
@@ -4305,35 +4333,41 @@ async function writeFallbackSessions(sessions: Record<string, any>) {
 	await chrome.storage.local.set({ [SESSIONS_FALLBACK_STORAGE_KEY]: sessions });
 }
 
-async function getAllSessionRecords(): Promise<RuntimeSession[]> {
-	if (canUseIndexedDb()) {
-		const all = await withRuntimeStore(SESSION_STORE_NAME, "readonly", async (store) => await requestToPromise<RuntimeSession[]>(store.getAll()));
-		return Array.isArray(all) ? all : [];
+function summarizeSession(session: RuntimeSession): SessionSummary {
+	let listItem: SessionSummary["listItem"];
+	let actions: PageAction[] = [];
+	try {
+		listItem = buildSessionListItem(session, "");
+		actions = collectSessionPageActions(session);
+	} catch {
+		// A damaged turn or mark must not keep a session from being saved or listed.
+		listItem = buildSessionListItem({ ...session, messages: [], turns: [], pageActions: [] }, "");
 	}
-	return Object.values(await readFallbackSessions());
+	const markIds = new Set<string>();
+	const markUrls = new Set<string>();
+	for (const action of actions) {
+		if (!action) continue;
+		if (action.type === "annotation" || action.type === "note") markUrls.add(compactActionText(action.url).split("#")[0]);
+		// The key keeps the id a mark was made with; annotationId changes when it is put back.
+		const madeWith = compactActionText(action.key).match(/^(?:highlight|note):(.+)$/)?.[1];
+		for (const id of [compactActionText(action.annotationId), madeWith]) if (id) markIds.add(id);
+	}
+	return {
+		id: session.id,
+		updatedAt: session.updatedAt,
+		...(session.connector ? { connector: session.connector } : {}),
+		...(session.learnerState?.conceptsIntroduced?.length ? { learnerState: session.learnerState } : {}),
+		listItem,
+		artifactIds: sessionArtifactReferences(session),
+		markIds: Array.from(markIds),
+		markUrls: Array.from(markUrls),
+	};
 }
 
-async function putSessionRecords(sessions: RuntimeSession[]) {
-	const records = (Array.isArray(sessions) ? sessions : []).filter((session) => session && typeof session.id === "string" && session.id);
-	if (!records.length) return;
-	if (canUseIndexedDb()) {
-		await withRuntimeStore(SESSION_STORE_NAME, "readwrite", async (store) => {
-			await Promise.all(records.map((session) => requestToPromise(store.put(session))));
-		});
-		return;
-	}
-	const stored = await readFallbackSessions();
-	for (const session of records) stored[session.id] = session;
-	await writeFallbackSessions(stored);
-}
-
-function sessionArtifactReferences(session: any): string[] {
-	return Array.from(new Set([
-		...(Array.isArray(session?.artifactIds) ? session.artifactIds : []),
-		...(Array.isArray(session?.pageActions) ? session.pageActions : []).map((action: any) => action?.artifactId),
-		...(Array.isArray(session?.turns) ? session.turns : []).flatMap((turn: any) =>
-			(Array.isArray(turn?.pageActions) ? turn.pageActions : []).map((action: any) => action?.artifactId)),
-	].filter((id): id is string => typeof id === "string" && Boolean(id))));
+function putSessionSummary(artifacts: any, summary: SessionSummary) {
+	return requestToPromise(
+		artifacts.put({ id: `${SESSION_SUMMARY_KEY_PREFIX}${summary.id}`, sessionId: summary.id, version: SESSION_SUMMARY_VERSION, summary }),
+	);
 }
 
 // When each session was last saved, from the index alone: no session is read.
@@ -4352,9 +4386,127 @@ async function readUpdatedAt(sessions: any): Promise<Map<string, unknown>> {
 	return updatedAt;
 }
 
-// inMemory: sessions the caller holds. They say which saved pages the other
-// sessions use, so those need not be read.
-async function deleteSessionRecords(sessionIds: string[], inMemory: Record<string, RuntimeSession> = {}) {
+// The ids of all sessions, and the summaries that can be relied on: made by
+// this version, from the record as it is now. An older Onhand saves a session
+// without its summary, but never a change the summary shows without a new
+// updatedAt, and the index gives that for every session without reading one.
+async function readSessionSummaries(sessions: any, artifacts: any) {
+	const [ids, stored, updatedAt] = await Promise.all([
+		requestToPromise<string[]>(sessions.getAllKeys()),
+		requestToPromise<any[]>(artifacts.getAll(IDBKeyRange.bound(SESSION_SUMMARY_KEY_PREFIX, `${SESSION_SUMMARY_KEY_PREFIX}\uffff`))),
+		readUpdatedAt(sessions),
+	]);
+	const summaries = new Map<string, SessionSummary>();
+	const known = new Set(ids);
+	const orphans: string[] = [];
+	for (const { id, sessionId, version, summary } of stored) {
+		if (!known.has(sessionId)) orphans.push(id);
+		else if (version === SESSION_SUMMARY_VERSION && summary?.updatedAt === updatedAt.get(sessionId)) summaries.set(sessionId, summary);
+	}
+	return { ids, summaries, orphans };
+}
+
+// Makes the summaries that are missing or behind their session. Each group is
+// saved by itself, so a browser closed half way goes on from there next time.
+async function repairSessionSummaries(ids: string[], log?: (message: string, error: unknown) => void) {
+	const made = new Map<string, SessionSummary>();
+	let mode: "readwrite" | "readonly" = "readwrite";
+	const repair = (group: string[]) =>
+		withRuntimeStore([SESSION_STORE_NAME, ARTIFACT_STORE_NAME], mode, async (store, transaction) => {
+			const artifacts = transaction.objectStore(ARTIFACT_STORE_NAME);
+			await Promise.all(group.map(async (id) => {
+				const record = await requestToPromise<any>(store.get(id));
+				if (!record) return;
+				// Learner state as stored: what a damaged one lacks is filled in when it is used.
+				const summary = summarizeSession({ ...normalizeSession(record), learnerState: record.learnerState });
+				made.set(id, summary);
+				if (mode === "readwrite") await putSessionSummary(artifacts, summary);
+			}));
+		});
+	for (let start = 0; start < ids.length; start += SESSION_SUMMARY_GROUP) {
+		const group = ids.slice(start, start + SESSION_SUMMARY_GROUP);
+		try {
+			await repair(group);
+		} catch (error) {
+			if (group.every((id) => made.has(id))) {
+				// All were read, so it was the saving that failed (a full disk):
+				// they are made again at the next start.
+				log?.("onhand could not save session summaries", error);
+				mode = "readonly";
+				continue;
+			}
+			// One record that cannot be read must not hide the others.
+			for (const id of group) await repair([id]).catch((failure) => log?.(`onhand could not read session ${id}`, failure));
+		}
+	}
+	return made;
+}
+
+// The current session whole, and the summaries of all.
+async function readStoredSessions(currentSessionId: string, log?: (message: string, error: unknown) => void) {
+	if (!canUseIndexedDb()) {
+		const records = await readFallbackSessions();
+		return { ids: Object.keys(records), records: Object.values(records), summaries: [] as SessionSummary[] };
+	}
+	const { ids, summaries, orphans, current } = await withRuntimeStore([SESSION_STORE_NAME, ARTIFACT_STORE_NAME], "readonly", async (store, transaction) => {
+		const [known, current] = await Promise.all([
+			readSessionSummaries(store, transaction.objectStore(ARTIFACT_STORE_NAME)),
+			currentSessionId ? requestToPromise<any>(store.get(currentSessionId)) : undefined,
+		]);
+		return { ...known, current };
+	});
+	const made = await repairSessionSummaries(ids.filter((id) => !summaries.has(id)), log);
+	if (orphans.length) {
+		await withArtifactStore("readwrite", async (store) => {
+			await Promise.all(orphans.map((id) => requestToPromise(store.delete(id))));
+		}).catch((error) => log?.("onhand could not remove summaries of deleted sessions", error));
+	}
+	return {
+		ids,
+		records: current ? [current] : [],
+		summaries: ids.map((id) => summaries.get(id) || made.get(id)).filter((summary): summary is SessionSummary => Boolean(summary)),
+	};
+}
+
+async function getSessionRecord(sessionId: string): Promise<any> {
+	if (canUseIndexedDb()) {
+		return await withRuntimeStore(SESSION_STORE_NAME, "readonly", async (store) => await requestToPromise(store.get(sessionId)));
+	}
+	return (await readFallbackSessions())[sessionId];
+}
+
+// The only place that writes sessions. A record is replaced whole, so one
+// without its turns would erase the conversation: it is refused.
+async function putSessionRecords(sessions: RuntimeSession[]) {
+	const records = (Array.isArray(sessions) ? sessions : []).filter((session) => session && typeof session.id === "string" && session.id);
+	if (!records.length) return;
+	if (records.some((session) => ![session.turns, session.messages, session.pageActions].every(Array.isArray))) {
+		throw new Error("A conversation without its questions and answers was not saved.");
+	}
+	if (canUseIndexedDb()) {
+		await withRuntimeStore([SESSION_STORE_NAME, ARTIFACT_STORE_NAME], "readwrite", async (store, transaction) => {
+			const artifacts = transaction.objectStore(ARTIFACT_STORE_NAME);
+			await Promise.all(records.flatMap((session) => [requestToPromise(store.put(session)), putSessionSummary(artifacts, summarizeSession(session))]));
+		});
+		return;
+	}
+	const stored = await readFallbackSessions();
+	for (const session of records) stored[session.id] = session;
+	await writeFallbackSessions(stored);
+}
+
+function sessionArtifactReferences(session: any): string[] {
+	return Array.from(new Set([
+		...(Array.isArray(session?.artifactIds) ? session.artifactIds : []),
+		...(Array.isArray(session?.pageActions) ? session.pageActions : []).map((action: any) => action?.artifactId),
+		...(Array.isArray(session?.turns) ? session.turns : []).flatMap((turn: any) =>
+			(Array.isArray(turn?.pageActions) ? turn.pageActions : []).map((action: any) => action?.artifactId)),
+	].filter((id): id is string => typeof id === "string" && Boolean(id))));
+}
+
+// inMemory: what the caller holds of each session. It says which saved pages
+// the other sessions use, so those need not be read.
+async function deleteSessionRecords(sessionIds: string[], inMemory: Record<string, RuntimeSession | SessionSummary> = {}) {
 	const ids = new Set((Array.isArray(sessionIds) ? sessionIds : []).map((id) => String(id || "").trim()).filter(Boolean));
 	if (!ids.size) return;
 	const deletionContext = (sessions: any[]) => {
@@ -4375,7 +4527,10 @@ async function deleteSessionRecords(sessionIds: string[], inMemory: Record<strin
 			// would load its whole text and screenshot.
 			const own = new Set<string>();
 			for (const sessionId of ids) {
-				for (const key of await requestToPromise<string[]>(artifacts.index("sessionId").getAllKeys(IDBKeyRange.only(sessionId)))) own.add(key);
+				for (const key of await requestToPromise<string[]>(artifacts.index("sessionId").getAllKeys(IDBKeyRange.only(sessionId)))) {
+					if (key.startsWith(SESSION_SUMMARY_KEY_PREFIX)) await requestToPromise(artifacts.delete(key));
+					else own.add(key);
+				}
 			}
 			const deleted = (await Promise.all([...ids].map(read))).filter(Boolean);
 			if (own.size || deleted.some((session) => sessionArtifactReferences(session).length)) {
@@ -14552,7 +14707,9 @@ export const __browserRuntimeTest = {
 	buildCitedSourceRetryPrompt,
 	buildRecentConversationContextForTest: buildRecentConversationContext,
 	withRuntimeStoreForTest: withRuntimeStore,
+	putSessionRecordsForTest: putSessionRecords,
 	deleteSessionRecordsForTest: deleteSessionRecords,
+	summarizeSessionForTest: summarizeSession,
 	listBrowserArtifactsForTest: listBrowserArtifacts,
 	onhandPdfViewerSourceUrlForTest: onhandPdfViewerSourceUrl,
 	buildSessionNotesMarkdownForTest: buildSessionNotesMarkdown,
@@ -16966,21 +17123,34 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			const raw = stored[STORAGE_KEY] || {};
 			const rawSettings = raw.settings && typeof raw.settings === "object" ? raw.settings : {};
 			const settings = readStoredSettings(rawSettings);
+			// Whole sessions: the current one, and any other from when it is first
+			// used. The rest are known by their summaries.
 			const sessions: Record<string, RuntimeSession> = {};
+			const summaries: Record<string, SessionSummary> = {};
 			// For one day in December 2026, development builds kept the pages a
 			// chat app read as a session of its own ("<App>: pages it read").
 			// That list is in Onhand's settings now, and those sessions go.
 			const retiredReadSessionIds: string[] = [];
-			for (const record of await getAllSessionRecords()) {
-				if ((record as any)?.connector?.reads === true) {
-					retiredReadSessionIds.push(String((record as any).id || ""));
+			let currentSessionId = typeof raw.currentSessionId === "string" ? raw.currentSessionId : "";
+			const { ids: storedIds, records, summaries: storedSummaries } = await readStoredSessions(currentSessionId, (message, error) => host.log?.(message, error));
+			for (const summary of storedSummaries) {
+				if ((summary.connector as any)?.reads === true) {
+					retiredReadSessionIds.push(summary.id);
+					continue;
+				}
+				if (summary.learnerState) summary.learnerState = normalizeLearnerState(summary.learnerState);
+				summaries[summary.id] = summary;
+			}
+			for (const record of records) {
+				if (record?.connector?.reads === true) {
+					retiredReadSessionIds.push(String(record.id || ""));
 					continue;
 				}
 				const session = normalizeSession(record);
 				sessions[session.id] = session;
 			}
 			if (retiredReadSessionIds.length) {
-				await deleteSessionRecords(retiredReadSessionIds, sessions).catch((error) => host.log?.("onhand could not remove a retired read list", error));
+				await deleteSessionRecords(retiredReadSessionIds, { ...summaries, ...sessions }).catch((error) => host.log?.("onhand could not remove a retired read list", error));
 			}
 			// Migrate sessions out of the legacy single-blob layout. Existing
 			// per-session records win so a stale legacy blob cannot clobber
@@ -16990,13 +17160,12 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			if (legacySessions) {
 				for (const legacy of Object.values(legacySessions)) {
 					const session = normalizeSession(legacy);
-					if (!sessions[session.id]) {
+					if (!storedIds.includes(session.id) && !sessions[session.id]) {
 						sessions[session.id] = session;
 						migratedSessions.push(session);
 					}
 				}
 			}
-			let currentSessionId = typeof raw.currentSessionId === "string" ? raw.currentSessionId : "";
 			let createdSession: RuntimeSession | null = null;
 			if (!currentSessionId || !sessions[currentSessionId]) {
 				const session = createSession();
@@ -17027,7 +17196,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					host.log?.("onhand classifier default migration failed", error);
 				}
 			}
-			return { settings, sessions, currentSessionId };
+			return { settings, sessions, summaries, currentSessionId };
 		})();
 		const loading = storePromise;
 		try { return await loading; } catch (error) {
@@ -17055,7 +17224,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		storePromise = Promise.resolve(store);
 		try {
 			await putSessionRecords(changed?.sessions || []);
-			await deleteSessionRecords(changed?.deletedSessionIds || [], store.sessions);
+			await deleteSessionRecords(changed?.deletedSessionIds || [], { ...store.summaries, ...store.sessions });
 			await chrome.storage.local.set({ [STORAGE_KEY]: { settings: store.settings, currentSessionId: store.currentSessionId } });
 		} catch (error: any) {
 			host.log?.("onhand store save failed", error);
@@ -17735,18 +17904,45 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		return store.sessions[store.currentSessionId] as RuntimeSession;
 	}
 
+	// All sessions, in the order they are stored: whole where that is in memory,
+	// and otherwise the summary.
+	function knownSessions(store: any): Array<RuntimeSession | SessionSummary> {
+		return Object.keys({ ...store.summaries, ...store.sessions }).map((id) => store.sessions[id] || store.summaries[id]);
+	}
+
+	const isSessionSummary = (session: RuntimeSession | SessionSummary): session is SessionSummary => "listItem" in session;
+
+	// A whole session to look something up in. One that is not in memory is read
+	// and not kept: whatever changes a session goes through ensureSessionLoaded.
+	async function readWholeSession(store: any, sessionId: string): Promise<RuntimeSession | null> {
+		if (!sessionId || store.sessions[sessionId]) return store.sessions[sessionId] || null;
+		const record = await getSessionRecord(sessionId);
+		return record && record.connector?.reads !== true ? normalizeSession(record) : null;
+	}
+
+	// Puts a session in store.sessions, without clobbering live in-memory state.
 	async function ensureSessionLoaded(store: any, sessionId: string) {
 		if (!sessionId || store.sessions[sessionId]) return;
-		// Sessions are cached in memory; pick up records written by another
-		// context without clobbering live in-memory state.
 		try {
-			for (const record of await getAllSessionRecords()) {
-				if ((record as any)?.connector?.reads === true) continue;
-				const session = normalizeSession(record);
-				if (!store.sessions[session.id]) store.sessions[session.id] = session;
-			}
+			const session = await readWholeSession(store, sessionId);
+			if (!session) delete store.summaries[sessionId];
+			else if (!store.sessions[sessionId]) store.sessions[sessionId] = session;
 		} catch (error) {
 			host.log?.("onhand session reload failed", error);
+			// It is there but could not be read, which is not "no such session".
+			if (store.summaries[sessionId]) throw error;
+		}
+	}
+
+	// The sessions whose summary matches, whole, one at a time.
+	async function* readMatchingSessions(store: any, matches: (summary: SessionSummary) => boolean) {
+		for (const known of knownSessions(store)) {
+			if (!isSessionSummary(known)) {
+				yield known;
+			} else if (matches(known)) {
+				const session = await readWholeSession(store, known.id).catch((error) => host.log?.("onhand session read failed", error));
+				if (session) yield session;
+			}
 		}
 	}
 
@@ -18062,13 +18258,22 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	const newConnectorChatCode = () =>
 		Array.from(crypto.getRandomValues(new Uint8Array(8)), (value) => CONNECTOR_CHAT_CODE_ALPHABET[value % CONNECTOR_CHAT_CODE_ALPHABET.length]).join("");
 
-	function findConnectorSession(store: any, call: { client: string; chat: string; question: string }) {
+	async function findConnectorSession(call: { client: string; chat: string; question: string }): Promise<{ store: any; session: RuntimeSession | null }> {
+		const store = await loadStore();
 		// The list of pages an app read is a session of its own and takes no marks.
-		const sessions = (Object.values(store.sessions) as RuntimeSession[]).filter((candidate) => candidate?.connector);
-		if (call.chat) return sessions.find((candidate) => candidate.connector!.chat === call.chat) || null;
-		const latest = sessions
-			.filter((candidate) => candidate.connector!.client === call.client)
-			.sort((left, right) => String(right.updatedAt || "").localeCompare(String(left.updatedAt || "")))[0];
+		const sessions = knownSessions(store).filter((candidate) => candidate.connector);
+		const known = call.chat
+			? sessions.find((candidate) => candidate.connector!.chat === call.chat)
+			: sessions
+				.filter((candidate) => candidate.connector!.client === call.client)
+				.sort((left, right) => String(right.updatedAt || "").localeCompare(String(left.updatedAt || "")))[0];
+		if (known && isSessionSummary(known)) {
+			// While it was read, a deletion may have replaced the store: from the start again.
+			await ensureSessionLoaded(store, known.id);
+			return await findConnectorSession(call);
+		}
+		const latest = known || null;
+		if (call.chat) return { store, session: latest };
 		const last = latest?.turns[latest.turns.length - 1];
 		// Two questions that differ are two answers, and so two conversations.
 		const sameAnswer =
@@ -18076,7 +18281,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			typeof last.connectorOrigin === "string" &&
 			Date.now() - (Date.parse(last.createdAt) || 0) < CONNECTOR_TURN_WINDOW_MS &&
 			(!call.question || !last.userPrompt || last.userPrompt === call.question);
-		return sameAnswer ? latest : null;
+		return { store, session: sameAnswer ? latest : null };
 	}
 
 	// A tab shows one conversation's marks at a time. Which one is kept per
@@ -18202,7 +18407,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			const client = compactActionText(input.client).slice(0, 40) || CONNECTOR_GENERIC_CLIENT;
 			const question = truncate(compactActionText(input.question), 200);
 			const given = cleanConnectorChatCode(input.chat);
-			const session = findConnectorSession(await loadStore(), { client, chat: given, question });
+			const { session } = await findConnectorSession({ client, chat: given, question });
 			let chat = session?.connector?.chat || given;
 			if (!chat) {
 				const opening = connectorOpeningCode;
@@ -18594,10 +18799,11 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			const placed = marks.filter(Boolean) as Array<{ highlight: PageAction; note: PageAction | null }>;
 			if (!placed.length) return { sessionId: "", actionKeys: marks.map(() => ""), sites: marks.map(() => ""), chat: given };
 
-			const store = await loadStore();
+			const found = await findConnectorSession({ client, chat: given, question });
+			const store = found.store;
 			const now = Date.now();
 			const age = (iso: string) => now - (Date.parse(iso) || 0);
-			let session = findConnectorSession(store, { client, chat: given, question }) as RuntimeSession;
+			let session = found.session as RuntimeSession;
 			const chat = session?.connector?.chat || given || newConnectorChatCode();
 			const firstPage = compactActionText(placed[0].highlight.title) || compactActionText(placed[0].highlight.url);
 			if (!session) {
@@ -18833,6 +19039,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			const suggestion = parseFollowUpSuggestion(raw, turn.userPrompt);
 			if (!suggestion) return;
 			const store = await loadStore();
+			await ensureSessionLoaded(store, sessionId);
 			const session = store.sessions[sessionId] as RuntimeSession | undefined;
 			if (!session?.turns?.some((entry) => entry.id === turn.id)) return;
 			session.turns = session.turns.map((entry) => (entry.id === turn.id ? { ...entry, suggestedFollowUp: suggestion } : entry));
@@ -20554,7 +20761,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				activeUrl = String(activeTab?.url || "");
 			} catch {}
 		}
-		const compute = async () => computeDueReviews(Object.values(store.sessions) as RuntimeSession[], {
+		const compute = async () => computeDueReviews(knownSessions(store), {
 			now: params?.now,
 			limit: params?.limit,
 			activeUrl,
@@ -22854,12 +23061,12 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 
 		async listSessions(limit?: number) {
 			const store = await loadStore();
-			const sortedSessions = Object.values(store.sessions).sort((left: any, right: any) =>
-				String(right.updatedAt || "").localeCompare(String(left.updatedAt || "")),
-			);
+			const sortedSessions = knownSessions(store).sort((left, right) => String(right.updatedAt || "").localeCompare(String(left.updatedAt || "")));
 			const normalizedLimit = typeof limit === "number" && Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 0;
 			const listedSessions = normalizedLimit ? sortedSessions.slice(0, normalizedLimit) : sortedSessions;
-			const sessions = listedSessions.map((session: any) => buildSessionListItem(session as RuntimeSession, store.currentSessionId));
+			const sessions = listedSessions.map((session) =>
+				isSessionSummary(session) ? { ...session.listItem, isCurrent: session.id === store.currentSessionId } : buildSessionListItem(session, store.currentSessionId),
+			);
 			return {
 				currentSession: buildSessionState(store.sessions[store.currentSessionId]),
 				sessions,
@@ -22871,8 +23078,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		async getSessionReplay(sessionId?: string) {
 			const store = await loadStore();
 			const targetSessionId = String(sessionId || store.currentSessionId || "").trim();
-			await ensureSessionLoaded(store, targetSessionId);
-			const session = store.sessions[targetSessionId] as RuntimeSession;
+			const session = await readWholeSession(store, targetSessionId);
 			if (!session) throw new Error("Session not found.");
 			const artifactIds = Array.isArray(session.artifactIds) ? session.artifactIds : [];
 			const artifacts = [];
@@ -22896,8 +23102,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		async exportSessionNotes(sessionId?: string) {
 			const store = await loadStore();
 			const targetSessionId = String(sessionId || store.currentSessionId || "").trim();
-			await ensureSessionLoaded(store, targetSessionId);
-			const session = store.sessions[targetSessionId] as RuntimeSession;
+			const session = await readWholeSession(store, targetSessionId);
 			if (!session) throw new Error("Session not found.");
 			return buildSessionNotesMarkdown(session);
 		},
@@ -22958,21 +23163,31 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			return await runSessionTransition(async () => {
 				if (activeRequest) throw new Error("Wait for the current Onhand reply to finish before deleting a session.");
 				const loadedStore = await loadStore();
-				const store = { ...loadedStore, sessions: { ...loadedStore.sessions } };
-				const targetSessionId = String(sessionId || store.currentSessionId || "").trim();
-				await ensureSessionLoaded(store, targetSessionId);
-				const targetSession = store.sessions[targetSessionId] as RuntimeSession;
-				if (!targetSession) throw new Error("Session not found.");
-				const wasCurrentSession = targetSessionId === store.currentSessionId;
+				const targetSessionId = String(sessionId || loadedStore.currentSessionId || "").trim();
+				if (!loadedStore.summaries[targetSessionId]) await ensureSessionLoaded(loadedStore, targetSessionId);
+				if (!loadedStore.sessions[targetSessionId] && !loadedStore.summaries[targetSessionId]) throw new Error("Session not found.");
+				const wasCurrentSession = targetSessionId === loadedStore.currentSessionId;
 				if (wasCurrentSession) {
 					const targetWindowId = typeof options?.targetWindowId === "number" && Number.isFinite(options.targetWindowId) ? options.targetWindowId : undefined;
 					await clearActivePageAnnotations(targetWindowId);
 				}
+				let currentSession = wasCurrentSession ? undefined : (loadedStore.sessions[loadedStore.currentSessionId] as RuntimeSession | undefined);
+				const openNext = !currentSession;
+				if (openNext) {
+					const others = knownSessions(loadedStore)
+						.filter((session) => session.id !== targetSessionId)
+						.sort((left, right) => String(right.updatedAt || "").localeCompare(String(left.updatedAt || "")));
+					for (const { id } of others) {
+						// One that cannot be read is not opened, and does not stop the deletion.
+						await ensureSessionLoaded(loadedStore, id).catch(() => {});
+						currentSession = loadedStore.sessions[id];
+						if (currentSession) break;
+					}
+				}
+				const store = { ...loadedStore, sessions: { ...loadedStore.sessions }, summaries: { ...loadedStore.summaries } };
 				delete store.sessions[targetSessionId];
-				let currentSession = store.sessions[store.currentSessionId] as RuntimeSession | undefined;
-				if (wasCurrentSession || !currentSession) {
-					currentSession = Object.values(store.sessions)
-						.sort((left: any, right: any) => String(right.updatedAt || "").localeCompare(String(left.updatedAt || "")))[0] as RuntimeSession | undefined;
+				delete store.summaries[targetSessionId];
+				if (openNext) {
 					if (!currentSession) {
 						currentSession = createSession();
 						store.sessions[currentSession.id] = currentSession;
@@ -23819,7 +24034,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 				let recoveredPdfAnchor: any = null;
 				if (!matchedText && annotationId) {
 					const store = await loadStore();
-					for (const session of Object.values(store.sessions) as RuntimeSession[]) {
+					for await (const session of readMatchingSessions(store, (summary) => summary.markIds.includes(annotationId))) {
 						const action = collectSessionPageActions(session).find(
 							(candidate) =>
 								compactActionText(candidate?.annotationId) === annotationId ||
@@ -23849,7 +24064,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 						const store = await loadStore();
 						let best: { action: PageAction; score: number } | null = null;
 						const sameUrl = url.split("#")[0];
-						for (const session of Object.values(store.sessions) as RuntimeSession[]) {
+						for await (const session of readMatchingSessions(store, (summary) => summary.markUrls.includes(sameUrl))) {
 							const actions = collectSessionPageActions(session);
 							for (const action of actions) {
 								if (compactActionText(action.url).split("#")[0] !== sameUrl) continue;
