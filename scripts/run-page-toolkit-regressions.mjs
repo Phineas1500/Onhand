@@ -4935,6 +4935,10 @@ async function assertChangedPageSaysWhatItStillHolds() {
 	assert.equal((await framesHelper({ frames: twoFrames, scripting: () => ({ ...found, failedFrames: 1 }), debuggerRoute: () => found })).answer.complete, false, "a frame that failed to answer");
 	assert.equal((await framesHelper({ frames: [], scripting: () => found, debuggerRoute: () => found })).answer.complete, false, "the frames could not be listed");
 	assert.equal((await framesHelper({ frames: [...twoFrames, { frameId: 12, url: "https://ads.example.test/banner", errorOccurred: true }], scripting: () => found, debuggerRoute: () => found })).answer.complete, true, "a frame that failed to load holds nothing and is not waited for");
+	const stopped = await framesHelper({ frames: [{ ...twoFrames[0], errorOccurred: true }], scripting: () => ({ ...found, frameCount: 1 }), debuggerRoute: () => found });
+	assert.equal(stopped.answer.complete, true, "the page itself, stopped while it loaded, still answers for its text");
+	const unreached = await framesHelper({ frames: [{ ...twoFrames[0], errorOccurred: true }, twoFrames[1]], scripting: () => ({ ...found, frameCount: 1 }), debuggerRoute: () => found });
+	assert.equal(unreached.answer.complete, false, "and is waited for when it does not");
 
 	// A frame that is still loading does not answer at all. The page's own
 	// document has by then: its answer is told before the check gives up, with

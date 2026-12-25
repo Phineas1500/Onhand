@@ -103642,11 +103642,13 @@ ${notice}` : text;
     const annotations = Array.isArray(artifact.page?.annotations) ? artifact.page.annotations : [];
     const pdfScroll = artifactHasPdfAnnotations(artifact, annotations) || artifactLooksLikePdfViewer(artifact);
     const failures = [];
+    let justScrolled = false;
     await waitForPdfRestoreSurface(tabId, artifact, annotations);
     if (annotations.length > 0 && (typeof artifact.page?.scrollY === "number" || typeof artifact.page?.scrollX === "number" || artifact.page?.scrollContainer)) {
-      await restoreReplayScrollPosition(tabId, artifact.page?.scrollX, artifact.page?.scrollY, artifact.page?.scrollContainer, pdfScroll).catch((error2) => {
+      const scrolled = await restoreReplayScrollPosition(tabId, artifact.page?.scrollX, artifact.page?.scrollY, artifact.page?.scrollContainer, pdfScroll).catch((error2) => {
         host.log?.("artifact pre-highlight scroll restore failed", error2);
       });
+      justScrolled = scrolled?.result?.moved === true;
     }
     if (params.clearExisting !== false && annotations.length > 0) {
       try {
@@ -103662,6 +103664,7 @@ ${notice}` : text;
       tabId,
       annotations.filter((annotation) => String(annotation?.matchedText || "").trim()),
       openedNow,
+      justScrolled,
       async (annotation, highlighted) => {
         const text = String(annotation.matchedText).trim();
         const restoredFallback = String(highlighted?.annotation?.fallback || "");
@@ -103897,6 +103900,8 @@ ${notice}` : text;
 			const targetY = ${y};
 			${replayScrollRootsScript()}
 			const roots = collectRestoreScrollRoots();
+			const place = () => [window.scrollY, ...roots.map((root) => root.element?.scrollTop)].join();
+			const before = place();
 			window.scrollTo(targetX, targetY);
 			for (const root of roots) {
 				try {
@@ -103915,6 +103920,7 @@ ${notice}` : text;
 				settled = true;
 				clearTimeout(fallbackTimer);
 				resolve({
+				moved: place() !== before,
 				scrollX: Math.max(window.scrollX || 0, ...roots.map((root) => Number(root.element?.scrollLeft || root.scrollLeft || 0))),
 				scrollY: Math.max(window.scrollY || 0, ...roots.map((root) => Number(root.element?.scrollTop || root.scrollTop || 0))),
 				scrollHeight: Math.max(0, ...roots.map((root) => Number(root.scrollHeight || 0))),
@@ -104364,7 +104370,7 @@ ${notice}` : text;
     }
     throw lastError || new Error(`No visible text matched: ${text}`);
   }
-  async function placeSavedMarks(tabId, marks, justOpened, place, miss) {
+  async function placeSavedMarks(tabId, marks, justOpened, justScrolled, place, miss) {
     const startedAt = Date.now();
     const errors = /* @__PURE__ */ new Map();
     const takenBack = /* @__PURE__ */ new Set();
@@ -104506,7 +104512,8 @@ ${notice}` : text;
     const page = missing.length ? await readPageText(tabId) : null;
     if (page) {
       const young = justOpened || page.age < YOUNG_PAGE_MS;
-      const first = young ? await lookForLateText(tabId, page, LATE_TEXT.steady, lookForAll, justOpened) : null;
+      const wait = young ? LATE_TEXT.steady : justScrolled ? LATE_TEXT.place : null;
+      const first = wait ? await lookForLateText(tabId, page, wait, lookForAll, justOpened) : null;
       const pageNow = async () => {
         const now = await readPageText(tabId);
         return now && (justOpened || now.opened === page.opened) ? now : null;
@@ -104959,6 +104966,7 @@ ${notice}` : text;
         tabId,
         annotations,
         openedNow,
+        false,
         async (annotation, highlighted) => {
           const counted = { recovered: String(highlighted?.annotation?.fallback || "") === "context", note: false };
           back.set(annotation, counted);

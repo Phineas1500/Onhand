@@ -25,9 +25,10 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 	// the page's own document. "young": the page was opened a moment ago.
 	// "bare": a row is the paragraph itself, with nothing around it, so that a note
 	// stands beside the row. "notesThatWork": the notes after these fail.
-	// "startAt": where the page stands when the restore begins. "act": what is done
+	// "startAt": where the page stands when the restore begins. "savedAt": there is
+	// a saved copy of the page, which had it at this place. "act": what is done
 	// instead of a restore, with the runtime.
-	const restore = async ({ rows, marks, delay = 0, height = 8000, begins, frame = "", marksInFrame = false, young = false, bare = false, notesThatWork = Infinity, startAt = 0, act }) => {
+	const restore = async ({ rows, marks, delay = 0, height = 8000, begins, frame = "", marksInFrame = false, young = false, bare = false, notesThatWork = Infinity, startAt = 0, savedAt, act }) => {
 		installChromeStorageStub();
 		const dom = new JSDOM("<!doctype html><html><head><style>* { opacity: 1 }</style></head><body><main></main></body></html>", { url: tab.url, pretendToBeVisual: true, runScripts: "outside-only" });
 		const { window } = dom;
@@ -121,13 +122,20 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 		});
 		await runtime.updateSettings({ aiProvider: "onhand-smoke", aiModel: "onhand-smoke-1", aiApiKey: "test", authMode: "api-key" });
 		const { data } = globalThis.chrome.storage.local;
-		data.onhandBrowserSessions[data.onhandBrowserRuntime.currentSessionId].pageActions = marks.flatMap(({ text, note }, index) => {
+		const session = data.onhandBrowserSessions[data.onhandBrowserRuntime.currentSessionId];
+		session.pageActions = marks.flatMap(({ text, note }, index) => {
 			const saved = { tabId: 7, title: tab.title, url: tab.url, annotationId: `saved-${index}` };
 			return [
 				{ ...saved, key: `highlight:saved-${index}`, type: "annotation", label: "Highlighted text", citationText: text },
 				...(note ? [{ ...saved, key: `note:saved-${index}`, type: "note", label: "Note", citationText: note }] : []),
 			];
 		});
+		if (savedAt !== undefined) {
+			const annotations = marks.map(({ text, note }, index) => ({ annotationId: `saved-${index}`, matchedText: text, ...(note ? { note: { text: note } } : {}) }));
+			data.onhandBrowserArtifacts = { copy: { id: "copy", createdAt: new Date().toISOString(), tab, page: { title: tab.title, url: tab.url, scrollX: 0, scrollY: savedAt, annotations } } };
+			session.artifactIds = ["copy"];
+			session.pageActions = [];
+		}
 		const began = Date.now();
 		const result = act ? await act(runtime).catch((error) => error.message) : (await runtime.restoreSession()).restoredPages[0];
 		const took = Date.now() - began;
@@ -164,6 +172,24 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 		assert.ok(shown.length === 1 && TEXT[5].includes(shown[0].replace(/\.$/, "")), `rows drawn ${delay} ms late: ${shown}`);
 		assert.ok(has(notes, "Who pays."), "with its note");
 		assert.ok(Math.abs(y - 5 * WINDOW) <= 900, `at its place: ${y}`);
+	}
+
+	// With a saved copy the page is first scrolled to the place it had. Rows that
+	// come late there are waited for, before the rest of the page is looked at.
+	for (const delay of [0, 300, 600, 1200]) {
+		const { result, shown, scrolls, took } = await restore({ rows: near, delay, marks: [{ text: TEXT[5] }], savedAt: 5 * WINDOW });
+		assert.equal(result.restoredAnnotations, 1);
+		assert.ok(has(shown, TEXT[5].replace(/\.$/, "")), `rows ${delay} ms late: ${shown}`);
+		assert.equal(scrolls, 1, `rows ${delay} ms late: only the saved place is looked at`);
+		assert.ok(took < 2200, `rows ${delay} ms late: ${took} ms`);
+	}
+	// A page that is there already is not waited for twice, nor is one that fits in
+	// its window.
+	for (const height of [8000, WINDOW]) {
+		const lost = { rows: () => (height > WINDOW ? all : all.slice(0, 1)), height, marks: [{ text: LOST }] };
+		const [plain, copy] = [await restore(lost), await restore({ ...lost, savedAt: 0 })];
+		assert.equal(copy.result.failedCount ?? copy.result.failures?.length, 1);
+		assert.ok(copy.took - plain.took < 600, `${height}: ${copy.took} ms with a saved copy, ${plain.took} without`);
 	}
 
 	// A longer list that stands at its end, like a chat. The last place of the first

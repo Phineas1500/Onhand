@@ -12768,10 +12768,11 @@ const STILL_SHOWN_COMMAND_TIMEOUT_MS = 2000;
 // gone. The frames are asked by script first; when no frame answers that way
 // and the browser has a debugger (Chromium), they are asked through it. A frame
 // that failed to load (an ad blocker leaves such frames) shows the browser's own
-// error page: it holds nothing, never answers and is not waited for.
+// error page: it holds nothing, never answers and is not waited for. The page
+// itself has its text all the same when only its loading was stopped.
 async function checkStillShownInFrames(tabId, items, toolkitOptions, timeoutMs = SCRIPT_EXECUTION_TIMEOUT_MS) {
 	const until = Date.now() + timeoutMs;
-	const webFrames = (await getAllFramesForTab(tabId)).filter((frame) => /^(?:https?|file):/i.test(String(frame?.url || "")) && frame.errorOccurred !== true).length;
+	const webFrames = (await getAllFramesForTab(tabId)).filter((frame) => /^(?:https?|file):/i.test(String(frame?.url || "")) && (frame.errorOccurred !== true || frame.frameId === 0)).length;
 	let merged = null;
 	try {
 		merged = await withOperationTimeout(

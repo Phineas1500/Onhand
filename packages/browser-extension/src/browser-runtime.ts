@@ -21272,11 +21272,13 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			const annotations = Array.isArray(artifact.page?.annotations) ? artifact.page.annotations : [];
 			const pdfScroll = artifactHasPdfAnnotations(artifact, annotations) || artifactLooksLikePdfViewer(artifact);
 			const failures: string[] = [];
+			let justScrolled = false;
 			await waitForPdfRestoreSurface(tabId, artifact, annotations);
 			if (annotations.length > 0 && (typeof artifact.page?.scrollY === "number" || typeof artifact.page?.scrollX === "number" || artifact.page?.scrollContainer)) {
-				await restoreReplayScrollPosition(tabId, artifact.page?.scrollX, artifact.page?.scrollY, artifact.page?.scrollContainer, pdfScroll).catch((error) => {
+				const scrolled: any = await restoreReplayScrollPosition(tabId, artifact.page?.scrollX, artifact.page?.scrollY, artifact.page?.scrollContainer, pdfScroll).catch((error) => {
 					host.log?.("artifact pre-highlight scroll restore failed", error);
 				});
+				justScrolled = scrolled?.result?.moved === true;
 			}
 			if (params.clearExisting !== false && annotations.length > 0) {
 				try {
@@ -21293,6 +21295,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				tabId,
 				annotations.filter((annotation: any) => String(annotation?.matchedText || "").trim()),
 				openedNow,
+				justScrolled,
 				async (annotation, highlighted) => {
 				const text = String(annotation.matchedText).trim();
 				// "context" is the anchored-recovery fallback on both surfaces: the
@@ -21551,6 +21554,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			const targetY = ${y};
 			${replayScrollRootsScript()}
 			const roots = collectRestoreScrollRoots();
+			const place = () => [window.scrollY, ...roots.map((root) => root.element?.scrollTop)].join();
+			const before = place();
 			window.scrollTo(targetX, targetY);
 			for (const root of roots) {
 				try {
@@ -21569,6 +21574,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				settled = true;
 				clearTimeout(fallbackTimer);
 				resolve({
+				moved: place() !== before,
 				scrollX: Math.max(window.scrollX || 0, ...roots.map((root) => Number(root.element?.scrollLeft || root.scrollLeft || 0))),
 				scrollY: Math.max(window.scrollY || 0, ...roots.map((root) => Number(root.element?.scrollTop || root.scrollTop || 0))),
 				scrollHeight: Math.max(0, ...roots.map((root) => Number(root.scrollHeight || 0))),
@@ -22081,6 +22087,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		tabId: number,
 		marks: T[],
 		justOpened: boolean,
+		justScrolled: boolean,
 		place: (mark: T, highlighted: any) => Promise<void>,
 		miss: (mark: T, error: any, takenBack: boolean) => void,
 	) {
@@ -22256,7 +22263,9 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			// that this restore opened may also lead on to another page. Any other
 			// tab that shows another page by now is left alone.
 			const young = justOpened || page.age < YOUNG_PAGE_MS;
-			const first = young ? await lookForLateText(tabId, page, LATE_TEXT.steady, lookForAll, justOpened) : null;
+			// One that was just scrolled to its saved place may still be drawing the rows there.
+			const wait = young ? LATE_TEXT.steady : justScrolled ? LATE_TEXT.place : null;
+			const first = wait ? await lookForLateText(tabId, page, wait, lookForAll, justOpened) : null;
 			const pageNow = async () => {
 				const now = await readPageText(tabId);
 				return now && (justOpened || now.opened === page.opened) ? now : null;
@@ -22813,6 +22822,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 				tabId,
 				annotations,
 				openedNow,
+				false,
 				async (annotation, highlighted) => {
 					const counted = { recovered: String(highlighted?.annotation?.fallback || "") === "context", note: false };
 					back.set(annotation, counted);
