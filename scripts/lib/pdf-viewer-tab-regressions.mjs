@@ -424,6 +424,12 @@ export async function runPdfViewerTabRegressions() {
 		assert.deepEqual(h.grants, [{ id: 2, url: downloadLink }], "and may ask for the file as the reader again");
 	}
 	{
+		// In Firefox such a viewer is left as it is.
+		const h = harness([{ ...native, url: coursePage }, { id: 2, windowId: 1, active: false, status: "complete", discarded: true, url: viewerFor(downloadLink) }], { isFirefox: true, savedAddresses: [downloadLink] });
+		await h.open({ tabId: 1, pdfUrl: downloadLink, active: false });
+		assert.deepEqual([h.reloaded, h.updated, h.grants], [[], [], []]);
+	}
+	{
 		// With no source tab the blank tab Onhand opened for the PDF becomes the viewer: one tab, not two.
 		const h = harness([{ ...native, url: coursePage }], { savedAddresses: [downloadLink] });
 		const result = await h.open({ pdfUrl: downloadLink, newTab: true });

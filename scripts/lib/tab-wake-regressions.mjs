@@ -7,7 +7,7 @@ import { readFile } from "node:fs/promises";
 // run here against a fake chrome.tabs; no real browser is controlled.
 export async function runTabWakeRegressions() {
 	const source = await readFile(new URL("../../packages/browser-extension/background.js", import.meta.url), "utf8");
-	const functions = ["tabNavigationIsPending", "pendingTabAddress", "tabIsStuckPending", "markTabStuckPending", "refuseStuckPendingTab", "tabIsAsleep", "waitForOpenTab", "wakeTabForPageCommand", "waitForTabComplete", "withOperationTimeout", "withTabCommand"].map((name) => {
+	const functions = ["tabNavigationIsPending", "pendingTabAddress", "tabIsStuckPending", "markTabStuckPending", "refuseStuckPendingTab", "tabIsAsleep", "wakeTabForPageCommand", "waitForTabComplete", "withOperationTimeout", "withTabCommand"].map((name) => {
 		const match = new RegExp(`^(?:async )?function ${name}\\(`, "m").exec(source);
 		assert.ok(match, `Missing production function ${name}`);
 		return source.slice(match.index, source.indexOf("\n}", match.index) + 2);
@@ -31,9 +31,9 @@ export async function runTabWakeRegressions() {
 		const stillLoadingMessage = JSON.parse(/const TAB_STILL_LOADING_MESSAGE =\s*("(?:[^"\\]|\\.)*");/.exec(source)[1]);
 		const api = new Function(
 			"chrome", "log", "TAB_WAKE_TIMEOUT_MS", "TAB_COMPLETE_POLL_MS", "TAB_NAVIGATION_START_GRACE_MS", "TAB_STILL_LOADING_MESSAGE", "STUCK_PENDING_TAB_MEMORY_MS", "STUCK_PENDING_TAB_MIN_WAIT_MS",
-			"stuckPendingTabs", "tabCommandTaskChains", "TAB_COMMAND_TIMEOUT_MS", "wakeFrozenTab", "IS_FIREFOX",
+			"stuckPendingTabs", "tabCommandTaskChains", "TAB_COMMAND_TIMEOUT_MS", "wakeFrozenTab",
 			`${functions}\nreturn { wake: wakeTabForPageCommand, withTabCommand, stuckPendingTabs };`,
-		)(chrome, () => {}, 2000, 20, 0, stillLoadingMessage, 60000, stuckMinWaitMs, new Map(), new Map(), 15000, async () => true, false);
+		)(chrome, () => {}, 2000, 20, 0, stillLoadingMessage, 60000, stuckMinWaitMs, new Map(), new Map(), 15000, async () => true);
 		return { ...api, reloads, state };
 	}
 
@@ -99,7 +99,7 @@ export async function runTabWakeRegressions() {
 // that loads a sleeping tab only when it is shown, reloaded, or sent somewhere.
 export async function runSleepingTabReuseRegressions() {
 	const source = await readFile(new URL("../../packages/browser-extension/background.js", import.meta.url), "utf8");
-	const functions = ["focusTab", "tabNavigationIsPending", "pendingTabAddress", "tabIsStuckPending", "markTabStuckPending", "tabIsAsleep", "waitForOpenTab", "wakeTabForPageCommand", "resolveTargetTab", "probeTabScriptable",
+	const functions = ["focusTab", "tabNavigationIsPending", "pendingTabAddress", "tabIsStuckPending", "markTabStuckPending", "tabIsAsleep", "waitForOpenTab", "wakeTabForPageCommand", "resolveTargetTab",
 		"navigationUrlMatchKey", "findExistingNavigationTab", "stripUrlHash", "tabNavigationWait", "waitForTabComplete", "watchMainFrameCommits", "tabWasHandedAFile", "isMissingTabError", "navigateBrowser"].map((name) => {
 		// One that is missing is reported by the case that calls it.
 		const match = new RegExp(`^(?:async )?function ${name}\\(`, "m").exec(source);
@@ -125,14 +125,6 @@ export async function runSleepingTabReuseRegressions() {
 				for (const listener of listeners) listener(tab.id, { status: "complete" }, { ...tab });
 			}, 30);
 		};
-		// Firefox: asleep and "complete", then "complete" at its address while still blank, then its page.
-		const wakeInFirefox = (tab) => {
-			setTimeout(() => {
-				Object.assign(tab, { discarded: false, blank: true });
-				for (const listener of listeners) listener(tab.id, { status: "complete" }, { ...tab });
-			}, 10);
-			setTimeout(() => { tab.blank = false; load(tab); }, 60);
-		};
 		const get = async (id) => { if (!tabs.has(id)) throw new Error(`No tab with id: ${id}.`); return { ...tabs.get(id) }; };
 		const chrome = {
 			windows: { getLastFocused: async () => ({ id: 1 }), update: async () => {} },
@@ -145,21 +137,15 @@ export async function runSleepingTabReuseRegressions() {
 					const tab = tabs.get(id);
 					if (active) tab.active = true;
 					if (url) tab.url = url;
-					if (url && isFirefox && tab.discarded) wakeInFirefox(tab);
-					else if (url || (active && tab.status === "unloaded")) load(tab);
+					if (url || (active && tab.status === "unloaded")) load(tab);
 					return { ...tab };
 				},
 				onUpdated: { addListener: (fn) => listeners.add(fn), removeListener: (fn) => listeners.delete(fn) },
 			},
 			webNavigation: { onCommitted: { addListener: () => {}, removeListener: () => {} } },
-			scripting: { executeScript: async ({ target }) => {
-				const tab = tabs.get(target.tabId);
-				if (tab.discarded || tab.blank) throw new Error("Missing host permission for the tab");
-				return [{ result: true }];
-			} },
 		};
 		const dependencies = {
-			chrome, log: () => {}, delay: (ms) => new Promise((resolve) => setTimeout(resolve, ms)), IS_FIREFOX: isFirefox, assertSafeBrowserNavigationUrl: () => {}, isHttpLikeUrl: (url) => /^https?:/i.test(String(url)),
+			chrome, log: () => {}, IS_FIREFOX: isFirefox, assertSafeBrowserNavigationUrl: () => {}, isHttpLikeUrl: (url) => /^https?:/i.test(String(url)),
 			clampNumber: (value, fallback) => value ?? fallback, TAB_WAKE_TIMEOUT_MS: 400, TAB_COMPLETE_POLL_MS: 20, TAB_NAVIGATION_START_GRACE_MS: 200,
 			STUCK_PENDING_TAB_MEMORY_MS: 60000, stuckPendingTabs,
 		};
@@ -189,12 +175,15 @@ export async function runSleepingTabReuseRegressions() {
 		}
 	}
 	{
-		// Firefox: the tab is sent to its own address, as a reload can leave it
-		// blank for good, and is not taken for loaded while it is asleep or blank.
-		const h = browser([front, { ...asleep, status: "complete" }], { isFirefox: true });
-		const tab = await h.resolve({ tabId: 7 });
-		assert.deepEqual([tab.url, tab.status, tab.discarded], [address, "complete", false]);
-		assert.deepEqual([h.calls.loads, h.calls.reloaded.length, h.listeners.size], [1, 0, 0]);
+		// Firefox reads "complete" while a tab sleeps. Nothing new happens there:
+		// only a command that gives the tab's id reloads it.
+		const sleeping = { ...asleep, status: "complete" };
+		const h = browser([front, sleeping], { isFirefox: true });
+		assert.equal((await h.navigate(open)).tab.discarded, true);
+		assert.deepEqual(await h.resolve({ titleContains: "Notes", windowId: 1 }), sleeping);
+		assert.deepEqual([h.calls.loads, h.stuckPendingTabs.size], [0, 0]);
+		await h.resolve({ tabId: 7 });
+		assert.deepEqual([h.calls.reloaded, h.calls.loads], [[7], 1]);
 	}
 	{
 		// Awake, or on its way: nothing is loaded again.
