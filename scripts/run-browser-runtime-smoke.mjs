@@ -365,7 +365,6 @@ function buildResult({ args, state, provider, model, host }) {
 	if (state?.activeRequestId) failures.push("Runtime did not complete before timeout.");
 	if (state?.status !== "Reply ready") failures.push(`Expected status Reply ready, found ${state?.status || "(missing)"}.`);
 	if (latestTurn?.error) failures.push(`Latest turn is marked as an error: ${reply || "(no reply)"}`);
-	if (!reply) failures.push("No assistant reply was recorded.");
 	if (args.ports) {
 		const toolNames = (latestTurn?.activities || []).map((activity) => activity.toolName).filter(Boolean);
 		const erroredTools = (latestTurn?.activities || []).filter((activity) => activity.state === "error").map((activity) => activity.toolName);

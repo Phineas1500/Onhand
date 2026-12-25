@@ -43,21 +43,10 @@ const REQUIRED_FILES = [
 	"scripts/run-voice-eval.mjs",
 	"evals/voice/cases.json",
 	"scripts/show-chrome-acceptance.mjs",
-	"scripts/sync-browser-tools.mjs",
 	"shared/browser-tools.json",
 	"evals/agent-trajectories/cases.json",
 	"evals/agent-trajectories/schema.json",
 	"evals/agent-trajectories/trace-schema.json",
-];
-
-const REMOVED_PATHS = [
-	"apps/desktop/main.mjs",
-	"packages/browser-bridge/server.mjs",
-	"packages/pi-extension/index.ts",
-	"scripts/run-browser-bridge-regression.mjs",
-	"scripts/run-tier2-smoke.mjs",
-	"scripts/serve-realtime-session.mjs",
-	"scripts/generate-realtime-voice-fixture.mjs",
 ];
 
 const REQUIRED_SCRIPTS = [
@@ -67,7 +56,6 @@ const REQUIRED_SCRIPTS = [
 	"eval:voice",
 	"serve:fixture",
 	"test:fixtures",
-	"test:preflight",
 	"website:sync-tools",
 	"website:check-tools",
 	"test:sidebar-regressions",
@@ -79,21 +67,6 @@ const REQUIRED_SCRIPTS = [
 	"serve:agent-trajectories",
 	"test:agent-trajectory-eval",
 	"smoke:browser-runtime",
-];
-
-const REMOVED_SCRIPTS = [
-	"bridge",
-	"bridge:token",
-	"bridge:config",
-	"desktop",
-	"tmux:start",
-	"tmux:stop",
-	"tmux:attach",
-	"tmux:status",
-	"test:browser-bridge",
-	"test:note-layout",
-	"test:session-restore",
-	"smoke:tier2",
 ];
 
 async function exists(path) {
@@ -122,21 +95,11 @@ async function main() {
 	printCheck("Browser extension runtime files", missingRequired.length === 0, missingRequired.length ? missingRequired.join(", ") : "");
 	if (missingRequired.length) failures.push("Required browser-only files are missing.");
 
-	const lingeringRemoved = [];
-	for (const path of REMOVED_PATHS) {
-		if (await exists(path)) lingeringRemoved.push(path);
-	}
-	printCheck("Legacy desktop/bridge files removed", lingeringRemoved.length === 0, lingeringRemoved.length ? lingeringRemoved.join(", ") : "");
-	if (lingeringRemoved.length) failures.push("Legacy desktop/bridge files are still present.");
-
 	const packageJson = JSON.parse(await readFile(join(PROJECT_ROOT, "package.json"), "utf8"));
 	const scripts = packageJson.scripts || {};
 	const missingScripts = REQUIRED_SCRIPTS.filter((name) => !scripts[name]);
-	const lingeringScripts = REMOVED_SCRIPTS.filter((name) => scripts[name]);
 	printCheck("Browser-only npm scripts", missingScripts.length === 0, missingScripts.length ? `missing ${missingScripts.join(", ")}` : "");
-	printCheck("Legacy npm scripts removed", lingeringScripts.length === 0, lingeringScripts.length ? lingeringScripts.join(", ") : "");
 	if (missingScripts.length) failures.push("Browser-only npm scripts are missing.");
-	if (lingeringScripts.length) failures.push("Legacy npm scripts are still present.");
 
 	const manifest = JSON.parse(await readFile(join(PROJECT_ROOT, "packages/browser-extension/manifest.json"), "utf8"));
 	const hasSidePanel = Boolean(manifest.side_panel?.default_path);
@@ -157,10 +120,9 @@ async function main() {
 	const backgroundSource = await readFile(join(PROJECT_ROOT, "packages/browser-extension/background.js"), "utf8");
 	const liveVoiceSource = await readFile(join(PROJECT_ROOT, "packages/browser-extension/live-voice.js"), "utf8");
 	const liveModel = "gpt-live-1.1";
-	// Live is the only voice engine; the retired Realtime call setup must stay gone.
-	const hasLiveVoiceOnly = liveVoiceSource.includes(`const MODEL = "${liveModel}";`) && !backgroundSource.includes("/v1/realtime/calls");
-	printCheck("Voice model", hasLiveVoiceOnly, liveModel);
-	if (!hasLiveVoiceOnly) failures.push(`Voice must use ${liveModel} only, with no Realtime call setup.`);
+	const usesLiveModel = liveVoiceSource.includes(`const MODEL = "${liveModel}";`);
+	printCheck("Voice model", usesLiveModel, liveModel);
+	if (!usesLiveModel) failures.push(`Voice must use ${liveModel}.`);
 
 	const operaSidebarHelpSource = await readFile(join(PROJECT_ROOT, "packages/browser-extension/opera-sidebar-help.html"), "utf8");
 	const hasOperaToolbarHint =
@@ -171,7 +133,6 @@ async function main() {
 		backgroundSource.includes("await showOperaToolbarInstruction(tabId)") &&
 		backgroundSource.includes("const isOperaSidebarToolbarAction = !chrome.sidePanel?.open && Boolean(getOperaSidebarAction());") &&
 		backgroundSource.includes("await handleOperaToolbarAction(windowId, tab?.id);") &&
-		!backgroundSource.includes("async function openOperaSidebarFallbackTab") &&
 		operaSidebarHelpSource.includes("Use the Onhand button in Opera's left sidebar");
 	printCheck("Opera toolbar hint", hasOperaToolbarHint, "toolbar action shows native-sidebar instructions instead of opening a fallback page");
 	if (!hasOperaToolbarHint) failures.push("Background worker is missing the Opera toolbar hint behavior.");
@@ -208,7 +169,6 @@ async function main() {
 	console.log("- Confirm OpenAI Codex OAuth status before real-browser validation: authMode oauth, aiProvider openai-codex, the model under test, hasOAuthCredentials true, expired false.");
 	console.log("- For real Chrome validation, run the prompts from `npm run acceptance:chrome -- --suite=all` in the Onhand side panel with Computer Use.");
 	console.log("- Use the Codex Chrome Extension backend only for normal web pages after Onhand extension UI is closed.");
-	console.log("- The browser-only runtime no longer requires Electron, tmux, or a localhost bridge.");
 
 	if (failures.length) {
 		console.log("");

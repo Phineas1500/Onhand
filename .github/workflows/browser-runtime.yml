@@ -70,9 +70,21 @@ jobs:
       - name: Emit Chrome acceptance plan
         run: npm run acceptance:chrome -- --suite=all --run-id=ci-${{ github.run_id }} --json
 
+  # The side panel workflows, and the PDF alignment matrix with a job for each
+  # of its two documents. In one job they took longer than everything else.
   browser-workflows:
+    name: browser-workflows (${{ matrix.part }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [side panel, PDF standard, PDF printed]
+        include:
+          - part: PDF standard
+            document: standard
+          - part: PDF printed
+            document: printed
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -84,13 +96,15 @@ jobs:
 
       # Chrome for Testing retains unpacked-extension automation support.
       # A headed browser under Xvfb also exercises the native side-panel UI.
+      # The runner image already has the libraries Chrome needs.
       - uses: browser-actions/setup-chrome@v2.1.2
         id: chrome
         with:
           chrome-version: stable
-          install-dependencies: true
+          install-dependencies: false
 
       - name: Test native sidebar, PDF citations, scrolling, and restart
+        if: ${{ !matrix.document }}
         run: xvfb-run -a npm run test:real-sidebar-workflows
         env:
           ONHAND_TEST_BROWSER: ${{ steps.chrome.outputs.chrome-path }}
@@ -102,7 +116,8 @@ jobs:
 
       # Headless, so no Xvfb. The pictures land with the evidence saved below.
       - name: Measure PDF highlight alignment
-        run: npm run test:pdf-highlight-alignment -- --out tmp/browser-workflows/pdf-highlight-alignment
+        if: matrix.document
+        run: npm run test:pdf-highlight-alignment -- --document ${{ matrix.document }} --out tmp/browser-workflows/pdf-highlight-alignment
         env:
           ONHAND_TEST_BROWSER: ${{ steps.chrome.outputs.chrome-path }}
           ONHAND_TEST_BROWSER_FLAGS: --disable-dev-shm-usage --no-sandbox
@@ -111,6 +126,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: browser-workflows-${{ github.run_id }}
+          name: browser-workflows-${{ github.run_id }}-${{ matrix.document || 'side-panel' }}
           path: tmp/browser-workflows
           if-no-files-found: warn

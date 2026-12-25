@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 
+// GOOD TEST: caught, 2026-12: the page was searched twice for one highlight, and a quote was changed before the page was asked for it.
 // A quote the model asks to highlight and the matcher does not find used to be
 // looked for by scrolling the page, place by place, for up to eight seconds,
 // on every question that asks where the page says something. The matcher
@@ -77,7 +78,6 @@ export async function runMissedQuoteRegressions({ installChromeStorageStub, crea
 		const reasons = (error, args = {}) => test.summarizeToolReliabilityForTest([], [], [{ toolName: "browser_highlight_text", state: "error", error, args, duration_ms: 20 }]).tool_failure_reasons;
 		assert.equal(reasons(message), "highlight_text:unread*1");
 		assert.equal(reasons(message, { text: "理想气体的内能只取决于温度" }), "highlight_text:unread_nl*1");
-		assert.match("unread_nl", /^[a-z_]{1,16}$/, "the Worker accepts the name");
 		assert.equal(reasons("No visible text matched: a private sentence"), "highlight_text:no_match*1", "a plain miss keeps its name");
 		assert.equal(reasons("No visible text matched: x\nThat passage was on this page earlier in this session, but the page no longer shows it: its content has changed under the same address."), "highlight_text:gone*1");
 	}

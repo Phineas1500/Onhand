@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// GOOD TEST: caught, 2026-12: highlights left out a quote's last full stop and fell into pieces on justified lines (27 of 150 cells).
 // PDF highlight alignment matrix.
 //
 // A highlight in Onhand's PDF viewer is drawn from the page's text layer, and
