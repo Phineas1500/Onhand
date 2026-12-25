@@ -148,7 +148,6 @@ function httpRequest(method, port, path) {
 async function createTab(port, url) {
 	const path = `/json/new?${encodeURIComponent(url)}`;
 	let response = await httpRequest("PUT", port, path);
-	if (response.status !== 200) response = await httpRequest("GET", port, path);
 	if (response.status !== 200) throw new Error(`Could not open tab (${response.status}): ${response.data.slice(0, 120)}`);
 	return JSON.parse(response.data);
 }

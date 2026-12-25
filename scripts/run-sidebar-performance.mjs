@@ -56,7 +56,6 @@ export function installPerformanceFixture(window, initialState, configuration) {
 	let state = initialState;
 	const listeners = [];
 	const storageValues = {};
-	const runtimeMessages = [];
 	window.__onhandSidebarExposeTestHooks = true;
 	window.confirm = () => true;
 	window.setInterval = () => 1; // Drive polls explicitly so samples never overlap.
@@ -67,7 +66,6 @@ export function installPerformanceFixture(window, initialState, configuration) {
 			onMessage: { addListener: (listener) => listeners.push(listener) },
 			openOptionsPage: async () => {},
 			async sendMessage(message) {
-				runtimeMessages.push(message);
 				if (message.type === "sidebar:fetch-state") return { ok: true, state: JSON.parse(JSON.stringify(state)) };
 				if (message.type === "sidebar:get-window-state") return { ok: true, open: true };
 				if (message.type === "sidebar:list-sessions") return {
@@ -120,7 +118,6 @@ export function installPerformanceFixture(window, initialState, configuration) {
 			throw new Error("The synthetic sidebar fixture did not finish rendering.");
 		},
 		getState: () => JSON.parse(JSON.stringify(state)),
-		getRuntimeMessages: () => JSON.parse(JSON.stringify(runtimeMessages)),
 		async replaceState(nextState) {
 			state = JSON.parse(JSON.stringify(nextState));
 			await window.__onhandSidebarTestHooks.requestState();

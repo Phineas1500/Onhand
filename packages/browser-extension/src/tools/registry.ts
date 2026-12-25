@@ -29,7 +29,6 @@ export const INTERACTION_TOOL_NAMES = [
 	"browser_type_by_label",
 	"browser_pick_elements",
 ];
-export const LINK_NAVIGATION_TOOL_NAMES = ["browser_find_elements", "browser_wait_for_selector", "browser_click", "browser_click_text"];
 export const DEBUG_INSPECTION_TOOL_NAMES = ["browser_collect_console", "browser_collect_network", "browser_get_dom", "browser_capture_screenshot"];
 export const RUNTIME_JS_TOOL_NAMES = ["browser_run_js"];
 export const ARTIFACT_TOOL_NAMES = ["browser_capture_state", "browser_list_artifacts", "browser_restore_state"];
@@ -51,20 +50,3 @@ export const KNOWN_BROWSER_TOOL_NAMES = new Set([
 	...RUNTIME_JS_TOOL_NAMES,
 	...ARTIFACT_TOOL_NAMES,
 ]);
-
-export function browserToolRegistrySnapshot() {
-	return {
-		all: Array.from(KNOWN_BROWSER_TOOL_NAMES),
-		groups: {
-			read: [...CORE_READ_TOOL_NAMES, ...READER_SEARCH_TOOL_NAMES, ...ELEMENT_READ_TOOL_NAMES],
-			visual: [...VISUAL_CONTEXT_TOOL_NAMES, ...VISUAL_GROUNDING_TOOL_NAMES],
-			pageChange: [...PAGE_CHANGE_TOOL_NAMES],
-			tabs: [...TAB_TOOL_NAMES],
-			pdf: [...PDF_TOOL_NAMES, ...PDF_CORPUS_TOOL_NAMES, ...PDF_ANNOTATION_TOOL_NAMES],
-			interaction: [...INTERACTION_TOOL_NAMES],
-			debug: [...DEBUG_INSPECTION_TOOL_NAMES, ...RUNTIME_JS_TOOL_NAMES],
-			artifacts: [...ARTIFACT_TOOL_NAMES],
-			learning: [...LEARNING_TOOL_NAMES],
-		},
-	};
-}

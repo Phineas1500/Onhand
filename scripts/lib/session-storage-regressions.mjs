@@ -69,7 +69,7 @@ export async function runSessionStorageRegressions({ installChromeStorageStub, c
 				"const restrictStorageToTrustedContexts = () => {}, configureSidePanelActionClick = () => {}, configureOperaSidebarAction = () => {}, ensureOffscreenDocument = async () => {};",
 				cut('const ONHAND_ACTIVE_DAY_KEY = "onhandDiagnosticsActiveDay";', "// Removing a store install opens"),
 				cut("function answeredQuestionsBucket(count) {", "function onhandSetupKind("),
-				cut("function initializeExtensionSurface() {", "async function openOnhandOptionsPage("),
+				cut("function initializeExtensionSurface() {", "function delay(ms) {"),
 				"initializeExtensionSurface();",
 			].join("\n"));
 			const rest = async () => { for (let turn = 0; turn < 60; turn += 1) await new Promise((resolve) => setImmediate(resolve)); };

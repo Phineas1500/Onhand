@@ -1008,23 +1008,6 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		style.textContent = `
 			${annotationFontFaces()}
 
-			/* ============================================================
-			   Onhand in-browser annotations — Ramaway Dawn reskin.
-
-			   Paste this verbatim into the template-literal body of
-			   \`ensureAnnotationStyles()\` in background.js, replacing the
-			   existing yellow+red rules.
-
-			   DOM contract unchanged:
-			     span[data-onhand-highlight-kind="inline"]      — inline highlight
-			     [data-onhand-highlight-kind="block"]           — block highlight
-			     [data-onhand-highlight-kind="pdf"]             — PDF overlay highlight
-			     [data-onhand-pdf-segment-kind="highlight"]     — extra PDF overlay segment
-			     [data-onhand-note-kind="card"]                 — note card
-			       [data-onhand-note-part="label"]              — eyebrow
-			       [data-onhand-note-part="body"]               — prose
-			   ============================================================ */
-
 			/* Palette is scoped to Onhand nodes only so we never leak into the host page. */
 			span[data-onhand-highlight-kind="inline"],
 			[data-onhand-highlight-kind="block"],
@@ -1683,7 +1666,6 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		"[data-onhand-pdf-page]",
 		".page:has(.textLayer)",
 		".page:has([data-onhand-pdf-text-layer])",
-		".gsr-page:has(.gsr-text-ctn)",
 	];
 
 	const PDF_GENERIC_PAGE_SELECTORS = [
@@ -1737,8 +1719,6 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		const includeGeneric = options.includeGeneric === true;
 		const selectors = [
 			...PDF_EXPLICIT_PAGE_SELECTORS,
-			"[data-page-number] .textLayer",
-			"[data-page-number] [data-onhand-pdf-text-layer]",
 			...(includeGeneric ? PDF_GENERIC_PAGE_SELECTORS : []),
 		];
 		for (const selector of selectors) {
@@ -2130,32 +2110,6 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		return note;
 	};
 
-	const hasStaleCollapsedPdfNoteStyle = (note) => {
-		if (!(note instanceof HTMLElement)) return false;
-		const collapsedValues = new Map([
-			["height", "30px"],
-			["min-height", "30px"],
-			["padding", "0px"],
-			["padding-top", "0px"],
-			["padding-right", "0px"],
-			["padding-bottom", "0px"],
-			["padding-left", "0px"],
-			["overflow", "hidden"],
-			["display", "flex"],
-			["align-items", "center"],
-			["justify-content", "center"],
-			["cursor", "pointer"],
-			["border-radius", "4px"],
-			["opacity", "0.48"],
-		]);
-		for (const [property, expectedValue] of collapsedValues) {
-			const value = note.style.getPropertyValue(property);
-			if (!value) continue;
-			if (value === expectedValue || (expectedValue === "0px" && value === "0")) return true;
-		}
-		return false;
-	};
-
 	const expandPdfNoteForAnnotation = (annotationId) => {
 		const rawAnnotationId = String(annotationId || "").trim();
 		if (!rawAnnotationId) return null;
@@ -2172,10 +2126,6 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 
 	const makePdfHighlightOverlayPassive = (element) => {
 		if (!(element instanceof HTMLElement)) return;
-		element.removeAttribute("role");
-		element.removeAttribute("tabindex");
-		element.removeAttribute("title");
-		element.removeAttribute("data-onhand-note-trigger-bound");
 		if (element.getAttribute("aria-hidden") !== "true") element.setAttribute("aria-hidden", "true");
 		setPdfOverlayStyle(element, "pointer-events", "none");
 		setPdfOverlayStyle(element, "cursor", "default");
@@ -2539,7 +2489,6 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 	const positionPdfNoteElement = (note, annotationElement, page) => {
 		if (!(note instanceof HTMLElement) || !(annotationElement instanceof HTMLElement) || !(page instanceof HTMLElement)) return false;
 		const wasCollapsed = note.getAttribute("data-onhand-note-collapsed") === "true";
-		if (!wasCollapsed && hasStaleCollapsedPdfNoteStyle(note)) setPdfNoteCollapsed(note, false);
 		const pageRect = page.getBoundingClientRect();
 		const anchorRect = annotationElement.getBoundingClientRect();
 		const pageSize = getPdfPageLayoutSize(page, pageRect);
@@ -3429,68 +3378,6 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 
 	const HIGHLIGHT_CHARACTER_ALIASES = new Map(
 		Object.entries({
-			"₀": "0",
-			"₁": "1",
-			"₂": "2",
-			"₃": "3",
-			"₄": "4",
-			"₅": "5",
-			"₆": "6",
-			"₇": "7",
-			"₈": "8",
-			"₉": "9",
-			"⁰": "0",
-			"¹": "1",
-			"²": "2",
-			"³": "3",
-			"⁴": "4",
-			"⁵": "5",
-			"⁶": "6",
-			"⁷": "7",
-			"⁸": "8",
-			"⁹": "9",
-			"ₐ": "a",
-			"ₑ": "e",
-			"ₕ": "h",
-			"ᵢ": "i",
-			"ⱼ": "j",
-			"ₖ": "k",
-			"ₗ": "l",
-			"ₘ": "m",
-			"ₙ": "n",
-			"ₒ": "o",
-			"ₚ": "p",
-			"ᵣ": "r",
-			"ₛ": "s",
-			"ₜ": "t",
-			"ᵤ": "u",
-			"ᵥ": "v",
-			"ₓ": "x",
-			"ᵃ": "a",
-			"ᵇ": "b",
-			"ᶜ": "c",
-			"ᵈ": "d",
-			"ᵉ": "e",
-			"ᶠ": "f",
-			"ᵍ": "g",
-			"ʰ": "h",
-			"ⁱ": "i",
-			"ʲ": "j",
-			"ᵏ": "k",
-			"ˡ": "l",
-			"ᵐ": "m",
-			"ⁿ": "n",
-			"ᵒ": "o",
-			"ᵖ": "p",
-			"ʳ": "r",
-			"ˢ": "s",
-			"ᵗ": "t",
-			"ᵘ": "u",
-			"ᵛ": "v",
-			"ʷ": "w",
-			"ˣ": "x",
-			"ʸ": "y",
-			"ᶻ": "z",
 			"√": "sqrt",
 			"−": "-",
 			"‐": "-",
@@ -3515,7 +3402,6 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 			"’": "'",
 			"‚": "'",
 			"‛": "'",
-			"…": "...",
 			"×": "x",
 			"∗": "*",
 		}),
@@ -4055,7 +3941,6 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		const holders = [findHolders([compactPrefix]), findHolders([compactSuffix])];
 		if (holders.some((elements) => !elements.size)) return candidates;
 		for (const container of root.querySelectorAll(`${ANNOTATION_CONTAINER_SELECTOR}, ${MATH_CONTAINER_SELECTOR}`)) {
-			if (!(container instanceof Element)) continue;
 			if (holders.some((elements) => !elements.has(container))) continue;
 			if (!isVisible(container)) continue;
 			if (isInsideExcludedAnnotationAncestor(container)) continue;
@@ -4492,7 +4377,6 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 	const findBestApproximateHighlightRange = (mappedText, query) => {
 		const queryTokens = tokenizeApproximateQuery(query);
 		if (queryTokens.length < 2) return null;
-		const tokenSet = new Set(queryTokens);
 		let best = findBestTokenWindowHighlightRange(mappedText, query);
 		const primaryToken = queryTokens[0] || null;
 
@@ -4769,7 +4653,6 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		if (!normalizedQuery && !searchQuery && !compactQuery) return null;
 		let matchIndex = 0;
 		for (const annotationElement of Array.from(document.querySelectorAll("[data-onhand-highlight-kind]"))) {
-			if (!(annotationElement instanceof Element)) continue;
 			if (!isVisible(annotationElement)) continue;
 			const text = getMarkText(annotationElement);
 			if (!text) continue;
@@ -4869,7 +4752,6 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		for (const annotationId of ids) {
 			let removedThis = false;
 			for (const element of Array.from(document.querySelectorAll(annotationSelector(annotationId)))) {
-				if (!(element instanceof Element)) continue;
 				const kind = element.getAttribute("data-onhand-highlight-kind");
 				if (kind === "pdf") {
 					removedThis = removePdfOverlayAnnotation(element) || removedThis;
@@ -5172,7 +5054,6 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 			consider(findMathImageHighlightTarget(image), sourceText, 1100);
 		}
 		for (const element of Array.from(document.querySelectorAll(MATH_CONTAINER_SELECTOR))) {
-			if (!(element instanceof Element)) continue;
 			for (const sourceText of mathSourceTextsForElement(element)) {
 				consider(element, sourceText, 1000);
 			}
@@ -5188,7 +5069,6 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		const queryTokens = tokenizeApproximateQuery(rawQuery);
 		let best = null;
 		for (const element of root.querySelectorAll(MATH_CONTAINER_SELECTOR)) {
-			if (!(element instanceof Element)) continue;
 			if (!isVisible(element)) continue;
 			if (isInsideExcludedAnnotationAncestor(element)) continue;
 			if (element.closest('[data-onhand-highlight-kind]')) continue;
@@ -5845,7 +5725,6 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		let totalChars = 0;
 
 		for (const element of document.querySelectorAll('h1, h2, h3, h4, h5, h6, p, li, blockquote, pre, code, figcaption, caption, summary, td, th, [data-testid="tweetText"]')) {
-			if (!(element instanceof Element)) continue;
 			if (!isVisible(element)) continue;
 			const rect = element.getBoundingClientRect();
 			if (rect.bottom <= viewportTop || rect.top >= viewportBottom) continue;
@@ -5996,7 +5875,6 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		const elements = new Map();
 
 		for (const element of document.querySelectorAll("h1, h2, h3, h4, h5, h6")) {
-			if (!(element instanceof Element)) continue;
 			if (!isVisible(element)) continue;
 			const text = getElementText(element);
 			if (!text) continue;
@@ -6055,24 +5933,18 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		const doc = document.documentElement;
 		const body = document.body;
 		const scrollHeight = Math.max(doc?.scrollHeight || 0, body?.scrollHeight || 0);
-		const scrollWidth = Math.max(doc?.scrollWidth || 0, body?.scrollWidth || 0);
 		const maxScrollY = Math.max(0, scrollHeight - window.innerHeight);
-		const maxScrollX = Math.max(0, scrollWidth - window.innerWidth);
 		const scrollY = window.scrollY;
 		const scrollX = window.scrollX;
 		const progressY = maxScrollY > 0 ? scrollY / maxScrollY : 0;
-		const progressX = maxScrollX > 0 ? scrollX / maxScrollX : 0;
 
 		return {
 			url: location.href,
 			title: document.title,
 			scrollX,
 			scrollY,
-			maxScrollX,
 			maxScrollY,
-			scrollWidth,
 			scrollHeight,
-			progressX,
 			progressY,
 			viewport: {
 				width: window.innerWidth,
@@ -6080,8 +5952,6 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 			},
 			atTop: scrollY <= 2,
 			atBottom: scrollY >= maxScrollY - 2,
-			atLeft: scrollX <= 2,
-			atRight: scrollX >= maxScrollX - 2,
 		};
 	};
 
@@ -6170,7 +6040,6 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		'input[id*="page" i]',
 		'[role="spinbutton"][aria-label*="page" i]',
 		'[contenteditable="true"][aria-label*="page" i]',
-		"[contenteditable=true][aria-label*='page' i]",
 	].join(", ");
 
 	const waitForPdfPageRendered = async (pageNumber, timeoutMs = 900) => {
