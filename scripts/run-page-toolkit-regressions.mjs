@@ -4248,6 +4248,27 @@ async function assertMathWaitKeepsLateTypesetting() {
 		await checkTypesetMark(page, () => answer.firstElementChild, `${label}: text added later`);
 	}
 
+	// An answer that streams on, or a next exercise, in a paragraph that was waited
+	// for in vain: the engine is still there, and its TeX is new.
+	const nextTexts = {
+		"a replaced text node": (paragraph) => paragraph.replaceChildren(raw),
+		"changed node data": (paragraph) => { paragraph.firstChild.data = raw; },
+	};
+	for (const [label, putIn] of Object.entries(nextTexts)) for (const during of [false, true]) {
+		const page = await createToolkitOnPageLoaded(60000, '<main><p id="tex">Exercise one: show that \\(a = b\\) holds.</p><p>The harbour keeper sleeps.</p><script src="/vendor/mathjax/tex-chtml.js"></script></main>');
+		const paragraph = page.dom.window.document.getElementById("tex");
+		// The next text comes long after that wait, or just before it ends.
+		if (during) setTimeout(() => putIn(paragraph), 4000);
+		assert.ok((await page.mark("The harbour keeper sleeps")).waited >= 4000, `${label}: waited for in vain`);
+		if (!during) {
+			await new Promise((resolve) => setTimeout(resolve, 7000));
+			assert.ok((await page.mark("The harbour keeper")).waited < 200, `${label}: not waited for again while it stays as it is`);
+			putIn(paragraph);
+		}
+		setTimeout(() => { paragraph.innerHTML = typeset; }, 1000);
+		await checkTypesetMark(page, () => paragraph, `${label}${during ? " during the first wait" : ""}`);
+	}
+
 	// An app whose engine leaves no trace: another article, under another address, without a load.
 	const app = await createToolkitOnPageLoaded(60000, `<main><article>The first article.</article></main>`);
 	app.dom.window.history.pushState({}, "", "/article/2");

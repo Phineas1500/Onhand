@@ -8446,17 +8446,28 @@ const createPageToolkit = (options = {}) => {
 	// read: a shell's "$$", the "\(" of a regular expression, a page about LaTeX.
 	const MATH_AFTER_LOAD_MS = 6000;
 	const MATH_WAIT_MS = 4500;
-	// The elements whose raw TeX was still there after a wait: not waited for again.
-	const waitedInVainForMath = window.__onhandWaitedInVainForMath || (window.__onhandWaitedInVainForMath = new WeakSet());
+	// The elements whose raw TeX was still there after a wait, with their text
+	// then: not waited for again until that text changes.
+	const waitedInVainForMath = window.__onhandWaitedInVainForMath || (window.__onhandWaitedInVainForMath = new WeakMap());
+
+	const INLINE_MARK_SELECTOR = '[data-onhand-highlight-kind="inline"]';
+
+	// The text straight in an element, whether or not a mark now holds part of it.
+	const ownText = (element) =>
+		Array.from(element.childNodes, (node) => {
+			if (node.nodeType === Node.TEXT_NODE) return node.data;
+			return node instanceof Element && node.matches(INLINE_MARK_SELECTOR) ? ownText(node) : "";
+		}).join("");
 
 	// Only text a reader can see counts: inline <script>/<style> source is full
 	// of "\(", "\[", and "$$" (regex literals, jQuery), and matching it made
 	// script-heavy pages with no math wait ~4.5s for a typesetter on every
 	// highlight (boxofficemojo.com). Math kept in <script type="math/tex"> is
 	// covered by pageHasRenderedMath instead. MathJax and KaTeX leave code alone.
-	const rawTexElements = () => {
+	// Gives each element with raw TeX in its text, and that text.
+	const rawTexByElement = () => {
 		const root = document.body;
-		const elements = [];
+		const elements = new Map();
 		if (!root) return elements;
 		const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
 			acceptNode(node) {
@@ -8466,7 +8477,8 @@ const createPageToolkit = (options = {}) => {
 		});
 		for (let node = walker.nextNode(); node; node = walker.nextNode()) {
 			if (!/(?:\$\$|\\\(|\\\[|\\begin\{)/.test(node.nodeValue || "")) continue;
-			elements.push(node.parentElement.closest(':not([data-onhand-highlight-kind="inline"])'));
+			const element = node.parentElement.closest(`:not(${INLINE_MARK_SELECTOR})`);
+			if (!elements.has(element)) elements.set(element, ownText(element));
 		}
 		return elements;
 	};
@@ -8485,9 +8497,9 @@ const createPageToolkit = (options = {}) => {
 		return found;
 	};
 
-	// The time (performance.now) until which raw TeX on the page is worth
-	// waiting for; 0 when it is not, or when there is none.
-	const rawTexDeadline = (now) => {
+	// The raw TeX on the page, and the time (performance.now) until which it is
+	// worth waiting for; 0 when it is not, or when there is none.
+	const rawTexToWaitFor = (now) => {
 		const load = performance.getEntriesByType?.("navigation")[0];
 		// 0 until the page has loaded.
 		const loadedAt = load?.loadEventEnd || 0;
@@ -8496,12 +8508,11 @@ const createPageToolkit = (options = {}) => {
 		// than the one it was loaded with.
 		const path = (url) => String(url).replace(/[?#].*$/s, "");
 		const mayComeLater = !loadedAt || path(load.name) !== path(location.href) || pageLoadsMathEngine();
-		if (!mayComeLater && now >= settledAt) return 0;
-		const elements = rawTexElements();
-		if (!elements.length) return 0;
-		const notYetWaitedFor = elements.some((element) => !waitedInVainForMath.has(element));
+		if (!mayComeLater && now >= settledAt) return { rawTex: new Map(), deadline: 0 };
+		const rawTex = rawTexByElement();
+		const notYetWaitedFor = Array.from(rawTex).some(([element, text]) => waitedInVainForMath.get(element) !== text);
 		const deadline = Math.min(now + MATH_WAIT_MS, mayComeLater && notYetWaitedFor ? Infinity : settledAt);
-		return deadline > now ? deadline : 0;
+		return { rawTex, deadline: rawTex.size && deadline > now ? deadline : 0 };
 	};
 
 	const waitForMathTypesetting = async (rawQuery) => {
@@ -8511,7 +8522,7 @@ const createPageToolkit = (options = {}) => {
 		// TeX justifies waiting for an engine to appear. Background tabs throttle
 		// timers to ~1s, so needless waiting here can burn the whole tool budget.
 		if (!window.MathJax && pageHasRenderedMath()) return;
-		const deadline = rawTexDeadline(startedAt);
+		const { rawTex, deadline } = rawTexToWaitFor(startedAt);
 		if (!window.MathJax && !deadline) return;
 		// Wait for MathJax's queue only for math-like queries. Prose highlights on math
 		// pages should not get stuck behind a long MathJax startup promise.
@@ -8547,7 +8558,7 @@ const createPageToolkit = (options = {}) => {
 			return queued;
 		};
 
-		while (!window.MathJax && performance.now() < Math.min(startedAt + 2500, deadline) && rawTexElements().length) {
+		while (!window.MathJax && performance.now() < Math.min(startedAt + 2500, deadline) && rawTexByElement().size) {
 			await wait(100);
 		}
 		if (queryLooksMathLike) await waitForMathJaxQueue();
@@ -8556,10 +8567,13 @@ const createPageToolkit = (options = {}) => {
 		const renderWaitUntil = Math.min(performance.now() + 2000, deadline);
 		while (performance.now() < renderWaitUntil) {
 			if (pageHasRenderedMath()) break;
-			if (!rawTexElements().length) break;
+			if (!rawTexByElement().size) break;
 			await wait(100);
 		}
-		for (const element of rawTexElements()) waitedInVainForMath.add(element);
+		// Text that changed meanwhile has not had a wait of its own.
+		for (const [element, text] of rawTexByElement()) {
+			if (rawTex.get(element) === text) waitedInVainForMath.set(element, text);
+		}
 		await waitForLayout();
 	};
 
