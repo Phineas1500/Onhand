@@ -104370,7 +104370,7 @@ ${notice}` : text;
     }
     throw lastError || new Error(`No visible text matched: ${text}`);
   }
-  async function placeSavedMarks(tabId, marks, justOpened, justScrolled, place, miss) {
+  async function placeSavedMarks(tabId, marks, justOpened, justScrolled, place, miss, copyPlaced = false) {
     const startedAt = Date.now();
     const errors = /* @__PURE__ */ new Map();
     const takenBack = /* @__PURE__ */ new Set();
@@ -104519,7 +104519,7 @@ ${notice}` : text;
         return now && (justOpened || now.opened === page.opened) ? now : null;
       };
       if (!first?.gone && missing.length && !readerMoved) await goThrough();
-      const noneYet = () => !placed.size;
+      const noneYet = () => !placed.size && !copyPlaced;
       if (!first?.gone && young && noneYet()) {
         const now = await pageNow();
         const late = now ? await lookForLateText(tabId, now, LATE_TEXT.opened, async () => {
@@ -104988,7 +104988,8 @@ ${notice}` : text;
         (annotation, error2, takenBack) => {
           if (takenBack) back.delete(annotation);
           failures.push(error2?.message || String(error2));
-        }
+        },
+        (params.fromCopies || []).some((copy) => copy?.tab?.id === tabId && copy.restoredAnnotations > 0)
       );
       if (openedNow) keepMarksOnTab(session.id, tab, restoredIds);
       restored.push({
@@ -105933,6 +105934,7 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
             ...await restoreSessionPageActions(session, {
               openIfNeeded: true,
               clearExisting: !artifactIds.length,
+              fromCopies: restored,
               ...explicitAnnotations?.length ? { annotations: explicitAnnotations } : {}
             })
           );

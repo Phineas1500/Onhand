@@ -22090,6 +22090,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		justScrolled: boolean,
 		place: (mark: T, highlighted: any) => Promise<void>,
 		miss: (mark: T, error: any, takenBack: boolean) => void,
+		copyPlaced = false,
 	) {
 		const startedAt = Date.now();
 		const errors = new Map<T, any>();
@@ -22271,7 +22272,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				return now && (justOpened || now.opened === page.opened) ? now : null;
 			};
 			if (!first?.gone && missing.length && !readerMoved) await goThrough();
-			const noneYet = () => !placed.size;
+			// The page's saved copy may have put marks back already: its text is there.
+			const noneYet = () => !placed.size && !copyPlaced;
 			if (!first?.gone && young && noneYet()) {
 				const now = await pageNow();
 				const late = now ? await lookForLateText(tabId, now, LATE_TEXT.opened, async () => { await lookForAll(); return !noneYet(); }, justOpened) : null;
@@ -22845,6 +22847,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 					if (takenBack) back.delete(annotation);
 					failures.push(error?.message || String(error));
 				},
+				(params.fromCopies || []).some((copy: any) => copy?.tab?.id === tabId && copy.restoredAnnotations > 0),
 			);
 
 			// A page this restore opened may not have finished drawing itself.
@@ -23984,6 +23987,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 						...await restoreSessionPageActions(session, {
 							openIfNeeded: true,
 							clearExisting: !artifactIds.length,
+							fromCopies: restored,
 							...(explicitAnnotations?.length ? { annotations: explicitAnnotations } : {}),
 						}),
 					);

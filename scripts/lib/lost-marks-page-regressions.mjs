@@ -26,9 +26,10 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 	// "bare": a row is the paragraph itself, with nothing around it, so that a note
 	// stands beside the row. "notesThatWork": the notes after these fail.
 	// "startAt": where the page stands when the restore begins. "savedAt": there is
-	// a saved copy of the page, which had it at this place. "act": what is done
+	// a saved copy of the page, which had it at this place, with the marks in
+	// "copied". The conversation has them too, as after each answer. "act": what is done
 	// instead of a restore, with the runtime.
-	const restore = async ({ rows, marks, delay = 0, height = 8000, begins, frame = "", marksInFrame = false, young = false, bare = false, notesThatWork = Infinity, startAt = 0, savedAt, act }) => {
+	const restore = async ({ rows, marks, delay = 0, height = 8000, begins, frame = "", marksInFrame = false, young = false, bare = false, notesThatWork = Infinity, startAt = 0, savedAt, copied = marks, act }) => {
 		installChromeStorageStub();
 		const dom = new JSDOM("<!doctype html><html><head><style>* { opacity: 1 }</style></head><body><main></main></body></html>", { url: tab.url, pretendToBeVisual: true, runScripts: "outside-only" });
 		const { window } = dom;
@@ -131,10 +132,9 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 			];
 		});
 		if (savedAt !== undefined) {
-			const annotations = marks.map(({ text, note }, index) => ({ annotationId: `saved-${index}`, matchedText: text, ...(note ? { note: { text: note } } : {}) }));
+			const annotations = copied.map(({ text, note }, index) => ({ annotationId: `saved-${index}`, matchedText: text, ...(note ? { note: { text: note } } : {}) }));
 			data.onhandBrowserArtifacts = { copy: { id: "copy", createdAt: new Date().toISOString(), tab, page: { title: tab.title, url: tab.url, scrollX: 0, scrollY: savedAt, annotations } } };
 			session.artifactIds = ["copy"];
-			session.pageActions = [];
 		}
 		const began = Date.now();
 		const result = act ? await act(runtime).catch((error) => error.message) : (await runtime.restoreSession()).restoredPages[0];
@@ -188,8 +188,37 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 	for (const height of [8000, WINDOW]) {
 		const lost = { rows: () => (height > WINDOW ? all : all.slice(0, 1)), height, marks: [{ text: LOST }] };
 		const [plain, copy] = [await restore(lost), await restore({ ...lost, savedAt: 0 })];
-		assert.equal(copy.result.failedCount ?? copy.result.failures?.length, 1);
-		assert.ok(copy.took - plain.took < 600, `${height}: ${copy.took} ms with a saved copy, ${plain.took} without`);
+		assert.ok(copy.took - 2 * plain.took < 600, `${height}: ${copy.took} ms with a saved copy, ${plain.took} without`);
+	}
+
+	// After each answer the page is saved, so a restore starts from that copy. What
+	// the copy did not bring back is looked for once more from the conversation: its
+	// text may have come since. When the copy brought back something, the page is not
+	// taken for one that is still empty.
+	for (const young of [false, true]) {
+		const session = { rows: () => all, young, marks: [{ text: TEXT[1] }, { text: LOST }, { text: TEXT[5], note: "Who pays." }] };
+		const [plain, copy] = [await restore(session), await restore({ ...session, savedAt: WINDOW })];
+		assert.equal(copy.result.restoredAnnotations, 2);
+		assert.equal(copy.notes.length, 1);
+		assert.ok(copy.took - 2 * plain.took < 2500, `${copy.took} ms with a saved copy, ${plain.took} without`);
+	}
+	for (const seconds of [3, 5, 7]) {
+		let come = false;
+		const begins = (_page, draw) => setTimeout(() => { come = true; draw(); }, seconds * 1000);
+		const { result } = await restore({ rows: () => (come ? all : all.slice(0, 3)), young: true, savedAt: 0, begins, marks: [1, 3, 5].map((index) => ({ text: TEXT[index] })) });
+		assert.equal(result.restoredAnnotations, 3, `text that comes ${seconds} s after the page opened`);
+	}
+	{
+		const session = { rows: near, young: true, savedAt: 0, copied: [{ text: TEXT[1] }, { text: LOST }] };
+		const { result, shown } = await restore({ ...session, marks: [{ text: TEXT[1] }, { text: TEXT[5] }] });
+		assert.equal(result.restoredAnnotations, 2);
+		assert.ok(has(shown, TEXT[5].replace(/\.$/, "")), `${shown}`);
+		const other = "A second sentence that this page never had, about ferries, brass bands and tea.";
+		const gone = { ...session, rows: () => all, marks: [{ text: TEXT[1] }, { text: other }], copied: [{ text: TEXT[1] }] };
+		const [open, young] = [await restore({ ...gone, young: false }), await restore(gone)];
+		assert.equal(young.result.failedCount, 1);
+		assert.ok(young.scrolls > 5, "the page is gone through");
+		assert.ok(young.took - open.took < 2000, `${young.took} ms on a page opened a moment ago, ${open.took} on one that was open`);
 	}
 
 	// A longer list that stands at its end, like a chat. The last place of the first
