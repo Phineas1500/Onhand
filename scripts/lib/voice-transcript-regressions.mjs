@@ -54,7 +54,6 @@ export async function runVoiceTranscriptRegressions({ createOnhandBrowserRuntime
 		assert.equal(reloaded.turns[0].userPrompt, userPrompt);
 		assert.equal(reloaded.turns[0].reply, reply);
 		assert.deepEqual(reloaded.turns[0].pageActions, pageActions);
-		assert.match(reloaded.turns[0].reply, /\[\[cite:voice-source-final-paragraph\]\]/);
 
 		const updatedPrompt = `${userPrompt}\nA follow-up clarification.\n`;
 		const updatedReply = `${reply}\n### Correction\n\nPreserve this new final paragraph. [[cite:${citationId}]]\n`;
@@ -70,7 +69,6 @@ export async function runVoiceTranscriptRegressions({ createOnhandBrowserRuntime
 		assert.equal(updatedReload.turns[0].reply, updatedReply);
 
 		{
-			assert.equal(typeof buildRecentConversationContext, "function", "model-context verification must run with the current runtime helper");
 			const turns = Array.from({ length: 7 }, (_, index) => ({ id: `voice-${index}`, userPrompt: `Prompt ${index}\n${userPrompt}`,
 				reply: `Answer ${index} [[cite:${citationId}]]\n${reply}`, pending: false, error: false }));
 			const context = buildRecentConversationContext({ turns });

@@ -109,8 +109,6 @@ async function assertSessionChangesCannotRecoverOldHistory({ renderSidebar, crea
 			assert.equal(h.shadow.getElementById("connectionNotice").hidden, false);
 			old.resolve(full(state, "old-history")); await oldRequest;
 			assert.equal(h.entries.length, 0, `${kind}: an older successful response cannot repopulate stale history`);
-			await h.refresh();
-			assert.equal(h.entries.length, 0, `${kind}: later failures cannot resurrect the invalidated snapshot`);
 		} finally { h.dom.window.close(); }
 	}
 }

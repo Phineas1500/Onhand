@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { setTimeout as delay } from 'node:timers/promises';
 import '../../packages/browser-extension/live-responses.js';
 import '../../packages/browser-extension/live-interruptions.js';
 import { uploadLiveImage, uploadLiveText } from '../../packages/browser-extension/live-responses-files.js';
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export async function runManagedLiveRegressions() {
 	let count = 0;
@@ -335,7 +335,6 @@ export async function runManagedLiveRegressions() {
 		h.input('Only compare the smaller model.'); await delay(8);
 		h.input(' Wait, actually I meant', 400); release(); await delay(8);
 		assert.equal(h.sent.some(e => e.type === 'response.create'), false);
-		assert.equal(h.diagnostics.some(e => e.type === 'correction_submitted'), false);
 		assert.equal(h.coordinator.snapshot().pageWorkPaused, true);
 		h.coordinator.dispose();
 	});

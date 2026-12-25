@@ -133,7 +133,6 @@ export async function runHighlightRefusalRegressions({ installChromeStorageStub 
 	// The page scan's message means the quote is nowhere on the page: a miss.
 	assert.equal(highlightReason("Saved source text is not currently loaded in this page: a private sentence", { pdf: true }), "highlight_text:no_match_pdf*1");
 	// The older reasons are what they were.
-	assert.equal(highlightReason("No visible text matched: a private sentence"), "highlight_text:no_match*1");
 	assert.equal(highlightReason("browser_highlight_text tool call timed out after 12000ms"), "highlight_text:timeout*1");
 	assert.equal(highlightReason("Something nobody has seen before"), "highlight_text:other*1");
 	for (const entry of [

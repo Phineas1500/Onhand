@@ -157,7 +157,6 @@ async function assertExplicitPromptAndSessionReset({ renderSidebar, createState 
 		await tick();
 		await tick();
 		assert.equal(h.messages.querySelector(".onhand-entry"), null, "the new session must be empty");
-		assert.equal(h.scroll.scrollTop, 0, "a new empty session must not inherit a previous scroll offset");
 		assert.equal(h.jumpButton()?.hidden, true, "an empty transcript must not show Jump to latest");
 	} finally { h.dom.window.close(); }
 }

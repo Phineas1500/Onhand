@@ -4,12 +4,12 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { findBrowser, pickAvailablePort, launchBrowser, openContext } from "./run-real-browser-anchoring.mjs";
 import { createPerformanceState, installPerformanceFixture } from "./run-sidebar-performance.mjs";
+import { removeTestProfile, stopTestBrowser } from "./lib/test-browser.mjs";
 
 const EXTENSION = fileURLToPath(new URL("../packages/browser-extension/", import.meta.url));
 const OUTPUT = resolve(process.env.ONHAND_TEST_ARTIFACT_DIR || "tmp/browser-workflows");
@@ -431,11 +431,7 @@ function stopBrowser() {
 		ctx = null;
 		child = null;
 		currentContext?.cdp.ws.close();
-		if (currentChild && currentChild.exitCode === null) {
-			const exited = once(currentChild, "exit");
-			currentChild.kill("SIGTERM");
-			await deadline(exited, 5000, "owned test browser exit").catch(async () => { currentChild.kill("SIGKILL"); await deadline(exited, 5000, "forced test browser exit"); });
-		}
+		await stopTestBrowser(currentChild);
 	})().finally(() => { stoppingBrowser = null; });
 	return stoppingBrowser;
 }
@@ -476,7 +472,5 @@ try {
 	await writeFile(join(OUTPUT, "results.json"), `${JSON.stringify(results, null, 2)}\n`);
 	await stopBrowser().catch((error) => { console.error(error); process.exitCode = 1; });
 	if (server) { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); }
-	// Chrome's helper processes can still write to the profile just after the
-	// browser exits (ENOTEMPTY on CI), so retry the removal briefly.
-	await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+	await removeTestProfile(profile);
 }

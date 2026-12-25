@@ -15,6 +15,17 @@ npm run smoke:browser-runtime -- --ports
 npm run test:preflight
 ```
 
+To run more than one or two suites, use the runner. It builds the extension once, runs the offline suites side by side and writes each one's whole output to `tmp/test-logs/`:
+
+```sh
+npm test                        # every suite that needs no browser
+npm test -- sidebar connector   # the suites whose name contains one of these words
+npm test -- --browser zoom      # browser suites, which only run when asked for
+npm test -- --list
+```
+
+At most three suites run at once on the machine, however many worktrees and agents are testing, and one browser suite. Two runs in the same worktree take turns. A run that has to wait says so. Do not build the extension in the same worktree while suites run: they read the bundles it rewrites.
+
 `npm run test:browser-runtime-regressions` starts a temporary local fixture server. In sandboxed environments it may need permission to bind `127.0.0.1`.
 
 ## Chrome Acceptance
@@ -49,6 +60,12 @@ The fixture matrix uses `npm run serve:fixture` and `http://127.0.0.1:8765/`. Th
 - Successful annotated turns auto-save a Review snapshot with HTML and screenshot data when no explicit artifact capture happened.
 - Network collection with reload and `ignoreCache` captures the expected document or API request.
 - The session list, new session, switch session, rename, stop, and learning mode controls still work.
+
+## Adding And Removing Checks
+
+A comment that starts `GOOD TEST:` marks a test that caught a real mistake, or was shown to fail on broken code. Keep those, and add the mark when a test earns it. `grep -rn "GOOD TEST" scripts workers` lists them.
+
+Do not add a check that cannot fail, that repeats another one, that tests a library or the test's own fixture, or that only looks for code that was deleted. Before removing a check, plant a bug that it catches and confirm that another check catches it too.
 
 ## Highlight Sweeps
 

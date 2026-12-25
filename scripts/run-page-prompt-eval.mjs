@@ -246,7 +246,10 @@ Options:
   --variant <id|id=file>      Add a variant. "id=file" reads launcher-policy append text from file.
   --variants-file <path>      JSON file containing an array of variant objects.
   --host <host>               CDP host. Default: ${DEFAULT_HOST}
-  --port <port>               CDP port. Default: ${DEFAULT_PORT}
+  --port <port[,port...]>     CDP port. Default: ${DEFAULT_PORT}. With several, the cases are shared among
+                              those browsers, one case at a time in each. Each needs a profile of its own.
+                              Onhand Free answers two requests at a time per device, so use at most two
+                              there. Use one port when the answer times themselves are what you compare.
   --timeout <duration>        Onhand answer wait timeout. Default: ${DEFAULT_TIMEOUT}
   --out-dir <path>            Output directory. Default: ${DEFAULT_OUT_DIR}/<timestamp>
   --json                      Print JSON summary to stdout.
@@ -286,7 +289,7 @@ Multi-page / research expect fields:
 function parseArgs(argv) {
 	const args = {
 		host: DEFAULT_HOST,
-		port: DEFAULT_PORT,
+		ports: [DEFAULT_PORT],
 		timeout: DEFAULT_TIMEOUT,
 		outDir: "",
 		json: false,
@@ -349,9 +352,10 @@ function parseArgs(argv) {
 		} else if (value === "--host" || value.startsWith("--host=")) {
 			args.host = readValue("--host");
 		} else if (value === "--port" || value.startsWith("--port=")) {
-			const port = Number(readValue("--port"));
-			if (!Number.isFinite(port) || port <= 0) throw new Error("--port must be positive.");
-			args.port = port;
+			const ports = String(readValue("--port")).split(",").map(Number);
+			if (!ports.every((port) => Number.isInteger(port) && port > 0)) throw new Error("--port must be positive.");
+			if (new Set(ports).size !== ports.length) throw new Error("--port names the same browser twice.");
+			args.ports = ports;
 		} else if (value === "--timeout" || value.startsWith("--timeout=")) {
 			args.timeout = readValue("--timeout");
 		} else if (value === "--out-dir" || value.startsWith("--out-dir=")) {
@@ -1646,7 +1650,7 @@ async function main() {
 	const plan = {
 		runId,
 		host: args.host,
-		port: args.port,
+		ports: args.ports,
 		timeout: args.timeout,
 		cases,
 		variants,
@@ -1672,24 +1676,44 @@ async function main() {
 	}
 	await mkdir(runDir, { recursive: true });
 	const fixtureServer = await ensureFixtureServerForCases(cases);
-	const switched = args.model ? await setOnhandModel(args, args.model) : null;
-	if (switched) plan.model = `${switched.provider}/${args.model}`;
-	await writeFile(join(runDir, "plan.json"), JSON.stringify(plan, null, 2));
+	const browsers = args.ports.map((port) => ({ ...args, port }));
 	const rubric = args.judge ? await loadJudgeRubric() : "";
+	const runs = variants.flatMap((variant) => cases.map((testCase) => ({ variant, testCase })));
 	const results = [];
+	const switched = [];
 	try {
-		for (const variant of variants) {
-			for (const testCase of cases) {
-				const result = await runOne(testCase, variant, args, runDir, rubric);
-				results.push(result);
+		for (const browser of args.model ? browsers : []) switched.push({ browser, ...(await setOnhandModel(browser, args.model)) });
+		if (switched.length) plan.model = `${switched[0].provider}/${args.model}`;
+		await writeFile(join(runDir, "plan.json"), JSON.stringify(plan, null, 2));
+		// Each browser takes the next case when it is done with its last one. The
+		// results keep the order of the plan, whichever browser is faster.
+		let next = 0;
+		const ended = await Promise.allSettled(browsers.map(async (browser) => {
+			while (next < runs.length) {
+				const index = next++;
+				const { variant, testCase } = runs[index];
+				const result = await runOne(testCase, variant, browser, runDir, rubric).catch((error) => {
+					next = runs.length; // the run fails: start nothing more in the other browsers
+					throw error;
+				});
+				results[index] = result;
 				const status = result.status === "pass" ? "PASS" : "FAIL";
 				const judgeText = result.judge ? ` judge=${result.judge.verdict}:${Number(result.judge.score || 0).toFixed(2)}` : "";
 				console.log(`${status} ${testCase.id} / ${variant.id} score=${result.score.toFixed(3)}${judgeText} highlights=${result.metrics?.highlightCount ?? 0} notes=${result.metrics?.noteCount ?? 0} tabs=${result.metrics?.annotatedTabCount ?? 0} nav=${result.metrics?.navigationCount ?? 0} words=${result.metrics?.replyWordCount ?? 0}`);
 			}
-		}
+		}));
+		// Only now: the other browsers finish the case they are on before the
+		// clean-up below switches their model and stops the fixture server.
+		const broken = ended.find((worker) => worker.status === "rejected");
+		if (broken) throw broken.reason;
 	} finally {
-		// The user's previous model may be a custom id the provider list omits.
-		if (switched && switched.previousModel !== args.model) await setOnhandModel(args, switched.previousModel, { requireOffered: false });
+		// Each browser is switched back whatever happens to the others. The
+		// user's previous model may be a custom id the provider list omits.
+		await Promise.all(switched.filter(({ previousModel }) => previousModel !== args.model).map(({ browser, previousModel }) =>
+			setOnhandModel(browser, previousModel, { requireOffered: false }).catch((error) => {
+				console.error(`page-prompt-eval: the browser on port ${browser.port} still has ${args.model}, not ${previousModel}: ${error.message}`);
+				process.exitCode = 1;
+			})));
 		await new Promise((resolve) => (fixtureServer ? fixtureServer.server.close(resolve) : resolve()));
 	}
 	const variantSummary = summarizeVariants(results);

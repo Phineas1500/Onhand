@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
 
+// GOOD TEST: fails when a method is missing from the Durable Object, 2026-12.
 export async function runLocalWorkerRegressions(modulePath) {
 	const day = new Date().toISOString().slice(0, 10);
 	try {
@@ -11,11 +13,26 @@ export async function runLocalWorkerRegressions(modulePath) {
 		if (retryDay === day) throw error;
 		// Chat accounting uses the real current UTC day, while assertions inspect
 		// the day's seeded ledger. If midnight split the attempt, rerun every
-		// assertion with fresh storage after disposal; keep real alarm timing.
+		// assertion with fresh storage after disposal; keep workerd's own alarm.
 		console.warn(`Workerd integration crossed UTC midnight (${day} -> ${retryDay}); retrying once with a fresh ledger. Initial failure: ${error?.message || error}`);
 		await runLocalWorkerAttempt(modulePath, retryDay);
 	}
 }
+
+// The ledger asks a provider for a missing cost 15 s after the answer, through a
+// Durable Object alarm. The alarm here is workerd's own; only the wait before
+// it is shorter in the copy of the Worker that this test builds.
+const RECONCILIATION_DELAY = /^const RECONCILIATION_DELAY_MS = 15_000;$/m;
+const shorterAlarmWait = {
+	name: "shorter-alarm-wait",
+	setup(bundle) {
+		bundle.onLoad({ filter: /daily-cost-ledger\.mjs$/ }, async ({ path }) => {
+			const source = await readFile(path, "utf8");
+			assert.match(source, RECONCILIATION_DELAY, "the ledger's reconciliation delay is where this test expects it");
+			return { contents: source.replace(RECONCILIATION_DELAY, "const RECONCILIATION_DELAY_MS = 3_000;"), loader: "js" };
+		});
+	},
+};
 
 async function runLocalWorkerAttempt(modulePath, day) {
 	const { Miniflare, convertV4MiniflareOptions } = await import(pathToFileURL(modulePath).href);
@@ -43,7 +60,7 @@ async function runLocalWorkerAttempt(modulePath, day) {
 				} };`,
 			resolveDir: process.cwd(), sourcefile: "worker-accounting-fixture.mjs",
 		},
-		bundle: true, format: "esm", platform: "browser", external: ["cloudflare:workers"], write: false,
+		bundle: true, format: "esm", platform: "browser", external: ["cloudflare:workers"], write: false, plugins: [shorterAlarmWait],
 	});
 	let generation = 0;
 	const options = (cap = "5", extra = {}) => {
