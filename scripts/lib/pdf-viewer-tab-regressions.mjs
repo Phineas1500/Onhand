@@ -5,7 +5,7 @@ import { readFile } from "node:fs/promises";
 // rendering replaced by deterministic fakes. No real browser is controlled.
 export async function runPdfViewerTabRegressions() {
 	const source = await readFile(new URL("../../packages/browser-extension/background.js", import.meta.url), "utf8");
-	const names = ["tabIsAsleep", "loadSleepingTab", "waitForOpenTab", "wakeTabForPageCommand", "resolveTargetTab", "focusTab", "isFileUrl", "isHttpLikeUrl", "isHttpsUrl",
+	const names = ["tabIsAsleep", "waitForOpenTab", "wakeTabForPageCommand", "resolveTargetTab", "focusTab", "isFileUrl", "isHttpLikeUrl", "isHttpsUrl",
 		"isLikelyPdfResourceUrl", "normalizePdfUrlCandidate", "isOwnExtensionPdfViewerUrl", "isOnhandPdfViewerLikeUrl",
 		"extractPdfSourceUrlFromViewerLikeUrl", "resolvePdfSourceUrlForViewer", "stripUrlHash", "normalizePdfPageNumber",
 		"shouldDetachPdfViewerOpenFromSourceTab", "pdfTabMatchesSource", "findExistingPdfViewerTab", "tabNavigationWait",
@@ -114,8 +114,6 @@ export async function runPdfViewerTabRegressions() {
 			WEB_PAGE_AT_PDF_ADDRESS_MESSAGE: JSON.parse(messageMatch[1]),
 			TAB_STILL_LOADING_MESSAGE: JSON.parse(stillLoadingMatch[1]),
 			TAB_WAKE_TIMEOUT_MS: 10000,
-			SLEEPING_TAB_DEBUGGER_TIMEOUT_MS: 5000,
-			withDebugger: async () => { throw new Error("Cannot attach to this target."); },
 			PDF_SOURCE_TAB_LOAD_WAIT_MS: 20000,
 			STUCK_PENDING_TAB_MEMORY_MS: 60000,
 			stuckPendingTabs: new Map(),
@@ -423,7 +421,7 @@ export async function runPdfViewerTabRegressions() {
 		const h = harness([{ ...native, url: coursePage }, { id: 2, windowId: 1, active: false, status: "unloaded", discarded: true, url: viewerFor(downloadLink) }], { savedAddresses: [downloadLink] });
 		const result = await h.open({ tabId: 1, pdfUrl: downloadLink, active });
 		assert.deepEqual([result.tab.id, result.tab.status, result.alreadyOpen], [2, "complete", true]);
-		assert.deepEqual(h.reloaded, active ? [] : [2], "showing the tab loads it; in the background it is loaded (here without the debugger)");
+		assert.deepEqual(h.reloaded, active ? [] : [2], "showing the tab loads it; in the background it is reloaded");
 		assert.deepEqual(h.grants, [{ id: 2, url: downloadLink }], "and may ask for the file as the reader again");
 	}
 	{

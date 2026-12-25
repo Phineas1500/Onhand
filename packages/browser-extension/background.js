@@ -585,38 +585,19 @@ function tabIsAsleep(tab) {
 	return Boolean(tab?.discarded) || tab?.status === "unloaded";
 }
 
-const SLEEPING_TAB_DEBUGGER_TIMEOUT_MS = 5000;
-
-// Loads a sleeping tab behind the one in front. Going to the history entry it
-// is on brings it back as showing it does, with the text the reader had typed
-// in it and the place they had scrolled to. The ways without the debugger lose
-// both.
-async function loadSleepingTab(tab) {
-	log("Loading a sleeping tab", tab.id);
-	// Another call, or the reader, may have loaded it in the meantime.
-	const stillAsleep = async () => tabIsAsleep(await chrome.tabs.get(tab.id));
-	try {
-		await withDebugger(tab.id, async ({ send }) => {
-			if (!(await stillAsleep())) return;
-			const { currentIndex, entries } = await send("Page.getNavigationHistory");
-			await send("Page.navigateToHistoryEntry", { entryId: entries[currentIndex].id });
-		}, SLEEPING_TAB_DEBUGGER_TIMEOUT_MS);
-	} catch {
-		if (!(await stillAsleep())) return;
+// Waits for the page of a tab that was already open. The browser loads a
+// sleeping tab only when it is shown: waiting for one in the background without
+// reloading it ran out the whole limit (15 s) and returned it still asleep.
+async function waitForOpenTab(tab, timeoutMs) {
+	const asleep = tabIsAsleep(tab);
+	const startedAt = Date.now();
+	if (asleep) {
+		log("Reloading a discarded tab", tab.id);
 		// In Firefox a reload can leave the tab blank, its address gone.
 		if (IS_FIREFOX && isHttpLikeUrl(tab.url)) await chrome.tabs.update(tab.id, { url: tab.url });
 		else await chrome.tabs.reload(tab.id);
 	}
-}
-
-// Waits for the page of a tab that was already open. The browser loads a
-// sleeping tab only when it is shown: waiting for one in the background without
-// loading it ran out the whole limit (15 s) and returned it still asleep.
-async function waitForOpenTab(tab, timeoutMs) {
-	if (!tabIsAsleep(tab)) return await waitForTabComplete(tab.id, timeoutMs);
-	const startedAt = Date.now();
-	await loadSleepingTab(tab);
-	if (!IS_FIREFOX) return await waitForTabComplete(tab.id, timeoutMs);
+	if (!asleep || !IS_FIREFOX) return await waitForTabComplete(tab.id, timeoutMs);
 	// Firefox reads "complete" while a tab sleeps, and again while it is still
 	// blank. A script cannot run in it before its page is there.
 	for (;;) {
