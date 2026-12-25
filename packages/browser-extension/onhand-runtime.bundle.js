@@ -90269,8 +90269,10 @@ async function buildFreeTierModel() {
 }
 var FREE_TIER_PACK_MIN_CHARS = 2e3;
 var freeTierPacking = "untried";
+var freeTierPackingDoubted = false;
+var freeTierPlainTurn = "";
 async function refusedPackedBody(response) {
-  if (response.status === 415) return true;
+  if (response.status === 415 || await answeredOnTheWay(response)) return true;
   if (response.status !== 400) return false;
   const data = await response.clone().json().catch(() => null);
   return data?.error?.message === "Request body must be JSON.";
@@ -90307,13 +90309,25 @@ async function refusedFixedTexts(response) {
   const error2 = (await response.clone().json().catch(() => null))?.error;
   return error2?.code === "unknown_fixed_text" || String(error2?.message || "").startsWith("The free tier serves ");
 }
-async function fetchFreeTierPacked(input, init2 = {}, send = fetch) {
+async function answeredOnTheWay(response) {
+  if (/^text\/html\b/i.test(response.headers.get("Content-Type") || "")) return true;
+  return !response.ok && !(await response.clone().json().catch(() => null))?.error?.message;
+}
+async function fetchFreeTierPacked(input, init2 = {}, send = fetch, callSignal) {
   const json2 = init2.body;
-  if (freeTierPacking === "no" || typeof json2 !== "string" || json2.length < FREE_TIER_PACK_MIN_CHARS) return await send(input, init2);
-  if (freeTierPacking === "doubtful") {
-    freeTierPacking = "untried";
-    const response2 = await send(input, init2);
-    freeTierPacking = "no";
+  const turn = new Headers(init2.headers).get(ONHAND_FREE_TURN_ID_HEADER) || "";
+  if (freeTierPacking === "no" || typeof json2 !== "string" || json2.length < FREE_TIER_PACK_MIN_CHARS || turn && turn === freeTierPlainTurn) return await send(input, init2);
+  const cutShort = () => Boolean(init2.signal?.aborted) && callSignal?.reason !== MODEL_CALL_WENT_SILENT;
+  if (freeTierPackingDoubted) {
+    const response2 = await send(input, init2).catch((error2) => {
+      if (!cutShort()) freeTierPackingDoubted = false;
+      throw error2;
+    });
+    if (freeTierPackingDoubted && !await answeredOnTheWay(response2)) {
+      if (freeTierPacking === "yes") freeTierPlainTurn = turn;
+      freeTierPacking = freeTierPacking === "yes" ? "untried" : "no";
+    }
+    freeTierPackingDoubted = false;
     return response2;
   }
   const sendPacked = async (text) => {
@@ -90321,7 +90335,7 @@ async function fetchFreeTierPacked(input, init2 = {}, send = fetch) {
     const headers = new Headers(init2.headers);
     headers.set("Content-Encoding", "gzip");
     return await send(input, { ...init2, headers, body: packed }).catch((error2) => {
-      if (freeTierPacking === "untried" && !init2.signal?.aborted) freeTierPacking = "doubtful";
+      if (!cutShort()) freeTierPackingDoubted = true;
       throw error2;
     });
   };
@@ -90333,9 +90347,18 @@ async function fetchFreeTierPacked(input, init2 = {}, send = fetch) {
   }
   const offered = response.headers.get(FIXED_TEXTS_HEADER);
   if (offered) freeTierFixedTexts = new Set(offered.split(","));
-  const refused = await refusedPackedBody(response);
-  freeTierPacking = refused ? "no" : "yes";
-  return refused ? await send(input, init2) : response;
+  if (response.status >= 500 && await answeredOnTheWay(response)) {
+    freeTierPackingDoubted = true;
+    return response;
+  }
+  if (!await refusedPackedBody(response)) {
+    freeTierPacking = "yes";
+    freeTierPackingDoubted = false;
+    return response;
+  }
+  response = await send(input, init2);
+  if (!await answeredOnTheWay(response)) freeTierPacking = "no";
+  return response;
 }
 async function readReviewSnoozes() {
   const stored = await chrome.storage.local.get({ [REVIEW_SNOOZE_STORAGE_KEY]: {} });
@@ -98671,6 +98694,7 @@ function summarizeModelCalls(request2) {
   };
 }
 var MODEL_STREAM_IDLE_TIMEOUT_MS = 9e4;
+var MODEL_CALL_WENT_SILENT = new Error("model stream idle timeout");
 var MODEL_FIRST_REPLY_TIMEOUT_MS = 3e4;
 var MODEL_FIRST_REPLY_BESIDES_UPLOAD_MS = 15e3;
 var MODEL_FIRST_REPLY_UPLOAD_BYTES_PER_SECOND = 4e3;
@@ -98754,7 +98778,7 @@ function withModelStreamIdleTimeout(model2, options, startStream, idleTimeoutMs 
     const limitMs = !replied && firstReplyMs > 0 ? Math.min(firstReplyMs, idleTimeoutMs) : idleTimeoutMs;
     timer = setTimeout(() => {
       wentSilent = true;
-      controller.abort(new Error("model stream idle timeout"));
+      controller.abort(MODEL_CALL_WENT_SILENT);
       const seconds = Math.round(limitMs / 1e3);
       fail2(replied ? `The model stopped responding: no data for ${seconds}s, so the request timed out.` : `${NO_MODEL_REPLY}: nothing came back for ${seconds}s, so the request timed out.`);
     }, limitMs);
@@ -98835,7 +98859,7 @@ function streamOnhandProvider(model2, context, options = {}) {
   const baseOptions = {
     ...telemetryOptions,
     identity: ONHAND_CLIENT_IDENTITY,
-    ...effectiveModel?.provider === ONHAND_FREE_PROVIDER ? { fetch: fetchFreeTierPacked } : {},
+    ...effectiveModel?.provider === ONHAND_FREE_PROVIDER ? { fetch: (input, init2) => fetchFreeTierPacked(input, init2, fetch, streamOptions.signal) } : {},
     // "short" lets pi-ai pass the session id as the prompt cache key so
     // providers route the loop's repeated prefixes to the same cache
     // shard; tool loops are mostly cache hits.

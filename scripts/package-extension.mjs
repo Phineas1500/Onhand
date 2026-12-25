@@ -22,7 +22,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
-import { missingFixedTexts } from "./lib/free-tier-fixed-texts.mjs";
+import { fixedTextsNotDeployed, missingFixedTexts } from "./lib/free-tier-fixed-texts.mjs";
 import { checkStoreLocales, DEFAULT_LOCALE, readStoreLocales } from "./lib/store-locales.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -204,6 +204,11 @@ async function main() {
 		const { size } = await stat(zipPath);
 		console.log(`Packaged ${zipPath} (${(size / 1024 / 1024).toFixed(1)} MiB), Onhand Free -> ${new URL(freeTierBaseUrl).host}`);
 		console.log(`Sentry source map: ${sourceMapDir}`);
+		// Not a refusal: packaging may come before the deploy, submitting may not.
+		const notDeployed = await fixedTextsNotDeployed(freeTierBaseUrl).catch(() => null);
+		if (notDeployed === null) console.warn("Could not ask the Onhand Free Worker whether it has this version's instructions and tools.");
+		else if (notDeployed) console.warn(`Deploy the Onhand Free Worker before submitting this package: it lacks ${notDeployed} of this version's instructions and tools, so Free answers would be slower on slow connections.`);
+		else console.log("The deployed Onhand Free Worker has this version's instructions and tools.");
 	} finally {
 		await rm(staging, { recursive: true, force: true });
 	}
