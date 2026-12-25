@@ -11397,6 +11397,64 @@ async function assertSuccessfulAnnotatedTurnAutoPersistsReviewSnapshot() {
 	assert.equal(replay.session.artifactCount, 1);
 }
 
+// Review shows a saved picture 220 px high, so a full-size PNG of the window is not kept for it.
+async function assertSavedPictureIsSmall() {
+	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+	const windowPng = `data:image/png;base64,${Buffer.alloc(600000, 1).toString("base64")}`;
+	const original = { createImageBitmap: globalThis.createImageBitmap, OffscreenCanvas: globalThis.OffscreenCanvas };
+	// A 1272 x 930 window on a 2x screen; the drawn picture takes a byte for every 8 pixels.
+	const savedPicture = async ({ writes = ["image/webp", "image/jpeg"], png = windowPng, opens = true, html = true } = {}) => {
+		installChromeStorageStub();
+		const browser = { opened: 0, closed: 0, sizes: [] };
+		globalThis.createImageBitmap = async () => {
+			if (!opens) throw new Error("The source image could not be decoded.");
+			browser.opened += 1;
+			return { width: 2544, height: 1860, close: () => { browser.closed += 1; } };
+		};
+		globalThis.OffscreenCanvas = class {
+			constructor(width, height) { Object.assign(this, { width, height }); }
+			getContext() { return { fillRect() {}, drawImage() {} }; }
+			async convertToBlob({ type }) {
+				browser.sizes.push([this.width, this.height]);
+				return new Blob([Buffer.alloc((this.width * this.height) / 8, 2)], { type: writes.includes(type) ? type : "image/png" });
+			}
+		};
+		const host = createReplayHost();
+		const runtime = createOnhandBrowserRuntime({
+			...host,
+			async runCommand(name, args) {
+				if (name === "get_dom" && !html) throw new Error("Cannot access contents of the page.");
+				const result = await host.runCommand(name, args);
+				return name === "capture_screenshot" ? { ...result, dataUrl: png } : result;
+			},
+		});
+		await runtime.updateSettings({ aiProvider: "onhand-smoke", aiModel: "onhand-smoke-1", aiApiKey: "test", authMode: "api-key" });
+		await runtime.submitPrompt({ prompt: "Highlight Alpha smoke content and answer briefly.", displayPrompt: "small picture", attachments: [], learningMode: false, targetWindowId: 3 });
+		await waitForRuntimeCompletion(runtime);
+		const copies = Object.values(globalThis.chrome.storage.local.data.onhandBrowserArtifacts);
+		assert.equal(copies.length, 1);
+		return { ...browser, picture: copies[0].screenshotDataUrl, html: copies[0].outerHTML };
+	};
+	try {
+		const small = await savedPicture();
+		assert.match(small.picture, /^data:image\/webp;base64,/);
+		assert.ok(small.picture.length * 10 < windowPng.length, "a 2x screen's picture is saved at a tenth of its size or less");
+		assert.deepEqual(small.sizes, [[800, 585]]);
+		assert.deepEqual([small.opened, small.closed], [1, 1]);
+		assert.match(small.html, /Alpha smoke content/, "the page's HTML is saved as before");
+
+		assert.match((await savedPicture({ writes: ["image/jpeg"] })).picture, /^data:image\/jpeg;base64,/, "JPEG where the browser cannot write WebP");
+		assert.equal((await savedPicture({ writes: [] })).picture, windowPng, "neither: the picture as it was taken");
+		assert.equal((await savedPicture({ opens: false })).picture, windowPng, "a picture that cannot be opened is saved as it was taken");
+		const plain = `data:image/png;base64,${Buffer.alloc(9000, 1).toString("base64")}`;
+		assert.equal((await savedPicture({ png: plain })).picture, plain, "a PNG that is already smaller stays");
+		const alone = await savedPicture({ html: false });
+		assert.deepEqual([alone.html, alone.picture, alone.opened], [null, windowPng, 0], "without its HTML the page is read from the picture, which keeps its size");
+	} finally {
+		Object.assign(globalThis, original);
+	}
+}
+
 // The answer is complete before its review snapshot is taken. The panel is told
 // so and opens the composer; whatever must not run beside the snapshot waits.
 async function assertNextQuestionWaitsForTheReviewSnapshot() {
@@ -15886,6 +15944,7 @@ async function main() {
 	await assertRestoreSessionFallsBackToReplayWhenArtifactRestoreFails();
 	await assertSessionReplaySnapshotPayload();
 	await assertSuccessfulAnnotatedTurnAutoPersistsReviewSnapshot();
+	await assertSavedPictureIsSmall();
 	await assertNextQuestionWaitsForTheReviewSnapshot();
 	await assertCompleteAnswerCanBeUsedBeforeItIsRecorded();
 	await assertReplayActionActivationCanTargetSavedSession();

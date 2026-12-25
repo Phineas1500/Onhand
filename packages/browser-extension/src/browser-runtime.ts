@@ -4731,6 +4731,29 @@ async function listBrowserArtifacts(params: any = {}): Promise<BrowserArtifact[]
 		.slice(0, limit);
 }
 
+// Review shows the picture 220 px high and about 300 px wide: this many are sharp there on a 2x screen.
+const SAVED_PICTURE_MAX_EDGE_PX = 800;
+const SAVED_PICTURE_QUALITY = 0.75;
+
+async function smallSavedPicture(dataUrl: string) {
+	let image: any | null = null;
+	try {
+		image = await loadImageForFreeTierCompression(dataUrl);
+		const size = scaledImageDimensions(image?.width, image?.height, SAVED_PICTURE_MAX_EDGE_PX);
+		if (!size) return dataUrl;
+		// A browser that cannot write WebP answers with a PNG.
+		for (const type of ["image/webp", "image/jpeg"]) {
+			const small = await encodeImageAsDataUrl(image, size.width, size.height, SAVED_PICTURE_QUALITY, type);
+			if (small.startsWith(`data:${type};`) && small.length < dataUrl.length) return small;
+		}
+		return dataUrl;
+	} catch {
+		return dataUrl;
+	} finally {
+		image?.close?.();
+	}
+}
+
 function artifactSummary(artifact: BrowserArtifact) {
 	return {
 		artifactId: artifact.id,
@@ -10295,6 +10318,10 @@ async function loadImageForFreeTierCompression(dataUrl: string): Promise<any | n
 }
 
 async function encodeImageAsJpegDataUrl(image: any, width: number, height: number, quality: number) {
+	return await encodeImageAsDataUrl(image, width, height, quality, "image/jpeg");
+}
+
+async function encodeImageAsDataUrl(image: any, width: number, height: number, quality: number, type: string) {
 	const canvas =
 		typeof OffscreenCanvas === "function"
 			? new OffscreenCanvas(width, height)
@@ -10310,12 +10337,12 @@ async function encodeImageAsJpegDataUrl(image: any, width: number, height: numbe
 	context.fillRect(0, 0, width, height);
 	context.drawImage(image, 0, 0, width, height);
 	if (typeof (canvas as any).convertToBlob === "function") {
-		const blob = await (canvas as any).convertToBlob({ type: "image/jpeg", quality });
-		return await blobToDataUrl(blob, "image/jpeg");
+		const blob = await (canvas as any).convertToBlob({ type, quality });
+		return await blobToDataUrl(blob, type);
 	}
 	if (typeof (canvas as HTMLCanvasElement).toBlob !== "function") return "";
-	const blob = await new Promise<Blob | null>((resolve) => (canvas as HTMLCanvasElement).toBlob(resolve, "image/jpeg", quality));
-	return blob ? await blobToDataUrl(blob, "image/jpeg") : "";
+	const blob = await new Promise<Blob | null>((resolve) => (canvas as HTMLCanvasElement).toBlob(resolve, type, quality));
+	return blob ? await blobToDataUrl(blob, type) : "";
 }
 
 async function compressImageDataUrlForFreeTier(dataUrl: string) {
@@ -21015,6 +21042,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				try {
 					const screenshot = await host.runCommand("capture_screenshot", { ...captureParams, tabId: tab?.id || captureParams.tabId });
 					screenshotDataUrl = typeof screenshot?.dataUrl === "string" ? screenshot.dataUrl : null;
+					// Without the HTML the picture is all there is to read of the page: that one stays as it is.
+					if (screenshotDataUrl && outerHTML?.trim()) screenshotDataUrl = await smallSavedPicture(screenshotDataUrl);
 				} catch (error) {
 					host.log?.("artifact screenshot capture failed", error);
 				}
