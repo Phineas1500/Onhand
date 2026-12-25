@@ -1135,7 +1135,11 @@ function assertZoomStretchesTextLayers() {
 	assert.deepEqual(state(), [["1", "scale(1.5)"], ["0.75", "scale(2)"]], "a page's text keeps the scale it was laid out at and is stretched over its page");
 	assert.equal(viewer.style.getPropertyValue("--scale-factor"), "", "no scale is set for all pages at once");
 	for (const page of pages) zoom.layOutPageText(page);
-	assert.deepEqual(state(), [["1.5", "scale(1)"], ["1.5", "scale(1)"]], "a page about to be read or marked is laid out at the current scale");
+	assert.deepEqual(state(), [["1.5", ""], ["1.5", ""]], "a page about to be read or marked is laid out at the current scale, with no transform left");
+	zoom.scaleTextLayerForZoom(pages[0], 3);
+	assert.equal(state()[0][1], "scale(2)");
+	zoom.scaleTextLayerForZoom(pages[0], 1.5);
+	assert.equal(state()[0][1], "", "back at the scale it was laid out at, a page needs no transform");
 
 	// Zoomed far out, more pages are in view than get a sharper image. The text of
 	// every one is laid out again: a drag reads the letters under the pointer.
@@ -1184,7 +1188,7 @@ async function assertTextLayersCarryTheirScale() {
 	await opened.renderPageContent(viewer.children[0], 1, 1);
 	await opened.renderPageTextOnly(viewer.children[1], 2, 1);
 	assert.deepEqual(laidOut.splice(0), [{ page: "1", viewport: 1.2, layer: 1.2 }, { page: "2", viewport: 1.2, layer: 1.2 }], "a drawn page and a page with text only both carry the scale their text is laid out at");
-	assert.deepEqual([...viewer.children].map(transform), ["scale(1)", "scale(1)"], "and are not stretched before a zoom");
+	assert.deepEqual([...viewer.children].map(transform), ["", ""], "and are not stretched before a zoom");
 
 	// The reader zooms while the page is being drawn: its text comes after.
 	await open((functions) => functions.commitTransientZoom()).renderPageContent(viewer.children[0], 1, 1);

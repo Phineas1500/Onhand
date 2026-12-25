@@ -1023,7 +1023,6 @@ function createTextLayer(scale: number) {
 	textLayer.className = "textLayer";
 	textLayer.setAttribute("data-onhand-pdf-text-layer", "true");
 	textLayer.style.setProperty("--scale-factor", String(scale));
-	textLayer.style.transform = "scale(1)";
 	return textLayer;
 }
 
@@ -1031,14 +1030,15 @@ function scaleTextLayerForZoom(page: HTMLElement, nextScale: number) {
 	const textLayer = page.querySelector<HTMLElement>(".textLayer");
 	if (!textLayer) return;
 	const layoutScale = Number(textLayer.style.getPropertyValue("--scale-factor")) || nextScale;
-	textLayer.style.transform = `scale(${nextScale / layoutScale})`;
+	textLayer.style.transform = layoutScale === nextScale ? "" : `scale(${nextScale / layoutScale})`;
 }
 
 function layOutPageText(page: HTMLElement) {
 	const textLayer = page.querySelector<HTMLElement>(".textLayer");
 	if (!textLayer || textLayer.style.getPropertyValue("--scale-factor") === String(committedScale)) return;
 	textLayer.style.setProperty("--scale-factor", String(committedScale));
-	textLayer.style.transform = "scale(1)";
+	// Not scale(1): under any transform, a point just outside a word is not on it.
+	textLayer.style.transform = "";
 }
 
 let textMeasureCanvas: HTMLCanvasElement | null = null;

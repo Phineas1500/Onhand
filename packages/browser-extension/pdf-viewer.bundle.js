@@ -25838,20 +25838,19 @@ function createTextLayer(scale) {
   textLayer.className = "textLayer";
   textLayer.setAttribute("data-onhand-pdf-text-layer", "true");
   textLayer.style.setProperty("--scale-factor", String(scale));
-  textLayer.style.transform = "scale(1)";
   return textLayer;
 }
 function scaleTextLayerForZoom(page, nextScale) {
   const textLayer = page.querySelector(".textLayer");
   if (!textLayer) return;
   const layoutScale = Number(textLayer.style.getPropertyValue("--scale-factor")) || nextScale;
-  textLayer.style.transform = `scale(${nextScale / layoutScale})`;
+  textLayer.style.transform = layoutScale === nextScale ? "" : `scale(${nextScale / layoutScale})`;
 }
 function layOutPageText(page) {
   const textLayer = page.querySelector(".textLayer");
   if (!textLayer || textLayer.style.getPropertyValue("--scale-factor") === String(committedScale)) return;
   textLayer.style.setProperty("--scale-factor", String(committedScale));
-  textLayer.style.transform = "scale(1)";
+  textLayer.style.transform = "";
 }
 var textMeasureCanvas = null;
 function getTextMeasureContext() {
