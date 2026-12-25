@@ -2,7 +2,7 @@
 import "./lib/skip-idle-time.mjs"; // first, so everything after it uses the test clock
 import assert from "node:assert/strict";
 import { brotliCompressSync, gzipSync } from "node:zlib";
-import { fixedTextId } from "./lib/free-tier-fixed-texts.mjs";
+import { currentFixedTexts, fixedTextId, fixedTextsNotDeployed } from "./lib/free-tier-fixed-texts.mjs";
 import worker, { __freeTierTest } from "../workers/free-tier/src/index.mjs";
 import { FIXED_TEXTS, FIXED_TEXT_RELEASES } from "../workers/free-tier/src/fixed-texts.mjs";
 
@@ -740,6 +740,19 @@ try {
 
 		const preflight = await worker.fetch(new Request("https://worker.test/v1/decisions", { method: "OPTIONS" }), f.env, f.ctx);
 		assert.match(preflight.headers.get("Access-Control-Allow-Headers"), /\bContent-Encoding\b/);
+		// Packaging asks a Worker, with no token, whether it has the version's texts.
+		const askWorker = async (answer) => {
+			const realFetch = globalThis.fetch;
+			const asked = [];
+			globalThis.fetch = async (url, init) => { asked.push([url, init.method, init.headers, init.body]); return await answer(new Request(url, init)); };
+			try { return [await fixedTextsNotDeployed("https://worker.test/v1"), asked]; } finally { globalThis.fetch = realFetch; }
+		};
+		const current = await currentFixedTexts();
+		const [notDeployed, asked] = await askWorker((sent) => worker.fetch(sent, {}, f.ctx));
+		assert.equal(notDeployed, current.filter(([id]) => !Object.hasOwn(FIXED_TEXTS, id)).length);
+		assert.deepEqual(asked, [["https://worker.test/v1/chat/completions", "OPTIONS", undefined, undefined]]);
+		const [onOlder] = await askWorker(() => new Response(null, { status: 204, headers: { "Access-Control-Allow-Origin": "*" } }));
+		assert.equal(onOlder, current.length, "a Worker from before fixed texts has none");
 	}
 	console.log("Free-tier worker regressions: PASS (routing, streaming/JSON/cancel/error accounting, concurrency, idempotency, reconciliation, midnight, bypass, binding failure, decisions, region fallback, region refusal, packed bodies, fixed texts)");
 } finally {

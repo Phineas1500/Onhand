@@ -1243,6 +1243,7 @@ async function assertDownloadLinksOpenInOnhandViewer() {
 		};
 		const deps = {
 			chrome,
+			IS_FIREFOX: false,
 			SAVED_ADDRESS_MESSAGE: JSON.parse(message),
 			assertSafeBrowserNavigationUrl: () => {},
 			clampNumber: (value, fallback) => (Number.isFinite(value) ? value : fallback),
@@ -4584,6 +4585,77 @@ async function assertMathWaitKeepsLateTypesetting() {
 	await checkTypesetMark(app, () => article.firstElementChild, "an article put in without a load");
 }
 
+// An engine draws a formula only when it finds it whole in one text node. A mark
+// placed before it comes must not split it, wherever the quote begins or ends.
+async function assertMarkLeavesRawFormulaWhole() {
+	const drawWholeFormulas = (doc) => {
+		const walker = doc.createTreeWalker(doc.getElementById("tex"), 4);
+		const nodes = [];
+		while (walker.nextNode()) nodes.push(walker.currentNode);
+		for (const node of nodes) {
+			const template = doc.createElement("template");
+			template.innerHTML = node.data.replace(/\\\(.+?\\\)|\\\[.+?\\\]|\$\$.+?\$\$|\\begin\{(\w+)\}.+?\\end\{\1\}/g, '<mjx-container class="MathJax">drawn</mjx-container>');
+			node.replaceWith(template.content);
+		}
+	};
+	const formula = "The density is \\(p(\\theta \\mid x)\\) for every value.";
+	const display = "Then \\[ E = mc^2 + \\frac{p^2}{2m} \\label{eq:energy} \\] holds.";
+	const lines = "So \\begin{align} a_1 = b + c \\\\[2pt] d_1 = e + f \\end{align} holds.";
+	const indices = "\\[ P_{total} = P_{static} + P_{dynamic} + P_{short} + P_{leak} + P_{clock} \\]";
+	for (const [text, quote, marked, drawn, saved = quote] of [
+		// Quoted without the delimiters.
+		[formula, "p(\\theta \\mid x)", "\\(p(\\theta \\mid x)\\)", "drawn"],
+		[formula, "The density is $p(\\theta \\mid x)$", "The density is \\(p(\\theta \\mid x)\\)", "The density is drawn", "The density is \\(p(\\theta \\mid x"],
+		["Then $$ E = mc^2 $$ holds.", "$$E = mc^2$$", "$$ E = mc^2 $$", "drawn", "E = mc^2"],
+		["Pay $$ and see \\(x + yz\\) there.", "x + yz", "\\(x + yz\\)", "drawn"],
+		["We have \\(a_1\\), \\(b_2\\) and \\(c_3\\) here.", "a_1, b_2 and c_3", "\\(a_1\\), \\(b_2\\) and \\(c_3\\)", "drawn, drawn and drawn", "a_1\\), \\(b_2\\) and \\(c_3"],
+		// Quoted from or up to the middle of the formula.
+		[formula, "The density is \\(p(\\theta", "The density is \\(p(\\theta \\mid x)\\)", "The density is drawn"],
+		[formula, "x)\\) for every value", "\\(p(\\theta \\mid x)\\) for every value", "drawn for every value"],
+		[display, "E = mc^2", "\\[ E = mc^2 + \\frac{p^2}{2m} \\label{eq:energy} \\]", "drawn"],
+		[lines, "d_1 = e + f", "\\begin{align} a_1 = b + c \\\\[2pt] d_1 = e + f \\end{align}", "drawn"],
+		[`Then ${indices} holds.`, "P_{dynamic}", indices, "drawn"],
+		// Nothing to take in: no pair, words or a sentence between two shell "$$", prices, code.
+		["Run echo $$ and compare it.", "and compare it", "and compare it"],
+		["Run echo $$ twice, and then ps $$ again.", "twice, and then", "twice, and then"],
+		["Run echo $$ in both of these shells (old and new), compare the numbers, then run ps $$ again.", "compare the numbers", "compare the numbers"],
+		["A coffee is $5 and $10 with cake.", "5 and", "5 and"],
+		["In sed <code>\\(abc\\)</code> is a group.", "abc", "abc"],
+	]) {
+		const page = await createToolkitOnPageLoaded(60000, `<main><p id="tex">${text}</p></main>`);
+		const { result, element } = await page.mark(quote);
+		assert.equal(element.textContent, marked, `the mark for ${quote}`);
+		assert.equal(result.matchedText, saved, `${quote}: the mark is still the mark of its quote`);
+		assert.equal(result.anchor.textQuote.exact, saved, `${quote}: and is saved with it`);
+		if (!drawn) continue;
+		drawWholeFormulas(page.dom.window.document);
+		assert.ok(element.isConnected, `${quote}: the mark stays when the formula is drawn`);
+		assert.equal(element.textContent, drawn, `${quote}: the formula is drawn inside the mark`);
+	}
+
+	// Several quotes from one formula, also with words beside it: each has one mark
+	// of its own, on the first page and on the one they are put back on.
+	const open = () => createToolkitOnPageLoaded(60000, `<main><p id="tex">${lines}</p></main>`);
+	const first = await open();
+	const later = await open();
+	const quotes = { "a_1 = b + c": "drawn", "d_1 = e + f": "drawn", "e + f \\end{align} holds": "drawn holds", "So \\begin{align} a_1": "So drawn holds" };
+	const ids = [];
+	for (const quote of Object.keys(quotes)) {
+		const { result } = await first.mark(quote);
+		const back = await later.toolkit.highlightText(result.matchedText, { scrollIntoView: false, exactOnly: true, reuseExisting: true, anchor: result.anchor });
+		ids.push(back.annotationId);
+	}
+	const marks = later.dom.window.document.querySelectorAll("[data-onhand-annotation-id]");
+	assert.deepEqual([...marks].map((mark) => mark.getAttribute("data-onhand-annotation-id")).sort(), [...ids].sort(), "one mark for each quote, none of them cut in two");
+	drawWholeFormulas(later.dom.window.document);
+	for (const [index, [quote, drawn]] of Object.entries(quotes).entries()) {
+		const asked = await later.toolkit.highlightText(quote, { scrollIntoView: false, reuseExisting: true });
+		assert.equal(asked.annotationId, ids[index], `${quote}: its own mark is found when it is asked for again`);
+		assert.equal(asked.matchedText, quote);
+		assert.equal([...marks].find((mark) => mark.getAttribute("data-onhand-annotation-id") === ids[index]).textContent, drawn, `${quote}: the mark holds the drawn formula`);
+	}
+}
+
 async function assertHiddenTabAnnotationCommandsSkipThrottledWaits() {
 	const { dom, toolkit } = await createToolkit(
 		`<main><p>Hidden tab throttling target sentence for the note placement path.</p></main>`,
@@ -5058,6 +5130,70 @@ async function assertFramedNoteKeepsItsWordsOutOfThePage() {
 	inside.dom.window.close();
 
 	console.log("A framed note keeps its title and text out of the page passed");
+}
+
+// A chat app's notes are drawn while the reader is in the chat's tab. A hidden
+// tab lays nothing out until something asks where the note is or how big, and
+// until then the note's frame has no size to measure its text in. This page
+// gives a frame its size the same way: only once the note is asked about, and,
+// in a page without a viewport, only if the frame has a width of its own. That
+// one is in px: a page that takes its root font size from the viewport has a
+// rem of 0 there.
+async function assertFramedNoteIsLaidOutOnAHiddenTab() {
+	const origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+	const hiddenPage = async (html, { viewportWidth = 1024 } = {}) => {
+		const page = await createToolkit(html);
+		const { window } = page.dom;
+		Object.defineProperty(window, "innerWidth", { value: viewportWidth });
+		Object.defineProperty(window.document, "visibilityState", { value: "hidden" });
+		const laidOut = new Set();
+		const layOut = (element) => {
+			const frame = element.closest("[data-onhand-note-kind]")?.querySelector("iframe");
+			const token = frame?.getAttribute("data-onhand-note-frame");
+			if (!token || !element.isConnected || laidOut.has(token) || (!viewportWidth && !/^[1-9]\d*px$/.test(frame.style.minWidth))) return;
+			laidOut.add(token);
+			setTimeout(() => window.dispatchEvent(new window.MessageEvent("message", { origin, data: { type: "onhand-note-frame-size", token, width: 300, height: 90 } })), 5);
+		};
+		for (const name of ["offsetWidth", "offsetHeight", "getBoundingClientRect"]) {
+			const own = Object.getOwnPropertyDescriptor(window.HTMLElement.prototype, name);
+			Object.defineProperty(window.HTMLElement.prototype, name, own.get
+				? { ...own, get() { layOut(this); return own.get.call(this); } }
+				: { ...own, value() { layOut(this); return own.value.call(this); } });
+		}
+		let notes = 0;
+		const note = (annotationId) => page.toolkit.showNote(annotationId, "", { frame: { url: `${origin}/note-frame.html`, token: String(notes += 1).padStart(64, "0"), waitMs: 1000 }, scrollIntoView: false });
+		return { ...page, note };
+	};
+
+	const web = await hiddenPage("<main><p>Zest two lemons and whisk the zest into the sugar.</p><ul><li>Fold in the flour in three additions.</li></ul></main>");
+	for (const quote of ["Zest two lemons", "Fold in the flour"]) {
+		const mark = await web.toolkit.highlightText(quote, { clearExisting: false, scrollIntoView: false });
+		assert.equal((await web.note(mark.annotationId)).frameLoaded, true, `the note on "${quote}" is laid out before its frame is waited for`);
+		const again = await web.note(mark.annotationId);
+		assert.equal(again.replacedCount, 1);
+		assert.equal(again.frameLoaded, true, "so is one that takes its place");
+	}
+	web.dom.window.close();
+
+	const asleep = await hiddenPage("<main><p>Zest two lemons and whisk the zest into the sugar.</p></main>", { viewportWidth: 0 });
+	const asleepMark = await asleep.toolkit.highlightText("Zest two lemons", { scrollIntoView: false });
+	assert.equal((await asleep.note(asleepMark.annotationId)).frameLoaded, true, "a note on a sleeping tab loaded again in the background is drawn");
+	assert.equal(asleep.dom.window.document.querySelector("iframe").style.minWidth, "", "and is as narrow as its column once the tab is shown");
+	asleep.dom.window.close();
+
+	const quote = "Plants absorb light and convert it into chemical energy.";
+	const pdf = await hiddenPage(`<main class="pdfViewer"><div class="page" data-page-number="2"><div class="canvasWrapper"></div><div class="textLayer"><span>${quote}</span></div></div></main>`);
+	const page = pdf.dom.window.document.querySelector(".page");
+	setElementRect(page, { left: 0, top: 0, width: 600, height: 800 });
+	Object.defineProperties(page, { clientWidth: { value: 600 }, clientHeight: { value: 800 } });
+	setElementRect(pdf.dom.window.document.querySelector(".textLayer span"), { left: 50, top: 100, width: 500, height: 24 });
+	const pdfMark = await pdf.toolkit.highlightText(quote, { scrollIntoView: false });
+	const pdfNote = await pdf.note(pdfMark.annotationId);
+	assert.equal(pdfNote.insertionPosition, "pdf-overlay");
+	assert.equal(pdfNote.frameLoaded, true, "a note on a PDF page is laid out before its frame is waited for");
+	pdf.dom.window.close();
+
+	console.log("A framed note is laid out on a hidden tab before its frame is waited for passed");
 }
 
 // The extension's side of a framed note: the words wait under a random name
@@ -7939,6 +8075,7 @@ async function main() {
 	await assertMathWaitIgnoresScriptSource();
 	await assertMathWaitEndsWhenNothingIsComing();
 	await assertMathWaitKeepsLateTypesetting();
+	await assertMarkLeavesRawFormulaWhole();
 	await assertVisibleRegionMatchFindsNamedFigure();
 	await assertVisibleRegionClipUsesDocumentCoordinates();
 	await assertReadableContentPagesThroughLongPages();
@@ -8073,6 +8210,7 @@ async function main() {
 	await assertNotesShowTheirTitle();
 	await assertNoteTextCannotBendNoteMarkup();
 	await assertFramedNoteKeepsItsWordsOutOfThePage();
+	await assertFramedNoteIsLaidOutOnAHiddenTab();
 	await assertFramedNoteWordsWaitInTheExtension();
 
 	console.log("Page toolkit regressions: PASS");
