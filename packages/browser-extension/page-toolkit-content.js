@@ -6447,7 +6447,12 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		let frameLoaded = null;
 		if (frame) {
 			note.setAttribute("data-onhand-note-framed", "true");
-			note.append(createNoteFrameElement(frame));
+			const frameElement = createNoteFrameElement(frame);
+			// A sleeping tab that is loaded again in the background has no
+			// viewport until it is shown, so its columns are 0 wide. The frame
+			// has a width of its own while it is waited for.
+			if (!window.innerWidth) frameElement.style.setProperty("min-width", "32rem", "important");
+			note.append(frameElement);
 			const frameReady = waitForNoteFrame(frame);
 			insertNoteAtPlacement(note, insertionPlacement);
 			note.style.boxSizing = "border-box";
@@ -6455,6 +6460,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 			// by itself, and the frame cannot measure its note before then.
 			void note.offsetWidth;
 			frameLoaded = await frameReady;
+			frameElement.style.removeProperty("min-width");
 			watchNoteFrameWidth(note);
 		} else {
 			const parts = await buildNoteParts(rawNoteText, options.label);

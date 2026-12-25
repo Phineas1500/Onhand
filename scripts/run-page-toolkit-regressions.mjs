@@ -5063,17 +5063,20 @@ async function assertFramedNoteKeepsItsWordsOutOfThePage() {
 // A chat app's notes are drawn while the reader is in the chat's tab. A hidden
 // tab lays nothing out until something asks where the note is or how big, and
 // until then the note's frame has no size to measure its text in. This page
-// gives a frame its size the same way: only once the note is asked about.
+// gives a frame its size the same way: only once the note is asked about, and,
+// in a page without a viewport, only if the frame has a width of its own.
 async function assertFramedNoteIsLaidOutOnAHiddenTab() {
 	const origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
-	const hiddenPage = async (html) => {
+	const hiddenPage = async (html, { viewportWidth = 1024 } = {}) => {
 		const page = await createToolkit(html);
 		const { window } = page.dom;
+		Object.defineProperty(window, "innerWidth", { value: viewportWidth });
 		Object.defineProperty(window.document, "visibilityState", { value: "hidden" });
 		const laidOut = new Set();
 		const layOut = (element) => {
-			const token = element.closest("[data-onhand-note-kind]")?.querySelector("iframe")?.getAttribute("data-onhand-note-frame");
-			if (!token || !element.isConnected || laidOut.has(token)) return;
+			const frame = element.closest("[data-onhand-note-kind]")?.querySelector("iframe");
+			const token = frame?.getAttribute("data-onhand-note-frame");
+			if (!token || !element.isConnected || laidOut.has(token) || (!viewportWidth && !frame.style.minWidth)) return;
 			laidOut.add(token);
 			setTimeout(() => window.dispatchEvent(new window.MessageEvent("message", { origin, data: { type: "onhand-note-frame-size", token, width: 300, height: 90 } })), 5);
 		};
@@ -5097,6 +5100,12 @@ async function assertFramedNoteIsLaidOutOnAHiddenTab() {
 		assert.equal(again.frameLoaded, true, "so is one that takes its place");
 	}
 	web.dom.window.close();
+
+	const asleep = await hiddenPage("<main><p>Zest two lemons and whisk the zest into the sugar.</p></main>", { viewportWidth: 0 });
+	const asleepMark = await asleep.toolkit.highlightText("Zest two lemons", { scrollIntoView: false });
+	assert.equal((await asleep.note(asleepMark.annotationId)).frameLoaded, true, "a note on a sleeping tab loaded again in the background is drawn");
+	assert.equal(asleep.dom.window.document.querySelector("iframe").style.minWidth, "", "and is as narrow as its column once the tab is shown");
+	asleep.dom.window.close();
 
 	const quote = "Plants absorb light and convert it into chemical energy.";
 	const pdf = await hiddenPage(`<main class="pdfViewer"><div class="page" data-page-number="2"><div class="canvasWrapper"></div><div class="textLayer"><span>${quote}</span></div></div></main>`);

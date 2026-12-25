@@ -201,17 +201,25 @@ async function hiddenNotesGroup(ctx, base) {
 	const tab = await ctx.driverEval(`chrome.tabs.create({url:${JSON.stringify(`${base}/article`)},active:true})`);
 	await waitUntil(() => ctx.driverEval(`chrome.tabs.get(${tab.id}).then(tab=>tab.status==='complete')`), "garden article");
 	const chat = await ctx.driverEval(`chrome.tabs.create({url:${JSON.stringify(base)},active:true})`);
-	const drawn = [];
-	for (const quote of QUOTES) {
-		const mark = checked(await ctx.tool("browser_highlight_text", { tabId: tab.id, text: quote, clearExisting: false, scrollIntoView: false })).result.annotation;
-		const { note } = checked(await ctx.tool("browser_show_note", { tabId: tab.id, annotationId: mark.annotationId, note: "Fixture explanation.", label: "Onhand QA", framed: true, scrollIntoView: false })).result;
-		drawn.push(note.frameLoaded);
-	}
+	const drawNotes = async (tabId) => {
+		const drawn = [];
+		for (const quote of QUOTES) {
+			const mark = checked(await ctx.tool("browser_highlight_text", { tabId, text: quote, clearExisting: false, scrollIntoView: false })).result.annotation;
+			const { note } = checked(await ctx.tool("browser_show_note", { tabId, annotationId: mark.annotationId, note: "Fixture explanation.", label: "Onhand QA", framed: true, scrollIntoView: false })).result;
+			drawn.push(note.frameLoaded);
+		}
+		return drawn;
+	};
+	assert.deepEqual(await drawNotes(tab.id), QUOTES.map(() => true), "a note on a hidden tab must be drawn before its wait ends");
+	// Put to sleep by the browser, the tab is loaded again without a viewport.
+	const asleep = await ctx.driverEval(`chrome.tabs.discard(${tab.id})`);
+	assert.deepEqual(await drawNotes(asleep.id), QUOTES.map(() => true), "so must a note on a tab that was asleep");
 	const target = await attach(ctx, (t) => t.url === `${base}/article`);
 	assert.equal(await evaluate(ctx, target.sessionId, "document.visibilityState"), "hidden");
-	assert.deepEqual(drawn, QUOTES.map(() => true), "a note on a hidden tab must be drawn before its wait ends");
-	await ctx.driverEval(`chrome.tabs.remove([${tab.id},${chat.id}])`);
-	return { notesDrawnOnHiddenTab: drawn.length };
+	await ctx.driverEval(`chrome.tabs.update(${asleep.id},{active:true})`);
+	await waitUntil(() => evaluate(ctx, target.sessionId, `(()=>{const sizes=[...document.querySelectorAll('iframe[data-onhand-note-frame]')].map(f=>f.getBoundingClientRect());return sizes.length===${QUOTES.length}&&sizes.every(size=>size.width>50&&size.height>20)})()`), "the notes in full once the tab is shown");
+	await ctx.driverEval(`chrome.tabs.remove([${asleep.id},${chat.id}])`);
+	return { notesDrawnOnHiddenTab: QUOTES.length, notesDrawnOnSleepingTab: QUOTES.length };
 }
 
 async function openNativePanel(ctx, windowId) {
@@ -474,7 +482,7 @@ try {
 		results.scrolling = await scrollGroup(ctx, fixtures.base);
 		console.log("Real sidebar scrolling: PASS (wheel, PageUp, streaming stability, Jump to latest)");
 		results.hiddenNotes = await hiddenNotesGroup(ctx, fixtures.base);
-		console.log("Notes on a hidden tab: PASS (each drawn before its wait ends)");
+		console.log("Notes on a hidden tab: PASS (each drawn before its wait ends, on a tab that was asleep too)");
 		const native = await nativeGroup(ctx, fixtures.base); results.native = native.result;
 		console.log("Native PDF sidebar: PASS (citations, history reuse, updates, session switching)");
 		await stopBrowser();
