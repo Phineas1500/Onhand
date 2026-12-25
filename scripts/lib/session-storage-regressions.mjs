@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { createMemoryIndexedDb } from "./memory-indexed-db.mjs";
 
-// What the background reads from the database: nothing when it only wakes up,
-// and when a session is deleted, that session and no other conversation or
-// saved page. Counted in reads, because a slow way back in gives the same
-// answers.
+// What the background reads from the database: when it only wakes up, the open
+// conversation and the summaries, and when a session is deleted, that session.
+// No other conversation, and no saved page. Counted in reads, because a slow
+// way back in gives the same answers.
 
 const SESSIONS = "runtimeSessions";
 const PAGES = "browserArtifacts";
@@ -84,7 +84,9 @@ export async function runSessionStorageRegressions({ installChromeStorageStub, c
 				["shared, with events waiting", sharing, { onhandDiagnosticsActiveDay: today, onhandDiagnosticsQueue: waiting() }, ["session_started", "session_started"]],
 				["Onhand Free", { aiProvider: "onhand-free", authMode: "api-key", diagnosticsClientId: "client" }, {}, ["extension_active"]],
 			]) {
-				const memory = await databaseWith([sessionOf("s1", 1), sessionOf("s2", 2)]);
+				const memory = await databaseWith([sessionOf("s1", 1), sessionOf("s2", 2)], [pageOf("p1", "s1")]);
+				await start(settings).listSessions();
+				memory.log.length = 0;
 				const runtime = start(settings);
 				const { data } = globalThis.chrome.storage.local;
 				Object.assign(data, stored, { onhandFreeTierBaseUrl: "https://free.test/v1" });
@@ -94,7 +96,8 @@ export async function runSessionStorageRegressions({ installChromeStorageStub, c
 				await rest();
 				// What the browser's own start and the options page ask for.
 				await runtime.getSettings();
-				assert.deepEqual(memory.log, [], `a wake must not read the conversations: ${label}`);
+				assert.deepEqual(wholeReads(memory, SESSIONS), ["s1"], `a wake reads the open conversation, once, and no other: ${label}`);
+				assert.deepEqual(wholeReads(memory, PAGES).filter((key) => !key.startsWith("session-summary:")), [], `a wake reads no saved page: ${label}`);
 				assert.deepEqual(events.map((event) => event.event_name), sent, label);
 				if (sent.includes("extension_active")) {
 					assert.equal(events[0].client_id, "client");
@@ -102,15 +105,17 @@ export async function runSessionStorageRegressions({ installChromeStorageStub, c
 					assert.equal(data.onhandDiagnosticsActiveDay, today);
 				}
 				assert.equal(data.onhandDiagnosticsQueue, undefined, `the waiting events are sent, or dropped once sharing is off: ${label}`);
-				assert.equal((await runtime.listSessions()).totalCount, 2, "the conversations are read when they are asked for");
-				assert.notEqual(memory.log.length, 0);
+				memory.log.length = 0;
+				assert.equal((await runtime.listSessions()).totalCount, 2);
+				assert.deepEqual(memory.log, [], "the panel's first list is there before it is asked for");
 			}
 
 			// The first start after an update still brings old settings up to date.
-			await databaseWith([sessionOf("s1", 1)]);
+			const memory = await databaseWith([sessionOf("s1", 1), sessionOf("s2", 2)]);
 			const runtime = start({ modelLaneClassifierDefaultMigrated: undefined, voiceDefaultsMigrated: undefined });
 			wake(globalThis.chrome, () => runtime);
 			await rest();
+			assert.deepEqual([...records(memory, PAGES).keys()].sort(), ["session-summary:s1", "session-summary:s2"], "the summaries are made before the panel is opened");
 			const { settings } = globalThis.chrome.storage.local.data.onhandBrowserRuntime;
 			assert.deepEqual([settings.modelLaneClassifierDefaultMigrated, settings.experimentalModelLaneClassifier, settings.voiceDefaultsMigrated], [true, true, true]);
 		}
@@ -243,7 +248,7 @@ export async function runSessionStorageRegressions({ installChromeStorageStub, c
 			await runtime.deleteSession("s2");
 			assert.deepEqual([[...records(next, SESSIONS).keys()], pageKeys(next)], [["s1"], []]);
 		}
-		console.log("Session storage: a wake reads no conversation, and deleting one reads no other, keeps the pages others use and happens whole or not at all");
+		console.log("Session storage: a wake reads the open conversation alone, and deleting one reads no other, keeps the pages others use and happens whole or not at all");
 	} finally {
 		for (const [name, value] of Object.entries(before)) if (value === undefined) delete globalThis[name]; else globalThis[name] = value;
 	}

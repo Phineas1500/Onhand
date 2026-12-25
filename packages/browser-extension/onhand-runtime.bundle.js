@@ -104923,6 +104923,11 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
     async sendQueuedDiagnostics() {
       return await sendQueuedDiagnostics();
     },
+    // The panel's messages and its list of sessions wait for this. Read when
+    // the background starts, it is there before the panel is opened.
+    async prepareSessions() {
+      await loadStore();
+    },
     async startErrorReporting() {
       await firefoxTechnicalDataConsentReady;
       syncSentryDiagnostics((await loadSettings()).settings);

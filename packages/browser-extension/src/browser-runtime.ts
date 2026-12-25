@@ -17211,9 +17211,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		}
 	}
 
-	// The settings without the conversations. What every start of the
-	// background does uses this: any page load can start it, and most often
-	// nobody is about to use Onhand.
+	// The settings without the sessions, for what every start of the background
+	// does: none of it waits for them.
 	async function loadSettings(): Promise<{ settings: RuntimeSettings; currentSessionId: string }> {
 		if (storePromise) return await storePromise;
 		const raw = (await chrome.storage.local.get({ [STORAGE_KEY]: null }))[STORAGE_KEY];
@@ -22717,6 +22716,12 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		// deliver go out now, if their wait is over.
 		async sendQueuedDiagnostics() {
 			return await sendQueuedDiagnostics();
+		},
+
+		// The panel's messages and its list of sessions wait for this. Read when
+		// the background starts, it is there before the panel is opened.
+		async prepareSessions() {
+			await loadStore();
 		},
 
 		async startErrorReporting() {
