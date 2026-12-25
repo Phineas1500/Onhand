@@ -4583,10 +4583,10 @@ async function pageArrival(tabId) {
 	return arrival;
 }
 
-// Resolves when the browser would run a script in the page by itself, or when
-// the page is gone.
+// Resolves when the browser would run a script in the page by itself: true, or
+// false because the tab has left the page.
 function pageArrived(tabId) {
-	return chrome.scripting.executeScript({ target: { tabId }, func: () => true }).then(() => true, () => true);
+	return chrome.scripting.executeScript({ target: { tabId }, func: () => true }).then((results) => results?.[0]?.result === true, () => false);
 }
 
 // What to add to a script's injection so that it runs in this tab.
@@ -4597,9 +4597,8 @@ async function injectionTiming(tabId) {
 		const arrival = await pageArrival(tabId);
 		if (!arrival) break;
 		const restMs = PAGE_ARRIVAL_PATIENCE_MS - arrival.arrivingMs;
-		// A page the tab is about to leave is not read in its place.
-		if (restMs <= 0 && arrival.hasText && !(await chrome.tabs.get(tabId)).pendingUrl) return { injectImmediately: true };
-		arrived ||= pageArrived(tabId);
+		if (restMs <= 0 && arrival.hasText) return { injectImmediately: true };
+		arrived ||= pageArrived(tabId).then(() => true);
 		if (await Promise.race([arrived, delay(Math.max(restMs, PAGE_ARRIVAL_POLL_MS))])) break;
 	}
 	return {};
@@ -4608,15 +4607,15 @@ async function injectionTiming(tabId) {
 // Whether more of a page may have come since it was searched, after giving it
 // the time to. The time is short enough for an answer's limits, and ends at an
 // age of the page, so that several misses do not each wait it out. An earlier
-// mark being put back has as long as it always had.
+// mark being put back has as long as it always had. Never true once the tab has
+// left the page: the quote is not to be looked for in the next one.
 async function waitForRestOfPage(tabId, puttingBack) {
 	const arrival = await pageArrival(tabId);
 	const limitMs = puttingBack ? PAGE_TOOLKIT_ANNOTATION_TIMEOUT_MS : PAGE_REST_WAIT_MS;
 	const waitMs = arrival ? Math.min(limitMs, PAGE_ARRIVAL_PATIENCE_MS + 2 * limitMs - arrival.arrivingMs) : 0;
 	// Nothing more comes over a connection that broke off.
 	if (waitMs <= 0 || (await chrome.tabs.get(tabId)).status !== "loading") return false;
-	await Promise.race([pageArrived(tabId), delay(waitMs)]);
-	return true;
+	return await Promise.race([pageArrived(tabId), delay(waitMs).then(() => true)]);
 }
 
 async function executeScriptInTab(tabId, func, args = []) {

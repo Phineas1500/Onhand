@@ -7072,12 +7072,12 @@ async function assertPagesStillArrivingCanBeRead() {
 	const article = `<p>${sentence.repeat(4)}</p>`;
 	// A tab whose page began to arrive `age` ms ago and fires DOMContentLoaded
 	// at `finishesAt` ms of its age (null: never).
-	const makeTab = ({ body = article, age = 0, finishesAt = null, readyState = "loading", status = "loading", pendingUrl, refused = false, hidesTimes = false } = {}) => {
+	const makeTab = ({ body = article, age = 0, finishesAt = null, readyState = "loading", status = "loading", refused = false, hidesTimes = false } = {}) => {
 		const { window } = new JSDOM(`<body>${body}</body>`);
 		const document = window.document;
 		const startedAt = performance.now() - age;
-		const tab = { status, ...(pendingUrl ? { pendingUrl } : {}) };
-		const page = { arrived: false, readyState, waiting: [], document };
+		const tab = { status };
+		const page = { arrived: false, left: false, readyState, waiting: [], document };
 		Object.defineProperty(document, "readyState", { get: () => page.readyState });
 		const pageClock = {
 			now: () => performance.now() - startedAt + 300,
@@ -7090,6 +7090,11 @@ async function assertPagesStillArrivingCanBeRead() {
 			page.readyState = "complete";
 			tab.status = "complete";
 			for (const go of page.waiting.splice(0)) go();
+		};
+		// Chrome ends a script it held back with no result when the tab moves on.
+		page.leave = () => {
+			page.left = true;
+			page.finish();
 		};
 		if (finishesAt !== null) setTimeout(page.finish, finishesAt - age);
 		const seen = { probes: 0, scripts: [], held: 0 };
@@ -7109,6 +7114,7 @@ async function assertPagesStillArrivingCanBeRead() {
 							page.waiting.push(resolve);
 							setTimeout(reject, 60000, new Error("the script was held back"));
 						});
+						if (page.left) return [{ frameId: 0, result: null }];
 					}
 					return [{ frameId: 0, result: injection.func ? await injection.func(...(injection.args || [])) : null }];
 				},
@@ -7160,13 +7166,10 @@ async function assertPagesStillArrivingCanBeRead() {
 	assert.equal((await took(() => slow.executeScriptInTab(7, () => true))).ms, patienceMs);
 	assert.equal((await took(() => slow.executeScriptInTab(7, () => true))).ms, 0);
 
-	// Nothing to read yet, or a page the tab is leaving: as before.
+	// Nothing to read yet: as before.
 	const menuOnly = makeTab({ body: `<nav>Home About</nav><script>${"x".repeat(900)}</script>`, age: 5000, finishesAt: 9000 });
 	const late = await took(() => menuOnly.executeScriptInTab(7, () => menuOnly.page.readyState));
 	assert.deepEqual([late.value, late.ms, menuOnly.seen.scripts], ["complete", 4000, ["held back"]], "a page that shows no text yet is waited for");
-	const leaving = makeTab({ age: 5000, finishesAt: 6000, pendingUrl: "https://example.test/next" });
-	await leaving.executeScriptInTab(7, () => true);
-	assert.deepEqual(leaving.seen.scripts, ["held back"]);
 	const empty = makeTab({ body: "", age: 5000 });
 	assert.deepEqual((await took(() => empty.injectionTiming(7))).value, {}, "a page that never shows any is not asked for ever");
 	const refused = makeTab({ refused: true });
@@ -7180,6 +7183,9 @@ async function assertPagesStillArrivingCanBeRead() {
 	assert.deepEqual(await took(() => twoHalves.waitForRestOfPage(7)), { value: false, ms: 0 }, "an ordinary miss is not waited over");
 	const endless = makeTab({ age: 5000 });
 	assert.deepEqual(await took(() => endless.waitForRestOfPage(7)), { value: true, ms: restWaitMs });
+	const left = makeTab({ age: 5000 });
+	setTimeout(left.page.leave, 700);
+	assert.deepEqual(await took(() => left.waitForRestOfPage(7)), { value: false, ms: 700 }, "a quote of the page the reader left is not looked for in the next one");
 	let misses = 0;
 	while (await endless.waitForRestOfPage(7)) misses += 1;
 	assert.ok(misses <= 1, "misses one after another do not each wait");
