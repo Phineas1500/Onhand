@@ -15760,10 +15760,10 @@ async function main() {
 	await assertLiveInterruptionWorkerRouting();
 	await assertManagedLiveRevisions();
 	await assertLiveTranscriptPersistence();
+	await runSleepingTabReuseRegressions();
 	await runPdfViewerTabRegressions();
 	await runSkipIdleTimeRegressions();
 	await runTabWakeRegressions();
-	await runSleepingTabReuseRegressions();
 	await runWelcomeOpenRegressions();
 	await runFeatureUsageRegressions({ installChromeStorageStub, createReplayHost });
 	await runDiagnosticsDeliveryRegressions({ installChromeStorageStub, createReplayHost });

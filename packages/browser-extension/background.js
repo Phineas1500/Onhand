@@ -580,15 +580,45 @@ function tabIsAsleep(tab) {
 	return Boolean(tab?.discarded) || tab?.status === "unloaded";
 }
 
+const SLEEPING_TAB_DEBUGGER_TIMEOUT_MS = 5000;
+
+// Loads a sleeping tab behind the one in front. Going to the history entry it
+// is on brings it back as showing it does, with the text the reader had typed
+// in it and the place they had scrolled to. The ways without the debugger lose
+// both.
+async function loadSleepingTab(tab) {
+	log("Loading a sleeping tab", tab.id);
+	// Another call, or the reader, may have loaded it in the meantime.
+	const stillAsleep = async () => tabIsAsleep(await chrome.tabs.get(tab.id));
+	try {
+		await withDebugger(tab.id, async ({ send }) => {
+			if (!(await stillAsleep())) return;
+			const { currentIndex, entries } = await send("Page.getNavigationHistory");
+			await send("Page.navigateToHistoryEntry", { entryId: entries[currentIndex].id });
+		}, SLEEPING_TAB_DEBUGGER_TIMEOUT_MS);
+	} catch {
+		if (!(await stillAsleep())) return;
+		// In Firefox a reload can leave the tab blank, its address gone.
+		if (IS_FIREFOX && isHttpLikeUrl(tab.url)) await chrome.tabs.update(tab.id, { url: tab.url });
+		else await chrome.tabs.reload(tab.id);
+	}
+}
+
 // Waits for the page of a tab that was already open. The browser loads a
 // sleeping tab only when it is shown: waiting for one in the background without
-// reloading it ran out the whole limit (15 s) and returned it still asleep.
+// loading it ran out the whole limit (15 s) and returned it still asleep.
 async function waitForOpenTab(tab, timeoutMs) {
-	if (tabIsAsleep(tab)) {
-		log("Reloading a discarded tab", tab.id);
-		await chrome.tabs.reload(tab.id);
+	if (!tabIsAsleep(tab)) return await waitForTabComplete(tab.id, timeoutMs);
+	const startedAt = Date.now();
+	await loadSleepingTab(tab);
+	if (!IS_FIREFOX) return await waitForTabComplete(tab.id, timeoutMs);
+	// Firefox reads "complete" while a tab sleeps, and again while it is still
+	// blank. A script cannot run in it before its page is there.
+	for (;;) {
+		const current = await waitForTabComplete(tab.id, Math.max(0, startedAt + timeoutMs - Date.now()), { showing: (candidate) => !candidate.discarded && candidate.url !== "about:blank" });
+		if (Date.now() - startedAt >= timeoutMs || !isHttpLikeUrl(tab.url) || !(await probeTabScriptable(tab.id))) return current;
+		await delay(TAB_COMPLETE_POLL_MS);
 	}
-	return await waitForTabComplete(tab.id, timeoutMs);
 }
 
 async function wakeTabForPageCommand(tab) {
@@ -622,7 +652,11 @@ async function resolveTargetTab(args = {}, { loadsTab = false } = {}) {
 			throw new Error(`No tab matched ${titleNeedle ? `title "${args.titleContains}"` : ""}${titleNeedle && urlNeedle ? " and " : ""}${urlNeedle ? `URL "${args.urlContains}"` : ""}`);
 		}
 		const match = matches.find((tab) => tab.active) || matches[0];
-		return loadsTab ? match : await wakeTabForPageCommand(match);
+		if (loadsTab) return match;
+		const tab = await wakeTabForPageCommand(match);
+		// Its site did not answer: the command is refused, not waited for again.
+		if (tabIsAsleep(match)) markTabStuckPending(tab);
+		return tab;
 	}
 
 	const [tab] = await chrome.tabs.query(
