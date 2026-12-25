@@ -98426,6 +98426,7 @@ var __browserRuntimeTest = {
   buildLauncherPromptPartsForTest: buildLauncherPromptParts,
   compressFreeTierVisualContextMessagesForTest: compressFreeTierVisualContextMessages,
   messagesContainImageForTest: messagesContainImage,
+  markedTabsForTest: markedTabs,
   getMissingApiKeyError,
   getApiKeyForProvider,
   getProviderModelOptions,
@@ -99988,6 +99989,19 @@ function isReviewableAnnotationAction(action) {
   if (!action || typeof action !== "object") return false;
   if (action.type === "note") return true;
   return action.type === "annotation" && (String(action.key || "").startsWith("highlight:") || action.label === "Highlighted text");
+}
+function pageAddress(url) {
+  return (onhandPdfViewerSourceUrl(url) || String(url || "")).replace(/#[^/]*$/, "");
+}
+function markedTabs(state2, marks, targetWindowId) {
+  const tabIds = marks.map((mark) => mark.tabId);
+  const inFront = pickActiveTab(state2, targetWindowId)?.id;
+  const rank = (tab) => tab.id === inFront ? tabIds.length : tabIds.lastIndexOf(tab.id);
+  return flattenTabs(state2).filter((tab) => tabIds.includes(tab.id)).sort((a, b) => rank(b) - rank(a));
+}
+function showsMarkedPage(tab, page, marks) {
+  const markIds = new Set((page?.annotations || []).map((annotation) => annotation?.annotationId));
+  return marks.some((mark) => mark.annotationId && markIds.has(mark.annotationId) || mark.url && pageAddress(mark.url) === pageAddress(tab?.url));
 }
 function getPublicActivities(activities = []) {
   return activities.filter((activity) => activity?.kind === "tool" && !isInternalToolName(activity.toolName || ""));
@@ -102252,13 +102266,21 @@ function createOnhandBrowserRuntime(host) {
     if (finalError || !shouldAutoPersistReviewSnapshot(request2)) return;
     try {
       const labelBase = session.name || request2.displayPrompt || "Onhand review snapshot";
-      const result = await captureArtifact({
-        persist: true,
-        includeHtml: true,
-        includeScreenshot: true,
-        label: `Review snapshot: ${truncate2(labelBase, 96)}`
-      });
-      appendUniquePageAction(request2.pageActions, buildPageAction("browser_capture_state", { details: result }));
+      const marks = request2.pageActions.filter(isReviewableAnnotationAction);
+      for (const tab of markedTabs(await host.snapshotState(), marks, request2.targetWindowId)) {
+        const result = await captureArtifact({
+          persist: true,
+          includeHtml: true,
+          includeScreenshot: true,
+          label: `Review snapshot: ${truncate2(labelBase, 96)}`,
+          tabId: tab.id,
+          windowId: tab.windowId,
+          bringToFront: false
+        }, marks.filter((mark) => mark.tabId === tab.id));
+        if (!result.persistedArtifact) continue;
+        appendUniquePageAction(request2.pageActions, buildPageAction("browser_capture_state", { details: result }));
+        return;
+      }
     } catch (error2) {
       host.log?.("automatic review snapshot capture failed", error2);
     }
@@ -103413,13 +103435,13 @@ ${notice}` : text;
     const title = String(page?.title || tab?.title || "page").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "page";
     return `artifact_${stamp}_${title}_${crypto.randomUUID().slice(0, 8)}`;
   }
-  async function captureArtifact(params = {}) {
-    const captureParams = withDefaultBrowserTarget(params);
+  async function captureArtifact(params = {}, marks = null) {
+    const captureParams = marks ? params : withDefaultBrowserTarget(params);
     const capture = await host.runCommand("capture_state", captureParams);
     const tab = capture?.tab || null;
     const page = capture?.page || null;
     let persistedArtifact = null;
-    if (params?.persist) {
+    if (params?.persist && (!marks || showsMarkedPage(tab, page, marks))) {
       let outerHTML = null;
       let screenshotDataUrl = null;
       if (params.includeHtml === true) {
@@ -103437,6 +103459,10 @@ ${notice}` : text;
         } catch (error2) {
           host.log?.("artifact screenshot capture failed", error2);
         }
+      }
+      if (marks) {
+        const shown = flattenTabs(await host.snapshotState()).find((entry) => entry.id === tab.id);
+        if (pageAddress(shown?.url) !== pageAddress(tab.url)) return { tab, page, persistedArtifact };
       }
       const now = nowIso();
       const artifact = {

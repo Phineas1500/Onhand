@@ -11397,6 +11397,118 @@ async function assertSuccessfulAnnotatedTurnAutoPersistsReviewSnapshot() {
 	assert.equal(replay.session.artifactCount, 1);
 }
 
+// The reader may be anywhere by the time the answer is complete. The saved copy
+// is of a page that the answer marked, or there is none.
+async function assertSavedCopyIsOfAMarkedPage() {
+	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+	const ARTICLE = "https://example.test/article";
+	// Asks on the article, runs afterMark on the browser once the passage is marked, and returns the saved copies.
+	const ask = async (afterMark, { beforeSave } = {}) => {
+		installChromeStorageStub();
+		const tabs = [
+			{ id: 11, windowId: 3, active: true, title: "Article", url: ARTICLE },
+			{ id: 12, windowId: 3, active: false, title: "Private mail", url: "https://mail.example.test/#inbox" },
+			{ id: 13, windowId: 3, active: false, title: "Second source", url: "https://example.test/second" },
+		];
+		const browser = {
+			tab: (id) => tabs.find((tab) => tab.id === id),
+			front: (id) => tabs.forEach((tab) => { tab.active = tab.id === id; }),
+			close: (id) => { tabs.splice(tabs.findIndex((tab) => tab.id === id), 1); tabs[0].active = true; },
+			marks: new Map([[11, ["replay-highlight"]]]),
+		};
+		const target = (args) => {
+			const tab = typeof args.tabId === "number" ? browser.tab(args.tabId) : tabs.find((entry) => entry.active);
+			if (!tab) throw new Error(`No tab with id: ${args.tabId}.`);
+			return { ...tab };
+		};
+		const host = createReplayHost();
+		const saving = [];
+		const runtime = createOnhandBrowserRuntime({
+			...host,
+			async runCommand(name, args = {}) {
+				const tab = target(args);
+				if (["capture_state", "get_dom", "capture_screenshot"].includes(name)) saving.push({ name, tabId: tab.id, args });
+				if (name === "highlight_text") {
+					await afterMark(browser);
+					return { tab, annotation: { annotationId: "replay-highlight", matchedText: args.text } };
+				}
+				if (name === "capture_state") {
+					return { tab, page: { title: tab.title, url: tab.url, annotations: (browser.marks.get(tab.id) || []).map((annotationId) => ({ annotationId, matchedText: "Alpha" })) } };
+				}
+				if (name === "get_dom") {
+					const outerHTML = `<h1>${tab.title}</h1>`;
+					beforeSave?.(browser);
+					return { tab, outerHTML };
+				}
+				if (name === "capture_screenshot") {
+					if (args.bringToFront !== false) browser.front(tab.id);
+					if (!browser.tab(tab.id).active) throw new Error("The reader is on another tab.");
+					return { tab, dataUrl: "data:image/png;base64,UkVQTEFZ" };
+				}
+				return { ...await host.runCommand(name, args), tab };
+			},
+			async snapshotState() {
+				return { windows: [{ id: 3, focused: true, tabs: tabs.map((tab) => ({ ...tab })) }] };
+			},
+		});
+		await runtime.updateSettings({ aiProvider: "onhand-smoke", aiModel: "onhand-smoke-1", aiApiKey: "test", authMode: "api-key" });
+		await runtime.submitPrompt({ prompt: "Highlight Alpha smoke content and answer briefly.", displayPrompt: "saved copy", attachments: [], learningMode: false, targetWindowId: 3 });
+		saving.length = 0;
+		await waitForRuntimeCompletion(runtime);
+		const store = getStoredStore();
+		const session = store.sessions[store.currentSessionId];
+		const kept = globalThis.chrome.storage.local.data.onhandBrowserArtifacts || {};
+		const copies = session.artifactIds.map((id) => kept[id]);
+		assert.equal(Object.keys(kept).length, copies.length, "nothing is stored that the session does not know");
+		assert.equal(session.turns[0].pageActions.filter((action) => action.type === "artifact").length, copies.length);
+		return { copies, saving, inFront: tabs.find((tab) => tab.active)?.id, title: copies[0]?.tab?.title, html: copies[0]?.outerHTML, picture: copies[0]?.screenshotDataUrl };
+	};
+
+	const stays = await ask(() => {});
+	assert.deepEqual([stays.copies.length, stays.title, Boolean(stays.picture)], [1, "Article", true]);
+	assert.ok(stays.saving.filter((call) => call.name === "capture_screenshot").every((call) => call.args.bringToFront === false), "its picture never brings a window to the front");
+
+	const elsewhere = await ask((browser) => browser.front(12));
+	assert.deepEqual([elsewhere.copies.length, elsewhere.title, elsewhere.html], [1, "Article", "<h1>Article</h1>"], "the copy is of the marked page, not of the tab the reader went to");
+	assert.equal(elsewhere.picture, null, "a page behind another tab has no picture");
+	assert.equal(elsewhere.inFront, 12, "the reader stays where they are");
+	assert.equal(elsewhere.saving.some((call) => call.tabId === 12), false, "the other tab is not even read");
+
+	const closed = await ask((browser) => browser.close(11));
+	assert.deepEqual([closed.copies.length, closed.saving.length], [0, 0], "the marked tab was closed: there is no copy");
+
+	const navigated = await ask((browser) => { Object.assign(browser.tab(11), { title: "Next page", url: "https://example.test/next" }); browser.marks.clear(); });
+	assert.deepEqual([navigated.copies.length, navigated.saving.map((call) => call.name)], [0, ["capture_state"]], "the tab shows another page: there is no copy");
+
+	const otherView = await ask((browser) => { browser.tab(11).url = `${ARTICLE}#inbox/2`; browser.marks.clear(); });
+	assert.equal(otherView.copies.length, 0, "another view of an app is another page");
+
+	const leaving = await ask(() => {}, { beforeSave: (browser) => Object.assign(browser.tab(11), { title: "Next page", url: "https://example.test/next" }) });
+	assert.equal(leaving.copies.length, 0, "a link followed while the copy is taken: there is no copy");
+
+	const ownAddress = await ask((browser) => { browser.tab(11).url = `${ARTICLE}?part=2`; });
+	assert.equal(ownAddress.copies.length, 1, "a site that changes its own address still holds the marks");
+
+	const reloaded = await ask((browser) => { browser.tab(11).url = `${ARTICLE}#methods`; browser.marks.clear(); });
+	assert.equal(reloaded.copies.length, 1, "a page that lost its marks at the same address is still the page");
+}
+
+// Of several marked pages, the one in front is saved, else the one marked last.
+async function assertSavedCopyOfSeveralMarkedPages() {
+	const { __browserRuntimeTest } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+	const mark = (tabId) => ({ key: `highlight:${tabId}`, type: "annotation", label: "Highlighted text", tabId });
+	const order = (front, marked, open = [1, 2, 3, 4]) => __browserRuntimeTest.markedTabsForTest(
+		{ windows: [{ id: 3, focused: true, tabs: open.map((id) => ({ id, windowId: 3, active: id === front })) }] },
+		marked.map(mark),
+		3,
+	).map((tab) => tab.id);
+	assert.deepEqual(order(1, [1, 2, 3]), [1, 3, 2]);
+	assert.deepEqual(order(4, [1, 2, 3]), [3, 2, 1]);
+	assert.deepEqual(order(4, [3, 1, 3, 2, 1]), [1, 2, 3]);
+	assert.deepEqual(order(1, [1, 2], [2, 4]), [2], "a closed tab is left out");
+	assert.deepEqual(order(4, []), []);
+}
+
 // The answer is complete before its review snapshot is taken. The panel is told
 // so and opens the composer; whatever must not run beside the snapshot waits.
 async function assertNextQuestionWaitsForTheReviewSnapshot() {
@@ -15886,6 +15998,8 @@ async function main() {
 	await assertRestoreSessionFallsBackToReplayWhenArtifactRestoreFails();
 	await assertSessionReplaySnapshotPayload();
 	await assertSuccessfulAnnotatedTurnAutoPersistsReviewSnapshot();
+	await assertSavedCopyIsOfAMarkedPage();
+	await assertSavedCopyOfSeveralMarkedPages();
 	await assertNextQuestionWaitsForTheReviewSnapshot();
 	await assertCompleteAnswerCanBeUsedBeforeItIsRecorded();
 	await assertReplayActionActivationCanTargetSavedSession();
