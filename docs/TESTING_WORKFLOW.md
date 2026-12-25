@@ -15,6 +15,17 @@ npm run smoke:browser-runtime -- --ports
 npm run test:preflight
 ```
 
+To run more than one or two suites, use the runner. It builds the extension once, runs the offline suites side by side and writes each one's whole output to `tmp/test-logs/`:
+
+```sh
+npm test                        # every suite that needs no browser
+npm test -- sidebar connector   # the suites whose name contains one of these words
+npm test -- --browser zoom      # browser suites, which only run when asked for
+npm test -- --list
+```
+
+At most three suites run at once on the machine, however many worktrees and agents are testing, and one browser suite. A run that has to wait says so. Do not build the extension in the same worktree while suites run: they read the bundles it rewrites.
+
 `npm run test:browser-runtime-regressions` starts a temporary local fixture server. In sandboxed environments it may need permission to bind `127.0.0.1`.
 
 ## Chrome Acceptance
