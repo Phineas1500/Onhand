@@ -265,6 +265,62 @@ async function assertLegacyTurnIdsRemainCompatible({ renderSidebar, createState 
 	}
 }
 
+// Chips without a marker of the model's own: found by shared words, shown in the
+// order the words stand in the answer, not by how well they match.
+async function assertUnmarkedChipsFollowTheText({ renderSidebar, createState }) {
+	const worded = (id, citationText) => ({ ...mark(id), citationText, pdfAnchor: { pageNumber: 1, occurrence: 1, textQuote: { exact: citationText } } });
+	const reply = "Enzymes lower the barrier, while oxygen dissolves less readily in warm river water.";
+	const marks = [worded("better", "Warm water in the river holds less dissolved oxygen readily"), worded("earlier", "The barrier is lower where enzymes act on substrates")];
+	const state = createState();
+	state.turns = [turn("one", marks, reply)];
+	const h = await harness(renderSidebar, state);
+	try {
+		assert.deepEqual(chips(h.entries()[0]), [["[1]", "highlight:earlier"], ["[2]", "highlight:better"]]);
+		state.turns[0].reply = "Oxygen dissolves less readily in warm river water, while enzymes lower the barrier.";
+		await h.refresh();
+		assert.deepEqual(chips(h.entries()[0]), [["[1]", "highlight:better"], ["[2]", "highlight:earlier"]], "a finished answer changed in place is drawn again");
+		state.turns.push(turn("two", [], "As marked before, the barrier is lower where enzymes act on substrates."), turn("three", [], "Enzymes lower the barrier for substrates."));
+		await h.refresh();
+		assert.deepEqual(chips(h.entries()[1]), [["[2]", "highlight:earlier"]], "a later answer that quotes an earlier mark cites it");
+		assert.deepEqual(chips(h.entries()[2]), [], "words shared with an earlier mark are not enough");
+		state.turns[0].pageActions = [marks[1]];
+		await h.refresh();
+		assert.deepEqual(chips(h.entries()[0]), [["[1]", "highlight:earlier"]], "a removed mark loses its chip");
+	} finally { h.dom.window.close(); }
+}
+
+// A streamed answer is matched with every mark of the session at each step. An
+// earlier question's mark can only be quoted: its single words do not matter.
+async function assertEarlierMarksAreOnlyLookedForAsPhrases({ renderSidebar, createState }) {
+	const searches = async (count) => {
+		const state = createState();
+		state.turns = Array.from({ length: count }, (_, i) => turn(`saved-${i}`));
+		state.activeRequestId = state.currentTurnId = "streaming";
+		state.messages = [
+			{ id: "user:streaming", text: "Continue", createdAt: "2026-09-07T12:01:00.000Z" },
+			{ id: "assistant:streaming", text: Array(10).fill("Nothing here is on a page.").join("\n\n"), pending: true },
+		];
+		const h = await harness(renderSidebar, state);
+		const strings = h.dom.window.String.prototype;
+		const sets = h.dom.window.Set.prototype;
+		const { indexOf } = strings;
+		const { has } = sets;
+		try {
+			state.messages[1].text += " More.";
+			let calls = 0;
+			strings.indexOf = function (...args) { calls += 1; return indexOf.apply(this, args); };
+			sets.has = function (...args) { calls += 1; return has.apply(this, args); };
+			await h.refresh();
+			assert.match(h.entries().at(-1).textContent, /More\./);
+			return calls;
+		} finally { strings.indexOf = indexOf; sets.has = has; h.dom.window.close(); }
+	};
+	const perMark = ((await searches(60)) - (await searches(20))) / 40;
+	// Its phrase looked for both ways round in ten blocks makes 20; reading the
+	// mark's own words, once for all blocks, makes the other 20.
+	assert.ok(perMark <= 45, `${perMark} lookups a mark for one streamed step`);
+}
+
 export async function runSidebarIncrementalRegressions(helpers) {
 	await assertStreamingPreservesCompletedEntries(helpers);
 	await assertNumberingRewindsWithChangedHistory(helpers);
@@ -272,4 +328,6 @@ export async function runSidebarIncrementalRegressions(helpers) {
 	await assertStructuralAndSessionChanges(helpers);
 	await assertMathRendererInvalidatesCachedReplies(helpers);
 	await assertLegacyTurnIdsRemainCompatible(helpers);
+	await assertUnmarkedChipsFollowTheText(helpers);
+	await assertEarlierMarksAreOnlyLookedForAsPhrases(helpers);
 }
