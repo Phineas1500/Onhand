@@ -180,6 +180,8 @@
 	let manualReconnectPending = false;
 	let actionFeedbackSequence = 0;
 	let sending = false;
+	// The question on its way to the background, until its request is in the state.
+	let sentQuestion = null;
 	let progressExpanded = null;
 	let lastActiveRequestId = null;
 	let katexModule = null;
@@ -7967,6 +7969,7 @@
 		if (currentTurn && !displayTurns.some((turn) => turn?.id === currentTurn.id)) {
 			displayTurns.push(currentTurn);
 		}
+		if (sentQuestion && sentQuestion.after === (state?.currentTurnId || null)) displayTurns.push(sentQuestion.turn);
 		currentState = state;
 		if (liveVoice) liveVoice.updateState(state);
 		if (!liveVoice && liveTranscriptSession !== nextSessionPath) void loadLiveTranscript(nextSessionPath);
@@ -8144,6 +8147,11 @@
 		const learningMode =
 			learningModeToggle instanceof HTMLInputElement ? Boolean(learningModeToggle.checked) : Boolean(currentState?.preferences?.learningMode);
 		sending = true;
+		// Shown at once: the background may still be saving the answer before it.
+		sentQuestion = {
+			after: currentState?.currentTurnId || null,
+			turn: { id: "sent", userPrompt: displayPrompt, reply: "", activities: [], pageActions: [], pending: true, createdAt: new Date().toISOString() },
+		};
 		lastRestoreResult = null;
 		resetReplayState();
 		renderState(currentState || {});
@@ -8169,6 +8177,7 @@
 			await Promise.all([requestState(), requestSessions()]);
 		} finally {
 			sending = false;
+			sentQuestion = null;
 			renderState(currentState || {});
 		}
 	}

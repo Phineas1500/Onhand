@@ -508,6 +508,42 @@ async function assertComposerOpensWhenTheAnswerIsComplete() {
 	assert.equal(input.disabled, false);
 	assert.match(send.textContent, /Ask/);
 	assert.match(shadow.querySelector("[data-onhand-turn-id='ending'] .onhand-response").textContent, /The whole answer/, "the answer stays while it is not in the saved turns yet");
+
+	// The next question may wait for that request in the background. It is shown at
+	// once, stays one question when the background has taken it, and goes when refused.
+	const background = dom.window.chrome.runtime.sendMessage;
+	let answerSubmit;
+	dom.window.chrome.runtime.sendMessage = (message) => message?.type === "sidebar:submit-prompt"
+		? new Promise((resolve) => { answerSubmit = resolve; }) : background(message);
+	const questions = () => [...shadow.querySelectorAll("#messages .onhand-q")].map((node) => node.textContent);
+	const earlier = questions();
+	const ask = async (text) => {
+		input.value = text;
+		send.click();
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		assert.deepEqual(questions(), [...earlier, text], "a sent question is shown before the background answers");
+		assert.match(shadow.querySelector("#messages article:last-child .onhand-response").textContent, /Thinking/);
+	};
+	await ask("Refused question");
+	answerSubmit({ ok: false, error: "No." });
+	await new Promise((resolve) => setTimeout(resolve, 10));
+	assert.deepEqual(questions(), earlier);
+	assert.equal(input.value, "Refused question", "a refused question can be sent again");
+	await ask("Next question");
+	await poll();
+	assert.deepEqual(questions(), [...earlier, "Next question"], "it stays while the background waits");
+	state.activeRequestId = state.currentTurnId = "next";
+	state.turns.push({ id: "ending", userPrompt: "Continue", reply: "The whole answer.", activities: [], pageActions: [], pending: false, createdAt: "2026-12-25T12:00:00.000Z" });
+	state.messages = [
+		{ id: "user:next", text: "Next question", createdAt: "2026-12-25T12:00:01.000Z" },
+		{ id: "assistant:next", text: "", pending: true, createdAt: "2026-12-25T12:00:01.000Z" },
+	];
+	await poll();
+	assert.deepEqual(questions(), [...earlier, "Next question"], "one question, not two, once the background has taken it");
+	answerSubmit({ ok: true, requestId: "next" });
+	await new Promise((resolve) => setTimeout(resolve, 10));
+	assert.deepEqual(questions(), [...earlier, "Next question"]);
+	assert.equal(input.value, "");
 	dom.window.close();
 }
 
