@@ -650,6 +650,11 @@ const ONHAND_FREE_VISUAL_IMAGE_SMALL_BASE64_CHARS = 180000;
 const ONHAND_FREE_VISUAL_IMAGE_MAX_EDGE_PX = 1440;
 const ONHAND_FREE_VISUAL_IMAGE_EDGE_STEPS = [1440, 1200, 960];
 const ONHAND_FREE_VISUAL_IMAGE_QUALITY_STEPS = [0.76, 0.66, 0.56];
+// The other providers get every pixel, in a smaller file. A file up to this size is not worth the work.
+const MODEL_IMAGE_SMALL_BASE64_CHARS = 600000;
+const MODEL_IMAGE_JPEG_QUALITY = 0.9;
+// Claude scales a picture to 2,576 px or less itself, and refuses one of over 10 MB.
+const CLAUDE_IMAGE_MAX_EDGE_PX = 3000;
 // The hosted workers/free-tier proxy is injected only into packaged store builds
 // (npm run package:chrome), so tracked source and the tracked bundle never carry
 // it. Other builds leave Onhand Free unconfigured unless a profile sets the
@@ -10356,7 +10361,35 @@ async function compressImageDataUrlForFreeTier(dataUrl: string) {
 	}
 }
 
-async function compressFreeTierVisualImageBlock(block: any, compressDataUrl = compressImageDataUrlForFreeTier) {
+// The same picture in a smaller file: a large PNG as a JPEG with every pixel. A picture that is a
+// JPEG already changes only when it has more pixels than maxEdge. Everything else stays as it is.
+async function shrinkImageDataUrl(dataUrl: string, maxEdge = Infinity) {
+	const png = /^data:image\/png;/i.test(dataUrl);
+	if (!png && !(Number.isFinite(maxEdge) && /^data:image\/jpe?g;/i.test(dataUrl))) return dataUrl;
+	if (dataUrlBase64Length(dataUrl) <= MODEL_IMAGE_SMALL_BASE64_CHARS) return dataUrl;
+	const image = await loadImageForFreeTierCompression(dataUrl);
+	try {
+		const dimensions = scaledImageDimensions(image?.width, image?.height, maxEdge);
+		if (!dimensions || (!png && dimensions.width === image.width)) return dataUrl;
+		const jpeg = await encodeImageAsJpegDataUrl(image, dimensions.width, dimensions.height, MODEL_IMAGE_JPEG_QUALITY);
+		// JPEG dulls thin coloured lines. Print and charts, which it hardly makes smaller, stay exact.
+		return jpeg && jpeg.length < (png ? dataUrl.length / 2 : dataUrl.length) ? jpeg : dataUrl;
+	} finally {
+		image?.close?.();
+	}
+}
+
+// Kept while the answer that holds the picture runs. Made once, a picture costs its work once,
+// and every model call carries the same bytes, so the provider's prompt cache still matches.
+const compressedImageBlocks = new WeakMap<object, Promise<any>>();
+
+function compressVisualImageBlock(block: any, compressDataUrl: (dataUrl: string) => Promise<string>) {
+	const compressed = compressedImageBlocks.get(block) || compressVisualImageBlockOnce(block, compressDataUrl);
+	compressedImageBlocks.set(block, compressed);
+	return compressed;
+}
+
+async function compressVisualImageBlockOnce(block: any, compressDataUrl: (dataUrl: string) => Promise<string>) {
 	const dataUrl = imageDataUrlFromBlock(block);
 	if (!dataUrl) return block;
 	try {
@@ -10368,7 +10401,7 @@ async function compressFreeTierVisualImageBlock(block: any, compressDataUrl = co
 	}
 }
 
-async function compressFreeTierVisualContextMessages(messages: any[] = [], compressDataUrl = compressImageDataUrlForFreeTier) {
+async function compressVisualContextMessages(messages: any[] = [], compressDataUrl = compressImageDataUrlForFreeTier) {
 	if (!messagesContainImage(messages)) return messages;
 	return await Promise.all(
 		messages.map(async (message) => {
@@ -10376,7 +10409,7 @@ async function compressFreeTierVisualContextMessages(messages: any[] = [], compr
 			if (!Array.isArray(content)) return message;
 			const nextContent = await Promise.all(
 				content.map((block: any) =>
-					contentBlockIsImage(block) ? compressFreeTierVisualImageBlock(block, compressDataUrl) : block,
+					contentBlockIsImage(block) ? compressVisualImageBlock(block, compressDataUrl) : block,
 				),
 			);
 			return { ...message, content: nextContent };
@@ -10481,7 +10514,7 @@ function compactMessageForFreeTierVisualRoute(
 	if (!Array.isArray(content)) return message;
 	const nextContent = content.flatMap((block: any, blockIndex: number) => {
 		if (contentBlockIsImage(block)) {
-			if (imageKeysToKeep.has(imageKeyForMessageBlock(messageIndex, blockIndex))) return [{ ...block }];
+			if (imageKeysToKeep.has(imageKeyForMessageBlock(messageIndex, blockIndex))) return [block];
 			return [{ type: "text", text: "(older visual capture omitted from compacted Onhand Free image context)" }];
 		}
 		if (contentBlockIsText(block)) {
@@ -10582,10 +10615,13 @@ function compactFreeTierVisualContextMessages(messages: AgentMessage[] = [], lau
 	return enforceFreeTierVisualTextBudget(compacted, latestImageIndex, settled) as AgentMessage[];
 }
 
-async function transformFreeTierContextForModel(model: any, messages: AgentMessage[], launcherParts: LauncherPromptPart[] | null = null) {
-	if (model?.provider !== ONHAND_FREE_PROVIDER) return messages;
+async function transformContextForModel(model: any, messages: AgentMessage[], launcherParts: LauncherPromptPart[] | null = null) {
+	if (model?.provider !== ONHAND_FREE_PROVIDER) {
+		const maxEdge = /claude/i.test(String(model?.id || "")) ? CLAUDE_IMAGE_MAX_EDGE_PX : Infinity;
+		return (await compressVisualContextMessages(messages, (dataUrl) => shrinkImageDataUrl(dataUrl, maxEdge))) as AgentMessage[];
+	}
 	const compacted = compactFreeTierVisualContextMessages(messages, launcherParts);
-	return (await compressFreeTierVisualContextMessages(compacted)) as AgentMessage[];
+	return (await compressVisualContextMessages(compacted)) as AgentMessage[];
 }
 
 function imageAttachmentFromDataUrl(dataUrl: unknown, name = "visible-region.png") {
@@ -15065,7 +15101,8 @@ export const __browserRuntimeTest = {
 	compactFreeTierVisualContextMessagesForTest: compactFreeTierVisualContextMessages,
 	buildLauncherPromptForTest: buildLauncherPrompt,
 	buildLauncherPromptPartsForTest: buildLauncherPromptParts,
-	compressFreeTierVisualContextMessagesForTest: compressFreeTierVisualContextMessages,
+	compressFreeTierVisualContextMessagesForTest: compressVisualContextMessages,
+	transformContextForModelForTest: transformContextForModel,
 	messagesContainImageForTest: messagesContainImage,
 	getMissingApiKeyError,
 	getApiKeyForProvider,
@@ -19274,7 +19311,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				thinkingLevel: "off",
 			},
 			sessionId: telemetry.sessionId || telemetry.turnId,
-			transformContext: (messages) => transformFreeTierContextForModel(model, messages),
+			transformContext: (messages) => transformContextForModel(model, messages),
 			getApiKey: (provider) => resolveApiKey(provider),
 			streamFn: (streamModel: any, streamContext: any, streamOptions: any = {}) =>
 				streamOnhandFast(streamModel, streamContext, {
@@ -23915,7 +23952,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 							thinkingLevel: "off",
 						},
 						sessionId: session.id,
-						transformContext: (messages) => transformFreeTierContextForModel(model, messages, launcherPromptParts),
+						transformContext: (messages) => transformContextForModel(model, messages, launcherPromptParts),
 						getApiKey: (provider) => resolveApiKey(provider),
 						streamFn: (streamModel: any, streamContext: any, streamOptions: any = {}) => {
 							// The turn this call belongs to, for when it ends: a call the

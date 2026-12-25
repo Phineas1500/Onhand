@@ -88007,6 +88007,9 @@ var ONHAND_FREE_VISUAL_IMAGE_SMALL_BASE64_CHARS = 18e4;
 var ONHAND_FREE_VISUAL_IMAGE_MAX_EDGE_PX = 1440;
 var ONHAND_FREE_VISUAL_IMAGE_EDGE_STEPS = [1440, 1200, 960];
 var ONHAND_FREE_VISUAL_IMAGE_QUALITY_STEPS = [0.76, 0.66, 0.56];
+var MODEL_IMAGE_SMALL_BASE64_CHARS = 6e5;
+var MODEL_IMAGE_JPEG_QUALITY = 0.9;
+var CLAUDE_IMAGE_MAX_EDGE_PX = 3e3;
 var ONHAND_FREE_TIER_DEFAULT_BASE_URL = true ? "" : "";
 var ONHAND_FREE_BASE_URL_STORAGE_KEY = "onhandFreeTierBaseUrl";
 var ONHAND_FREE_TOKEN_STORAGE_KEY = "onhandFreeTierToken";
@@ -94799,7 +94802,27 @@ async function compressImageDataUrlForFreeTier(dataUrl) {
     }
   }
 }
-async function compressFreeTierVisualImageBlock(block, compressDataUrl = compressImageDataUrlForFreeTier) {
+async function shrinkImageDataUrl(dataUrl, maxEdge = Infinity) {
+  const png = /^data:image\/png;/i.test(dataUrl);
+  if (!png && !(Number.isFinite(maxEdge) && /^data:image\/jpe?g;/i.test(dataUrl))) return dataUrl;
+  if (dataUrlBase64Length(dataUrl) <= MODEL_IMAGE_SMALL_BASE64_CHARS) return dataUrl;
+  const image = await loadImageForFreeTierCompression(dataUrl);
+  try {
+    const dimensions = scaledImageDimensions(image?.width, image?.height, maxEdge);
+    if (!dimensions || !png && dimensions.width === image.width) return dataUrl;
+    const jpeg = await encodeImageAsJpegDataUrl(image, dimensions.width, dimensions.height, MODEL_IMAGE_JPEG_QUALITY);
+    return jpeg && jpeg.length < (png ? dataUrl.length / 2 : dataUrl.length) ? jpeg : dataUrl;
+  } finally {
+    image?.close?.();
+  }
+}
+var compressedImageBlocks = /* @__PURE__ */ new WeakMap();
+function compressVisualImageBlock(block, compressDataUrl) {
+  const compressed = compressedImageBlocks.get(block) || compressVisualImageBlockOnce(block, compressDataUrl);
+  compressedImageBlocks.set(block, compressed);
+  return compressed;
+}
+async function compressVisualImageBlockOnce(block, compressDataUrl) {
   const dataUrl = imageDataUrlFromBlock(block);
   if (!dataUrl) return block;
   try {
@@ -94810,7 +94833,7 @@ async function compressFreeTierVisualImageBlock(block, compressDataUrl = compres
     return block;
   }
 }
-async function compressFreeTierVisualContextMessages(messages = [], compressDataUrl = compressImageDataUrlForFreeTier) {
+async function compressVisualContextMessages(messages = [], compressDataUrl = compressImageDataUrlForFreeTier) {
   if (!messagesContainImage(messages)) return messages;
   return await Promise.all(
     messages.map(async (message) => {
@@ -94818,7 +94841,7 @@ async function compressFreeTierVisualContextMessages(messages = [], compressData
       if (!Array.isArray(content)) return message;
       const nextContent = await Promise.all(
         content.map(
-          (block) => contentBlockIsImage(block) ? compressFreeTierVisualImageBlock(block, compressDataUrl) : block
+          (block) => contentBlockIsImage(block) ? compressVisualImageBlock(block, compressDataUrl) : block
         )
       );
       return { ...message, content: nextContent };
@@ -94897,7 +94920,7 @@ function compactMessageForFreeTierVisualRoute(message, messageIndex, latestImage
   if (!Array.isArray(content)) return message;
   const nextContent = content.flatMap((block, blockIndex) => {
     if (contentBlockIsImage(block)) {
-      if (imageKeysToKeep.has(imageKeyForMessageBlock(messageIndex, blockIndex))) return [{ ...block }];
+      if (imageKeysToKeep.has(imageKeyForMessageBlock(messageIndex, blockIndex))) return [block];
       return [{ type: "text", text: "(older visual capture omitted from compacted Onhand Free image context)" }];
     }
     if (contentBlockIsText(block)) {
@@ -94988,10 +95011,13 @@ function compactFreeTierVisualContextMessages(messages = [], launcherParts = nul
   });
   return enforceFreeTierVisualTextBudget(compacted, latestImageIndex, settled);
 }
-async function transformFreeTierContextForModel(model2, messages, launcherParts = null) {
-  if (model2?.provider !== ONHAND_FREE_PROVIDER) return messages;
+async function transformContextForModel(model2, messages, launcherParts = null) {
+  if (model2?.provider !== ONHAND_FREE_PROVIDER) {
+    const maxEdge = /claude/i.test(String(model2?.id || "")) ? CLAUDE_IMAGE_MAX_EDGE_PX : Infinity;
+    return await compressVisualContextMessages(messages, (dataUrl) => shrinkImageDataUrl(dataUrl, maxEdge));
+  }
   const compacted = compactFreeTierVisualContextMessages(messages, launcherParts);
-  return await compressFreeTierVisualContextMessages(compacted);
+  return await compressVisualContextMessages(compacted);
 }
 function imageAttachmentFromDataUrl(dataUrl, name = "visible-region.png") {
   const text = String(dataUrl || "").trim();
@@ -98424,7 +98450,8 @@ var __browserRuntimeTest = {
   compactFreeTierVisualContextMessagesForTest: compactFreeTierVisualContextMessages,
   buildLauncherPromptForTest: buildLauncherPrompt,
   buildLauncherPromptPartsForTest: buildLauncherPromptParts,
-  compressFreeTierVisualContextMessagesForTest: compressFreeTierVisualContextMessages,
+  compressFreeTierVisualContextMessagesForTest: compressVisualContextMessages,
+  transformContextForModelForTest: transformContextForModel,
   messagesContainImageForTest: messagesContainImage,
   getMissingApiKeyError,
   getApiKeyForProvider,
@@ -101960,7 +101987,7 @@ function createOnhandBrowserRuntime(host) {
         thinkingLevel: "off"
       },
       sessionId: telemetry.sessionId || telemetry.turnId,
-      transformContext: (messages) => transformFreeTierContextForModel(model2, messages),
+      transformContext: (messages) => transformContextForModel(model2, messages),
       getApiKey: (provider2) => resolveApiKey3(provider2),
       streamFn: (streamModel, streamContext, streamOptions = {}) => streamOnhandFast(streamModel, streamContext, {
         ...streamOptions,
@@ -105930,7 +105957,7 @@ Mark and answer from this text. Call browser_extract_content again only to conti
               thinkingLevel: "off"
             },
             sessionId: session.id,
-            transformContext: (messages) => transformFreeTierContextForModel(model2, messages, launcherPromptParts),
+            transformContext: (messages) => transformContextForModel(model2, messages, launcherPromptParts),
             getApiKey: (provider2) => resolveApiKey3(provider2),
             streamFn: (streamModel, streamContext, streamOptions = {}) => {
               const callRequest = activeRequest;

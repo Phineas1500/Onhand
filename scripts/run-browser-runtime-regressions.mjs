@@ -1608,6 +1608,106 @@ async function assertFreeTierVisualContextBudgeting() {
 	assert.equal(compressedBlocks[1].image_url.url, "data:image/jpeg;base64,SMALL_URL");
 }
 
+// A page's picture is captured as a PNG of up to 10 MB and goes out with every model call
+// of an answer. Only Onhand Free made it smaller; every other provider got it as captured.
+async function assertPicturesGoOutSmall() {
+	installChromeStorageStub();
+	const { __browserRuntimeTest } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+	const { transformContextForModelForTest: transform } = __browserRuntimeTest || {};
+	assert.equal(typeof transform, "function", "context transform export is missing");
+	const picture = (chars, mimeType = "image/png") => ({ type: "image", data: "A".repeat(chars), mimeType });
+	const saved = { createImageBitmap: globalThis.createImageBitmap, OffscreenCanvas: globalThis.OffscreenCanvas };
+	let size = { width: 1286, height: 1664 };
+	let jpegBytes = 60000;
+	let decoded = 0;
+	let encoded = [];
+	globalThis.createImageBitmap = async () => {
+		decoded += 1;
+		if (!size) throw new Error("The source image could not be decoded.");
+		return { ...size, close() {} };
+	};
+	globalThis.OffscreenCanvas = class {
+		constructor(width, height) {
+			Object.assign(this, { width, height, ground: "" });
+		}
+		getContext() {
+			const canvas = this;
+			return { fillStyle: "", fillRect() { canvas.ground = this.fillStyle; }, drawImage() {} };
+		}
+		async convertToBlob({ type, quality }) {
+			encoded.push({ width: this.width, height: this.height, ground: this.ground, type, quality });
+			return new Blob([new Uint8Array(jpegBytes)], { type });
+		}
+	};
+	const send = async (model, ...blocks) => {
+		decoded = 0;
+		encoded = [];
+		const messages = [{ role: "toolResult", content: [{ type: "text", text: "Captured." }, ...blocks] }];
+		const sent = await transform(model, messages);
+		assert.deepEqual(messages[0].content.slice(1), blocks, "the conversation should keep its pictures as captured");
+		return sent[0].content.slice(1);
+	};
+	const openai = { provider: "openai", id: "gpt-6-luna" };
+	const others = [openai, { provider: "openai-codex", id: "gpt-6.2-sol" }, { provider: "google", id: "gemini-3.8-flash" }, { provider: "openrouter", id: "qwen/qwen-vl" }];
+	const claudes = [{ provider: "anthropic", id: "claude-opus-5-5" }, { provider: "openrouter", id: "anthropic/claude-opus-5.5" }];
+	try {
+		for (const model of [...others, ...claudes]) {
+			const [scan] = await send(model, picture(3_000_000));
+			assert.deepEqual([scan.mimeType, scan.data.length], ["image/jpeg", 80000], `${model.id}: a scan should go out as a JPEG`);
+			const [{ width, height, ground, quality }, ...more] = encoded;
+			assert.deepEqual([width, height, ground, more.length], [1286, 1664, "#fff", 0], `${model.id}: one JPEG with every pixel, on white`);
+			assert.ok(quality >= 0.9, `${model.id}: small print needs a high JPEG quality, got ${quality}`);
+		}
+
+		// An answer of three model calls, with a second picture after the first call.
+		const first = picture(3_000_000);
+		const second = picture(3_000_000);
+		const [once] = await send(openai, first);
+		const again = await send(openai, first, second);
+		const last = await send(openai, first, second);
+		assert.equal(encoded.length + decoded, 0, "a picture should be made smaller once per answer");
+		assert.equal(again[0].data, once.data);
+		assert.deepEqual(last, again, "every call should carry the same bytes, or the provider's prompt cache misses");
+
+		for (const [label, block] of [
+			["a small PNG", picture(600_000)],
+			["a reader's photo", picture(6_000_000, "image/jpeg")],
+			["an animated GIF", picture(3_000_000, "image/gif")],
+			["a WebP picture", picture(3_000_000, "image/webp")],
+		]) {
+			assert.equal((await send(openai, block))[0], block, `${label} should go out untouched`);
+			assert.equal(decoded, 0, `${label} should not be opened`);
+		}
+		// 300,000 bytes are 400,000 characters. A JPEG dulls thin coloured lines, so print and
+		// charts, which it hardly makes smaller, stay exact.
+		jpegBytes = 300_000;
+		const chart = picture(700_000);
+		assert.equal((await send(openai, chart))[0], chart, "a PNG that a JPEG would not halve should go out as it is");
+		size = null;
+		const broken = picture(3_000_000);
+		assert.equal((await send(openai, broken))[0], broken, "a picture that cannot be opened should go out as it is");
+
+		// Claude scales pictures down itself, to 2,576 px or less, but refuses a file of over 10 MB.
+		jpegBytes = 900_000;
+		for (const model of claudes) {
+			size = { width: 4032, height: 3024 };
+			const [photo] = await send(model, picture(12_000_000, "image/jpeg"));
+			assert.deepEqual([encoded[0].width, encoded[0].height, photo.data.length], [3000, 2250, 1_200_000], `${model.id}: a large photo should fit`);
+			size = { width: 2576, height: 1932 };
+			const fits = picture(2_000_000, "image/jpeg");
+			assert.equal((await send(model, fits))[0], fits, `${model.id}: a JPEG that already fits should go out untouched`);
+		}
+
+		// Onhand Free keeps its own smaller pictures.
+		jpegBytes = 60000;
+		size = { width: 2572, height: 3328 };
+		await send({ provider: "onhand-free", id: "gpt-6-luna" }, picture(3_000_000));
+		assert.deepEqual(encoded, [{ width: 1113, height: 1440, ground: "#fff", type: "image/jpeg", quality: 0.76 }]);
+	} finally {
+		Object.assign(globalThis, saved);
+	}
+}
+
 // On Onhand Free a transcript that carries a screenshot is shortened. The cut once took
 // most of the main instructions and of the per-turn rules with it. Only material may go.
 async function assertFreeTierVisualRouteKeepsRules() {
@@ -15802,6 +15902,7 @@ async function main() {
 	await assertAssistantStreamingTextBlocksStaySeparated();
 	await assertDestinationNavigationDefaultsToNewTab();
 	await assertFreeTierVisualContextBudgeting();
+	await assertPicturesGoOutSmall();
 	await assertFreeTierVisualRouteKeepsRules();
 	await assertSentryDiagnosticsGateAndScrub();
 	// After the Sentry gate check: choosing Onhand Free turns diagnostics on,
