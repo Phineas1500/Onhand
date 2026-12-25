@@ -104115,9 +104115,12 @@ ${notice}` : text;
     const missing = [];
     const put = async (mark, highlighted, again = false) => {
       const { annotationId, pageToolkitFrameFallback: by } = highlighted?.annotation || {};
+      const before = placed.get(mark)?.id;
       placed.set(mark, { id: String(annotationId || ""), inFrame: by?.ok === true && by.frameId !== 0 });
       try {
         await place(mark, highlighted);
+        if (before && before !== annotationId) await host.runCommand("remove_annotations", { tabId, annotationIds: [before] }).catch(() => {
+        });
       } catch (error2) {
         if (!again) errors.set(mark, error2);
       }

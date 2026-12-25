@@ -23,7 +23,9 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 	// ("silent") not at all. With "loading" that takes a while, and so does each
 	// try that misses, as it looks in the frame too. "marksInFrame": the marks are made in a frame, not in
 	// the page's own document. "young": the page was opened a moment ago.
-	const restore = async ({ rows, marks, delay = 0, height = 8000, begins, frame = "", marksInFrame = false, young = false }) => {
+	// "bare": a row is the paragraph itself, with nothing around it, so that a note
+	// stands beside the row. "notesThatWork": the notes after these fail.
+	const restore = async ({ rows, marks, delay = 0, height = 8000, begins, frame = "", marksInFrame = false, young = false, bare = false, notesThatWork = Infinity }) => {
 		installChromeStorageStub();
 		const dom = new JSDOM("<!doctype html><html><head><style>* { opacity: 1 }</style></head><body><main></main></body></html>", { url: tab.url, pretendToBeVisual: true, runScripts: "outside-only" });
 		const { window } = dom;
@@ -49,16 +51,18 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 		let silences = 0;
 		let tries = 0;
 		let scrolls = 0;
+		let removals = 0;
 		// A row that stays keeps its marks. One that is drawn again has none.
 		const draw = () => {
 			const main = document.querySelector("main");
 			const now = rows(page.y, page);
-			for (const row of [...main.children]) if (!now.some((entry) => String(entry.y) === row.dataset.y)) row.remove();
+			for (const row of main.querySelectorAll("[data-y]")) if (!now.some((entry) => String(entry.y) === row.dataset.y)) row.remove();
 			for (const { y, html } of now) {
 				if (main.querySelector(`[data-y="${y}"]`)) continue;
-				const row = document.createElement("div");
-				row.dataset.y = y;
+				let row = document.createElement("div");
 				row.innerHTML = html;
+				if (bare) row = row.firstElementChild;
+				row.dataset.y = y;
 				main.append(row);
 			}
 		};
@@ -94,7 +98,14 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 				await new Promise((resolve) => setTimeout(resolve, 2000));
 				throw new Error("Timed out asking the page what it still shows");
 			},
-			show_note: async (args) => ({ note: await toolkit.showNote(args.annotationId, args.note, args) }),
+			show_note: async (args) => {
+				if ((notesThatWork -= 1) < 0) throw new Error("The note could not be shown");
+				return { note: await toolkit.showNote(args.annotationId, args.note, args) };
+			},
+			remove_annotations: async (args) => {
+				removals += 1;
+				return toolkit.removeAnnotations(args.annotationIds);
+			},
 			clear_annotations: async () => toolkit.clearAnnotations(),
 			run_js: async (args) => ({ result: await window.eval(args.expression) }),
 		};
@@ -123,7 +134,7 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 			.map((id) => [...document.querySelectorAll(`[data-onhand-annotation-id="${id}"][data-onhand-highlight-kind]`)].map(plain).join(" ").trim());
 		const notes = [...document.querySelectorAll('[data-onhand-note-kind="card"]')].map(plain);
 		window.close();
-		return { result, shown, notes, y: page.y, silences, scrolls, tries, took };
+		return { result, shown, notes, y: page.y, silences, scrolls, tries, removals, took };
 	};
 
 	const TEXT = [
@@ -151,6 +162,18 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 		assert.ok(has(notes, "Who pays."), "with its note");
 		assert.ok(Math.abs(y - 5 * WINDOW) <= 900, `at its place: ${y}`);
 	}
+
+	// The same with bare paragraphs as rows. The list takes a row away and leaves
+	// its note, which stands beside it. One note is on the page at the end: the new
+	// one, or the old one when no new one could be made.
+	for (const [delay, notesThatWork] of [[0, Infinity], [400, Infinity], [0, 1]]) {
+		const { shown, notes, removals } = await restore({ rows: near, delay, bare: true, notesThatWork, marks: [{ text: TEXT[5], note: "Who pays." }] });
+		assert.equal(shown.length, 1, `rows drawn ${delay} ms late: ${shown}`);
+		assert.ok(notes.length === 1 && has(notes, "Who pays."), `rows drawn ${delay} ms late, ${notesThatWork} notes work: ${notes.length} notes`);
+		assert.equal(removals, notesThatWork === 1 ? 0 : 1);
+	}
+	// A page that drops nothing is not asked to remove anything.
+	assert.equal((await restore({ rows: () => all, marks: [{ text: LOST }, { text: TEXT[5], note: "Who pays." }] })).removals, 0);
 
 	// The same list on a page with a frame that does not answer (an advert that
 	// is still loading): the mark is in the page's own document, which does.

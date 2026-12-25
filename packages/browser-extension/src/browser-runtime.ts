@@ -21710,9 +21710,12 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		const missing: Array<ReturnType<typeof lookFor>> = [];
 		const put = async (mark: T, highlighted: any, again = false) => {
 			const { annotationId, pageToolkitFrameFallback: by } = highlighted?.annotation || {};
+			const before = placed.get(mark)?.id;
 			placed.set(mark, { id: String(annotationId || ""), inFrame: by?.ok === true && by.frameId !== 0 });
 			try {
 				await place(mark, highlighted);
+				// The page dropped its first mark, but may have left the note beside it.
+				if (before && before !== annotationId) await host.runCommand("remove_annotations", { tabId, annotationIds: [before] }).catch(() => {});
 			} catch (error) {
 				if (!again) errors.set(mark, error);
 			}
