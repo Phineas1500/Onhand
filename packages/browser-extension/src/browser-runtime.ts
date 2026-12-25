@@ -14330,16 +14330,17 @@ function orderedSignificantWordOverlap(proposed: unknown, candidate: unknown) {
 // passage: its last words are the passage's first ones, or the other way round,
 // as when the passage ran from one block of a chat into the next.
 // In a passage with hardly a longer word, all words count, and nearly all of
-// them have to be shared, both ways.
+// them have to be shared, both ways. Accents do not count, as in the search.
 function readsLikePassage(passage: string, candidate: string) {
-	const wordsOf = (value: string, least: number) => new Set((value.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]+/gu) || []).filter((word) => word.length >= least));
+	const plain = (value: string) => value.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").normalize("NFKC");
+	const wordsOf = (value: string, least: number) => new Set((plain(value).toLowerCase().match(/[\p{L}\p{N}]+/gu) || []).filter((word) => word.length >= least));
 	const least = wordsOf(passage, 4).size < 3 ? 1 : 4;
 	const wanted = wordsOf(passage, least);
 	const offered = wordsOf(candidate, least);
 	const shared = [...wanted].filter((word) => offered.has(word)).length;
 	const enough = least === 1 ? shared * 4 >= Math.max(wanted.size, offered.size) * 3 : shared * 2 >= Math.min(wanted.size, offered.size);
 	if (shared && shared >= Math.min(3, wanted.size) && enough) return true;
-	const letters = (value: string) => value.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+	const letters = (value: string) => plain(value).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
 	const [saved, shown] = [letters(passage), letters(candidate)];
 	for (let count = Math.min(saved.length, shown.length); count >= 16; count -= 1) {
 		if (shown.endsWith(saved.slice(0, count)) || shown.startsWith(saved.slice(-count))) return true;
@@ -22420,7 +22421,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	// shows, which is read from the page's own document only.
 	async function countHeldByPage(tabId: number, asked: Map<unknown, string[]>, since: number, inFrames: boolean) {
 		const texts = [...asked].filter(([, pieces]) => pieces.length);
-		const { answers, readerMoved } = await askStillShown(tabId, texts.map(([text, pieces]) => (typeof text === "string" ? { pieces, markable: true, frame: inFrames } : { pieces, frame: false })), since);
+		const { answers, readerMoved } = await askStillShown(tabId, texts.map(([text, pieces]) => ({ pieces, markable: true, frame: typeof text === "string" && inFrames })), since);
 		const held = new Map<unknown, number>();
 		const frameOnly = new Set<unknown>();
 		for (const [index, answer] of answers) {

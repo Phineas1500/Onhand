@@ -300,6 +300,7 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 	for (const [name, html, text] of [
 		["accents on the page", "Élève très âgé, Léa écrit à Noël près du café fermé.", "Eleve tres age, Lea ecrit a Noel pres du cafe ferme."],
 		["accents in the saved text", "Eleve tres age, Lea ecrit a Noel pres du cafe ferme.", "Élève très âgé, Léa écrit à Noël près du café fermé."],
+		["accents, and every fourth word changed", "Die Prufung beginnt genau acht Uhr, und jeder spater kommt, darf sofort mehr hinein.", "Die Prüfung beginnt um acht Uhr, und wer später kommt, darf nicht mehr hinein."],
 		["Russian ё", "Её ёжик ещё поёт, её ёлка моё всё.", "Ее ежик еще поет, ее елка мое все."],
 		["Arabic vowel marks", "قَرَأَ زيد كِتَابًا ومعه عُمَرُ سعيد دَفْتَرًا", "قرأ زيد كتابا ومعه عمر سعيد دفترا"],
 		["times signs", "A box of 2 × 3 × 4 × 5 × 6 × 7 cm", "A box of 2 x 3 x 4 x 5 x 6 x 7 cm"],

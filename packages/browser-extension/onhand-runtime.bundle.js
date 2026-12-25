@@ -97782,14 +97782,15 @@ function orderedSignificantWordOverlap(proposed, candidate) {
   return previous[right.length] / left.length;
 }
 function readsLikePassage(passage, candidate) {
-  const wordsOf = (value, least2) => new Set((value.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]+/gu) || []).filter((word) => word.length >= least2));
+  const plain = (value) => value.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").normalize("NFKC");
+  const wordsOf = (value, least2) => new Set((plain(value).toLowerCase().match(/[\p{L}\p{N}]+/gu) || []).filter((word) => word.length >= least2));
   const least = wordsOf(passage, 4).size < 3 ? 1 : 4;
   const wanted = wordsOf(passage, least);
   const offered = wordsOf(candidate, least);
   const shared = [...wanted].filter((word) => offered.has(word)).length;
   const enough = least === 1 ? shared * 4 >= Math.max(wanted.size, offered.size) * 3 : shared * 2 >= Math.min(wanted.size, offered.size);
   if (shared && shared >= Math.min(3, wanted.size) && enough) return true;
-  const letters = (value) => value.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+  const letters = (value) => plain(value).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
   const [saved, shown] = [letters(passage), letters(candidate)];
   for (let count = Math.min(saved.length, shown.length); count >= 16; count -= 1) {
     if (shown.endsWith(saved.slice(0, count)) || shown.startsWith(saved.slice(-count))) return true;
@@ -104627,7 +104628,7 @@ ${notice}` : text;
   }
   async function countHeldByPage(tabId, asked, since, inFrames) {
     const texts = [...asked].filter(([, pieces]) => pieces.length);
-    const { answers, readerMoved } = await askStillShown(tabId, texts.map(([text, pieces]) => typeof text === "string" ? { pieces, markable: true, frame: inFrames } : { pieces, frame: false }), since);
+    const { answers, readerMoved } = await askStillShown(tabId, texts.map(([text, pieces]) => ({ pieces, markable: true, frame: typeof text === "string" && inFrames })), since);
     const held = /* @__PURE__ */ new Map();
     const frameOnly = /* @__PURE__ */ new Set();
     for (const [index, answer] of answers) {
