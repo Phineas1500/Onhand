@@ -9,13 +9,11 @@ export async function runGoogleDocsReadRegressions({ installChromeStorageStub })
 	installChromeStorageStub();
 	const { __browserRuntimeTest: test } = await import("../../packages/browser-extension/onhand-runtime.bundle.js");
 	const source = await readFile(new URL("../../packages/browser-extension/background.js", import.meta.url), "utf8");
-	const names = ["normalizeGoogleDocsExportText", "isGoogleDocsDocumentUrl", "googleDocsDocumentIdFromUrl", "buildGoogleDocsTextExportUrl",
-		"googleDocsTextExportUnsupportedPayload", "googleDocsExportParagraphs", "googleDocsTextExportPayloadFromText", "extractGoogleDocsTextExportForTab"];
-	const functions = names.map((name) => {
-		const match = new RegExp(`^(?:async )?function ${name}\\(`, "m").exec(source);
-		assert.ok(match, `Missing production function ${name}`);
-		return source.slice(match.index, source.indexOf("\n}", match.index) + 2);
-	}).join("\n");
+	// Every Google Docs function of the background with what they keep, so that a new helper needs no list.
+	const functions = [
+		...(source.match(/^(?:const|let) googleDocs\w+ = .*;$/gm) || []),
+		...[...source.matchAll(/^(?:async )?function (?:\w*GoogleDocs\w*|googleDocs\w*)\(/gm)].map(({ index }) => source.slice(index, source.indexOf("\n}", index) + 2)),
+	].join("\n");
 	const command = source.slice(source.indexOf('case "extract_content": {'), source.indexOf('case "textbook_search": {'));
 	const tab = { id: 4, title: "Field notes - Google Docs", url: "https://docs.google.com/document/d/made-up/edit?tab=t.0" };
 
