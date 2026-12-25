@@ -13956,13 +13956,21 @@ function orderedSignificantWordOverlap(proposed: unknown, candidate: unknown) {
 
 // Whether a text of the page can be a saved passage that was edited since: the
 // shorter of the two has at least half of its longer words, and three, in the
-// other. Other text on the same subject shares fewer.
+// other. Other text on the same subject shares fewer. Or it is one end of the
+// passage: its last words are the passage's first ones, or the other way round,
+// as when the passage ran from one block of a chat into the next.
 function readsLikePassage(passage: string, candidate: string) {
 	const longWords = (value: string) => new Set(value.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]{4,}/gu) || []);
 	const wanted = longWords(passage);
 	const offered = longWords(candidate);
 	const shared = [...wanted].filter((word) => offered.has(word)).length;
-	return shared >= Math.min(3, wanted.size) && shared * 2 >= Math.min(wanted.size, offered.size) && shared > 0;
+	if (shared && shared >= Math.min(3, wanted.size) && shared * 2 >= Math.min(wanted.size, offered.size)) return true;
+	const letters = (value: string) => value.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+	const [saved, shown] = [letters(passage), letters(candidate)];
+	for (let count = Math.min(saved.length, shown.length); count >= 16; count -= 1) {
+		if (shown.endsWith(saved.slice(0, count)) || shown.startsWith(saved.slice(-count))) return true;
+	}
+	return false;
 }
 
 // Up to eight pairs of neighbouring words from all over a passage. Some of them
@@ -21764,9 +21772,10 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			// on its way there: that page is left alone.
 			const elsewhere = first?.gone && !justOpened;
 			if (!elsewhere && missing.length && !readerMoved) await goThrough();
-			if (!elsewhere && young && missing.length === marks.length) {
+			const noneYet = () => missing.length === marks.length;
+			if (!elsewhere && young && noneYet()) {
 				const now = await readPageText(tabId);
-				const late = now && now.opened === page.opened ? await lookForLateText(tabId, now, LATE_TEXT.opened, lookForAll) : null;
+				const late = now && now.opened === page.opened ? await lookForLateText(tabId, now, LATE_TEXT.opened, async () => { await lookForAll(); return !noneYet(); }) : null;
 				if (late?.came && missing.length && !readerMoved) await goThrough();
 			} else if (readerMoved && missing.length) {
 				// The reader's page is looked at where it stands.
@@ -21793,7 +21802,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		const left = { looks: LATE_TEXT_LOOKS_PER_PAGE };
 		let positions = replayScrollScanPositions(metrics);
 		// A page of one window: nothing to scroll, but its text may still come.
-		if (!positions.length) positions = [metrics.scrollY];
+		if (!positions.length && first.text.length) positions = [metrics.scrollY];
 		let maxY = metrics.maxY;
 		for (let round = 0; positions.length; round += 1) {
 			// Once two places in a row brought nothing late, no more is waited for.
@@ -21867,21 +21876,26 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 
 	// More than a clock or a counter: a sentence has come, gone or been replaced.
 	function pageTextChanged(before: PageText, now: PageText) {
-		return now.text.reduce((sum, letters, index) => sum + Math.abs(letters - before.text[index]), 0) > 40;
+		return now.text.reduce((sum, letters, index) => sum + Math.abs(letters - (before.text[index] || 0)), 0) > 40;
 	}
 
 	async function readPageText(tabId: number): Promise<PageText | null> {
 		const response = await host.runCommand("run_js", { tabId, expression: pageTextScript }).catch(() => null);
-		return response?.result || null;
+		return response ? asPageText(response.result) : null;
+	}
+
+	// A page that cannot say counts as one that keeps its text.
+	function asPageText(answer: any): PageText {
+		return { opened: Number(answer?.opened) || 0, age: Number.isFinite(answer?.age) ? answer.age : Infinity, text: Array.isArray(answer?.text) ? answer.text : [] };
 	}
 
 	// Scrolls a page and reads its text there. null: the tab shows another
-	// document by now, and that one is left alone. undefined: no answer.
+	// document by now, and that one is left alone. undefined: it failed.
 	async function scrollPageTo(tabId: number, opened: number, x: number, y: number): Promise<PageText | null | undefined> {
 		const response = await host
-			.runCommand("run_js", { tabId, expression: `(async () => performance.timeOrigin === ${Number(opened)} ? { ...(await ${replayScrollPositionExpression(x, y)}), ...${pageTextScript} } : null)()` })
+			.runCommand("run_js", { tabId, expression: `(async () => ${opened ? `performance.timeOrigin === ${opened}` : "true"} ? { ...(await ${replayScrollPositionExpression(x, y)}), ...${pageTextScript} } : null)()` })
 			.catch(() => undefined);
-		return response?.result;
+		return response && (response.result === null ? null : asPageText(response.result));
 	}
 
 	// What stood before and after a saved mark, when both are known.

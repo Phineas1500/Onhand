@@ -97532,7 +97532,13 @@ function readsLikePassage(passage, candidate) {
   const wanted = longWords(passage);
   const offered = longWords(candidate);
   const shared = [...wanted].filter((word) => offered.has(word)).length;
-  return shared >= Math.min(3, wanted.size) && shared * 2 >= Math.min(wanted.size, offered.size) && shared > 0;
+  if (shared && shared >= Math.min(3, wanted.size) && shared * 2 >= Math.min(wanted.size, offered.size)) return true;
+  const letters = (value) => value.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+  const [saved, shown] = [letters(passage), letters(candidate)];
+  for (let count = Math.min(saved.length, shown.length); count >= 16; count -= 1) {
+    if (shown.endsWith(saved.slice(0, count)) || shown.startsWith(saved.slice(-count))) return true;
+  }
+  return false;
 }
 function passageWordPairs(passage) {
   const words = passage.match(/[\p{L}\p{N}]+/gu) || [];
@@ -104173,9 +104179,13 @@ ${notice}` : text;
       const first = young ? await lookForLateText(tabId, page, LATE_TEXT.steady, lookForAll) : null;
       const elsewhere = first?.gone && !justOpened;
       if (!elsewhere && missing.length && !readerMoved) await goThrough();
-      if (!elsewhere && young && missing.length === marks.length) {
+      const noneYet = () => missing.length === marks.length;
+      if (!elsewhere && young && noneYet()) {
         const now = await readPageText(tabId);
-        const late = now && now.opened === page.opened ? await lookForLateText(tabId, now, LATE_TEXT.opened, lookForAll) : null;
+        const late = now && now.opened === page.opened ? await lookForLateText(tabId, now, LATE_TEXT.opened, async () => {
+          await lookForAll();
+          return !noneYet();
+        }) : null;
         if (late?.came && missing.length && !readerMoved) await goThrough();
       } else if (readerMoved && missing.length) {
         const now = await readPageText(tabId);
@@ -104192,7 +104202,7 @@ ${notice}` : text;
     const trip = { places: await readScrollPlaces(tabId), opened: first.opened, x: metrics.scrollX, foundAt: metrics.scrollY, changed: false };
     const left = { looks: LATE_TEXT_LOOKS_PER_PAGE };
     let positions = replayScrollScanPositions(metrics);
-    if (!positions.length) positions = [metrics.scrollY];
+    if (!positions.length && first.text.length) positions = [metrics.scrollY];
     let maxY = metrics.maxY;
     for (let round = 0; positions.length; round += 1) {
       let patience = round ? 2 : 0;
@@ -104253,15 +104263,18 @@ ${notice}` : text;
 		return { opened: performance.timeOrigin, age: Date.now() - performance.timeOrigin, text };
 	})()`;
   function pageTextChanged(before, now) {
-    return now.text.reduce((sum, letters, index) => sum + Math.abs(letters - before.text[index]), 0) > 40;
+    return now.text.reduce((sum, letters, index) => sum + Math.abs(letters - (before.text[index] || 0)), 0) > 40;
   }
   async function readPageText(tabId) {
     const response = await host.runCommand("run_js", { tabId, expression: pageTextScript }).catch(() => null);
-    return response?.result || null;
+    return response ? asPageText(response.result) : null;
+  }
+  function asPageText(answer) {
+    return { opened: Number(answer?.opened) || 0, age: Number.isFinite(answer?.age) ? answer.age : Infinity, text: Array.isArray(answer?.text) ? answer.text : [] };
   }
   async function scrollPageTo(tabId, opened, x, y) {
-    const response = await host.runCommand("run_js", { tabId, expression: `(async () => performance.timeOrigin === ${Number(opened)} ? { ...(await ${replayScrollPositionExpression(x, y)}), ...${pageTextScript} } : null)()` }).catch(() => void 0);
-    return response?.result;
+    const response = await host.runCommand("run_js", { tabId, expression: `(async () => ${opened ? `performance.timeOrigin === ${opened}` : "true"} ? { ...(await ${replayScrollPositionExpression(x, y)}), ...${pageTextScript} } : null)()` }).catch(() => void 0);
+    return response && (response.result === null ? null : asPageText(response.result));
   }
   function savedMarkSurroundings(anchor) {
     const quote = anchor?.textQuote;
