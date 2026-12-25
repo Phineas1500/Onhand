@@ -28545,6 +28545,7 @@ function releasePageImage(pageElement, pageNumber) {
   pageElement.querySelector(".canvasWrapper")?.remove();
   pageElement.setAttribute("data-onhand-pdf-pending", "true");
   pageElement.setAttribute("data-onhand-pdf-raster-scale", "0");
+  pageElement.setAttribute("data-onhand-pdf-text-laid-out", "true");
   pageRenderedAt.delete(pageNumber);
   void Promise.resolve(pdfDocument?.getPage(pageNumber)).then((page) => page?.cleanup?.()).catch(() => {
   });

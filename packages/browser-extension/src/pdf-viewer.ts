@@ -4228,6 +4228,9 @@ function releasePageImage(pageElement: HTMLElement, pageNumber: number) {
 	pageElement.querySelector(".canvasWrapper")?.remove();
 	pageElement.setAttribute("data-onhand-pdf-pending", "true");
 	pageElement.setAttribute("data-onhand-pdf-raster-scale", "0");
+	// Its text stays laid out too (see pdf-viewer.html): pages come and go while
+	// the reader scrolls, and laying them out each time slowed that down.
+	pageElement.setAttribute("data-onhand-pdf-text-laid-out", "true");
 	pageRenderedAt.delete(pageNumber);
 	// PDF.js keeps a rendered page's fonts and images until it is told to drop them.
 	void Promise.resolve(pdfDocument?.getPage(pageNumber))

@@ -162,12 +162,12 @@
 				transform-origin: 0 0;
 			}
 
-			/* The text of a page that is not drawn is laid out only when the page
-			   comes near, or when a search or a selection reaches it: that of all
-			   900 pages of a book took 500 MB. Not in Firefox, which leaves such a
-			   page out of what is copied in the moment after its image goes. */
+			/* The text of a page that has not been drawn yet is laid out only when
+			   the page comes near, or when a search or a selection reaches it: that
+			   of all 900 pages of a book took 500 MB. Not in Firefox, where the text
+			   of such a page is missing from a selection that has just reached it. */
 			@supports not (-moz-appearance: none) {
-				.page[data-onhand-pdf-pending] .textLayer {
+				.page[data-onhand-pdf-pending]:not([data-onhand-pdf-text-laid-out]) .textLayer {
 					content-visibility: auto;
 				}
 			}
