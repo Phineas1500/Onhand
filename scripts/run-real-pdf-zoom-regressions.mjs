@@ -10,9 +10,8 @@
 // The fixture also mixes page sizes so grid alignment cannot accidentally test
 // only the widest page. No model calls or personal/local PDF files are needed.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
 import http from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -20,6 +19,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deflateSync } from "node:zlib";
 import WebSocket from "ws";
+import { removeTestProfile, startTestBrowser, stopTestBrowser } from "./lib/test-browser.mjs";
 
 const EXT_DIR = fileURLToPath(new URL("../packages/browser-extension", import.meta.url));
 const EXT_ID_FALLBACK = "hpjpjeehgbloadhdidmecpijppodibim";
@@ -46,13 +46,6 @@ function findBrowser() {
 	return null;
 }
 
-function extraBrowserFlags() {
-	return String(process.env.ONHAND_TEST_BROWSER_FLAGS || "")
-		.split(/\s+/)
-		.map((flag) => flag.trim())
-		.filter(Boolean);
-}
-
 function pickAvailablePort() {
 	return new Promise((resolve, reject) => {
 		const server = createServer();
@@ -71,10 +64,10 @@ function pickAvailablePort() {
 function launchBrowser(profile, port) {
 	const browserPath = findBrowser();
 	if (!browserPath) throw new Error("No Chromium-based browser found. Set ONHAND_TEST_BROWSER.");
-	return spawn(
+	return startTestBrowser(
 		browserPath,
+		profile,
 		[
-			`--user-data-dir=${profile}`,
 			`--load-extension=${EXT_DIR}`,
 			`--disable-extensions-except=${EXT_DIR}`,
 			`--remote-debugging-port=${port}`,
@@ -82,10 +75,8 @@ function launchBrowser(profile, port) {
 			"--no-default-browser-check",
 			"--force-device-scale-factor=1",
 			"--window-size=1280,1000",
-			...extraBrowserFlags(),
 			"about:blank",
 		],
-		{ stdio: "ignore", detached: false },
 	);
 }
 
@@ -537,11 +528,10 @@ async function main() {
 		);
 	} finally {
 		viewer?.cdp.close();
-		browser.kill();
-		await delay(500);
+		await stopTestBrowser(browser);
 		fixtureServer.closeAllConnections?.();
 		await new Promise((resolve) => fixtureServer.close(resolve));
-		await rm(profile, { recursive: true, force: true }).catch(() => {});
+		await removeTestProfile(profile);
 	}
 }
 
@@ -554,7 +544,8 @@ await Promise.race([
 ])
 	.catch((error) => {
 		console.error(`Real PDF zoom regressions: FAIL — ${error?.message || error}`);
-		process.exitCode = 1;
+		// main() may still be waiting on the browser after a timeout.
+		process.exit(1);
 	})
 	.finally(() => {
 		if (overallTimeout !== null) clearTimeout(overallTimeout);

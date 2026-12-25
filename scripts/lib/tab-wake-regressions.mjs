@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 
+// GOOD TEST: caught, 2026-11: a command queued behind a stuck tab ran instead of being refused.
 // Page commands on a tab Memory Saver discarded timed out after 9 s, and on a
 // tab still opening were refused as not a web page. The production helpers
 // run here against a fake chrome.tabs; no real browser is controlled.

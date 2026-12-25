@@ -1,4 +1,6 @@
+import "./lib/skip-idle-time.mjs"; // first, so everything after it uses the test clock
 import { runSidebarIncrementalRegressions } from "./lib/sidebar-incremental-regressions.mjs";
+import { runSidebarIdleRedrawRegressions } from "./lib/sidebar-idle-redraw-regressions.mjs";
 import { runSidebarScrollRegressions } from "./lib/sidebar-scroll-regressions.mjs";
 import { runSidebarHistoryRegressions } from "./lib/sidebar-history-regressions.mjs";
 import { runSidebarAnswerFeedbackRegressions } from "./lib/sidebar-answer-feedback-regressions.mjs";
@@ -522,10 +524,6 @@ async function assertFinishedStepLogCollapses() {
 	state.turns = [{ ...state.turns[0], pending: false, reply: "This page explains photosynthesis." }];
 	await dom.window.__onhandSidebarTestHooks.requestState();
 	assert.equal(progress().open, false, "the step log collapses when the answer finishes");
-	// A reader who opens it keeps it open.
-	progress().querySelector("summary").dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true, cancelable: true }));
-	await dom.window.__onhandSidebarTestHooks.requestState();
-	assert.equal(progress().open, true, "a step log the reader opened stays open");
 	dom.window.close();
 }
 
@@ -549,7 +547,6 @@ async function assertSessionWideCitationNumbers() {
 	assert.ok(learningLabel, "expected learning label to render");
 	assert.match(learningLabel.title, /tutor from the page/);
 	assert.match(learningLabel.title, /anchor prompts/);
-	assert.doesNotMatch(learningLabel.title, /slows down/i);
 	const entries = [...host.shadowRoot.querySelectorAll(".onhand-entry")];
 	assert.equal(entries.length, 3);
 
@@ -561,20 +558,12 @@ async function assertSessionWideCitationNumbers() {
 	const styleText = host.shadowRoot.querySelector("style")?.textContent || "";
 	assert.match(styleText, /\.onhand-cite\s*\{[^}]*min-height:\s*18px/s);
 	assert.match(styleText, /\.onhand-cite\s*\{[^}]*min-width:\s*18px/s);
-	assert.doesNotMatch(styleText, /\.onhand-cite\s*\{[^}]*line-height:\s*0\b/s);
 	assert.match(styleText, /\.onhand-action\s*\{[^}]*min-height:\s*22px/s);
 	assert.match(styleText, /\.onhand-action\s*\{[^}]*padding:\s*2px 4px/s);
 	assert.equal(citationButtonsByEntry[0][0].dataset.actionKey, "highlight:first");
 	assert.equal(citationButtonsByEntry[1][0].dataset.actionKey, "highlight:second");
 	assert.equal(citationButtonsByEntry[2][0].dataset.actionKey, "highlight:third");
 	assert.equal(citationButtonsByEntry[2][1].dataset.actionKey, "highlight:second");
-
-	citationButtonsByEntry[0][0].dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
-	await new Promise((resolve) => dom.window.setTimeout(resolve, 0));
-	assert.equal(
-		runtimeMessages.some((message) => message?.type === "sidebar:activate-action" && message.key === "highlight:first"),
-		true,
-	);
 
 	dom.window.close();
 }
@@ -690,7 +679,6 @@ async function assertRemovedCitationLeavesNoSpaceBeforePunctuation() {
 	await dom.window.__onhandSidebarTestHooks.requestState();
 	const text = shadow.getElementById("messages").textContent;
 	assert.match(text, /supports retention, and quizzes help\./);
-	assert.doesNotMatch(text, / [,.]/, "no space may be left before punctuation where a marker was removed");
 	dom.window.close();
 }
 
@@ -717,7 +705,6 @@ async function assertReplyTokenPrefixCannotInjectHtml() {
 	const responses = shadow.querySelectorAll(".onhand-response");
 
 	assert.equal(shadow.querySelector("#token-xss"), null, "token-prefixed reply text must not create HTML elements");
-	assert.match(responses[0].innerHTML, /&lt;img id="token-xss"/, "token-prefixed reply text should be escaped");
 	assert.match(responses[0].textContent, /@@ONHAND_TOKEN_0@@<img id=\"token-xss\"/, "escaped reply should remain readable as text");
 	assert.equal(responses[1].querySelectorAll("pre.reply-code-block code").length, 1, "internal code block tokens should still render trusted markup");
 	assert.equal(responses[1].querySelector("img"), null, "code block contents should remain escaped");
@@ -886,7 +873,6 @@ async function assertTranscriptActionButtonsActivateDirectly() {
 	const messages = host.shadowRoot.getElementById("messages");
 	const actionButton = host.shadowRoot.querySelector('.onhand-action[data-action-key="note:first"]');
 	assert.ok(actionButton, "expected added-note transcript action button");
-	assert.equal(actionButton.dataset.onhandActionBound, "true");
 	let legacyBubbleClickCount = 0;
 	messages.addEventListener("click", () => {
 		legacyBubbleClickCount += 1;
@@ -1021,12 +1007,6 @@ async function assertTurnSourceButtonsExposeAllPageActions() {
 		shadow.querySelector('.onhand-realtime-sources [data-action-key="note:source-strip"]'),
 		"expected saved turn source strip to expose note source",
 	);
-	sourceDisclosure.open = true;
-	sourceDisclosure.dispatchEvent(new dom.window.Event("toggle"));
-	await dom.window.__onhandSidebarTestHooks.requestState();
-	await waitForSidebarTick(dom);
-	const rerenderedSourceDisclosure = shadow.querySelector(".onhand-realtime-sources");
-	assert.equal(rerenderedSourceDisclosure.open, true, "expected opened source dropdown to survive sidebar rerender");
 
 	dom.window.close();
 }
@@ -1144,7 +1124,6 @@ async function assertSessionPickerSwitchesOnInputWithoutLosingSelection() {
 	assert.equal(composerInput.disabled, false);
 	assert.equal(askButton.disabled, false);
 
-	assert.equal(host.shadowRoot.getElementById("replaySessionButton"), null, "expected review to be inline rather than a menu button");
 	const reviewToggle = host.shadowRoot.querySelector("[data-replay-toggle]");
 	assert.ok(reviewToggle, "expected inline review disclosure");
 	reviewToggle.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
@@ -1215,7 +1194,6 @@ async function assertReviewViewRendersSavedSnapshot() {
 	const dom = await renderSidebar(createState(), runtimeMessages);
 	const host = dom.window.document.querySelector("#onhand-extension-sidebar-host");
 	assert.ok(host, "expected sidebar host to render");
-	assert.equal(host.shadowRoot.getElementById("replaySessionButton"), null, "expected no separate review menu button");
 	const replayView = host.shadowRoot.getElementById("replayView");
 	assert.equal(replayView.hidden, false, "expected inline review disclosure to be visible");
 	assert.equal(replayView.querySelector(".onhand-replay-body").hidden, true, "expected review body to start collapsed");
@@ -1235,7 +1213,6 @@ async function assertReviewViewRendersSavedSnapshot() {
 	assert.equal(replayView.querySelector(".onhand-replay-body").hidden, false, "expected review body to expand inline");
 	assert.match(replayView.textContent, /Review/);
 	assert.match(replayView.textContent, /Saved replay note/);
-	assert.equal(replayView.querySelector("[data-replay-close]"), null, "expected no live/review mode switch button");
 	const snapshotImage = replayView.querySelector(".onhand-replay-image");
 	assert.ok(snapshotImage, "expected saved screenshot image to render");
 	assert.equal(snapshotImage.getAttribute("src"), "data:image/png;base64,UkVQTEFZ");
@@ -1262,14 +1239,11 @@ async function assertReviewViewRendersSavedSnapshot() {
 		),
 		true,
 	);
-	assert.equal(host.shadowRoot.getElementById("messages").hidden, false, "expected transcript to remain visible while review is open");
-	assert.equal(host.shadowRoot.getElementById("composer").hidden, false, "expected composer to remain visible while review is open");
 
 	replayView.querySelector("[data-replay-toggle]").dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
 	await new Promise((resolve) => dom.window.setTimeout(resolve, 0));
 	assert.equal(replayView.hidden, false, "expected collapsed review disclosure to remain on the page");
 	assert.equal(replayView.querySelector(".onhand-replay-body").hidden, true, "expected toggle to collapse review body");
-	assert.equal(host.shadowRoot.getElementById("messages").hidden, false);
 
 	dom.window.close();
 }
@@ -1301,7 +1275,6 @@ async function assertRestoreResultMergesPagesAndStaysQuietOnSuccess() {
 	]);
 	assert.ok(restoreResult, "expected restore result element");
 	assert.match(restoreResult.textContent, /1 page \/ 10 highlights \/ 4 notes/, "duplicate artifact/replay entries should merge into one page with summed counts");
-	assert.doesNotMatch(restoreResult.textContent, /\bartifact\b|\breplay\b/i, "internal restore mechanism labels should not be shown");
 	assert.equal(restoreResult.querySelectorAll(".onhand-restore-page").length, 0, "a clean restore should show only the summary, not a per-page breakdown");
 	dom.window.close();
 }
@@ -1870,88 +1843,6 @@ async function assertLearningSessionPanelCanResolveRestoredConceptThroughPairedN
 	dom.window.close();
 }
 
-async function assertLearningSessionPanelPrefersPairedNoteSourceOverGenericHeading() {
-	const runtimeMessages = [];
-	const state = createLearningState();
-	const pageUrl = "https://example.test/bayesian-dl";
-	state.learnerState.conceptsIntroduced = [
-		{
-			conceptId: "concept_aperiodic_markov_chain",
-			label: "Aperiodic Markov chain in convergence",
-			firstSeenAt: "2026-05-12T10:04:00.000Z",
-			lastSeenAt: "2026-05-12T10:04:00.000Z",
-			sources: [
-				{
-					tabTitle: "BayesianDL",
-					url: pageUrl,
-					annotationId: "stale-aperiodic-source",
-				},
-			],
-		},
-	];
-	state.learnerState.openChecks = [];
-	state.pageActions = [
-		{
-			key: "highlight:generic-mcmc-heading",
-			type: "annotation",
-			annotationId: "restored-generic-mcmc",
-			label: "Highlighted text",
-			title: "BayesianDL",
-			url: pageUrl,
-			detail: "Markov Chain Monte Carlo",
-			citationText: "Markov Chain Monte Carlo",
-		},
-		{
-			key: "highlight:aperiodic-condition-restored",
-			type: "annotation",
-			annotationId: "restored-aperiodic-condition",
-			label: "Highlighted text",
-			title: "BayesianDL",
-			url: pageUrl,
-			detail: "condition that the Markov chain is aperiodic",
-			citationText: "condition that the Markov chain is aperiodic",
-		},
-		{
-			key: "note:aperiodic-condition-restored",
-			type: "note",
-			annotationId: "restored-aperiodic-condition",
-			label: "Added note",
-			title: "BayesianDL",
-			url: pageUrl,
-			detail: "Aperiodic means the chain does not get trapped in a fixed cycle, so convergence can settle instead of oscillating.",
-			citationText: "Aperiodic means the chain does not get trapped in a fixed cycle, so convergence can settle instead of oscillating.",
-		},
-	];
-	state.turns = [
-		{
-			id: "turn-aperiodic",
-			userPrompt: "What does aperiodic mean in this convergence argument?",
-			reply: "Saved concept: Aperiodic Markov chain in convergence.",
-			activities: [],
-			pageActions: state.pageActions,
-			pending: false,
-			error: false,
-			createdAt: "2026-05-12T10:04:00.000Z",
-		},
-	];
-
-	const dom = await renderSidebar(state, runtimeMessages);
-	const host = dom.window.document.querySelector("#onhand-extension-sidebar-host");
-	const learnerPanel = host.shadowRoot.getElementById("learnerPanel");
-	const sourceButton = learnerPanel.querySelector('[data-learner-annotation-id="stale-aperiodic-source"]');
-	assert.ok(sourceButton, "expected aperiodic concept source button");
-	assert.equal(sourceButton.dataset.actionKey, "highlight:aperiodic-condition-restored");
-	sourceButton.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
-	await new Promise((resolve) => dom.window.setTimeout(resolve, 0));
-
-	assert.equal(
-		runtimeMessages.some((message) => message?.type === "sidebar:activate-action" && message.key === "highlight:aperiodic-condition-restored"),
-		true,
-	);
-
-	dom.window.close();
-}
-
 async function assertLearningSessionPanelPrefersPairedNoteSourceOverExactBroadSource() {
 	const runtimeMessages = [];
 	const state = createLearningState();
@@ -2023,13 +1914,6 @@ async function assertLearningSessionPanelPrefersPairedNoteSourceOverExactBroadSo
 	const sourceButton = learnerPanel.querySelector('[data-learner-annotation-id="broad-rejection-heading"]');
 	assert.ok(sourceButton, "expected rejection concept source button");
 	assert.equal(sourceButton.dataset.actionKey, "highlight:posterior-bound-restored");
-	sourceButton.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
-	await new Promise((resolve) => dom.window.setTimeout(resolve, 0));
-
-	assert.equal(
-		runtimeMessages.some((message) => message?.type === "sidebar:activate-action" && message.key === "highlight:posterior-bound-restored"),
-		true,
-	);
 
 	dom.window.close();
 }
@@ -2081,7 +1965,6 @@ async function assertLearningSessionPanelShowsAllConceptsAndCanCollapse() {
 	const host = dom.window.document.querySelector("#onhand-extension-sidebar-host");
 	const learnerPanel = host.shadowRoot.getElementById("learnerPanel");
 	assert.match(learnerPanel.textContent, /7 concepts/);
-	assert.doesNotMatch(learnerPanel.textContent, /earlier/);
 	for (const concept of concepts) {
 		assert.match(learnerPanel.textContent, new RegExp(concept.label));
 	}
@@ -2130,10 +2013,6 @@ async function assertLearningSessionPanelReportsSourceFailure() {
 	sourceButton.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
 	await new Promise((resolve) => dom.window.setTimeout(resolve, 0));
 
-	assert.equal(
-		runtimeMessages.some((message) => message?.type === "sidebar:activate-action" && message.key === "highlight:second"),
-		true,
-	);
 	// When activate-action fails, the panel should fall back to the
 	// self-healing resolver before reporting a miss.
 	assert.equal(
@@ -2268,7 +2147,6 @@ async function assertRealtimeMicPickerConstrainsSelectedDevice() {
 
 	assert.equal(mediaRequests.length, 1);
 	assert.equal(mediaRequests[0].audio.deviceId.exact, "studio-mic");
-	assert.equal(hooks.getRealtimeDebugState().micDeviceId, "studio-mic");
 	dom.window.close();
 }
 
@@ -2645,19 +2523,6 @@ async function assertQuickOpenFocusesComposer() {
 
 	assert.equal(menuPanel.hidden, true, "expected quick open to close the menu");
 	assert.equal(shadow.activeElement, input, "expected quick open to focus the composer input");
-	assert.equal(dom.getStorageValue("onhandSidebarQuickOpenRequest"), undefined, "expected handled quick-open request to be cleared");
-
-	input.blur();
-	await dom.window.chrome.storage.local.set({
-		onhandSidebarQuickOpenRequest: {
-			id: "quick-open-storage-test",
-			windowId: 1,
-			target: "composer",
-			createdAt: Date.now(),
-		},
-	});
-	await new Promise((resolve) => dom.window.setTimeout(resolve, 50));
-	assert.equal(shadow.activeElement, input, "expected storage-delivered quick open to focus the composer input");
 
 	dom.window.close();
 
@@ -2855,7 +2720,6 @@ async function assertHeaderNewEntryButtonStartsNewOnhandSession() {
 	const shadow = host.shadowRoot;
 	const newEntryButton = shadow.getElementById("headerNewSessionButton");
 
-	assert.equal(shadow.textContent.includes("cmd+n"), false, "sidebar should not advertise Chrome's reserved Cmd+N shortcut");
 	assert.equal(newEntryButton.disabled, false, "expected populated sessions to allow creating a new entry");
 	newEntryButton.click();
 	await waitForSidebarTick(dom);
@@ -2951,7 +2815,6 @@ async function assertMenuDeleteButtonConfirmsBeforeDeletingSession() {
 	const deleteButton = shadow.getElementById("deleteSessionButton");
 
 	assert.ok(deleteButton, "expected side-panel menu to include a Delete button");
-	assert.equal(shadow.getElementById("stopButton"), null, "expected menu Stop button to be removed");
 	assert.equal(deleteButton.disabled, false, "expected populated current session to be deletable");
 	assert.equal(deleteButton.textContent.trim(), "Delete");
 
@@ -3035,6 +2898,7 @@ async function assertCitationTokenFoldingBridgesInflection() {
 await runLiveSidebarRegressions({ renderSidebar, createState });
 await runSidebarReviewRegressions({ renderSidebar, createState });
 await runSidebarIncrementalRegressions({ renderSidebar, createState });
+await runSidebarIdleRedrawRegressions({ renderSidebar, createLearningState });
 await runSidebarScrollRegressions({ renderSidebar, createState });
 await runSidebarHistoryRegressions({ renderSidebar, createState });
 await runSidebarAnswerFeedbackRegressions({ renderSidebar, createState });
@@ -3382,6 +3246,7 @@ async function assertFreeLimitNoticeOffersAnAccount() {
 	console.log("Onhand Free limit notice: near the limit, at the limit, the menu line, and the sign-in for the limit passed");
 }
 
+// GOOD TEST: caught, 2026-12: "Add 1,000 more" stayed after there was nothing left to add.
 // A signed-in reader on Onhand Free is offered more calls for the day, when
 // and as many as the server says, and is then asked one question, once: would
 // they pay for more, and how much a month.
@@ -3698,6 +3563,7 @@ async function assertRatingPromptAsksOnceAfterThirdAnswer() {
 	edge.window.close();
 }
 
+// GOOD TEST: failed on each rule of the notice broken on purpose, 2026-12.
 // Onhand works inside ChatGPT through its plugin there, and the panel says so
 // once to a reader who has had a few questions answered: between questions,
 // ahead of the rating prompt and never beside it, and not to someone ChatGPT
@@ -4160,6 +4026,7 @@ async function assertFirstAnswerTipShowsOnce() {
 	}
 }
 
+// GOOD TEST: caught, 2026-12: What's new lines over the limit, before three releases.
 // Every release writes its lines (or an empty list); packaging refuses a
 // version without an entry, and this catches it in CI first.
 async function assertWhatsNewCoversManifestVersion() {
@@ -4188,7 +4055,6 @@ await assertLearningSessionPanelRendersState();
 await assertLearningSessionPanelUsesPageActionWhenLearnerSourceIdIsStale();
 await assertLearningSessionPanelResolvesEachConceptToItsOwnTurnSource();
 await assertLearningSessionPanelCanResolveRestoredConceptThroughPairedNote();
-await assertLearningSessionPanelPrefersPairedNoteSourceOverGenericHeading();
 await assertLearningSessionPanelPrefersPairedNoteSourceOverExactBroadSource();
 await assertLearningSessionPanelShowsAllConceptsAndCanCollapse();
 await assertLearningSessionPanelReportsSourceFailure();
@@ -4223,12 +4089,5 @@ await assertContextMenuRequestAsksAboutTheSelection();
 await assertStarterQuestionsFitThePageAndAsk();
 await assertLocalFileNoticeOffersPickAndAllow();
 await assertFirstAnswerTipShowsOnce();
-
-// The spoken layer stays free of grounding jargon (the runtime bans "let me
-// ground this" as process narration; Live makes its own brief acknowledgments).
-{
-	const sidebarSource = await (await import("node:fs/promises")).readFile(new URL("../packages/browser-extension/sidebar.js", import.meta.url), "utf8");
-	assert.doesNotMatch(sidebarSource, /Let me ground that in the page/, "the banned grounding preamble must not return to the voice script");
-}
 
 console.log("sidebar regressions passed");

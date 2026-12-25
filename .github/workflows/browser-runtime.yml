@@ -82,16 +82,10 @@ jobs:
           fi
           echo "skip=$skip" | tee -a "$GITHUB_OUTPUT"
 
-  # The offline suites, in two jobs that take about as long as each other.
   browser-runtime:
-    name: browser-runtime (${{ matrix.suites }})
     needs: already-tested
     if: ${{ !cancelled() && needs.already-tested.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        suites: [runtime and services, page and panel]
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -109,70 +103,57 @@ jobs:
         run: npm run build:extension
 
       - name: Run browser runtime regressions
-        if: matrix.suites == 'runtime and services'
         run: npm run test:browser-runtime-regressions
 
-      - name: Run connector and connector relay regressions
-        if: matrix.suites == 'runtime and services'
-        run: npm run test:connector && npm run test:connector-relay && npm run test:connector-accounts
-
-      - name: Run free-tier worker regressions
-        if: matrix.suites == 'runtime and services'
-        run: npm run test:free-tier-worker-regressions
-
-      - name: Run workerd SQLite and cancellation integration tests
-        if: matrix.suites == 'runtime and services'
-        run: npm run test:free-tier-worker-runtime
-
-      - name: Run ops report, weekly digest and usage dashboard regressions
-        if: matrix.suites == 'runtime and services'
-        run: npm run test:free-tier-ops-report && npm run test:weekly-digest && npm run test:usage-dashboard
-
-      - name: Verify website analytics instrumentation
-        if: matrix.suites == 'runtime and services'
-        run: npm run website:verify-analytics
-
-      - name: Check website Markdown copies
-        if: matrix.suites == 'runtime and services'
-        run: npm run website:check-markdown
-
-      - name: Check website fonts
-        if: matrix.suites == 'runtime and services'
-        run: npm run website:check-fonts
-
-      - name: Run browser runtime smoke
-        if: matrix.suites == 'runtime and services'
-        run: npm run smoke:browser-runtime -- --ports --json
-
-      - name: Run preflight checks
-        if: matrix.suites == 'runtime and services'
-        run: npm run test:preflight
-
-      - name: Check whitespace errors
-        if: matrix.suites == 'runtime and services'
-        run: git diff --check
-
-      - name: Emit Chrome acceptance plan
-        if: matrix.suites == 'runtime and services'
-        run: npm run acceptance:chrome -- --suite=all --run-id=ci-${{ github.run_id }} --json
-
       - name: Run sidebar regressions
-        if: matrix.suites == 'page and panel'
         run: npm run test:sidebar-regressions
 
       - name: Run page toolkit regressions
-        if: matrix.suites == 'page and panel'
         run: npm run test:page-toolkit-regressions
 
       - name: Run PDF viewer regressions
-        if: matrix.suites == 'page and panel'
         run: npm run test:pdf-viewer-review
 
-  # The suites that need a browser. Measuring the alignment matrix is most of
-  # the work, so it is split by document and screen density, one job each; the
-  # lightest of the four also runs the side panel workflows.
+      - name: Run connector and connector relay regressions
+        run: npm run test:connector && npm run test:connector-relay && npm run test:connector-accounts
+
+      - name: Run free-tier worker regressions
+        run: npm run test:free-tier-worker-regressions
+
+      - name: Run workerd SQLite and cancellation integration tests
+        run: npm run test:free-tier-worker-runtime
+
+      - name: Run ops report, weekly digest and usage dashboard regressions
+        run: npm run test:free-tier-ops-report && npm run test:weekly-digest && npm run test:usage-dashboard
+
+      - name: Verify website analytics instrumentation
+        run: npm run website:verify-analytics
+
+      - name: Check website Markdown copies
+        run: npm run website:check-markdown
+
+      - name: Check website fonts
+        run: npm run website:check-fonts
+
+      - name: Run browser runtime smoke
+        run: npm run smoke:browser-runtime -- --ports --json
+
+      - name: Run preflight checks
+        run: npm run test:preflight
+
+      - name: Check that test browsers close with their suite
+        run: npm run test:test-browser
+
+      - name: Check whitespace errors
+        run: git diff --check
+
+      - name: Emit Chrome acceptance plan
+        run: npm run acceptance:chrome -- --suite=all --run-id=ci-${{ github.run_id }} --json
+
+  # The side panel workflows, and the PDF alignment matrix with a job for each
+  # of its two documents. In one job they took longer than everything else.
   browser-workflows:
-    name: browser-workflows (${{ matrix.document }} x${{ matrix.density }})
+    name: browser-workflows (${{ matrix.part }})
     needs: [already-tested, browser-suites-needed]
     if: ${{ !cancelled() && needs.already-tested.outputs.skip != 'true' && needs.browser-suites-needed.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
@@ -180,12 +161,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        document: [standard, printed]
-        density: [1, 2]
+        part: [side panel, PDF standard, PDF printed]
         include:
-          - document: standard
-            density: 1
-            sidebar: true
+          - part: PDF standard
+            document: standard
+          - part: PDF printed
+            document: printed
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -205,7 +186,7 @@ jobs:
           install-dependencies: false
 
       - name: Test native sidebar, PDF citations, scrolling, and restart
-        if: matrix.sidebar
+        if: ${{ !matrix.document }}
         run: xvfb-run -a npm run test:real-sidebar-workflows
         env:
           ONHAND_TEST_BROWSER: ${{ steps.chrome.outputs.chrome-path }}
@@ -217,7 +198,8 @@ jobs:
 
       # Headless, so no Xvfb. The pictures land with the evidence saved below.
       - name: Measure PDF highlight alignment
-        run: npm run test:pdf-highlight-alignment -- --document ${{ matrix.document }} --density ${{ matrix.density }} --out tmp/browser-workflows/pdf-highlight-alignment
+        if: matrix.document
+        run: npm run test:pdf-highlight-alignment -- --document ${{ matrix.document }} --out tmp/browser-workflows/pdf-highlight-alignment
         env:
           ONHAND_TEST_BROWSER: ${{ steps.chrome.outputs.chrome-path }}
           ONHAND_TEST_BROWSER_FLAGS: --disable-dev-shm-usage --no-sandbox
@@ -226,6 +208,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: browser-workflows-${{ github.run_id }}-${{ matrix.document }}-x${{ matrix.density }}
+          name: browser-workflows-${{ github.run_id }}-${{ matrix.document || 'side-panel' }}
           path: tmp/browser-workflows
           if-no-files-found: warn

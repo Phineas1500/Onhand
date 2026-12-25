@@ -29,15 +29,15 @@
 //   anywhere but its own sentence counts as a failure.
 //   Browser: ONHAND_TEST_BROWSER=/path/to/chromium (defaults to Helium).
 //   SKIPS (exit 0) when no browser binary is found.
-import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
 import http from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
+import { keepTestBrowser, removeTestProfile, startTestBrowser, stopTestBrowser } from "./lib/test-browser.mjs";
 
 const EXT_DIR = fileURLToPath(new URL("../packages/browser-extension", import.meta.url));
 const EXT_ID_FALLBACK = "hpjpjeehgbloadhdidmecpijppodibim";
@@ -187,10 +187,10 @@ async function waitForCdp(port, timeoutMs = 20000) {
 function launchBrowser(profile, port) {
 	const browserPath = findBrowser();
 	if (!browserPath) throw new Error(`No Chromium-based browser found; checked: ${BROWSER_CANDIDATES.join(", ")}`);
-	return spawn(
+	return startTestBrowser(
 		browserPath,
+		profile,
 		[
-			`--user-data-dir=${profile}`,
 			`--load-extension=${EXT_DIR}`,
 			`--disable-extensions-except=${EXT_DIR}`,
 			`--remote-debugging-port=${port}`,
@@ -199,7 +199,6 @@ function launchBrowser(profile, port) {
 			"--window-size=1200,1000",
 			"about:blank",
 		],
-		{ stdio: "ignore", detached: false },
 	);
 }
 
@@ -522,10 +521,10 @@ async function main() {
 			if (result.search && !result.search.ok) console.log(`  SEARCH-FAIL "${result.search.phrase}" — ${result.search.error || "0 matches"}`);
 		}
 	} finally {
-		if (!options.keepBrowser) {
-			browser.kill();
-			await delay(500);
-			await rm(profile, { recursive: true, force: true }).catch(() => {});
+		if (options.keepBrowser) keepTestBrowser(browser);
+		else {
+			await stopTestBrowser(browser);
+			await removeTestProfile(profile);
 		}
 		fixtureServer?.close();
 	}

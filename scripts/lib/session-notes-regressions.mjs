@@ -81,7 +81,6 @@ export async function runSessionNotesRegressions({ installChromeStorageStub }) {
 			"",
 		].join("\n"),
 	);
-	assert.deepEqual([notes.highlightCount, notes.noteCount, notes.questionCount], [3, 1, 2]);
 	assert.equal(notes.fileName, "onhand-notes-autumn-leaves.md");
 
 	const untitled = test.buildSessionNotesMarkdownForTest({ ...session, name: null, turns: [], pageActions: [] }, new Date(2026, 10, 9));

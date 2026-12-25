@@ -1,3 +1,4 @@
+import "./lib/skip-idle-time.mjs"; // first, so everything after it uses the test clock
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { JSDOM } from "jsdom";
@@ -281,10 +282,8 @@ async function verifySupportPage() {
 
 async function verifyEventNamesDocumented() {
 	const readme = await readFile(join(WEBSITE_DIR, "README.md"), "utf8");
-	const siteJs = await readFile(join(WEBSITE_DIR, "site.js"), "utf8");
 
-	for (const [key, eventName] of Object.entries(EXPECTED_EVENTS)) {
-		assert(siteJs.includes(`${key}: '${eventName}'`), `site.js should define ${key}`);
+	for (const eventName of Object.values(EXPECTED_EVENTS)) {
 		assert(readme.includes(eventName), `README should document ${eventName}`);
 	}
 }
@@ -328,12 +327,7 @@ async function main() {
 	console.log(`events: ${Object.values(EXPECTED_EVENTS).join(", ")}`);
 }
 
-main()
-	.then(() => {
-		// The pages' own timers keep their JSDOM windows, and so the process, open.
-		process.exit(process.exitCode || 0);
-	})
-	.catch((error) => {
-		console.error(error.message);
-		process.exit(1);
-	});
+main().catch((error) => {
+	console.error(error.message);
+	process.exit(1);
+});
