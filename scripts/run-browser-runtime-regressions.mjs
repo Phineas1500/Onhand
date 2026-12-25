@@ -9,6 +9,8 @@ import { runTabWakeRegressions } from "./lib/tab-wake-regressions.mjs";
 import { runWelcomeOpenRegressions } from "./lib/welcome-open-regressions.mjs";
 import { runFeatureUsageRegressions } from "./lib/feature-usage-regressions.mjs";
 import { runDiagnosticsDeliveryRegressions } from "./lib/diagnostics-delivery-regressions.mjs";
+import { runSessionStorageRegressions } from "./lib/session-storage-regressions.mjs";
+import { createSessionSaveCheck, runSessionSummaryRegressions } from "./lib/session-summary-regressions.mjs";
 import { runContextMenuRegressions } from "./lib/context-menu-regressions.mjs";
 import { runSessionNotesRegressions } from "./lib/session-notes-regressions.mjs";
 import { runCodexSpeedRegressions } from "./lib/codex-speed-regressions.mjs";
@@ -18,6 +20,7 @@ import { runHighlightRefusalRegressions } from "./lib/highlight-refusal-regressi
 import { runStalledTurnRegressions } from "./lib/stalled-turn-regressions.mjs";
 import { runTurnLengthRegressions } from "./lib/turn-length-regressions.mjs";
 import { runModelCallTimingRegressions } from "./lib/model-call-timing-regressions.mjs";
+import { runFreeUploadRegressions } from "./lib/free-upload-regressions.mjs";
 import { runStaleHighlightRegressions } from "./lib/stale-highlight-regressions.mjs";
 import { runChangedPageRegressions } from "./lib/changed-page-regressions.mjs";
 import { runMissedQuoteRegressions } from "./lib/missed-quote-regressions.mjs";
@@ -30,7 +33,10 @@ import { rankPdfCorpusTextPages, searchPdfCorpus } from "../packages/browser-ext
 
 const GOOGLE_DOCS_FIXTURE_PDF_EXPORT_URL = "https://docs.google.com/document/d/onhand-fixture-doc-id/export?format=pdf";
 
+const sessionSaves = createSessionSaveCheck();
+
 function installChromeStorageStub() {
+	const checkSessionSave = sessionSaves.watch();
 	globalThis.chrome = {
 		runtime: {
 			getURL(path = "") {
@@ -52,6 +58,7 @@ function installChromeStorageStub() {
 				},
 				async set(values) {
 					Object.assign(this.data, values);
+					if (values.onhandBrowserSessions) checkSessionSave(values.onhandBrowserSessions);
 				},
 				async remove(keys) {
 					for (const key of [].concat(keys)) delete this.data[key];
@@ -544,6 +551,8 @@ async function assertChromeWebStoreTabGetsPlainContextNote() {
 	};
 	const listed = (await test.renderBrowserContextDetailsForTest(withOptions, { prompt: "explain this" })).text;
 	assert.doesNotMatch(listed, /Onhand Options/, "unreadable extension pages are not offered as sources");
+	const halfRead = { ...withOptions, runCommand: async (command) => (command === "get_visible_text" ? { visible: { text: "Leaves take in light.", unfinished: true } } : {}) };
+	assert.match((await test.renderBrowserContextDetailsForTest(halfRead, { prompt: "explain this" })).text, /Leaves take in light\.[\s\S]*\(Note: this page had not finished loading when it was read/, "a page read while it loads is not taken for the whole page");
 	assert.match(listed, /paper\.pdf/, "Onhand's own PDF viewer tabs stay in the open-tab list");
 	const extractText = test.toolResultTextForModelForTest("browser_extract_content", { content: { unsupported: true, surface: "chrome-web-store", reason: "This tab is the Chrome Web Store.", text: "This tab is the Chrome Web Store." } });
 	assert.match(extractText, /^Page text unavailable .*a browser limit, not page content/);
@@ -559,6 +568,16 @@ async function assertChromeWebStoreTabGetsPlainContextNote() {
 		assert.match(text, /Search result links \(open a source with browser_navigate on one of these exact URLs; never type a guessed URL\):\n1\. Android vs iPhone: here's what TechRadar readers prefer\n   https:\/\/www\.techradar\.com\/phones\/android-vs-iphone\n   Android Army wins\./, `${tool} lists each search result's real URL`);
 	}
 	assert.doesNotMatch(test.toolResultTextForModelForTest("browser_get_visible_text", { tab: searchTab, visible: { text: "Plain page" } }), /Search result links/, "ordinary pages add no link list");
+	// A page read before it had finished loading says so, once, after its text.
+	const bothReads = (unfinished) => [
+		test.toolResultTextForModelForTest("browser_get_visible_text", { tab: searchTab, visible: { text: "Bees dance.", ...unfinished } }),
+		test.toolResultTextForModelForTest("browser_extract_content", { tab: searchTab, content: { markdown: "Bees dance.", ...unfinished } }),
+	];
+	for (const text of bothReads({ unfinished: true })) {
+		assert.match(text, /Bees dance\.\n+\(Note: this page had not finished loading when it was read, so text may be missing from it\./);
+		assert.equal(text.split("had not finished loading").length, 2);
+	}
+	for (const text of bothReads({})) assert.doesNotMatch(text, /finished loading/);
 	assert.match(
 		test.toolResultTextForModelForTest("browser_get_visible_text", { tab: searchTab, visible: { text: "Results", searchResults: [{ title: "The great Android vs. iPhone debate", url: "https://www.google.com/goto?url=CAES", redirect: true, site: "tomsguide.com" }] } }),
 		/1\. The great Android vs\. iPhone debate — tomsguide\.com\n   https:\/\/www\.google\.com\/goto\?url=CAES \(Google's redirect to the article: open this exact link, not the site's homepage\)/,
@@ -725,15 +744,16 @@ async function assertDecisionsIntentClassifier() {
 	installChromeStorageStub();
 	Object.assign(globalThis.chrome.storage.local.data, { onhandFreeTierBaseUrl: "https://free.example.test/v1", onhandFreeTierToken: "oft_fixture_token" });
 	const freeEndpoint = await test.resolveDecisionsEndpointForTest({ aiProvider: "onhand-free", aiApiKeys: {} });
-	assert.deepEqual(freeEndpoint, { url: "https://free.example.test/v1/decisions", headers: { Authorization: "Bearer oft_fixture_token" } });
+	assert.deepEqual(freeEndpoint, { url: "https://free.example.test/v1/decisions", headers: { Authorization: "Bearer oft_fixture_token" }, freeTier: true });
 	const freeCalls = [];
 	await test.classifyPromptIntentWithDecisionsForTest(freeEndpoint, "summarize this", null, undefined, async (url, init) => {
 		freeCalls.push({ url, init });
 		return new Response(JSON.stringify(answers()), { status: 200 });
 	});
 	assert.equal(freeCalls[0].url, "https://free.example.test/v1/decisions");
-	assert.equal(freeCalls[0].init.headers.Authorization, "Bearer oft_fixture_token");
-	assert.equal(freeCalls[0].init.headers["OpenAI-Safety-Identifier"], undefined, "the free-tier server holds the OpenAI side");
+	const freeHeaders = new Headers(freeCalls[0].init.headers);
+	assert.equal(freeHeaders.get("Authorization"), "Bearer oft_fixture_token");
+	assert.equal(freeHeaders.get("OpenAI-Safety-Identifier"), null, "the free-tier server holds the OpenAI side");
 	assert.deepEqual(await test.resolveDecisionsEndpointForTest({ aiProvider: "openai-codex", aiApiKeys: { openai: "sk-platform" } }),
 		{ url: "https://api.openai.com/v1/decisions", headers: { Authorization: "Bearer sk-platform", "OpenAI-Safety-Identifier": "onhand-browser-extension" } });
 	assert.equal(await test.resolveDecisionsEndpointForTest({ aiProvider: "anthropic", aiApiKeys: { openai: "sk-platform" } }), null);
@@ -15586,6 +15606,7 @@ async function assertDeletedSessionArtifactsAreRemovedWithoutDeletingSharedSourc
 
 async function main() {
 	const voiceRuntime = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+	sessionSaves.summarize = voiceRuntime.__browserRuntimeTest.summarizeSessionForTest;
 	await runSessionPageActionRestoreRegressions({ createOnhandBrowserRuntime: voiceRuntime.createOnhandBrowserRuntime });
 	await runVoiceTranscriptRegressions({ createOnhandBrowserRuntime: voiceRuntime.createOnhandBrowserRuntime,
 		buildRecentConversationContext: voiceRuntime.__browserRuntimeTest.buildRecentConversationContextForTest });
@@ -15656,9 +15677,12 @@ async function main() {
 	await assertSentryDiagnosticsGateAndScrub();
 	// After the Sentry gate check: choosing Onhand Free turns diagnostics on,
 	// and Sentry keeps the fetch it first starts with.
+	await runSessionStorageRegressions({ installChromeStorageStub, createReplayHost });
+	await runSessionSummaryRegressions({ installChromeStorageStub, createReplayHost });
 	await assertRejectedKeysAndFreeTierRegionAreExplained();
 	await assertConcurrentFreeTierRegistrationsShareOneDevice();
 	await assertFreeTierUsageIsKeptForTheSidePanel();
+	await runFreeUploadRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
 	await assertOAuthSignInSharesOneTabAndRecordsTimeoutPage();
 	await assertSelectionFormatting();
 	await assertDocumentReviewMarkupLane();
@@ -15761,6 +15785,7 @@ async function main() {
 	await assertExplicitPdfHandoffRunsBeforeAgentContext();
 	await assertAutomaticPdfHandoffRunsForDirectPdfBeforeAgentContext();
 	await assertFixtureResponses();
+	sessionSaves.finish();
 	console.log("Browser runtime regressions: PASS");
 }
 

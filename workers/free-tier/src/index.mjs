@@ -13,9 +13,12 @@
 
 import { fetchOpenRouterGenerationMetadata, reportedGenerationCost } from "./generation-metadata.mjs";
 import { ALLOWED_CLIENT_MODELS, OPENAI_CHAT_URL, OPENAI_DECISIONS_URL, decisionsUsageCost, prepareDecisionsRequestBody, prepareOpenAIRequestBody, openAIUsageCost } from "./openai-upstream.mjs";
+import { FIXED_TEXTS } from "./fixed-texts.mjs";
 import { OPENROUTER_CHAT_URL, REGION_UNAVAILABLE_MESSAGE, isOpenAIRegionRefusal, openRouterUsageCost, prepareRegionFallbackRequestBody, regionFallbackModel, regionUnavailable } from "./region-fallback.mjs";
 
+// Of a body's text, unpacked: see readBodyText.
 const MAX_BODY_BYTES = 2_500_000;
+const UNREADABLE_BODY_MESSAGE = "Request body must be plain or gzipped JSON.";
 const MAX_TELEMETRY_BODY_BYTES = 32_000;
 const MAX_ERROR_REPORT_BODY_BYTES = 64_000;
 const DEFAULT_DAILY_COST_CAP_USD = 10;
@@ -125,10 +128,12 @@ const TELEMETRY_EVENT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 const TELEMETRY_FEATURE_NAME_PATTERN = /^[a-z][a-z0-9_]{1,39}$/;
 const ERROR_REPORT_TYPES = new Set(["prompt_error", "runtime_error", "voice_error", "options_error"]);
 
+const FIXED_TEXTS_HEADER = "X-Onhand-Fixed-Texts";
 const CORS_HEADERS = {
 	"Access-Control-Allow-Origin": "*",
 	"Access-Control-Allow-Methods": "POST, OPTIONS",
-	"Access-Control-Allow-Headers": `Authorization, Content-Type, X-Onhand-Turn-Id, X-Onhand-Session-Id, ${ACCOUNT_HEADER}, ${QUOTA_BYPASS_HEADER}`,
+	"Access-Control-Allow-Headers": `Authorization, Content-Type, Content-Encoding, X-Onhand-Turn-Id, X-Onhand-Session-Id, ${ACCOUNT_HEADER}, ${QUOTA_BYPASS_HEADER}`,
+	"Access-Control-Expose-Headers": FIXED_TEXTS_HEADER,
 	"Access-Control-Max-Age": "86400",
 };
 
@@ -841,6 +846,85 @@ function instrumentCompletionBody(body, env, ctx, baseFields, request, isSse) {
 	});
 }
 
+// How much packed data the unpacker is given at a time. Gzip grows at most
+// about 1,000 times, so one slice is at most some 4 MB of text.
+const UNPACK_SLICE_BYTES = 4096;
+
+// A request's body as text, plain or gzipped (the extension packs its longer
+// ones). Null for a body that says it is packed and cannot be read: another
+// encoding, or gzip that is broken or cut off.
+//
+// A packed body is unpacked only until its text passes `maxLength`. What comes
+// back is then longer than `maxLength`, and the caller refuses it as it does a
+// plain body of that size. The unpacker works through all it is given, however
+// slowly its output is read, and 194 KB can unpack to 200 MB. So it gets its
+// next slice only while a read is waiting for one.
+async function readBodyText(request, maxLength) {
+	const encoding = (request.headers.get("Content-Encoding") || "").trim().toLowerCase();
+	if (!encoding || encoding === "identity") return await request.text();
+	if (encoding !== "gzip" || !request.body) return null;
+	const body = request.body.getReader();
+	const unpacker = new DecompressionStream("gzip");
+	const writer = unpacker.writable.getWriter();
+	const reader = unpacker.readable.getReader();
+	const decoder = new TextDecoder();
+	let packed = new Uint8Array(0);
+	let ended = false;
+	let failed = false;
+	const fail = () => { failed = true; };
+	const feed = async () => {
+		while (!packed.length && !ended) {
+			const { done, value } = await body.read();
+			if (done) ended = true;
+			else packed = value;
+		}
+		(ended ? writer.close() : writer.write(packed.subarray(0, UNPACK_SLICE_BYTES))).catch(fail);
+		packed = packed.subarray(UNPACK_SLICE_BYTES);
+	};
+	let text = "";
+	while (text.length <= maxLength) {
+		let read = null;
+		const reading = reader.read().then((result) => { read = result; }, fail);
+		while (!read && !failed) {
+			await Promise.race([reading, new Promise((resolve) => setTimeout(resolve, 0))]);
+			if (!read && !failed && !ended) await feed();
+		}
+		if (failed) break;
+		if (read.done) return text + decoder.decode();
+		text += decoder.decode(read.value, { stream: true });
+	}
+	// The rest is taken in and dropped, so that the client gets to the answer.
+	while (!(await body.read()).done);
+	return failed ? null : text;
+}
+
+const FIXED_TEXT_LENGTHS = new Map(Object.entries(FIXED_TEXTS).map(([id, value]) => [id, JSON.stringify(value).length]));
+// The ids this Worker can take, for a client that packs its bodies and sent
+// this one whole. One that has never been told sends no ids.
+const fixedTextsOffer = (request) => (request.headers.has("Content-Encoding") ? { [FIXED_TEXTS_HEADER]: [...FIXED_TEXT_LENGTHS.keys()].join(",") } : {});
+
+// A chat request may come as {"fixed": request}, with the instructions and
+// tools that every call of an answer repeats given as {"id": ...} each. Puts
+// the texts back (fixed-texts.mjs: Onhand's own, from this repo, never a
+// client's) and returns the request as it would have come whole, with that
+// length. Null when this Worker does not have one of them.
+function withFixedTexts(sent, length) {
+	const body = sent?.fixed;
+	if (!body || typeof body !== "object") return { body: sent, length };
+	length -= '{"fixed":}'.length;
+	let missing = false;
+	const whole = (value) => {
+		if (typeof value?.id !== "string") return value;
+		if (!FIXED_TEXT_LENGTHS.has(value.id)) { missing = true; return value; }
+		length += FIXED_TEXT_LENGTHS.get(value.id) - JSON.stringify(value).length;
+		return FIXED_TEXTS[value.id];
+	};
+	const first = body.messages?.[0];
+	if (first && typeof first === "object") first.content = whole(first.content);
+	if (Array.isArray(body.tools)) body.tools = body.tools.map(whole);
+	return missing ? null : { body, length };
+}
+
 async function handleChatCompletions(request, env, ctx) {
 	const startedAt = Date.now();
 	const accountingDay = new Date(startedAt).toISOString().slice(0, 10);
@@ -895,15 +979,30 @@ async function handleChatCompletions(request, env, ctx) {
 	let usage = { current: 0 };
 	let turnUsage = { current: 0 };
 
-	const raw = await request.text();
-	if (raw.length > MAX_BODY_BYTES) {
+	const raw = await readBodyText(request, MAX_BODY_BYTES);
+	if (raw === null) {
+		writeAnalytics(ctx, env, "chat_request_rejected", {
+			...telemetryIds,
+			source,
+			result: "denied",
+			status: 415,
+			durationMs: Date.now() - startedAt,
+			deviceHash,
+			current: usage.current,
+			cap: dailyRequestCap,
+			actionCount: turnUsage.current,
+			errorCode: "body_encoding",
+		}, request);
+		return json(415, { error: { message: UNREADABLE_BODY_MESSAGE } });
+	}
+	const tooLarge = (bodyBytes) => {
 		writeAnalytics(ctx, env, "chat_request_rejected", {
 			...telemetryIds,
 			source,
 			result: "denied",
 			status: 413,
 			durationMs: Date.now() - startedAt,
-			bodyBytes: raw.length,
+			bodyBytes,
 			deviceHash,
 			current: usage.current,
 			cap: dailyRequestCap,
@@ -911,7 +1010,8 @@ async function handleChatCompletions(request, env, ctx) {
 			errorCode: "body_too_large",
 		}, request);
 		return json(413, { error: { message: "Request too large for the free tier." } });
-	}
+	};
+	if (raw.length > MAX_BODY_BYTES) return tooLarge(raw.length);
 	let body;
 	try {
 		body = JSON.parse(raw);
@@ -931,6 +1031,27 @@ async function handleChatCompletions(request, env, ctx) {
 		}, request);
 		return json(400, { error: { message: "Request body must be JSON." } });
 	}
+	const whole = withFixedTexts(body, raw.length);
+	if (!whole) {
+		writeAnalytics(ctx, env, "chat_request_rejected", {
+			...telemetryIds,
+			source,
+			result: "denied",
+			status: 409,
+			durationMs: Date.now() - startedAt,
+			bodyBytes: raw.length,
+			deviceHash,
+			current: usage.current,
+			cap: dailyRequestCap,
+			actionCount: turnUsage.current,
+			errorCode: "unknown_fixed_text",
+		}, request);
+		return json(409, { error: { message: "Please send the whole request.", code: "unknown_fixed_text" } });
+	}
+	const sentWhole = whole.body === body;
+	body = whole.body;
+	const bodyBytes = whole.length;
+	if (bodyBytes > MAX_BODY_BYTES) return tooLarge(bodyBytes);
 	if (!body || typeof body !== "object" || !ALLOWED_CLIENT_MODELS.has(String(body.model || ""))) {
 		writeAnalytics(ctx, env, "chat_request_rejected", {
 			...telemetryIds,
@@ -938,7 +1059,7 @@ async function handleChatCompletions(request, env, ctx) {
 			result: "denied",
 			status: 400,
 			durationMs: Date.now() - startedAt,
-			bodyBytes: raw.length,
+			bodyBytes,
 			deviceHash,
 			current: usage.current,
 			cap: dailyRequestCap,
@@ -1077,7 +1198,7 @@ async function handleChatCompletions(request, env, ctx) {
 	stopEarlyDisconnect();
 	const metricBase = {
 		...baseFields, status: upstream.status, durationMs: Date.now() - startedAt,
-		bodyBytes: raw.length, model: upstreamBody.model, provider: upstreamProvider,
+		bodyBytes, model: upstreamBody.model, provider: upstreamProvider,
 		providerRequestId: upstream.headers.get("x-request-id") || "",
 	};
 	// OpenAI's 403 for a place it doesn't serve reads "Country, region, or
@@ -1098,7 +1219,7 @@ async function handleChatCompletions(request, env, ctx) {
 		return json(403, { error: { message: REGION_UNAVAILABLE_MESSAGE, code: "region_unavailable" } });
 	}
 
-	const headers = new Headers(CORS_HEADERS);
+	const headers = new Headers({ ...CORS_HEADERS, ...(sentWhole ? fixedTextsOffer(request) : {}) });
 	const contentType = upstream.headers.get("Content-Type");
 	if (contentType) headers.set("Content-Type", contentType);
 	if (!upstream.body) {
@@ -1200,7 +1321,8 @@ async function handleDecisions(request, env, ctx) {
 	const deviceHash = await hashIdentifier(token);
 	const known = await env.FREE_TIER_KV.get(`token:${token}`);
 	if (!known) return refuse(401, "unknown_token", "Unknown free-tier token.", { deviceHash });
-	const raw = await request.text();
+	const raw = await readBodyText(request, MAX_DECISIONS_BODY_BYTES);
+	if (raw === null) return refuse(415, "body_encoding", UNREADABLE_BODY_MESSAGE, { deviceHash });
 	if (raw.length > MAX_DECISIONS_BODY_BYTES) return refuse(413, "body_too_large", "Request too large for the free tier.", { deviceHash, bodyBytes: raw.length });
 	let body;
 	try { body = JSON.parse(raw); } catch { return refuse(400, "invalid_json", "Request body must be JSON.", { deviceHash }); }
@@ -1273,7 +1395,7 @@ async function handleDecisions(request, env, ctx) {
 		promptTokens: Number(usage?.input_tokens) || 0, providerRequestId: upstream.headers.get("x-request-id") || "",
 		errorCode: upstream.ok ? "" : `upstream_${upstream.status}`,
 	}), request);
-	return new Response(text, { status: upstream.status, headers: { "Content-Type": "application/json", ...CORS_HEADERS } });
+	return new Response(text, { status: upstream.status, headers: { "Content-Type": "application/json", ...CORS_HEADERS, ...fixedTextsOffer(request) } });
 }
 
 function telemetryData(payload) {

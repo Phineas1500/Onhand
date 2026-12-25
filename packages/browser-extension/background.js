@@ -213,6 +213,9 @@ function initializeExtensionSurface() {
 		.catch(() => {})
 		.then(() => trackActiveDay())
 		.catch((error) => log("Could not record the active day", error?.message || String(error)));
+	getOnhandBrowserRuntime()
+		.prepareSessions()
+		.catch((error) => log("Could not read the sessions ahead", error?.message || String(error)));
 	configureSidePanelActionClick();
 	configureOperaSidebarAction();
 	ensureOffscreenDocument().catch((error) => {
@@ -4538,8 +4541,97 @@ async function evaluateExpressionViaScripting(executeScript, tabId, expression, 
 	return normalizeExecuteScriptValue(settledPayload.value);
 }
 
+// The browser holds an injected script back until the page has fired
+// DOMContentLoaded. A page whose HTML is still arriving has not, nor has one
+// waiting for a script of its own that no server answers, and one whose
+// connection broke off in the middle of the HTML never will, though its tab
+// reads "complete". The reader sees such a page and asks about it, and every
+// command waited out its own limit, one after another: the model was first
+// asked after 37 s. Scripts go into such a page at once, when it has had
+// PAGE_ARRIVAL_PATIENCE_MS to finish and has text to read. Any other page gets
+// them when it always did.
+const PAGE_ARRIVAL_PATIENCE_MS = 2000;
+const PAGE_ARRIVAL_POLL_MS = 500;
+// How long a quote that is not on such a page yet is waited for.
+const PAGE_REST_WAIT_MS = 4000;
+// Tabs whose page has fired it, so that an ordinary page is asked once.
+const arrivedTabs = new Set();
+const injectionTimings = new Map();
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+	if (changeInfo?.status === "loading") arrivedTabs.delete(tabId);
+});
+
+// Runs in the page. Null once DOMContentLoaded has fired. document.readyState
+// does not say: it is "loading" for good after a document.write() that was
+// never closed, "interactive" while a deferred script is waited for, and
+// "complete" on a page that was stopped, or is being left, half way.
+function readArrivalInPage() {
+	const { navigationStart, responseStart, domContentLoadedEventStart } = performance.timing;
+	// No response: a blank page, or a browser that hides the times.
+	if (domContentLoadedEventStart || !responseStart) return null;
+	let chars = 0;
+	const walker = document.body && document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+	while (walker && chars < 200 && walker.nextNode()) {
+		const { data, parentElement } = walker.currentNode;
+		if (!parentElement?.closest("script, style, noscript, template")) chars += data.trim().length;
+	}
+	return { arrivingMs: performance.now() - (responseStart - navigationStart), hasText: chars >= 200 };
+}
+
+// Null also for a page that cannot be asked: the real script then reports why.
+async function pageArrival(tabId) {
+	if (arrivedTabs.has(tabId)) return null;
+	const results = await chrome.scripting.executeScript({ target: { tabId }, func: readArrivalInPage, injectImmediately: true }).catch(() => null);
+	const arrival = results?.[0]?.result || null;
+	if (results && !arrival) arrivedTabs.add(tabId);
+	return arrival;
+}
+
+// Resolves when the browser would run a script in the page by itself: true, or
+// false because the tab has left the page.
+function pageArrived(tabId) {
+	return chrome.scripting.executeScript({ target: { tabId }, func: () => true }).then((results) => results?.[0]?.result === true, () => false);
+}
+
+// What to add to a script's injection so that it runs in this tab. Commands that
+// wait on one page wait together.
+function injectionTiming(tabId) {
+	if (!injectionTimings.has(tabId)) injectionTimings.set(tabId, findInjectionTiming(tabId).finally(() => injectionTimings.delete(tabId)));
+	return injectionTimings.get(tabId);
+}
+
+async function findInjectionTiming(tabId) {
+	const startedAt = Date.now();
+	let arrived = null;
+	while (Date.now() - startedAt < TAB_COMMAND_TIMEOUT_MS) {
+		const arrival = await pageArrival(tabId);
+		if (!arrival) break;
+		const restMs = PAGE_ARRIVAL_PATIENCE_MS - arrival.arrivingMs;
+		if (restMs <= 0 && arrival.hasText) return { injectImmediately: true };
+		arrived ||= pageArrived(tabId).then(() => true);
+		if (await Promise.race([arrived, delay(Math.max(restMs, PAGE_ARRIVAL_POLL_MS))])) break;
+	}
+	return {};
+}
+
+// Whether more of a page may have come since it was searched, after giving it
+// the time to. The time is short enough for an answer's limits, and ends at an
+// age of the page, so that several misses do not each wait it out. An earlier
+// mark being put back has as long as it always had. Never true once the tab has
+// left the page: the quote is not to be looked for in the next one.
+async function waitForRestOfPage(tabId, puttingBack) {
+	const arrival = await pageArrival(tabId);
+	const limitMs = puttingBack ? PAGE_TOOLKIT_ANNOTATION_TIMEOUT_MS : PAGE_REST_WAIT_MS;
+	const waitMs = arrival ? Math.min(limitMs, PAGE_ARRIVAL_PATIENCE_MS + 2 * limitMs - arrival.arrivingMs) : 0;
+	// Nothing more comes over a connection that broke off.
+	if (waitMs <= 0 || (await chrome.tabs.get(tabId)).status !== "loading") return false;
+	return await Promise.race([pageArrived(tabId), delay(waitMs).then(() => true)]);
+}
+
 async function executeScriptInTab(tabId, func, args = []) {
 	const results = await chrome.scripting.executeScript({
+		...(await injectionTiming(tabId)),
 		target: { tabId },
 		world: "ISOLATED",
 		func,
@@ -4553,6 +4645,7 @@ async function executeScriptInTab(tabId, func, args = []) {
 
 async function executeScriptInTabMainWorld(tabId, func, args = []) {
 	const results = await chrome.scripting.executeScript({
+		...(await injectionTiming(tabId)),
 		target: { tabId },
 		world: "MAIN",
 		func,
@@ -5142,8 +5235,8 @@ const createPageToolkit = (options = {}) => {
 
 	const uniqueSelector = (selector, element) => {
 		try {
-			const matches = document.querySelectorAll(selector);
-			return matches.length === 1 && matches[0] === element;
+			// Most tries fail on the page's first match, which is quick to find.
+			return document.querySelector(selector) === element && document.querySelectorAll(selector).length === 1;
 		} catch {
 			return false;
 		}
@@ -5481,6 +5574,7 @@ const createPageToolkit = (options = {}) => {
 		const maxResults = Math.max(1, Math.min(50, Number(options.maxResults || 10)));
 		const matches = [];
 		const seen = new Map();
+		const found = [];
 
 		for (const element of getSearchElements(interactiveOnly)) {
 			if (!(element instanceof Element)) continue;
@@ -5517,7 +5611,27 @@ const createPageToolkit = (options = {}) => {
 			if (element.tagName.toLowerCase() === "label") bestScore += 10;
 			if (includeHidden || isVisible(element)) bestScore += 5;
 
-			const summary = summarizeElement(element, { matchedBy, score: bestScore });
+			found.push({ element, matchedBy, score: bestScore, textLength: textSources[0][1].slice(0, 200).length });
+		}
+
+		// Naming an element searches the page, and "Reply" can match thousands:
+		// only the best are named. Where a name fits more than one element
+		// (an id used twice), which of them keeps it depends on all of them.
+		const summarize = ({ element, matchedBy, score }) => summarizeElement(element, { matchedBy, score });
+		const best = [];
+		for (const match of [...found].sort((a, b) => b.score - a.score || a.textLength - b.textLength)) {
+			if (best.length === maxResults) break;
+			const summary = summarize(match);
+			// The page's root has no name, so it cannot be given back.
+			if (!summary.selector) continue;
+			if (!uniqueSelector(summary.selector, match.element)) {
+				best.length = 0;
+				break;
+			}
+			best.push(summary);
+		}
+		if (best.length) return best;
+		for (const summary of found.map(summarize)) {
 			if (!summary.selector) continue;
 			const existing = seen.get(summary.selector);
 			if (!existing || existing.score < summary.score) {
@@ -8131,6 +8245,9 @@ const createPageToolkit = (options = {}) => {
 
 	const collectHighlightTextNodes = (root, options = {}) => {
 		const accepted = [];
+		// One inline parent can hold thousands of these nodes (the <code> of a listing), and its box is
+		// measured over all its lines. The page does not change during the walk, so each is asked once.
+		const visibleParents = new Map();
 		const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
 			acceptNode(node) {
 				if (!(node instanceof Text)) return NodeFilter.FILTER_REJECT;
@@ -8154,7 +8271,8 @@ const createPageToolkit = (options = {}) => {
 					if (isInsideExcludedAnnotationAncestor(parent)) return NodeFilter.FILTER_REJECT;
 				if (parent.closest(EXCLUDED_HIGHLIGHT_TEXT_ANCESTOR_SELECTOR)) return NodeFilter.FILTER_REJECT;
 				if (isFootnoteReferenceMarker(parent)) return NodeFilter.FILTER_REJECT;
-				if (!isVisible(parent)) return NodeFilter.FILTER_REJECT;
+				if (!visibleParents.has(parent)) visibleParents.set(parent, isVisible(parent));
+				if (!visibleParents.get(parent)) return NodeFilter.FILTER_REJECT;
 				return NodeFilter.FILTER_ACCEPT;
 			},
 		});
@@ -8645,7 +8763,73 @@ const createPageToolkit = (options = {}) => {
 		return overlap;
 	};
 
-	const collectHighlightContainers = (queryLower, rawQuery) => {
+	// Which elements can hold a quote word for word, from one walk over the
+	// page's text, so that the exact passes read those and not every container
+	// on the page. The exact passes compare letters and digits at the very
+	// least, and the text they read is the page's text nodes with whole nodes
+	// left out (hidden text, footnote markers, scripts, notes). So wherever one
+	// of them can match, the quote's letters read on from text node to text
+	// node, with whole nodes skipped in between, and that is all this looks
+	// for: which nodes are left out would take a style and a box for each. An
+	// element too many costs one more look; there is never one too few.
+	// "asciiOnly": for a quote whose exact passes compare only its ASCII part.
+	const createQuoteFinder = (asciiOnly) => {
+		const lettersOf = (value) => {
+			if (!/[^\x00-\x7f]/.test(value)) return value.toLowerCase().replace(/[^a-z0-9]+/g, "");
+			// A capital "Σ" becomes "ς" or "σ" by its place in the word, which a
+			// text node on its own does not show.
+			return asciiOnly ? compactHighlightSearchText(value) : wideCompactHighlightSearchText(value).replace(/ς/g, "σ");
+		};
+		let pageLetters = null;
+		const readPageLetters = () => {
+			pageLetters = [];
+			const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+			for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+				const letters = lettersOf(String(node.nodeValue || ""));
+				if (letters) pageLetters.push({ node, letters });
+			}
+			return pageLetters;
+		};
+		// The elements that can hold any of these texts, or null for a text
+		// without letters, which can be anywhere.
+		return (texts) => {
+			const holders = new Set();
+			const addHolders = (first, last) => {
+				let element = first.parentElement;
+				while (element && !element.contains(last)) element = element.parentElement;
+				for (; element && !holders.has(element); element = element.parentElement) holders.add(element);
+			};
+			for (const text of texts) {
+				const wanted = lettersOf(text);
+				if (!wanted) return null;
+				const nodes = pageLetters || readPageLetters();
+				// How many of the wanted letters can have been read so far, each
+				// with the last node such a reading began in: every element that
+				// holds an earlier beginning and the end holds that one too.
+				const begun = new Map();
+				nodes.forEach(({ node, letters }, index) => {
+					if (letters.includes(wanted)) addHolders(node, node);
+					const readOn = [];
+					for (const [length, first] of begun) {
+						if (letters[0] !== wanted[length]) continue;
+						const total = length + letters.length;
+						if (total < wanted.length ? wanted.startsWith(letters, length) : letters.startsWith(wanted.slice(length))) readOn.push([total, first]);
+					}
+					for (const [total, first] of readOn) {
+						if (total >= wanted.length) addHolders(nodes[first].node, node);
+						else begun.set(total, Math.max(first, begun.get(total) ?? 0));
+					}
+					for (let at = letters.indexOf(wanted[0], Math.max(0, letters.length - wanted.length + 1)); at !== -1; at = letters.indexOf(wanted[0], at + 1)) {
+						if (wanted.startsWith(letters.slice(at))) begun.set(letters.length - at, index);
+					}
+				});
+			}
+			return holders;
+		};
+	};
+
+	// "holders" (from the finder above): only these elements are of interest.
+	const collectHighlightContainers = (queryLower, rawQuery, holders = null) => {
 		const root = document.body || document.documentElement;
 		const candidates = [];
 		const querySearch = normalizeHighlightSearchText(rawQuery);
@@ -8655,6 +8839,7 @@ const createPageToolkit = (options = {}) => {
 		const minimumOverlap = Math.min(2, queryTokens.length);
 		for (const container of root.querySelectorAll(`${ANNOTATION_CONTAINER_SELECTOR}, ${MATH_CONTAINER_SELECTOR}`)) {
 			if (!(container instanceof Element)) continue;
+			if (holders && !holders.has(container)) continue;
 			if (!isVisible(container)) continue;
 			if (isInsideExcludedAnnotationAncestor(container)) continue;
 			if (container.closest('[data-onhand-highlight-kind]')) continue;
@@ -8715,12 +8900,13 @@ const createPageToolkit = (options = {}) => {
 		return groups;
 	};
 
-	const collectLooseTextBlocks = (queries, rawQuery) => {
+	const collectLooseTextBlocks = (queries, rawQuery, holders = null) => {
 		const groups = collectLooseTextGroups();
 		const queryTokens = tokenizeApproximateQuery(rawQuery);
 		const minimumOverlap = Math.min(2, queryTokens.length);
 		const blocks = [];
 		for (const [block, text] of groups) {
+			if (holders && !holders.has(block)) continue;
 			// The joined text is only a cheap filter (spacing-blind where it
 			// can be); the exact passes run on the block's real text map.
 			const holdsQuery =
@@ -8736,9 +8922,10 @@ const createPageToolkit = (options = {}) => {
 
 	// Text that is in the page but not showing (a collapsed section, an
 	// inactive tab panel): the element holding the quote, or null.
-	const findHiddenHighlightText = (queries) => {
+	const findHiddenHighlightText = (queries, holders = null) => {
 		const groups = collectLooseTextGroups({ includeProseContainers: true });
 		for (const [block, text] of groups) {
+			if (holders && !holders.has(block)) continue;
 			const holdsQuery =
 				(queries.useCompactQuery && compactHighlightSearchText(text).includes(queries.compactQuery)) ||
 				(queries.useWideCompactQuery && wideCompactHighlightSearchText(text).includes(queries.wideCompactQuery)) ||
@@ -8751,11 +8938,14 @@ const createPageToolkit = (options = {}) => {
 	// Containers for context-anchored recovery: the highlighted text itself has
 	// drifted, so select containers by the anchor's surrounding context instead
 	// of the query.
-	const collectAnchorContextContainers = (compactPrefix, compactSuffix) => {
+	const collectAnchorContextContainers = (compactPrefix, compactSuffix, findHolders) => {
 		const root = document.body || document.documentElement;
 		const candidates = [];
+		const holders = [findHolders([compactPrefix]), findHolders([compactSuffix])];
+		if (holders.some((elements) => !elements.size)) return candidates;
 		for (const container of root.querySelectorAll(`${ANNOTATION_CONTAINER_SELECTOR}, ${MATH_CONTAINER_SELECTOR}`)) {
 			if (!(container instanceof Element)) continue;
+			if (holders.some((elements) => !elements.has(container))) continue;
 			if (!isVisible(container)) continue;
 			if (isInsideExcludedAnnotationAncestor(container)) continue;
 			if (container.closest('[data-onhand-highlight-kind]')) continue;
@@ -9216,6 +9406,24 @@ const createPageToolkit = (options = {}) => {
 		const minimumOverlap = Math.min(3, queryTokens.length);
 		if (best.overlap < minimumOverlap && best.coverage < 0.6) return null;
 		return best;
+	};
+
+	// The elements that can hold a fuzzy match, by the least such a match needs
+	// above: three of the quote's words or most of them, and its first word or
+	// three quarters of them. "findHolders" says where each word can be.
+	const findNearQuoteHolders = (query, findHolders) => {
+		const queryTokens = tokenizeApproximateQuery(query);
+		if (queryTokens.length < 2) return new Set();
+		const holdersByToken = new Map(queryTokens.map((token) => [token, null]));
+		for (const token of holdersByToken.keys()) holdersByToken.set(token, findHolders([token]));
+		const canHold = (element, token) => holdersByToken.get(token)?.has(element) ?? true;
+		return {
+			has(element) {
+				const overlap = queryTokens.filter((token) => canHold(element, token)).length;
+				const coverage = overlap / queryTokens.length;
+				return (overlap >= Math.min(3, queryTokens.length) || coverage >= 0.6) && (canHold(element, queryTokens[0]) || coverage >= 0.75);
+			},
+		};
 	};
 
 	const wrapRangeInHighlight = (range, annotationId) => {
@@ -9974,6 +10182,11 @@ const createPageToolkit = (options = {}) => {
 		}
 		if (clearExisting) clearAnnotations();
 
+		const findQuoteHolders = createQuoteFinder(useCompactQuery);
+		const quoteHolders = findQuoteHolders(citationStrippedQuery ? [rawQuery, citationStrippedRaw] : [rawQuery]);
+		const quoteIsNowhere = quoteHolders?.size === 0;
+		const exactContainers = collectHighlightContainers(normalizedQuery, rawQuery, quoteHolders);
+
 		// Anchored pass: with a stored text-quote anchor, score every exact
 		// occurrence against its prefix/suffix context and take the best-agreeing
 		// one — this is what lets restore survive repeated text and page edits.
@@ -9981,7 +10194,7 @@ const createPageToolkit = (options = {}) => {
 		// absent or matches nowhere convincingly.
 		if (htmlAnchor && (htmlAnchor.compactPrefix || htmlAnchor.compactSuffix)) {
 			const anchoredCandidates = [];
-			for (const container of collectHighlightContainers(normalizedQuery, rawQuery)) {
+			for (const container of exactContainers) {
 				const textNodes = collectHighlightTextNodes(container);
 				if (!textNodes.length) continue;
 				const mappedText = buildNormalizedTextMap(textNodes);
@@ -10030,8 +10243,7 @@ const createPageToolkit = (options = {}) => {
 		}
 
 		let matchIndex = 0;
-		let bestApproximateMatch = null;
-		for (const container of collectHighlightContainers(normalizedQuery, rawQuery)) {
+		for (const container of exactContainers) {
 			const textNodes = collectHighlightTextNodes(container);
 			if (!textNodes.length) continue;
 			const mappedText = buildNormalizedTextMap(textNodes);
@@ -10072,12 +10284,6 @@ const createPageToolkit = (options = {}) => {
 					searchFrom = foundAt + Math.max(mode.query.length, 1);
 				}
 			}
-
-			const approximate = exactOnly ? null : findBestApproximateHighlightRange(mappedText, rawQuery);
-			if (!approximate) continue;
-			if (!bestApproximateMatch || approximate.score > bestApproximateMatch.score) {
-				bestApproximateMatch = { ...approximate, mappedText, container };
-			}
 		}
 
 		// A request copied from a table row ("Adults 19–70 years 15 mcg (600 IU)",
@@ -10104,6 +10310,7 @@ const createPageToolkit = (options = {}) => {
 			// stays fast on pages with large tables.
 			const rowQueryTokens = tokenizeApproximateQuery(rowQueryText || rawQuery);
 			for (const row of document.querySelectorAll("tr")) {
+				if (quoteHolders && !quoteHolders.has(row)) continue;
 				const rowTokens = new Set(tokenizeApproximateQuery(Array.from(row.cells || [], (cell) => cell.textContent || "").join(" ")));
 				if (rowQueryTokens.some((token) => !rowTokens.has(token))) continue;
 				if (!isVisible(row) || row.querySelector("tr") || row.querySelectorAll("td, th").length < 2) continue;
@@ -10175,8 +10382,8 @@ const createPageToolkit = (options = {}) => {
 		// loose text (words set in bare <div>s and <span>s, definition lists,
 		// labels) before any fuzzy match gets to settle for a paragraph that
 		// merely shares some of the quote's words.
-		if (matchIndex === 0 && occurrence === 1) {
-			for (const block of collectLooseTextBlocks(highlightQueries, rawQuery)) {
+		if (matchIndex === 0 && occurrence === 1 && !quoteIsNowhere) {
+			for (const block of collectLooseTextBlocks(highlightQueries, rawQuery, quoteHolders)) {
 				const textNodes = collectHighlightTextNodes(block);
 				if (!textNodes.length) continue;
 				const mappedText = buildNormalizedTextMap(textNodes, { blockBoundaries: true });
@@ -10196,10 +10403,6 @@ const createPageToolkit = (options = {}) => {
 						anchorContext: extractHighlightAnchorContext(mode.text, foundAt, mode.query.length),
 						anchorOccurrence: occurrence,
 					});
-				}
-				const approximate = exactOnly ? null : findBestApproximateHighlightRange(mappedText, rawQuery);
-				if (approximate && (!bestApproximateMatch || approximate.score > bestApproximateMatch.score)) {
-					bestApproximateMatch = { ...approximate, mappedText, container: block };
 				}
 			}
 		}
@@ -10244,7 +10447,25 @@ const createPageToolkit = (options = {}) => {
 			});
 		}
 
-		if (!exactOnly && bestApproximateMatch && occurrence === 1) {
+		// Nothing on the page is the quote word for word: take the closest passage.
+		let bestApproximateMatch = null;
+		if (!exactOnly && occurrence === 1) {
+			const nearHolders = findNearQuoteHolders(rawQuery, findQuoteHolders);
+			const consider = (container, mapOptions) => {
+				const textNodes = collectHighlightTextNodes(container);
+				if (!textNodes.length) return;
+				const mappedText = buildNormalizedTextMap(textNodes, mapOptions);
+				const approximate = findBestApproximateHighlightRange(mappedText, rawQuery);
+				if (approximate && (!bestApproximateMatch || approximate.score > bestApproximateMatch.score)) {
+					bestApproximateMatch = { ...approximate, mappedText, container };
+				}
+			};
+			for (const container of collectHighlightContainers(normalizedQuery, rawQuery, nearHolders)) consider(container);
+			if (matchIndex === 0) {
+				for (const block of collectLooseTextBlocks(highlightQueries, rawQuery, nearHolders)) consider(block, { blockBoundaries: true });
+			}
+		}
+		if (bestApproximateMatch) {
 			const start = bestApproximateMatch.mappedText.positions[bestApproximateMatch.startIndex];
 			const end = bestApproximateMatch.mappedText.positions[bestApproximateMatch.endIndex - 1];
 			if (start && end) {
@@ -10300,7 +10521,7 @@ const createPageToolkit = (options = {}) => {
 			const referenceLength = Math.max(compactQuery.length, compactHighlightSearchText(htmlAnchor.exact).length);
 			const maxSpan = Math.max(referenceLength * 2, referenceLength + 24, 16);
 			let bestRecovery = null;
-			for (const container of collectAnchorContextContainers(htmlAnchor.compactPrefix, htmlAnchor.compactSuffix)) {
+			for (const container of collectAnchorContextContainers(htmlAnchor.compactPrefix, htmlAnchor.compactSuffix, useCompactQuery ? findQuoteHolders : createQuoteFinder(true))) {
 				const textNodes = collectHighlightTextNodes(container);
 				if (!textNodes.length) continue;
 				const mappedText = buildNormalizedTextMap(textNodes);
@@ -10352,7 +10573,7 @@ const createPageToolkit = (options = {}) => {
 		// The words may be in the page but not showing (a collapsed section, an
 		// inactive tab panel). Say so: asking again for the same passage can't
 		// work, and each retry costs the reader a model round.
-		const hiddenBlock = occurrence === 1 ? findHiddenHighlightText(highlightQueries) : null;
+		const hiddenBlock = occurrence === 1 && !quoteIsNowhere ? findHiddenHighlightText(highlightQueries, quoteHolders) : null;
 		if (hiddenBlock) {
 			// A closed <details> is the page's own "show more": open it and look again.
 			const closedDetails = [];
@@ -10531,6 +10752,8 @@ const createPageToolkit = (options = {}) => {
 			blocks,
 			text: visibleText.join("\n\n"),
 			...(controls.length ? { controls } : {}),
+			// Read before the page had finished loading (see readArrivalInPage).
+			...(performance.timing?.responseStart > 0 && !performance.timing.domContentLoadedEventStart ? { unfinished: true } : {}),
 		};
 	};
 
@@ -10608,24 +10831,25 @@ const createPageToolkit = (options = {}) => {
 		const viewportHeight = window.innerHeight;
 		const activationThreshold = Math.max(80, Math.round(viewportHeight * 0.35));
 		const headings = [];
+		const elements = new Map();
 
 		for (const element of document.querySelectorAll("h1, h2, h3, h4, h5, h6")) {
 			if (!(element instanceof Element)) continue;
 			if (!isVisible(element)) continue;
 			const text = getElementText(element);
 			if (!text) continue;
-			const selector = buildSelector(element);
-			if (!selector) continue;
 			const rect = element.getBoundingClientRect();
-			headings.push({
+			const heading = {
 				level: Number(element.tagName.slice(1)) || undefined,
 				tag: element.tagName.toLowerCase(),
-				selector,
+				selector: "",
 				text: text.slice(0, 300),
 				top: rect.top,
 				bottom: rect.bottom,
 				isVisible: rect.bottom > 0 && rect.top < viewportHeight,
-			});
+			};
+			headings.push(heading);
+			elements.set(heading, element);
 		}
 
 		let currentHeading = null;
@@ -10643,10 +10867,10 @@ const createPageToolkit = (options = {}) => {
 		const seen = new Set();
 		for (const heading of [currentHeading, ...visibleHeadings, ...upcomingHeadings]) {
 				if (!heading) continue;
+				heading.selector ||= buildSelector(elements.get(heading));
 				if (seen.has(heading.selector)) continue;
 				seen.add(heading.selector);
-				uniqueNearby.push(heading);
-				if (uniqueNearby.length >= maxHeadings) break;
+				if (uniqueNearby.length < maxHeadings) uniqueNearby.push(heading);
 		}
 
 		return {
@@ -11534,7 +11758,7 @@ const PAGE_FUNCTIONS_FILE = "page-functions-content.js";
 async function runPageFunctionInExtensionWorld(tabId, pageFunction, timeoutMs) {
 	const payload = await withOperationTimeout(
 		(async () => {
-			await chrome.scripting.executeScript({ target: { tabId }, files: [PAGE_FUNCTIONS_FILE] });
+			await chrome.scripting.executeScript({ ...(await injectionTiming(tabId)), target: { tabId }, files: [PAGE_FUNCTIONS_FILE] });
 			return await executeScriptInTab(
 				tabId,
 				async (name, argument) => {
@@ -11714,7 +11938,7 @@ async function executePageToolkitMethodViaScripting(tabId, methodName, args = []
 
 async function injectPageToolkitFactoryFile(tabId) {
 	try {
-		await chrome.scripting.executeScript({ target: { tabId }, files: ["page-toolkit-content.js"] });
+		await chrome.scripting.executeScript({ ...(await injectionTiming(tabId)), target: { tabId }, files: ["page-toolkit-content.js"] });
 		return true;
 	} catch {
 		return false;
@@ -11752,6 +11976,7 @@ async function getOnhandPdfViewerFrameIds(tabId) {
 
 async function executeScriptInFrame(tabId, frameId, func, args = []) {
 	const results = await chrome.scripting.executeScript({
+		...(await injectionTiming(tabId)),
 		target: { tabId, frameIds: [frameId] },
 		world: "ISOLATED",
 		func,
@@ -11788,8 +12013,9 @@ async function getInjectableFrameIds(tabId) {
 // whole injection. Fall back to injecting per accessible frame so one foreign
 // frame cannot starve the rest.
 async function executeScriptInFramesWithFallback(tabId, world, func, args) {
+	const timing = await injectionTiming(tabId);
 	try {
-		const results = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, world, func, args });
+		const results = await chrome.scripting.executeScript({ ...timing, target: { tabId, allFrames: true }, world, func, args });
 		return Array.isArray(results) ? results : [];
 	} catch (error) {
 		if (!isRestrictedScriptingError(error)) throw error;
@@ -11798,7 +12024,7 @@ async function executeScriptInFramesWithFallback(tabId, world, func, args) {
 		const results = [];
 		for (const frameId of targets) {
 			try {
-				const frameResults = await chrome.scripting.executeScript({ target: { tabId, frameIds: [frameId] }, world, func, args });
+				const frameResults = await chrome.scripting.executeScript({ ...timing, target: { tabId, frameIds: [frameId] }, world, func, args });
 				if (Array.isArray(frameResults)) results.push(...frameResults);
 			} catch (frameError) {
 				if (!isRestrictedScriptingError(frameError)) throw frameError;
@@ -12548,14 +12774,15 @@ function pickBestPageToolkitFramePayload(payloads, methodName, args = []) {
 // frames, sandboxed embeds) reject the string-eval injection path, but
 // chrome.scripting `files` injection is not subject to page CSP.
 async function ensurePageToolkitFactoryFileInFrames(tabId) {
+	const timing = await injectionTiming(tabId);
 	try {
-		await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ["page-toolkit-content.js"] });
+		await chrome.scripting.executeScript({ ...timing, target: { tabId, allFrames: true }, files: ["page-toolkit-content.js"] });
 	} catch (error) {
 		if (!isRestrictedScriptingError(error)) throw error;
 		const frameIds = await getInjectableFrameIds(tabId);
 		for (const frameId of frameIds.length ? frameIds : [0]) {
 			try {
-				await chrome.scripting.executeScript({ target: { tabId, frameIds: [frameId] }, files: ["page-toolkit-content.js"] });
+				await chrome.scripting.executeScript({ ...timing, target: { tabId, frameIds: [frameId] }, files: ["page-toolkit-content.js"] });
 			} catch (frameError) {
 				if (!isRestrictedScriptingError(frameError)) throw frameError;
 			}
@@ -16167,6 +16394,8 @@ async function extractReadableContentInPage(options = {}) {
 		blocks,
 		markdown,
 		text: markdown,
+		// Read before the page had finished loading (see readArrivalInPage).
+		...(performance.timing?.responseStart > 0 && !performance.timing.domContentLoadedEventStart ? { unfinished: true } : {}),
 	};
 }
 
@@ -17340,7 +17569,7 @@ async function handleCommandInner(name, args = {}) {
 				}
 				// A PDF still in the browser's own viewer (opened before Onhand
 				// touched it) gets Onhand's viewer, as PDF reads already do.
-				const annotation = await runPdfViewerToolkitMethod(tab, "highlightText", args.text, {
+				const place = () => runPdfViewerToolkitMethod(tab, "highlightText", args.text, {
 					occurrence: args.occurrence,
 					clearExisting: args.clearExisting,
 					scrollIntoView: args.scrollIntoView,
@@ -17350,6 +17579,10 @@ async function handleCommandInner(name, args = {}) {
 					pdfAnchor: args.pdfAnchor,
 					anchor: args.anchor,
 					...pageMoveForTab(args.pageMove, tab),
+				});
+				const annotation = await place().catch(async (error) => {
+					if (!/No visible text matched/i.test(String(error?.message || error)) || !(await waitForRestOfPage(tab.id, args.exactOnly))) throw error;
+					return await place();
 				});
 				return {
 					tab: simplifyTab(tab),
@@ -17773,6 +18006,8 @@ async function handleCommandInner(name, args = {}) {
 			return await withTabCommand(tab.id, () =>
 				withOperationTimeout(
 					(async () => {
+						// What a page still arriving lacks may only be late.
+						if (await pageArrival(tab.id)) return unknown;
 						// By the route every page tool takes. A bare scripting call
 						// builds the toolkit with eval, which Chromium refuses to an
 						// extension's page scripts: every answer was then "unknown".
