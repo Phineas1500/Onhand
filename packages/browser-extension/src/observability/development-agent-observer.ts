@@ -4,7 +4,6 @@ declare const __ONHAND_RAINDROP_WORKSHOP_URL__: string;
 
 export interface DevelopmentAgentObserver {
 	close: () => Promise<void>;
-	workshopUrl: string;
 }
 
 export interface DevelopmentAgentObserverContext {
@@ -77,12 +76,8 @@ export async function attachDevelopmentAgentObserver(
 			},
 		});
 		const unsubscribe = client.subscribe(agent);
-		let closed = false;
 		return {
-			workshopUrl,
 			close: async () => {
-				if (closed) return;
-				closed = true;
 				unsubscribe();
 				// Workshop mirrors are asynchronous. Give loopback requests a short
 				// drain window before shutting down this request-scoped client.

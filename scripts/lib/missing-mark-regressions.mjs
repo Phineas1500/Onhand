@@ -13,10 +13,6 @@ import assert from "node:assert/strict";
 // the mark's words and this answer may move it; each place is asked before any
 // wording is tried there; and a scan that finds nothing puts the page back.
 export async function runMissingMarkRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion }) {
-	if (!createReplayHost || !waitForRuntimeCompletion) {
-		console.log("A jump to a mark the page lost passed (whole answers not run)");
-		return;
-	}
 	installChromeStorageStub();
 	const { createOnhandBrowserRuntime, __browserRuntimeTest: test } = await import("../../packages/browser-extension/onhand-runtime.bundle.js");
 
