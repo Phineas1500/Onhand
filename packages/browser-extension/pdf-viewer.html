@@ -162,6 +162,13 @@
 				transform-origin: 0 0;
 			}
 
+			/* The text of a page that is not drawn is laid out only when the page
+			   comes near, or when a search or a selection reaches it: that of all
+			   900 pages of a book took 500 MB. */
+			.page[data-onhand-pdf-pending] .textLayer {
+				content-visibility: auto;
+			}
+
 			.textLayer span,
 			.textLayer br {
 				position: absolute;

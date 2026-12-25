@@ -11,7 +11,8 @@
 // only the widest page. No model calls or personal/local PDF files are needed.
 //
 // A second generated PDF has many pages of text and no pictures: a zoom may lay
-// out the text of the pages in view, not of every page.
+// out the text of the pages in view, not of every page. A third has more pages
+// than stay drawn: the text of the others is not laid out until something needs it.
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
@@ -161,13 +162,14 @@ function generateScannedPdf() {
 }
 
 const TEXT_PAGES = 40;
+const LONG_TEXT_PAGES = 90;
 const TEXT_LINES = 40;
 const textLine = (pageNumber, line) => `Page ${pageNumber} line ${line} holds words that a zoom need not lay out again`;
 
-function generateTextPdf() {
+function generateTextPdf(pageCount) {
 	const objects = ["<< /Type /Catalog /Pages 2 0 R >>", "", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"];
 	const kids = [];
-	for (let pageNumber = 1; pageNumber <= TEXT_PAGES; pageNumber += 1) {
+	for (let pageNumber = 1; pageNumber <= pageCount; pageNumber += 1) {
 		const lines = Array.from({ length: TEXT_LINES }, (_, line) => `BT /F1 11 Tf 60 ${740 - line * 17} Td (${textLine(pageNumber, line + 1)}) Tj ET`).join("\n");
 		objects.push(`<< /Length ${lines.length} >>\nstream\n${lines}\nendstream`);
 		objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${objects.length} 0 R >>`);
@@ -612,6 +614,51 @@ async function assertZoomLaysOutNearPages(viewer) {
 	console.log(`Real PDF zoom over ${TEXT_PAGES} pages of text: PASS (${work.laidOut} boxes laid out, ${work.restyled} elements restyled, for ${runs} runs of text)`);
 }
 
+// Every page has its text for find-in-page and selection. Laying it out for the
+// pages that are not drawn took 500 MB in a 900-page book.
+async function assertUndrawnTextIsLaidOutWhenNeeded(viewer) {
+	await waitForViewerCondition(viewer,
+		`document.querySelector('#onhand-pdf-status')?.textContent === 'Ready' && document.querySelectorAll('.textLayer[data-onhand-pdf-text-ready="true"]').length === ${LONG_TEXT_PAGES}`,
+		"every page of the long PDF should have its text");
+	const undrawn = JSON.parse(await viewer.evaluate(`JSON.stringify([...document.querySelectorAll('.page[data-onhand-pdf-pending]')].map((page) => Number(page.dataset.pageNumber)))`));
+	assert.ok(undrawn.length >= 20, `some pages should not be drawn (${undrawn.length} are not)`);
+	await viewer.cdp.send("Performance.enable", {}, viewer.sessionId);
+	const { metrics } = await viewer.cdp.send("Performance.getMetrics", {}, viewer.sessionId);
+	const boxes = metrics.find((metric) => metric.name === "LayoutObjects").value;
+	const runs = LONG_TEXT_PAGES * TEXT_LINES;
+	const drawnRuns = runs - undrawn.length * TEXT_LINES;
+	log("long text", { undrawn: undrawn.length, boxes, runs, drawnRuns });
+	// A run of text is two boxes: its element and its words.
+	assert.ok(boxes > drawnRuns * 2 && boxes < drawnRuns * 2 + undrawn.length * TEXT_LINES, `the text of undrawn pages should not be laid out: ${boxes} boxes for ${drawnRuns} runs of text on drawn pages and ${runs - drawnRuns} on the others`);
+
+	// A selection that ends on a page that is not drawn has all its words, and a
+	// place for each of them.
+	const [firstUndrawn] = undrawn;
+	await viewer.evaluate(`(() => {
+		const line = (pageNumber, index) => document.querySelectorAll('.page[data-page-number="' + pageNumber + '"] .textLayer span')[index].firstChild;
+		const end = line(${firstUndrawn}, 1);
+		getSelection().setBaseAndExtent(line(${firstUndrawn - 1}, ${TEXT_LINES - 2}), 0, end, end.length);
+	})()`);
+	const selection = await pdfToolkit(viewer, "getSelectionInfo");
+	const selectedLines = [[firstUndrawn - 1, TEXT_LINES - 1], [firstUndrawn - 1, TEXT_LINES], [firstUndrawn, 1], [firstUndrawn, 2]];
+	for (const [pageNumber, line] of selectedLines) assert.ok(selection.text.includes(textLine(pageNumber, line)), `the selection should hold line ${line} of page ${pageNumber}`);
+	const widths = [firstUndrawn - 1, firstUndrawn].map((pageNumber) => selection.pdfAnchor.rects.filter((rect) => rect.pageNumber === pageNumber).map((rect) => Math.round(rect.width)));
+	assert.equal(widths[1].length, 2, "two lines of the undrawn page have their place");
+	assert.ok(widths.flat().every((width) => width > 200), `and their width: ${JSON.stringify(widths)}`);
+
+	// The browser's own search goes to a page that is not drawn, which is drawn then.
+	const lastPage = undrawn.at(-1);
+	const found = JSON.parse(await viewer.evaluate(`(() => {
+		getSelection().removeAllRanges();
+		const found = window.find(${JSON.stringify(textLine(lastPage, 20))});
+		const rect = getSelection().rangeCount ? getSelection().getRangeAt(0).getBoundingClientRect() : null;
+		return JSON.stringify({ found, inView: Boolean(rect && rect.width > 200 && rect.top > 0 && rect.bottom < innerHeight) });
+	})()`));
+	assert.deepEqual(found, { found: true, inView: true });
+	await waitForViewerCondition(viewer, `Boolean(document.querySelector('.page[data-page-number="${lastPage}"]:not([data-onhand-pdf-pending]) canvas'))`, "the page that was found should be drawn");
+	console.log(`Real PDF text of ${undrawn.length} undrawn pages: PASS (${boxes} boxes for ${runs} runs of text)`);
+}
+
 async function main() {
 	if (!findBrowser()) {
 		console.log("Real PDF zoom regressions: SKIP (no Chromium/Helium binary found; set ONHAND_TEST_BROWSER)");
@@ -619,7 +666,7 @@ async function main() {
 	}
 	const fixture = generateScannedPdf();
 	assert.ok(fixture.length > 250_000, "scan fixture should contain a substantial raster image");
-	const fixtures = { "/scanned-mixed-pages.pdf": fixture, "/many-text-pages.pdf": generateTextPdf() };
+	const fixtures = { "/scanned-mixed-pages.pdf": fixture, "/many-text-pages.pdf": generateTextPdf(TEXT_PAGES), "/long-text.pdf": generateTextPdf(LONG_TEXT_PAGES) };
 	const fixtureServer = http.createServer((request, response) => {
 		const body = fixtures[new URL(request.url || "/", "http://localhost").pathname];
 		if (body) {
@@ -652,6 +699,9 @@ async function main() {
 		viewer.cdp.close();
 		viewer = await openViewer(port, `${fixtureOrigin}/many-text-pages.pdf`);
 		await assertZoomLaysOutNearPages(viewer);
+		viewer.cdp.close();
+		viewer = await openViewer(port, `${fixtureOrigin}/long-text.pdf`);
+		await assertUndrawnTextIsLaidOutWhenNeeded(viewer);
 		console.log("Real PDF zoom regressions: PASS");
 		console.log(`Fixture: full-page raster image, mixed page sizes, ${Math.round(fixture.length / 1024)} KiB`);
 		console.log(
