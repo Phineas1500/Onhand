@@ -21303,6 +21303,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	}
 
 	async function restoreArtifact(params: any = {}) {
+		const readerSince = Number(params.readerSince) || Date.now();
 		const artifact = await getBrowserArtifact(params.artifactId);
 		if (!artifact) throw new Error(`Could not find Onhand artifact: ${params.artifactId || "(blank)"}`);
 		const state = await host.snapshotState();
@@ -21356,7 +21357,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			let restoredNotes = 0;
 			const restoredTargets: any[] = [];
 			const annotationResults: any[] = [];
-			const markSavedPassage = savedPassageMarker(tabId, annotations);
+			const markSavedPassage = savedPassageMarker(tabId, annotations, { readerSince });
 			for (const annotation of annotations) {
 				const text = String(annotation?.matchedText || "").trim();
 				if (!text) continue;
@@ -21407,7 +21408,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					});
 				}
 			}
-			if (annotations.length > 0 && (typeof artifact.page?.scrollY === "number" || typeof artifact.page?.scrollX === "number" || artifact.page?.scrollContainer)) {
+			if (annotations.length > 0 && (typeof artifact.page?.scrollY === "number" || typeof artifact.page?.scrollX === "number" || artifact.page?.scrollContainer) && !(await readerUsedPage(tabId, readerSince))) {
 				await restoreReplayScrollPosition(tabId, artifact.page?.scrollX, artifact.page?.scrollY, artifact.page?.scrollContainer, pdfScroll).catch((error) => {
 					host.log?.("artifact scroll restore failed", error);
 					if (isOnhandPdfViewerAccessError(error)) return;
@@ -21651,6 +21652,18 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			tabId,
 			expression: replayScrollPositionExpression(scrollX, scrollY, scrollContainer),
 		});
+	}
+
+	// The page decides, as it does for an answer's marks (decidePageMove).
+	async function readerUsedPage(tabId: number, since: number) {
+		try {
+			const answer: any = await withToolCommandTimeout("check_still_shown", EARLIER_PAGE_CHECK_TIMEOUT_MS, () =>
+				host.runCommand("check_still_shown", { tabId, items: [{ key: "reader" }], pageMove: { turn: "restore", since } }),
+			);
+			return answer?.pageMove?.pageHeld === "reader";
+		} catch {
+			return false;
+		}
 	}
 
 	async function readReplayScrollMetrics(tabId: number) {
@@ -22010,6 +22023,10 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	// it was found at, and the jump that follows decides where the page ends.
 	//
 	// "scanNeedsAll": a place counts only when it holds every one of the pieces.
+	//
+	// "readerSince" (a session being put back): once the reader has used the
+	// page since then, it is not scrolled. The wordings are still tried as
+	// often, so text that comes with the reader's own scrolling is found.
 	async function scanPageForReplayHighlight(tabId: number, candidates: string[], options: any = {}) {
 		let metrics: Awaited<ReturnType<typeof readReplayScrollMetrics>>;
 		try {
@@ -22038,10 +22055,12 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			}
 		};
 		let lastError: any = null;
+		let readerHere = false;
 		for (const y of positions) {
 			if (replayScanDeadlinePassed(options)) break;
+			readerHere ||= Boolean(options.readerSince) && (await readerUsedPage(tabId, options.readerSince));
 			try {
-				await host.runCommand("run_js", {
+				if (!readerHere) await host.runCommand("run_js", {
 					tabId,
 					expression: replayScrollPositionExpression(metrics.scrollX || 0, y),
 				});
@@ -22121,7 +22140,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	// Inside a mark a passage is taken for marked. So a passage inside another
 	// waits for its turn, and so does one whose mark is a whole row, list item or
 	// formula.
-	function savedPassageMarker(tabId: number, annotations: any[]) {
+	function savedPassageMarker(tabId: number, annotations: any[], options: any) {
 		const early = new Map<any, string>();
 		const used = new Set<string>();
 		let looked = false;
@@ -22151,6 +22170,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					pdfAnchor: annotation.pdfAnchor,
 					anchor: annotation.anchor,
 					scanPage: true,
+					...options,
 					beforeLook: () => markThoseInPlace(annotation),
 				});
 				id = String(highlighted?.annotation?.annotationId || "");
@@ -22448,6 +22468,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 				? (params.annotations as ReplayAnnotation[])
 				: buildReplayAnnotationsFromPageActions(collectSessionPageActions(session));
 		if (!replayAnnotations.length) throw new Error("This session has no saved pages or highlights to restore yet.");
+		const readerSince = Number(params.readerSince) || Date.now();
 		const state = await host.snapshotState();
 		const tabs = flattenTabs(state);
 		const activeTab = pickActiveTab(state);
@@ -22512,7 +22533,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			let recoveredAnnotations = 0;
 			let restoredNotes = 0;
 			const restoredIds: string[] = [];
-			const markSavedPassage = savedPassageMarker(tabId, annotations);
+			const markSavedPassage = savedPassageMarker(tabId, annotations, { readerSince });
 			for (const annotation of annotations) {
 				try {
 					const highlighted = await markSavedPassage(annotation);
@@ -23617,9 +23638,10 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 				const replayableAnnotations = buildReplayAnnotationsFromPageActions(pageActions);
 				const restored: any[] = [];
 				const artifactIdsToRestore = await latestArtifactIdsByTarget(artifactIds);
+				const readerSince = Date.now();
 				for (const artifactId of artifactIdsToRestore) {
 					try {
-						const result = await restoreArtifact({ artifactId, openIfNeeded: true, clearExisting: true });
+						const result = await restoreArtifact({ artifactId, openIfNeeded: true, clearExisting: true, readerSince });
 						rebindSessionTargetsFromArtifactRestore(session, result, replayableAnnotations);
 						restored.push(result);
 					} catch (error: any) {
@@ -23674,6 +23696,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 						...await restoreSessionPageActions(session, {
 							openIfNeeded: true,
 							clearExisting: !artifactIds.length,
+							readerSince,
 							...(explicitAnnotations?.length ? { annotations: explicitAnnotations } : {}),
 						}),
 					);

@@ -9503,19 +9503,21 @@ async function assertArtifactRestoreScrollsBeforeHighlightForVirtualizedPage() {
 
 // "Restore pages" on an open page that was left at 600 px. "holds" says whether
 // the page shows a quote now, "mark" what its mark is when not just the quote,
-// "scrolled" runs when the page is scrolled away from there. A quote inside a
+// "scrolled" runs when the page is scrolled away from there, "answer" may answer
+// a command in the page's stead. A quote inside a
 // mark is taken for marked, and a mark made later may be around an earlier one,
 // so the latest is asked first.
-async function restoreOntoPage({ quotes, more = [], holds, mark = () => ({}), scrolled = () => {}, copy }) {
+async function restoreOntoPage({ quotes, more = [], holds, mark = () => ({}), scrolled = () => {}, answer = () => undefined, copy = true }) {
 	installChromeStorageStub();
 	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
 	const url = "https://example.test/saved-page";
 	const tab = replaySmokeTab({ id: 36, title: "Saved page", url });
-	const page = { places: 0, looseSearches: 0, tries: [], marks: new Map(), notes: new Map(), made: 0 };
+	const page = { places: 0, went: [], looseSearches: 0, tries: [], marks: new Map(), notes: new Map(), made: 0 };
 	const host = createReplayHost({
 		tabs: [tab],
 		runJsResult: ({ expression = "" }) => {
 			const targetY = /targetY = (\d+)/.exec(expression);
+			if (targetY) page.went.push(Number(targetY[1]));
 			if (targetY && Number(targetY[1]) !== 600) {
 				page.places += 1;
 				scrolled(page);
@@ -9531,6 +9533,8 @@ async function restoreOntoPage({ quotes, more = [], holds, mark = () => ({}), sc
 	});
 	const runCommand = host.runCommand.bind(host);
 	host.runCommand = async (name, args) => {
+		const own = await answer(name, args, page);
+		if (own !== undefined) return own;
 		if (name === "remove_annotations") return { removedCount: args.annotationIds.filter((id) => page.marks.delete(id)).length };
 		if (name === "show_note") page.notes.set(args.annotationId, args.note);
 		if (name !== "highlight_text") return await runCommand(name, args);
@@ -9568,12 +9572,13 @@ async function restoreOntoPage({ quotes, more = [], holds, mark = () => ({}), sc
 	return { restoredPages, page };
 }
 
+const HERONS = "The herons wait beside the weir until the lamps along the river go out, and the first boats leave the harbour.";
+const SWALLOWS = "Swallows nest under the northern arch, where the stone keeps the warmth of the afternoon until morning.";
+
 // Looking for a passage that is gone takes seconds, so the marks that are on
 // the page stand before it starts. After its turn a passage has the mark that
 // it would have had without that, and no second one.
 async function assertRestoreMarksWhatIsOnThePageFirst() {
-	const HERONS = "The herons wait beside the weir until the lamps along the river go out, and the first boats leave the harbour.";
-	const SWALLOWS = "Swallows nest under the northern arch, where the stone keeps the warmth of the afternoon until morning.";
 	const OTTERS = "Otters sleep on the slipway below the boathouse in the first light of the day.";
 	const GONE = "Nobody has painted the harbour office since the new council was elected.";
 	const OTHER = "Tickets for the ferry are sold at the kiosk.";
@@ -9631,6 +9636,33 @@ async function assertRestoreMarksWhatIsOnThePageFirst() {
 		assert.equal(piece.restoredPages[0].restoredAnnotations, 2, "a passage of which only a part is left is still marked");
 		assert.deepEqual([piece.page.places, piece.page.made], [0, 2]);
 	}
+}
+
+// The reader's own use of the page ends the restore's scrolling (G20), not its
+// looking: what their scrolling brings is still marked.
+async function assertRestoreLeavesThePageToItsReader() {
+	const restore = async ({ readerAfter, holds }) => {
+		const startedAt = Date.now();
+		return await restoreOntoPage({
+			quotes: [HERONS],
+			holds,
+			answer: (name, args, page) => {
+				if (name !== "check_still_shown") return undefined;
+				assert.ok(args.pageMove.since >= startedAt && args.pageMove.since <= Date.now(), "only what the reader does after the restore began counts");
+				const reader = page.went.length > readerAfter;
+				page.triesBeforeReader ??= reader ? page.tries.length : undefined;
+				return { known: true, items: [], pageMove: reader ? { pageMoved: false, pageHeld: "reader" } : { pageMoved: true } };
+			},
+		});
+	};
+	const alone = await restore({ readerAfter: Infinity, holds: () => false });
+	assert.ok(alone.page.went.length > 8 && alone.page.went.includes(4800), "without the reader the page is looked through");
+	const used = await restore({ readerAfter: 3, holds: () => false });
+	assert.equal(used.page.went.length, 4, `the page stays where the reader has it: ${used.page.went}`);
+	assert.ok(used.page.tries.length > used.page.triesBeforeReader, "and the passage is still looked for");
+	const brought = await restore({ readerAfter: 3, holds: (_text, page) => page.triesBeforeReader !== undefined && page.tries.length > page.triesBeforeReader + 20 });
+	assert.equal(brought.restoredPages[0].restoredAnnotations, 1, "text that the reader's own scrolling brings is marked");
+	assert.equal(brought.page.went.length, 4);
 }
 
 async function assertArtifactRestoreUsesSavedScrollContainerForVirtualizedPage() {
@@ -16244,6 +16276,7 @@ async function main() {
 	await assertArtifactRestoreDoesNotReuseSameTitleWrongUrl();
 	await assertArtifactRestoreScrollsBeforeHighlightForVirtualizedPage();
 	await assertRestoreMarksWhatIsOnThePageFirst();
+	await assertRestoreLeavesThePageToItsReader();
 	await assertArtifactRestoreUsesSavedScrollContainerForVirtualizedPage();
 	await assertArtifactRestoreUsesVisibleFallbackForSplitChatText();
 	await assertArtifactRestoreReportsAbsentLiveSourceText();
