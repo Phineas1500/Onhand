@@ -29,17 +29,37 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 	const TALL = { scrollX: 0, scrollY: START.y, innerHeight: 800, scrollHeight: 8000, maxY: 7200 };
 	const tab = { id: 7, windowId: 3, active: true, title: "A long article", url: "https://example.test/article" };
 
-	// The waits for text that comes late, forty times as fast.
-	const hurried = async (run) => {
-		const { setTimeout: wait, Date: { now } } = globalThis;
-		const from = now();
-		Date.now = () => from + (now() - from) * 40;
-		globalThis.setTimeout = (callback, ms = 0, ...rest) => wait(callback, ms / 40, ...rest);
+	// The waits for text that comes late take no time: when nothing else is left
+	// to do, the clock moves on to the next timer.
+	const withoutWaiting = async (run) => {
+		const { setTimeout: startTimer, clearTimeout: stopTimer, Date: { now } } = globalThis;
+		let time = now();
+		let timers = [];
+		let count = 0;
+		let turn = null;
+		const next = () => {
+			const timer = timers.sort((left, right) => left.at - right.at || left.id - right.id).shift();
+			turn = timers.length ? setImmediate(next) : null;
+			if (!timer) return;
+			time = Math.max(time, timer.at);
+			timer.callback(...timer.rest);
+		};
+		Date.now = () => time;
+		globalThis.setTimeout = (callback, ms = 0, ...rest) => {
+			timers.push({ id: ++count, at: time + (Number(ms) || 0), callback, rest });
+			turn ||= setImmediate(next);
+			return count;
+		};
+		globalThis.clearTimeout = (id) => {
+			timers = timers.filter((timer) => timer.id !== id);
+			if (typeof id === "object") stopTimer(id);
+		};
 		try {
 			return await run();
 		} finally {
 			Date.now = now;
-			globalThis.setTimeout = wait;
+			globalThis.setTimeout = startTimer;
+			globalThis.clearTimeout = stopTimer;
 		}
 	};
 
@@ -125,7 +145,7 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 		}
 		const run = async () => {
 			const from = host.calls.length;
-			const result = await hurried(() => runtime.restoreSession());
+			const result = await withoutWaiting(() => runtime.restoreSession());
 			const calls = host.calls.slice(from);
 			for (const call of calls.filter((entry) => isTry(entry) || entry.name === "show_note")) assert.equal(call.args.scrollIntoView, false, `${call.name} must not move the page`);
 			return { page: result.restoredPages[0], restored: result.restored[0], placed: page.placed, calls, endedAt: page.at };
