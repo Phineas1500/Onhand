@@ -4949,6 +4949,132 @@ async function assertAnchorRecoveryRequiresBothContextSides() {
 	);
 }
 
+// What a call costs, in counts that do not depend on the machine: styles and
+// boxes asked for, copies made of the page's elements, selector searches.
+async function countPageWork(dom, run) {
+	const counts = { styles: 0, boxes: 0, copies: 0, searches: 0 };
+	const { window } = dom;
+	const replaced = [
+		[window, "getComputedStyle", "styles"],
+		[window.HTMLElement.prototype, "getBoundingClientRect", "boxes"],
+		[window.Node.prototype, "cloneNode", "copies"],
+		[window.Document.prototype, "querySelectorAll", "searches"],
+	].map(([owner, name, counter]) => {
+		const own = Object.getOwnPropertyDescriptor(owner, name);
+		const original = owner[name];
+		Object.defineProperty(owner, name, { configurable: true, writable: true, value(...args) { counts[counter] += 1; return original.apply(this, args); } });
+		return () => (own ? Object.defineProperty(owner, name, own) : delete owner[name]);
+	});
+	try {
+		return { counts, result: await run().catch((error) => error) };
+	} finally {
+		for (const restore of replaced) restore();
+	}
+}
+
+async function assertQuoteSearchReadsOnlyWhereTheQuoteCanBe() {
+	// On a thread of 50,000 elements one highlight took 1.3 s: every paragraph
+	// and every comment around it was measured, copied and compared, twice for
+	// a saved highlight. What it costs must not grow with the page.
+	const comment = (index) => `<li class="comment"><div><a href="#u${index}">user${index}</a><p id="p${index}">Comment number ${index} says that the harvest festival drew visitors from village ${index * 7}. It closed early.</p></div></li>`;
+	const pageOf = (count) => `<main><h1>Thread</h1><ol>${Array.from({ length: count }, (_, index) => comment(index)).join("")}</ol></main>`;
+	const quoteOf = (index) => `Comment number ${index} says that the harvest festival drew visitors from village ${index * 7}.`;
+	const saved = (exact) => ({ exactOnly: true, reuseExisting: true, anchor: { surface: "html", textQuote: { exact, prefix: "earlier words of a comment", suffix: "It closed early." }, occurrence: 1 } });
+	const measure = async (count, query, options) => {
+		const { dom, toolkit } = await createToolkit(pageOf(count));
+		const work = await countPageWork(dom, () => toolkit.highlightText(query, { scrollIntoView: false, ...options }));
+		return { ...work, marked: dom.window.document.querySelector("[data-onhand-highlight-kind]")?.closest("p")?.id || null };
+	};
+	for (const { name, query, options, marked } of [
+		{ name: "a quote", query: quoteOf(35), options: {}, marked: "p35" },
+		{ name: "a saved highlight", query: quoteOf(35), options: saved(quoteOf(35)), marked: "p35" },
+		{ name: "a saved highlight whose words are gone", query: "Nothing on this page reads like this sentence does.", options: saved("Nothing on this page reads like this sentence does."), marked: null },
+	]) {
+		const small = await measure(40, query, options);
+		const large = await measure(400, query, options);
+		assert.equal(small.marked, marked, `${name}: the right comment is marked`);
+		assert.equal(large.marked, marked, `${name}: the right comment is marked on the long page`);
+		if (!marked) assert.match(large.result.message, /No visible text matched/, `${name}: reported as missing`);
+		for (const counter of ["styles", "boxes", "copies"]) {
+			assert.equal(large.counts[counter], small.counts[counter], `${name}: ten times the comments must not mean more ${counter} (${JSON.stringify(small.counts)} -> ${JSON.stringify(large.counts)})`);
+		}
+	}
+}
+
+async function assertQuoteSearchFindsWhatTheExactPassesMatch() {
+	// The search for places a quote can be reads letters only and may not leave
+	// out a place where one of the exact passes would have matched.
+	const hidden = 'style="display:none"';
+	const cases = [
+		["hidden words inside the quote", `<p id="want">The tide <span ${hidden}>(sort key 0042)</span>turns twice <script>var tide = "turns";</script>every day here.</p>`, "The tide turns twice every day here."],
+		["a footnote marker inside the quote", `<p id="want">Glaciers store most fresh water<sup><a href="#n1">[12]</a></sup> and feed many large rivers.</p>`, "Glaciers store most fresh water and feed many large rivers."],
+		["a footnote marker only the quote has", `<p id="want">Glaciers store most fresh water and feed many large rivers.</p>`, "Glaciers store most fresh water[12] and feed many large rivers."],
+		["a word cut by its markup", `<p id="want"><b>O</b>nce upon a <i>mid</i>night dreary, while I pondered.</p>`, "Once upon a midnight dreary, while I pondered."],
+		["a quote over many pieces", `<p id="want">One <a>two</a> three <em>four <b>five</b></em> six <a>seven</a> eight.</p>`, "two three four five six seven"],
+		["the same words hidden earlier", `<p ${hidden}>The kettle whistled in the empty kitchen.</p><p id="want">The kettle whistled in the empty kitchen.</p>`, "The kettle whistled in the empty kitchen."],
+		["the same words in the menu earlier", `<nav><p>The kettle whistled in the empty kitchen.</p></nav><p id="want">The kettle whistled in the empty kitchen.</p>`, "The kettle whistled in the empty kitchen."],
+		["the same words in a note of Onhand's earlier", `<div data-onhand-note-kind="card"><p>The kettle whistled in the empty kitchen.</p></div><p id="want">The kettle whistled in the empty kitchen.</p>`, "The kettle whistled in the empty kitchen."],
+		["a beginning that is not taken up, then the quote", `<p>The kettle whistled</p><p>in the</p><p id="want">The kettle <b>whistled</b> in the empty kitchen.</p>`, "The kettle whistled in the empty kitchen."],
+		["a table row", `<table><tr><td>Infants</td><td>10 mcg</td></tr><tr id="want"><td>Adults of 19 to 70 years</td><td>15 mcg</td><td>600 IU</td></tr></table>`, "| Adults of 19 to 70 years | 15 mcg | 600 IU |"],
+		["loose text", `<section><div>First card</div><div id="want">Loose words <span>in a bare</span> block of the page.</div></section>`, "Loose words in a bare block of the page."],
+		["typographic letters", `<p id="want">E\ufb03cient of\ufb01ces keep care\u00adful re\u00adcords \u2014 \u201calways\u201d.</p>`, 'Efficient offices keep care\u00adful re\u00adcords - "always".'],
+		["Chinese", `<p>其他文字在这里。</p><p id="want">光合作用将<b>光能</b>转化为化学能，储存在植物细胞中。</p>`, "光合作用将光能转化为化学能，储存在植物细胞中"],
+		["Arabic with and without vowel marks", `<p id="want">الْكِتَابُ الجديد على <b>الطاولة</b> الكبيرة</p>`, "الكتاب الجديد على الطاولة الكبيرة"],
+		["Greek capitals, whose last sigma has two small forms", `<p id="want">Ο ΟΔΥΣΣΕΥ<b>Σ</b> ΓΥΡΙΣΕ ΣΠΙΤΙ ΤΟΥ</p>`, "ο οδυσσευς γυρισε σπιτι του"],
+		["a word in another script that differs", `<p id="want">The old café in 東京 serves cake daily.</p>`, "The old café in 大阪 serves cake daily."],
+		["a short word", `<p>Other.</p><p id="want">Menu 42 %</p>`, "42 %"],
+		["signs without a letter", `<p>Other.</p><p id="want">Next → …</p>`, "→"],
+	];
+	for (const [name, html, query] of cases) {
+		const { dom, toolkit } = await createToolkit(`<main>${html}</main>`);
+		const result = await toolkit.highlightText(query, { scrollIntoView: false, exactOnly: true });
+		const mark = dom.window.document.querySelector("[data-onhand-highlight-kind]:not([data-onhand-note-kind])");
+		assert.ok(mark?.closest("#want") || mark?.querySelector("#want"), `${name}: marked where the words are, not ${mark?.outerHTML}`);
+		assert.ok(result.annotationId, name);
+	}
+
+	// Nested containers hold the same words: the outermost is read first.
+	const nested = await createToolkit(`<ul><li id="outer">Outer words.<ul><li id="inner">The kettle whistled in the empty kitchen.</li></ul></li></ul>`);
+	const first = await nested.toolkit.highlightText("The kettle whistled in the empty kitchen.", { scrollIntoView: false });
+	assert.match(first.matchedText, /^The kettle whistled/);
+	const second = await nested.toolkit.highlightText("The kettle whistled in the empty kitchen.", { scrollIntoView: false, occurrence: 2 }).catch((error) => error);
+	assert.ok(second.annotationId || /No visible text/.test(second.message));
+
+	// Words that are there but not showing are told apart from words that are gone.
+	const tabs = await createToolkit(`<p>Shown.</p><p ${hidden}>The third tab explains the refund rules.</p>`);
+	await assert.rejects(tabs.toolkit.highlightText("The third tab explains the refund rules.", { scrollIntoView: false, exactOnly: true }), /on the page but hidden/);
+}
+
+async function assertFindingElementsNamesOnlyTheBest() {
+	// Naming an element searches the whole page. With a "Reply" under each of
+	// thousands of comments, a click by text took 7 s before anything happened.
+	const replies = (count) => `<main>${Array.from({ length: count }, (_, index) => `<div><p>Comment ${index}</p><a href="#r${index}">Reply${index % 3 ? "" : ` to user ${index}`}</a></div>`).join("")}<button>Reply</button></main>`;
+	const find = async (html, query, options) => {
+		const { dom, toolkit } = await createToolkit(html);
+		return countPageWork(dom, async () => toolkit.findElementsByText(query, options));
+	};
+	const small = await find(replies(30), "reply", {});
+	const large = await find(replies(300), "reply", {});
+	assert.equal(large.result.length, 10);
+	assert.ok(large.result.every((match) => match.text === "Reply"), "a whole match comes before one that only starts with the words");
+	assert.equal(new Set(large.result.map((match) => match.selector)).size, 10, "each under a name of its own");
+	assert.ok(large.counts.searches <= small.counts.searches + 10, `ten times the replies must not mean more searches (${small.counts.searches} -> ${large.counts.searches})`);
+
+	// Two elements under one id share a name, and the better of them has it.
+	const twice = await find(`<main><button id="go">Send the form now</button><button id="go">Send</button><a href="#x">Send it</a></main>`, "send", {});
+	assert.deepEqual(Array.from(twice.result, (match) => match.text), ["Send", "Send it"]);
+
+	const headings = async (count) => {
+		const { dom, toolkit } = await createToolkit(`<main>${Array.from({ length: count }, (_, index) => `<h2>Heading ${index}</h2><p>Text.</p>`).join("")}</main>`);
+		return countPageWork(dom, async () => toolkit.getViewportHeadings({ maxHeadings: 5 }));
+	};
+	const few = await headings(20);
+	const many = await headings(200);
+	assert.equal(many.result.headings.length, 5);
+	assert.ok([many.result.currentHeading, ...many.result.visibleHeadings, ...many.result.upcomingHeadings].every((heading) => heading.selector), "every heading in the answer has its selector");
+	assert.ok(many.counts.searches <= few.counts.searches + 5, `headings that are not in the answer are not named (${few.counts.searches} -> ${many.counts.searches})`);
+}
+
 async function assertTweetTextContainerCanBeHighlightedAcrossNodes() {
 	const target =
 		"current goal: fund better dev hardware, ideally a MacBook, so I can test more AI coding workflows and keep building OSS faster";
@@ -7144,6 +7270,9 @@ async function main() {
 	await assertAnchorOccurrenceBreaksContextTies();
 	await assertAnchorContextRecoversDriftedText();
 	await assertAnchorRecoveryRequiresBothContextSides();
+	await assertQuoteSearchReadsOnlyWhereTheQuoteCanBe();
+	await assertQuoteSearchFindsWhatTheExactPassesMatch();
+	await assertFindingElementsNamesOnlyTheBest();
 	await assertTweetTextContainerCanBeHighlightedAcrossNodes();
 	await assertNestedListHighlightUsesBlockContainer();
 	await assertExactMathSourceModeMatchesRenderedMathJax();

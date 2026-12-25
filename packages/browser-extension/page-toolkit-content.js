@@ -322,8 +322,8 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 
 	const uniqueSelector = (selector, element) => {
 		try {
-			const matches = document.querySelectorAll(selector);
-			return matches.length === 1 && matches[0] === element;
+			// Most tries fail on the page's first match, which is quick to find.
+			return document.querySelector(selector) === element && document.querySelectorAll(selector).length === 1;
 		} catch {
 			return false;
 		}
@@ -661,6 +661,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		const maxResults = Math.max(1, Math.min(50, Number(options.maxResults || 10)));
 		const matches = [];
 		const seen = new Map();
+		const found = [];
 
 		for (const element of getSearchElements(interactiveOnly)) {
 			if (!(element instanceof Element)) continue;
@@ -697,8 +698,16 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 			if (element.tagName.toLowerCase() === "label") bestScore += 10;
 			if (includeHidden || isVisible(element)) bestScore += 5;
 
-			const summary = summarizeElement(element, { matchedBy, score: bestScore });
-			if (!summary.selector) continue;
+			found.push({ element, matchedBy, score: bestScore, textLength: textSources[0][1].slice(0, 200).length });
+		}
+
+		// Naming an element searches the page, and "Reply" can match thousands:
+		// only the best are named. Where a name fits more than one element
+		// (an id used twice), which of them keeps it depends on all of them.
+		const summarize = ({ element, matchedBy, score }) => summarizeElement(element, { matchedBy, score });
+		const best = [...found].sort((a, b) => b.score - a.score || a.textLength - b.textLength).slice(0, maxResults).map(summarize);
+		if (best.length && best.every((summary) => document.querySelectorAll(summary.selector).length === 1)) return best;
+		for (const summary of found.map(summarize)) {
 			const existing = seen.get(summary.selector);
 			if (!existing || existing.score < summary.score) {
 				seen.set(summary.selector, summary);
@@ -3770,7 +3779,73 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		return overlap;
 	};
 
-	const collectHighlightContainers = (queryLower, rawQuery) => {
+	// Which elements can hold a quote word for word, from one walk over the
+	// page's text, so that the exact passes read those and not every container
+	// on the page. The exact passes compare letters and digits at the very
+	// least, and the text they read is the page's text nodes with whole nodes
+	// left out (hidden text, footnote markers, scripts, notes). So wherever one
+	// of them can match, the quote's letters read on from text node to text
+	// node, with whole nodes skipped in between, and that is all this looks
+	// for: which nodes are left out would take a style and a box for each. An
+	// element too many costs one more look; there is never one too few.
+	// "asciiOnly": for a quote whose exact passes compare only its ASCII part.
+	const createQuoteFinder = (asciiOnly) => {
+		const lettersOf = (value) => {
+			if (!/[^\x00-\x7f]/.test(value)) return value.toLowerCase().replace(/[^a-z0-9]+/g, "");
+			// A capital "Σ" becomes "ς" or "σ" by its place in the word, which a
+			// text node on its own does not show.
+			return asciiOnly ? compactHighlightSearchText(value) : wideCompactHighlightSearchText(value).replace(/ς/g, "σ");
+		};
+		let pageLetters = null;
+		const readPageLetters = () => {
+			pageLetters = [];
+			const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+			for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+				const letters = lettersOf(String(node.nodeValue || ""));
+				if (letters) pageLetters.push({ node, letters });
+			}
+			return pageLetters;
+		};
+		// The elements that can hold any of these texts, or null for a text
+		// without letters, which can be anywhere.
+		return (texts) => {
+			const holders = new Set();
+			const addHolders = (first, last) => {
+				let element = first.parentElement;
+				while (element && !element.contains(last)) element = element.parentElement;
+				for (; element && !holders.has(element); element = element.parentElement) holders.add(element);
+			};
+			for (const text of texts) {
+				const wanted = lettersOf(text);
+				if (!wanted) return null;
+				const nodes = pageLetters || readPageLetters();
+				// How many of the wanted letters can have been read so far, each
+				// with the last node such a reading began in: every element that
+				// holds an earlier beginning and the end holds that one too.
+				const begun = new Map();
+				nodes.forEach(({ node, letters }, index) => {
+					if (letters.includes(wanted)) addHolders(node, node);
+					const readOn = [];
+					for (const [length, first] of begun) {
+						if (letters[0] !== wanted[length]) continue;
+						const total = length + letters.length;
+						if (total < wanted.length ? wanted.startsWith(letters, length) : letters.startsWith(wanted.slice(length))) readOn.push([total, first]);
+					}
+					for (const [total, first] of readOn) {
+						if (total >= wanted.length) addHolders(nodes[first].node, node);
+						else begun.set(total, Math.max(first, begun.get(total) ?? 0));
+					}
+					for (let at = letters.indexOf(wanted[0], Math.max(0, letters.length - wanted.length + 1)); at !== -1; at = letters.indexOf(wanted[0], at + 1)) {
+						if (wanted.startsWith(letters.slice(at))) begun.set(letters.length - at, index);
+					}
+				});
+			}
+			return holders;
+		};
+	};
+
+	// "holders" (from the finder above): only these elements are of interest.
+	const collectHighlightContainers = (queryLower, rawQuery, holders = null) => {
 		const root = document.body || document.documentElement;
 		const candidates = [];
 		const querySearch = normalizeHighlightSearchText(rawQuery);
@@ -3780,6 +3855,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		const minimumOverlap = Math.min(2, queryTokens.length);
 		for (const container of root.querySelectorAll(`${ANNOTATION_CONTAINER_SELECTOR}, ${MATH_CONTAINER_SELECTOR}`)) {
 			if (!(container instanceof Element)) continue;
+			if (holders && !holders.has(container)) continue;
 			if (!isVisible(container)) continue;
 			if (isInsideExcludedAnnotationAncestor(container)) continue;
 			if (container.closest('[data-onhand-highlight-kind]')) continue;
@@ -3840,12 +3916,13 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		return groups;
 	};
 
-	const collectLooseTextBlocks = (queries, rawQuery) => {
+	const collectLooseTextBlocks = (queries, rawQuery, holders = null) => {
 		const groups = collectLooseTextGroups();
 		const queryTokens = tokenizeApproximateQuery(rawQuery);
 		const minimumOverlap = Math.min(2, queryTokens.length);
 		const blocks = [];
 		for (const [block, text] of groups) {
+			if (holders && !holders.has(block)) continue;
 			// The joined text is only a cheap filter (spacing-blind where it
 			// can be); the exact passes run on the block's real text map.
 			const holdsQuery =
@@ -3861,9 +3938,10 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 
 	// Text that is in the page but not showing (a collapsed section, an
 	// inactive tab panel): the element holding the quote, or null.
-	const findHiddenHighlightText = (queries) => {
+	const findHiddenHighlightText = (queries, holders = null) => {
 		const groups = collectLooseTextGroups({ includeProseContainers: true });
 		for (const [block, text] of groups) {
+			if (holders && !holders.has(block)) continue;
 			const holdsQuery =
 				(queries.useCompactQuery && compactHighlightSearchText(text).includes(queries.compactQuery)) ||
 				(queries.useWideCompactQuery && wideCompactHighlightSearchText(text).includes(queries.wideCompactQuery)) ||
@@ -3876,11 +3954,14 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 	// Containers for context-anchored recovery: the highlighted text itself has
 	// drifted, so select containers by the anchor's surrounding context instead
 	// of the query.
-	const collectAnchorContextContainers = (compactPrefix, compactSuffix) => {
+	const collectAnchorContextContainers = (compactPrefix, compactSuffix, findHolders) => {
 		const root = document.body || document.documentElement;
 		const candidates = [];
+		const holders = [findHolders([compactPrefix]), findHolders([compactSuffix])];
+		if (holders.some((elements) => !elements.size)) return candidates;
 		for (const container of root.querySelectorAll(`${ANNOTATION_CONTAINER_SELECTOR}, ${MATH_CONTAINER_SELECTOR}`)) {
 			if (!(container instanceof Element)) continue;
+			if (holders.some((elements) => !elements.has(container))) continue;
 			if (!isVisible(container)) continue;
 			if (isInsideExcludedAnnotationAncestor(container)) continue;
 			if (container.closest('[data-onhand-highlight-kind]')) continue;
@@ -5099,6 +5180,11 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		}
 		if (clearExisting) clearAnnotations();
 
+		const findQuoteHolders = createQuoteFinder(useCompactQuery);
+		const quoteHolders = findQuoteHolders(citationStrippedQuery ? [rawQuery, citationStrippedRaw] : [rawQuery]);
+		const quoteIsNowhere = quoteHolders?.size === 0;
+		const exactContainers = collectHighlightContainers(normalizedQuery, rawQuery, quoteHolders);
+
 		// Anchored pass: with a stored text-quote anchor, score every exact
 		// occurrence against its prefix/suffix context and take the best-agreeing
 		// one — this is what lets restore survive repeated text and page edits.
@@ -5106,7 +5192,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		// absent or matches nowhere convincingly.
 		if (htmlAnchor && (htmlAnchor.compactPrefix || htmlAnchor.compactSuffix)) {
 			const anchoredCandidates = [];
-			for (const container of collectHighlightContainers(normalizedQuery, rawQuery)) {
+			for (const container of exactContainers) {
 				const textNodes = collectHighlightTextNodes(container);
 				if (!textNodes.length) continue;
 				const mappedText = buildNormalizedTextMap(textNodes);
@@ -5155,8 +5241,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		}
 
 		let matchIndex = 0;
-		let bestApproximateMatch = null;
-		for (const container of collectHighlightContainers(normalizedQuery, rawQuery)) {
+		for (const container of exactContainers) {
 			const textNodes = collectHighlightTextNodes(container);
 			if (!textNodes.length) continue;
 			const mappedText = buildNormalizedTextMap(textNodes);
@@ -5197,12 +5282,6 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 					searchFrom = foundAt + Math.max(mode.query.length, 1);
 				}
 			}
-
-			const approximate = exactOnly ? null : findBestApproximateHighlightRange(mappedText, rawQuery);
-			if (!approximate) continue;
-			if (!bestApproximateMatch || approximate.score > bestApproximateMatch.score) {
-				bestApproximateMatch = { ...approximate, mappedText, container };
-			}
 		}
 
 		// A request copied from a table row ("Adults 19–70 years 15 mcg (600 IU)",
@@ -5229,6 +5308,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 			// stays fast on pages with large tables.
 			const rowQueryTokens = tokenizeApproximateQuery(rowQueryText || rawQuery);
 			for (const row of document.querySelectorAll("tr")) {
+				if (quoteHolders && !quoteHolders.has(row)) continue;
 				const rowTokens = new Set(tokenizeApproximateQuery(Array.from(row.cells || [], (cell) => cell.textContent || "").join(" ")));
 				if (rowQueryTokens.some((token) => !rowTokens.has(token))) continue;
 				if (!isVisible(row) || row.querySelector("tr") || row.querySelectorAll("td, th").length < 2) continue;
@@ -5300,8 +5380,8 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		// loose text (words set in bare <div>s and <span>s, definition lists,
 		// labels) before any fuzzy match gets to settle for a paragraph that
 		// merely shares some of the quote's words.
-		if (matchIndex === 0 && occurrence === 1) {
-			for (const block of collectLooseTextBlocks(highlightQueries, rawQuery)) {
+		if (matchIndex === 0 && occurrence === 1 && !quoteIsNowhere) {
+			for (const block of collectLooseTextBlocks(highlightQueries, rawQuery, quoteHolders)) {
 				const textNodes = collectHighlightTextNodes(block);
 				if (!textNodes.length) continue;
 				const mappedText = buildNormalizedTextMap(textNodes, { blockBoundaries: true });
@@ -5321,10 +5401,6 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 						anchorContext: extractHighlightAnchorContext(mode.text, foundAt, mode.query.length),
 						anchorOccurrence: occurrence,
 					});
-				}
-				const approximate = exactOnly ? null : findBestApproximateHighlightRange(mappedText, rawQuery);
-				if (approximate && (!bestApproximateMatch || approximate.score > bestApproximateMatch.score)) {
-					bestApproximateMatch = { ...approximate, mappedText, container: block };
 				}
 			}
 		}
@@ -5369,7 +5445,25 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 			});
 		}
 
-		if (!exactOnly && bestApproximateMatch && occurrence === 1) {
+		// Nothing on the page is the quote word for word: take the closest passage.
+		// Any container may hold that one, so this is the pass that reads them all.
+		let bestApproximateMatch = null;
+		if (!exactOnly && occurrence === 1) {
+			const consider = (container, mapOptions) => {
+				const textNodes = collectHighlightTextNodes(container);
+				if (!textNodes.length) return;
+				const mappedText = buildNormalizedTextMap(textNodes, mapOptions);
+				const approximate = findBestApproximateHighlightRange(mappedText, rawQuery);
+				if (approximate && (!bestApproximateMatch || approximate.score > bestApproximateMatch.score)) {
+					bestApproximateMatch = { ...approximate, mappedText, container };
+				}
+			};
+			for (const container of collectHighlightContainers(normalizedQuery, rawQuery)) consider(container);
+			if (matchIndex === 0) {
+				for (const block of collectLooseTextBlocks(highlightQueries, rawQuery)) consider(block, { blockBoundaries: true });
+			}
+		}
+		if (bestApproximateMatch) {
 			const start = bestApproximateMatch.mappedText.positions[bestApproximateMatch.startIndex];
 			const end = bestApproximateMatch.mappedText.positions[bestApproximateMatch.endIndex - 1];
 			if (start && end) {
@@ -5425,7 +5519,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 			const referenceLength = Math.max(compactQuery.length, compactHighlightSearchText(htmlAnchor.exact).length);
 			const maxSpan = Math.max(referenceLength * 2, referenceLength + 24, 16);
 			let bestRecovery = null;
-			for (const container of collectAnchorContextContainers(htmlAnchor.compactPrefix, htmlAnchor.compactSuffix)) {
+			for (const container of collectAnchorContextContainers(htmlAnchor.compactPrefix, htmlAnchor.compactSuffix, useCompactQuery ? findQuoteHolders : createQuoteFinder(true))) {
 				const textNodes = collectHighlightTextNodes(container);
 				if (!textNodes.length) continue;
 				const mappedText = buildNormalizedTextMap(textNodes);
@@ -5477,7 +5571,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		// The words may be in the page but not showing (a collapsed section, an
 		// inactive tab panel). Say so: asking again for the same passage can't
 		// work, and each retry costs the reader a model round.
-		const hiddenBlock = occurrence === 1 ? findHiddenHighlightText(highlightQueries) : null;
+		const hiddenBlock = occurrence === 1 && !quoteIsNowhere ? findHiddenHighlightText(highlightQueries, quoteHolders) : null;
 		if (hiddenBlock) {
 			// A closed <details> is the page's own "show more": open it and look again.
 			const closedDetails = [];
@@ -5733,24 +5827,25 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		const viewportHeight = window.innerHeight;
 		const activationThreshold = Math.max(80, Math.round(viewportHeight * 0.35));
 		const headings = [];
+		const elements = new Map();
 
 		for (const element of document.querySelectorAll("h1, h2, h3, h4, h5, h6")) {
 			if (!(element instanceof Element)) continue;
 			if (!isVisible(element)) continue;
 			const text = getElementText(element);
 			if (!text) continue;
-			const selector = buildSelector(element);
-			if (!selector) continue;
 			const rect = element.getBoundingClientRect();
-			headings.push({
+			const heading = {
 				level: Number(element.tagName.slice(1)) || undefined,
 				tag: element.tagName.toLowerCase(),
-				selector,
+				selector: "",
 				text: text.slice(0, 300),
 				top: rect.top,
 				bottom: rect.bottom,
 				isVisible: rect.bottom > 0 && rect.top < viewportHeight,
-			});
+			};
+			headings.push(heading);
+			elements.set(heading, element);
 		}
 
 		let currentHeading = null;
@@ -5768,10 +5863,10 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		const seen = new Set();
 		for (const heading of [currentHeading, ...visibleHeadings, ...upcomingHeadings]) {
 				if (!heading) continue;
+				heading.selector ||= buildSelector(elements.get(heading));
 				if (seen.has(heading.selector)) continue;
 				seen.add(heading.selector);
-				uniqueNearby.push(heading);
-				if (uniqueNearby.length >= maxHeadings) break;
+				if (uniqueNearby.length < maxHeadings) uniqueNearby.push(heading);
 		}
 
 		return {
