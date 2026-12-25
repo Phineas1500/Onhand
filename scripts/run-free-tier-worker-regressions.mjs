@@ -668,16 +668,17 @@ try {
 		assert.equal((await post("/v1/chat/completions", gzipSync(`${limit} `), "gzip")).status, 413);
 
 		// A body that unpacks to far more than the limit is unpacked no further
-		// than the limit. workerd's unpacker does its work inside the write and
-		// keeps the result, so what counts is how much it is given: this one does
-		// the same, 1,000 bytes for each. (The runtime suite has a real one.)
+		// than the limit. workerd's unpacker works through all it is given and
+		// keeps the result, so what counts is how much that is. This one makes
+		// 1,000 bytes of each and hands them over a turn later: feeding it must
+		// wait for that. (The runtime suite has a real one.)
 		const RealDecompressionStream = globalThis.DecompressionStream;
 		let given = 0;
 		globalThis.DecompressionStream = class {
 			constructor() {
 				let unpacked;
 				this.readable = new ReadableStream({ start(controller) { unpacked = controller; } });
-				this.writable = new WritableStream({ write(chunk) { given += chunk.length; unpacked.enqueue(new Uint8Array(chunk.length * 1000).fill(65)); }, close() { unpacked.close(); } });
+				this.writable = new WritableStream({ write(chunk) { given += chunk.length; setTimeout(() => unpacked.enqueue(new Uint8Array(chunk.length * 1000).fill(65)), 0); }, close() { setTimeout(() => unpacked.close(), 0); } });
 			}
 		};
 		try {
