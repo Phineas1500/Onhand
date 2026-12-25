@@ -95056,6 +95056,28 @@ function pickActiveTab(state2, targetWindowId) {
   }
   return tabs.find((tab) => tab.active && tab.windowFocused) || tabs.find((tab) => tab.active) || tabs[0] || null;
 }
+function shownPageAddress(tab) {
+  const address = String(tab?.nextUrl || tab?.url || "");
+  return (onhandPdfViewerSourceUrl(address) || address).replace(/#[^/]*$/, "");
+}
+var ASKED_TAB_CLOSED_MESSAGE = "The tab you asked about was closed before Onhand had read it.";
+function hostAskedOnTab(host, tabId) {
+  return {
+    ...host,
+    runCommand: async (name, args) => {
+      if (name !== "open_pdf_in_onhand_viewer") return await host.runCommand(name, { tabId, ...args });
+      const left = flattenTabs(await host.snapshotState()).some((tab) => tab.id === tabId ? !tab.active : tab.active && tab.windowFocused);
+      const result = await host.runCommand(name, { tabId, ...args, ...left ? { active: false } : {} });
+      tabId = Number(result?.tab?.id) || tabId;
+      return result;
+    },
+    snapshotState: async (args) => {
+      const state2 = await host.snapshotState(args);
+      if (!flattenTabs(state2).some((tab) => tab.id === tabId)) throw new Error(ASKED_TAB_CLOSED_MESSAGE);
+      return { ...state2, windows: state2.windows.map((entry) => ({ ...entry, tabs: (entry.tabs || []).map((tab) => ({ ...tab, active: tab.id === tabId })) })) };
+    }
+  };
+}
 function isPrivilegedUrl(url) {
   return /^(?:chrome|edge|brave|about):\/\//i.test(String(url || ""));
 }
@@ -100483,6 +100505,7 @@ function createOnhandBrowserRuntime(host) {
       return true;
     }
     if (/daily_request_cap|today's onhand free limit|region_unavailable|unsupported_country_region_territory|onhand free isn't available in your region|the browser is shutting down|extension context invalidated/.test(message)) return true;
+    if (/the tab you asked about was closed|the page you asked about has changed/.test(message)) return true;
     if (/voice needs an openai|runs on your own openai api key|this is a local file tab|asking the reader to choose|this tab is the chrome web store|no saved pages or highlights to restore/.test(message)) return true;
     if (kind !== "runtime_exception") return false;
     if (messageType === "sidebar:submit-prompt" && /already responding|already processing|wait for the current reply/.test(message)) return true;
@@ -105658,10 +105681,22 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
       });
     },
     async submitPrompt(request2) {
-      await endOfAnsweredRequest();
+      const [askedOn] = await Promise.all([
+        activeRequest?.answered && request2?.source !== "live-voice" ? host.snapshotState().then((state2) => pickActiveTab(state2, request2?.targetWindowId)).catch(() => null) : null,
+        endOfAnsweredRequest()
+      ]);
       if (activeRequest || activeAgent || submissionInProgress || sessionTransitionInProgress) throw new Error("Onhand is already responding. Please wait for the current reply to finish.");
       submissionInProgress = true;
       try {
+        if (askedOn) {
+          const tab = flattenTabs(await host.snapshotState()).find((entry) => entry.id === askedOn.id);
+          if (!tab) throw new Error("Not sent: the tab you asked about was closed.");
+          const wasOpening = askedOn.nextUrl || !askedOn.url || askedOn.url === "about:blank";
+          if (!wasOpening && shownPageAddress(tab) !== shownPageAddress(askedOn)) {
+            throw new Error("Not sent: the page you asked about has changed. Send again to ask about the new one.");
+          }
+          request2 = { ...request2, targetWindowId: tab.windowId };
+        }
         const store2 = await loadStore();
         let session = store2.sessions[store2.currentSessionId];
         if (request2.source === "live-voice" && request2.sessionId !== session.id) throw new Error("The voice conversation changed. Start Voice again in this session.");
@@ -105726,7 +105761,8 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
           provisionalAnswerExposed: false
         };
         const requestContext = activeRequest;
-        const preparationHost = requestHostFor(requestContext);
+        const requestHost = requestHostFor(requestContext);
+        const preparationHost = askedOn ? hostAskedOnTab(requestHost, askedOn.id) : requestHost;
         const prepare = (run) => withAbortSignal(requestContext.abortController.signal, run);
         const preparationTiming = {};
         const preparationStartedAt = Date.now();
@@ -105821,6 +105857,7 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
             learningMode
           });
           requestContext.abortController.signal.throwIfAborted();
+          if (browserContextDetails.warning === ASKED_TAB_CLOSED_MESSAGE) throw new Error(ASKED_TAB_CLOSED_MESSAGE);
           for (const feature of askFeatureNames({
             entry: request2?.entry,
             learningMode,
