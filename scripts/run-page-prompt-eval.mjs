@@ -1688,7 +1688,7 @@ async function main() {
 		// Each browser takes the next case when it is done with its last one. The
 		// results keep the order of the plan, whichever browser is faster.
 		let next = 0;
-		await Promise.all(browsers.map(async (browser) => {
+		const ended = await Promise.allSettled(browsers.map(async (browser) => {
 			while (next < runs.length) {
 				const index = next++;
 				const { variant, testCase } = runs[index];
@@ -1702,9 +1702,18 @@ async function main() {
 				console.log(`${status} ${testCase.id} / ${variant.id} score=${result.score.toFixed(3)}${judgeText} highlights=${result.metrics?.highlightCount ?? 0} notes=${result.metrics?.noteCount ?? 0} tabs=${result.metrics?.annotatedTabCount ?? 0} nav=${result.metrics?.navigationCount ?? 0} words=${result.metrics?.replyWordCount ?? 0}`);
 			}
 		}));
+		// Only now: the other browsers finish the case they are on before the
+		// clean-up below switches their model and stops the fixture server.
+		const broken = ended.find((worker) => worker.status === "rejected");
+		if (broken) throw broken.reason;
 	} finally {
-		// The user's previous model may be a custom id the provider list omits.
-		for (const { browser, previousModel } of switched) if (previousModel !== args.model) await setOnhandModel(browser, previousModel, { requireOffered: false });
+		// Each browser is switched back whatever happens to the others. The
+		// user's previous model may be a custom id the provider list omits.
+		await Promise.all(switched.filter(({ previousModel }) => previousModel !== args.model).map(({ browser, previousModel }) =>
+			setOnhandModel(browser, previousModel, { requireOffered: false }).catch((error) => {
+				console.error(`page-prompt-eval: the browser on port ${browser.port} still has ${args.model}, not ${previousModel}: ${error.message}`);
+				process.exitCode = 1;
+			})));
 		await new Promise((resolve) => (fixtureServer ? fixtureServer.server.close(resolve) : resolve()));
 	}
 	const variantSummary = summarizeVariants(results);
