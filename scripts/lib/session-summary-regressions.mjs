@@ -63,6 +63,7 @@ const variedPages = () => [savedPage("page-own", "s11-pages", 2), savedPage("pag
 // looks at every save the suite's runtimes make.
 export function createSessionSaveCheck() {
 	const wrong = [];
+	let compared = 0;
 	return {
 		summarize: null,
 		// One of these for every profile: ids repeat from test to test.
@@ -78,6 +79,7 @@ export function createSessionSaveCheck() {
 					delete summary.learnerState?.mode;
 					const says = JSON.stringify(summary);
 					const before = saved.get(session.id);
+					if (byOnhand && before) compared += 1;
 					if (byOnhand && before && before.says !== says && before.updatedAt === session.updatedAt) wrong.push(`${before.says}\nbecame\n${says}`);
 					saved.set(session.id, { says, updatedAt: session.updatedAt });
 				}
@@ -86,6 +88,7 @@ export function createSessionSaveCheck() {
 			};
 		},
 		finish() {
+			assert.ok(compared, "none of Onhand's saves was looked at");
 			assert.deepEqual(wrong, [], "a save changed what the session's summary says and left updatedAt as it was: set updatedAt = nowIso() before it");
 		},
 	};
