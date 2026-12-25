@@ -70,6 +70,18 @@ async function assertHandedOverSelectionStaysUntilTheReaderClicks() {
 	assert.deepEqual(await selected(), none, "a click while the passage is being marked");
 }
 
+// "This figure" is on a page in view, also when that page has no text or the
+// text read for the question had no room for it.
+function assertPagesInViewAreNamedWithoutTheirText() {
+	const { window } = new JSDOM(["Gone by", "Long ".repeat(500), "", "The figure's page", "Not yet"].map((text, index) => `<div class="page" data-page-number="${index + 1}">${text}</div>`).join(""));
+	window.innerHeight = 900;
+	window.document.querySelectorAll(".page").forEach((page, index) => { page.getBoundingClientRect = () => ({ width: 600, height: 400, top: -450 + index * 420, bottom: -50 + index * 420 }); });
+	const { pdfGetVisibleText } = loadFunctions(["pdfGetVisibleText", "getPdfPages", "visibleEnough", "getPageNumber", "pdfPageText", "normalizeText", "rectToObject"], { window, document: window.document, HTMLElement: window.HTMLElement, sourceUrl: "" });
+	const visible = pdfGetVisibleText({ maxChars: 1800, maxBlocks: 8 });
+	assert.deepEqual(visible.blocks.map((block) => block.pageNumber), [2], "the first page in view fills the text");
+	assert.deepEqual(visible.pagesInView, [2, 3, 4], "a page without text and one left out of it are in view");
+}
+
 // Every page of a long PDF used to be drawn and kept: 883 pages held 5.8 GB of
 // page images, and on a slower computer a highlight ran past its time limit
 // behind that work and behind a walk of every page's text. The viewer now
@@ -1386,6 +1398,7 @@ assertPageRangesParse();
 await assertExtractionCoverage();
 await assertSectionsComeFromBookmarksOrNumberedHeadings();
 await assertHandedOverSelectionStaysUntilTheReaderClicks();
+assertPagesInViewAreNamedWithoutTheirText();
 await assertLongPdfsKeepOnlyNearbyPageImages();
 await assertUnrenderedPagesKeepTextWithoutBeingWalked();
 await assertPageTextsAreReadTogetherAndOnce();

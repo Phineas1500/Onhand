@@ -19894,10 +19894,10 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		const located = inferPdfVisualPageNumberFromBrowserContextDetails(details);
 		const viewerPage = inferPdfVisualPageNumberFromPdfHandoffResult(pdfHandoff);
 		// The reader may have scrolled away from the selected passage since: "this
-		// figure" is on the page they see now.
-		const pagesInView = (Array.isArray(details?.visible?.blocks) ? details.visible.blocks : []).map((block: any) => Number(block?.pageNumber || 0)).filter(Boolean);
-		const passageOutOfView = located?.source === "selection" && pagesInView.length > 0 && !pagesInView.includes(located.pageNumber);
-		const pageLocation = passageOutOfView ? viewerPage || located : located || viewerPage;
+		// figure" is on a page they see now. Only Onhand's viewer says which those are.
+		const pagesInView = details?.visible?.pagesInView;
+		const passageOutOfView = located?.source === "selection" && Array.isArray(pagesInView) && !pagesInView.includes(located.pageNumber);
+		const pageLocation = passageOutOfView ? viewerPage : located || viewerPage;
 		if (!pageLocation?.pageNumber) return null;
 		const commandName = "pdf_capture_page_image";
 		const toolName = "browser_pdf_capture_page_image";

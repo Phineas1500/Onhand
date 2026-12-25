@@ -26981,9 +26981,9 @@ function pdfGetVisibleText(options = {}) {
   const maxChars = Math.max(200, Math.min(2e4, Number(options.maxChars || 6e3) || 6e3));
   const blocks = [];
   let totalChars = 0;
-  for (const page of getPdfPages()) {
+  const pagesInView = getPdfPages().filter((page) => visibleEnough(page.getBoundingClientRect()));
+  for (const page of pagesInView) {
     const rect = page.getBoundingClientRect();
-    if (!visibleEnough(rect)) continue;
     const pageNumber = getPageNumber(page);
     const text2 = pdfPageText(page);
     if (!text2) continue;
@@ -27006,6 +27006,8 @@ function pdfGetVisibleText(options = {}) {
     title: document.title,
     text,
     blocks,
+    // Also the pages without text, and those the text above had no room for.
+    pagesInView: pagesInView.map(getPageNumber),
     viewport: { width: window.innerWidth, height: window.innerHeight, scrollY: window.scrollY }
   };
 }
