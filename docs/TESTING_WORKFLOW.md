@@ -24,7 +24,7 @@ npm test -- --browser zoom      # browser suites, which only run when asked for
 npm test -- --list
 ```
 
-At most three suites run at once on the machine, however many worktrees and agents are testing, and one browser suite. A run that has to wait says so. Do not build the extension in the same worktree while suites run: they read the bundles it rewrites.
+At most three suites run at once on the machine, however many worktrees and agents are testing, and one browser suite. Two runs in the same worktree take turns. A run that has to wait says so. Do not build the extension in the same worktree while suites run: they read the bundles it rewrites.
 
 `npm run test:browser-runtime-regressions` starts a temporary local fixture server. In sandboxed environments it may need permission to bind `127.0.0.1`.
 

@@ -11,9 +11,10 @@
 // same moment, and past a point the suites only make each other miss timeouts.
 // Browser suites take turns, one on the machine at a time.
 //
-// The output of each suite is in tmp/test-logs/<suite>.log, so reading more of
-// it never needs a second run.
+// The output of each suite is in tmp/test-logs/<suite>.log until the next run, so
+// reading more of it never needs a second run.
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { createWriteStream } from "node:fs";
 import { mkdir, readFile } from "node:fs/promises";
 import { createServer } from "node:net";
@@ -26,7 +27,7 @@ const OFFLINE = [
 	"website:verify-analytics", "test:free-tier-worker-regressions", "test:connector-accounts", "test:live-voice-regressions",
 	"test:connector", "test:pdf-viewer-review", "smoke:browser-runtime --ports --json", "test:connector-relay", "test:free-tier-ops-report", "test:weekly-digest",
 	"test:usage-dashboard", "test:agent-runtime-modules", "test:agent-trajectory-eval", "test:routing-probe", "test:raindrop-pilot",
-	"test:preflight", "website:check-markdown", "website:check-fonts", "website:check-seo", "website:check-tools",
+	"test:test-browser", "test:preflight", "website:check-markdown", "website:check-fonts", "website:check-seo", "website:check-tools",
 ];
 const BROWSER = ["test:real-pdf-zoom", "test:real-browser-anchoring", "test:real-runtime-review", "test:real-sidebar-workflows", "test:pdf-highlight-alignment"];
 // The others run without a window unless ONHAND_TEST_BROWSER_FLAGS says otherwise:
@@ -41,6 +42,9 @@ const BROWSER_PLACE = [29420];
 const FAILED_TAIL_LINES = 40;
 const root = fileURLToPath(new URL("..", import.meta.url));
 const logs = new URL("../tmp/test-logs/", import.meta.url);
+// Two runs in one worktree would build over each other's bundles and mix their
+// logs, so the second waits. Its port comes from the worktree's path.
+const WORKTREE_PLACE = [29500 + (createHash("sha256").update(root).digest().readUInt16BE() % 400)];
 
 function hold(port) {
 	return new Promise((resolve, reject) => {
@@ -50,13 +54,13 @@ function hold(port) {
 	});
 }
 
-async function takePlace(ports, name) {
+async function takePlace(ports, waiting) {
 	for (let waited = 0; ; waited += 1) {
 		for (const port of ports) {
 			const release = await hold(port);
 			if (release) return release;
 		}
-		if (waited === 80) console.log(`   …   ${name} is waiting for its turn on this machine`);
+		if (waited === 80) console.log(`   …   ${waiting}`);
 		await new Promise((resolve) => setTimeout(resolve, 250));
 	}
 }
@@ -65,8 +69,8 @@ async function takePlace(ports, name) {
 let queue = Promise.resolve();
 function takeTurn(name) {
 	const turn = queue.then(async () => {
-		const releases = BROWSER.includes(name) ? [await takePlace(BROWSER_PLACE, name)] : [];
-		releases.unshift(await takePlace(PLACES, name));
+		const releases = BROWSER.includes(name) ? [await takePlace(BROWSER_PLACE, `${name} is waiting for another browser suite on this machine`)] : [];
+		releases.unshift(await takePlace(PLACES, `${name} is waiting for its turn on this machine`));
 		return releases;
 	});
 	queue = turn.catch(() => {});
@@ -83,6 +87,7 @@ async function build() {
 	for (const stream of [child.stdout, child.stderr]) stream.setEncoding("utf8").on("data", (text) => { output += text; });
 	const code = await new Promise((resolve) => child.once("close", resolve));
 	running.delete(child);
+	if (stopping) return new Promise(() => {});
 	if (code === 0) return;
 	console.error(`${output.trimEnd()}\n\nThe extension did not build, so no suite was run.`);
 	process.exit(1);
@@ -91,6 +96,7 @@ async function build() {
 async function runSuite(suite) {
 	const [name, ...options] = suite.split(" ");
 	const releases = await takeTurn(name);
+	if (stopping) return new Promise(() => {});
 	const started = performance.now();
 	const file = new URL(`${name.replace(/:/g, "-")}.log`, logs);
 	const log = createWriteStream(file);
@@ -107,6 +113,7 @@ async function runSuite(suite) {
 	});
 	running.delete(child);
 	await new Promise((resolve) => log.end(resolve));
+	if (stopping) return new Promise(() => {});
 	for (const release of releases) await release();
 	console.log(`${failed ? "FAILED" : "passed"}  ${name}  ${seconds(started)}${failed ? `  (${failed})` : ""}`);
 	return { name, failed, file: fileURLToPath(file) };
@@ -128,15 +135,23 @@ if (args.includes("--list")) {
 }
 
 const running = new Set();
+let stopping = false;
 for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]]) {
-	process.once(signal, () => {
-		for (const child of running) child.kill("SIGTERM");
+	// The suites close their browsers first. Until they have ended, this run keeps
+	// its places. A second signal does not wait.
+	process.once(signal, async () => {
+		stopping = true;
+		await Promise.all([...running].map((child) => new Promise((done) => {
+			child.once("close", done);
+			child.kill("SIGTERM");
+		})));
 		process.exit(code);
 	});
 }
 
 await mkdir(logs, { recursive: true });
 const started = performance.now();
+const leaveWorktree = await takePlace(WORKTREE_PLACE, "another run in this worktree has to end first");
 await build();
 const results = await Promise.all(suites.map(runSuite));
 const failures = results.filter((result) => result.failed);
@@ -146,3 +161,4 @@ for (const { name, failed, file } of failures) {
 }
 console.log(`\n${results.length - failures.length} of ${results.length} suites passed in ${seconds(started)}. Full output: tmp/test-logs/`);
 process.exitCode = failures.length ? 1 : 0;
+await leaveWorktree();
