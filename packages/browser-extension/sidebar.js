@@ -8069,6 +8069,12 @@
 			});
 			return;
 		}
+		// The answer is complete, and what is left of its request (the review
+		// snapshot, saving it) does not hold the reader up: the next question waits
+		// for that in the background. Voice goes by the request itself.
+		if (response.state?.activeRequestId && response.state.activeRequestId === response.state.answeredRequestId && !liveVoice) {
+			response.state = { ...response.state, activeRequestId: null };
+		}
 		sidebarConnectionError = "";
 		lastAcceptedSidebarState = response.state;
 		// A session can appear without this panel asking for one (a chat app's

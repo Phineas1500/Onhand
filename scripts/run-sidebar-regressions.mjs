@@ -483,6 +483,34 @@ async function renderSidebar(state, runtimeMessages, options = {}) {
 	return dom;
 }
 
+// The answer is complete while its request still takes the review snapshot and
+// is saved: the reader can go on, and Stop no longer has anything to stop.
+async function assertComposerOpensWhenTheAnswerIsComplete() {
+	const state = createState();
+	state.activeRequestId = state.currentTurnId = "ending";
+	state.status = "Thinking...";
+	state.messages = [
+		{ id: "user:ending", text: "Continue", createdAt: "2026-12-25T12:00:00.000Z" },
+		{ id: "assistant:ending", text: "The whole answer.", pending: false, createdAt: "2026-12-25T12:00:00.000Z" },
+	];
+	const dom = await renderSidebar(state, []);
+	const shadow = dom.window.document.querySelector("#onhand-extension-sidebar-host").shadowRoot;
+	const input = shadow.getElementById("input");
+	const send = shadow.getElementById("sendButton");
+	const poll = () => new Promise((resolve) => setTimeout(resolve, 1000));
+	assert.equal(input.disabled, true, "an answer still being written keeps the composer closed");
+	assert.match(send.textContent, /Stop/);
+	state.answeredRequestId = "an earlier one";
+	await poll();
+	assert.equal(input.disabled, true, "only this request's answer opens it");
+	state.answeredRequestId = "ending";
+	await poll();
+	assert.equal(input.disabled, false);
+	assert.match(send.textContent, /Ask/);
+	assert.match(shadow.querySelector("[data-onhand-turn-id='ending'] .onhand-response").textContent, /The whole answer/, "the answer stays while it is not in the saved turns yet");
+	dom.window.close();
+}
+
 async function assertProgressDistinguishesNewAndReusedSources() {
 	const state = createState();
 	state.turns = [{
@@ -3035,6 +3063,7 @@ async function assertCitationTokenFoldingBridgesInflection() {
 }
 
 await runLiveSidebarRegressions({ renderSidebar, createState });
+await assertComposerOpensWhenTheAnswerIsComplete();
 await runSidebarReviewRegressions({ renderSidebar, createState });
 await runSidebarIncrementalRegressions({ renderSidebar, createState });
 await runSidebarIdleRedrawRegressions({ renderSidebar, createLearningState });

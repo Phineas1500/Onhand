@@ -99854,7 +99854,11 @@ function createOnhandBrowserRuntime(host) {
   let activeRequest = null;
   let submissionInProgress = false;
   let sessionTransitionInProgress = false;
+  async function endOfAnsweredRequest() {
+    while (activeRequest?.answered) await new Promise((resolve) => setTimeout(resolve, 10));
+  }
   async function runSessionTransition(run) {
+    await endOfAnsweredRequest();
     if (activeRequest || activeAgent || submissionInProgress || sessionTransitionInProgress) {
       throw new Error("Wait for the current Onhand operation to finish before changing sessions.");
     }
@@ -100796,6 +100800,7 @@ function createOnhandBrowserRuntime(host) {
       };
     }
     if (input.operation === "begin") {
+      await endOfAnsweredRequest();
       if (activeRequest || activeAgent || submissionInProgress || sessionTransitionInProgress) throw new Error("Onhand is already responding.");
       if (!/^[0-9a-f-]{36}$/i.test(String(input.requestId || ""))) throw new Error("Invalid voice request ID.");
       const prompt = String(input.prompt || "Voice request").slice(0, 2e4);
@@ -102538,6 +102543,8 @@ ${notice}` : text;
     }
     const reply = buildFinalAssistantReply(assistantText, finalError, activeRequest);
     updateAssistantDraft(requestId, reply, { pending: false, error: Boolean(finalError) });
+    activeRequest.answered = true;
+    await publishState({ answeredRequestId: requestId });
     const uncitedMarkRemovals = !finalError && !activeRequest.aborted ? collectUncitedTurnMarkRemovals(activeRequest, reply) : [];
     if (uncitedMarkRemovals.length) {
       const removedIds = new Set(uncitedMarkRemovals.flatMap((entry) => entry.annotationIds));
@@ -104977,6 +104984,7 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
       return await getPublicSettings();
     },
     async signIn(request2 = {}) {
+      await endOfAnsweredRequest();
       if (activeRequest) throw new Error("Wait for the current Onhand reply to finish before changing sign-in.");
       const providerId = String(request2.providerId || "").trim();
       const provider2 = getBrowserOAuthProvider(providerId);
@@ -105024,6 +105032,7 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
       return validateProviderApiKey(providerId, apiKey);
     },
     async removeApiKey(providerId) {
+      await endOfAnsweredRequest();
       if (activeRequest) throw new Error("Wait for the current Onhand reply to finish before changing API keys.");
       const store2 = await loadStore();
       const targetProviderId = normalizeProviderForAuthMode(String(providerId || store2.settings.aiProvider || OPENAI_API_PROVIDER).trim(), "api-key", true);
@@ -105041,6 +105050,7 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
       return await getPublicSettings();
     },
     async signOut(providerId) {
+      await endOfAnsweredRequest();
       if (activeRequest) throw new Error("Wait for the current Onhand reply to finish before changing sign-in.");
       const store2 = await loadStore();
       const targetProviderId = String(providerId || store2.settings.aiProvider || "").trim();
@@ -105309,6 +105319,7 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
       });
     },
     async submitPrompt(request2) {
+      await endOfAnsweredRequest();
       if (activeRequest || activeAgent || submissionInProgress || sessionTransitionInProgress) throw new Error("Onhand is already responding. Please wait for the current reply to finish.");
       submissionInProgress = true;
       try {
