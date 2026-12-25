@@ -14,6 +14,7 @@ import {
 	normalizeLiveTrajectoryTrace,
 	startAgentTrajectoryFixtureServer,
 } from "./lib/agent-trajectory-fixtures.mjs";
+import { keepTestBrowser, startTestBrowser, stopTestBrowser } from "./lib/test-browser.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const CLI = fileURLToPath(new URL("./dump-onhand-sessions.mjs", import.meta.url));
@@ -199,10 +200,10 @@ async function launchIsolatedBrowser(options) {
 	// profile unless --keep-profile explicitly opts into the cached one.
 	if (!options.keepProfile) await rm(options.browserProfile, { recursive: true, force: true });
 	await mkdir(options.browserProfile, { recursive: true });
-	const browser = spawn(
+	const browser = startTestBrowser(
 		browserPath,
+		options.browserProfile,
 		[
-			`--user-data-dir=${options.browserProfile}`,
 			`--load-extension=${EXTENSION_DIR}`,
 			`--disable-extensions-except=${EXTENSION_DIR}`,
 			`--remote-debugging-port=${options.port}`,
@@ -211,7 +212,7 @@ async function launchIsolatedBrowser(options) {
 			"--window-size=1200,1000",
 			"about:blank",
 		],
-		{ stdio: "ignore" },
+		{ keepProfile: true },
 	);
 	await waitForBrowserCdp(options);
 	process.stderr.write(`[trajectory] isolated browser ready on ${options.host}:${options.port} using ${options.browserProfile}\n`);
@@ -732,8 +733,8 @@ async function main() {
 		cdp?.close();
 		await fixture?.close();
 		if (isolatedBrowser) {
-			if (options.keepBrowser) isolatedBrowser.unref();
-			else isolatedBrowser.kill("SIGTERM");
+			if (options.keepBrowser) keepTestBrowser(isolatedBrowser);
+			else await stopTestBrowser(isolatedBrowser);
 		}
 	}
 }

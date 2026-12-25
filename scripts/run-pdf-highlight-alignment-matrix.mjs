@@ -39,7 +39,6 @@
 // where the browser cannot print without one).
 
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
@@ -49,6 +48,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deflateSync, inflateSync } from "node:zlib";
 import WebSocket from "ws";
+import { removeTestProfile, startTestBrowser, stopTestBrowser } from "./lib/test-browser.mjs";
 
 // ONHAND_TEST_EXTENSION_DIR measures another build of the extension, such as a released one.
 const EXT_DIR = process.env.ONHAND_TEST_EXTENSION_DIR || fileURLToPath(new URL("../packages/browser-extension", import.meta.url));
@@ -555,9 +555,8 @@ function greySmoothing(profile) {
 }
 
 function launchBrowser(profile, port, density) {
-	return spawn(findBrowser(), [
+	return startTestBrowser(findBrowser(), profile, [
 		...(HEADLESS ? ["--headless=new"] : []),
-		`--user-data-dir=${profile}`,
 		`--load-extension=${EXT_DIR}`,
 		`--disable-extensions-except=${EXT_DIR}`,
 		`--remote-debugging-port=${port}`,
@@ -575,9 +574,8 @@ function launchBrowser(profile, port, density) {
 		"--font-render-hinting=none",
 		// Nothing here needs the network, and a new profile must not reach Onhand's servers.
 		"--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
-		...String(process.env.ONHAND_TEST_BROWSER_FLAGS || "").split(/\s+/).filter(Boolean),
 		"about:blank",
-	], { stdio: "ignore", detached: false, env: { ...process.env, ...greySmoothing(profile) } });
+	], { env: { ...process.env, ...greySmoothing(profile) } });
 }
 
 class Cdp {
@@ -1132,9 +1130,8 @@ async function main() {
 				}
 			} finally {
 				cdp?.close();
-				browser.kill();
-				await delay(400);
-				await rm(profile, { recursive: true, force: true }).catch(() => {});
+				await stopTestBrowser(browser);
+				await removeTestProfile(profile);
 			}
 		}
 	} finally {
@@ -1167,7 +1164,8 @@ await Promise.race([
 ])
 	.catch((error) => {
 		console.error(`PDF highlight alignment: FAIL — ${error?.stack || error?.message || error}`);
-		process.exitCode = 1;
+		// main() may still be waiting on the browser after a timeout.
+		process.exit(1);
 	})
 	.finally(() => {
 		if (overallTimeout !== null) clearTimeout(overallTimeout);
