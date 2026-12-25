@@ -8,6 +8,7 @@ import { JSDOM } from "jsdom";
 
 const source = await readFile(new URL("../packages/browser-extension/src/pdf-viewer.ts", import.meta.url), "utf8");
 const { code } = await transform(source, { loader: "ts", target: "es2022" });
+const viewerPage = await readFile(new URL("../packages/browser-extension/pdf-viewer.html", import.meta.url), "utf8");
 
 function declaration(name, sourceCode = code) {
 	const match = [...sourceCode.matchAll(/^[ \t]*(?:async )?function ([\w$]+)\(/gm)].find((entry) => entry[1] === name);
@@ -169,6 +170,7 @@ async function assertLongPdfsKeepOnlyNearbyPageImages() {
 	assert.equal(afterJump.includes(1), false, "a far page with nothing on it gives its image back");
 	assert.equal(pageAt(1).querySelector("canvas, .canvasWrapper"), null, "a released page has no image");
 	assert.equal(pageAt(1).querySelector('.textLayer[data-onhand-pdf-text-ready="true"]')?.textContent, "text", "and keeps its text for find-in-page");
+	assert.equal(pageAt(1).querySelector(".textLayer").matches(undrawnTextSelector()), false, "which stays laid out");
 	assert.equal(pageAt(3).contains(mark), true, "the mark is untouched");
 	await new Promise((resolve) => setTimeout(resolve, 0));
 	assert.ok(cleaned.includes(1), "PDF.js is told to drop a released page's fonts and images");
@@ -249,6 +251,67 @@ async function assertLongPdfsKeepOnlyNearbyPageImages() {
 	for (const pageNumber of [...marked, 48, 49, 50, 51, 52]) assert.ok(renderedNumbers().includes(pageNumber), `page ${pageNumber} is kept over the budget`);
 	assert.equal(renderedNumbers().includes(47) || renderedNumbers().includes(53), false, "the unmarked page three away is released");
 	dom.window.close();
+}
+
+// The one rule that leaves the text of undrawn pages without a layout. Firefox
+// lost such pages from a selection, so the rule may not reach it.
+function undrawnTextSelector() {
+	const exceptInFirefox = /@supports not \(-moz-appearance: none\) \{\s*([^{}]+?)\s*\{\s*content-visibility: auto;\s*\}\s*\}/;
+	const [rule, selector] = viewerPage.match(exceptInFirefox) || [];
+	assert.ok(rule, "the text of undrawn pages waits for its layout, but not in Firefox");
+	assert.equal(viewerPage.replace(rule, "").includes("content-visibility"), false, "and no other rule of the page does this");
+	return selector;
+}
+
+function assertOnlyTheTextOfUndrawnPagesWaits() {
+	const { window } = new JSDOM('<section class="page" data-onhand-pdf-pending="true"><div class="textLayer"></div></section>');
+	const text = window.document.querySelector(".textLayer");
+	assert.equal(text.matches(undrawnTextSelector()), true);
+	text.parentElement.removeAttribute("data-onhand-pdf-pending");
+	assert.equal(text.matches(undrawnTextSelector()), false, "the text of a drawn page is laid out");
+	window.close();
+}
+
+// Runs the viewer's own lines that watch the tab, with a clock that the test turns.
+function assertAHiddenTabIsWatchedFromTheStart() {
+	const watchingLines = code.split("\n").filter((line) => /^(?!\s|function ).*\blimitPageImagesWhileHidden\b/.test(line));
+	const openTab = (hidden) => {
+		const { document, Event } = new JSDOM().window;
+		Object.defineProperty(document, "hidden", { get: () => hidden });
+		const timers = new Map();
+		let lastTimer = 0;
+		let fills = 0;
+		const dependencies = {
+			document, scheduleBackgroundFill: () => { fills += 1; },
+			window: { setTimeout(run, delay) { timers.set(++lastTimer, { run, delay }); return lastTimer; }, clearTimeout: (id) => timers.delete(id) },
+			hiddenTabReleaseTimer: null, pageImageLimit: constant("PAGE_IMAGE_MAX_PAGES"),
+			...Object.fromEntries(["PAGE_IMAGE_MAX_PAGES", "PAGE_IMAGE_MIN_PAGES", "HIDDEN_TAB_RELEASE_DELAY_MS"].map((name) => [name, constant(name)])),
+		};
+		const state = new Function(...Object.keys(dependencies), `${declaration("limitPageImagesWhileHidden")}\n${watchingLines.join("\n")}\nreturn () => pageImageLimit;`)(...Object.values(dependencies));
+		return {
+			waits: () => [...timers.values()].map((timer) => timer.delay),
+			limitAndFills: () => [state(), fills],
+			switchTab(value) { hidden = value; document.dispatchEvent(new Event("visibilitychange")); },
+			elapse() { const [[id, timer]] = timers; timers.delete(id); timer.run(); },
+		};
+	};
+
+	const tab = openTab(false);
+	assert.deepEqual(tab.waits(), [], "nothing waits in a tab that is on screen");
+	tab.switchTab(true);
+	assert.deepEqual(tab.waits(), [180000], "a tab that goes behind another one keeps its images for three minutes");
+	tab.switchTab(false);
+	assert.deepEqual([tab.waits(), tab.limitAndFills()], [[], [60, 0]], "and loses none if it is back before that");
+	tab.switchTab(true);
+	tab.elapse();
+	assert.deepEqual(tab.limitAndFills(), [6, 1], "after that it keeps six");
+	tab.switchTab(false);
+	assert.deepEqual(tab.limitAndFills(), [60, 2], "and draws the others again when it is back");
+
+	const openedBehind = openTab(true);
+	assert.deepEqual(openedBehind.waits(), [180000], "a PDF opened in a tab that nobody looks at waits from the start");
+	openedBehind.elapse();
+	assert.deepEqual(openedBehind.limitAndFills(), [6, 1]);
 }
 
 // PDF.js holds on to the decoded pictures and fonts of every page it drew: 330 MB
@@ -1471,6 +1534,8 @@ await assertSectionsComeFromBookmarksOrNumberedHeadings();
 await assertHandedOverSelectionStaysUntilTheReaderClicks();
 assertPagesInViewAreNamedWithoutTheirText();
 await assertLongPdfsKeepOnlyNearbyPageImages();
+assertOnlyTheTextOfUndrawnPagesWaits();
+assertAHiddenTabIsWatchedFromTheStart();
 await assertPdfJsLetsGoWhenDrawingStops();
 await assertUnrenderedPagesKeepTextWithoutBeingWalked();
 await assertPageTextsAreReadTogetherAndOnce();
