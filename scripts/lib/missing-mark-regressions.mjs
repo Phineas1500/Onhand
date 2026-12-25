@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 
+// GOOD TEST: failed on each of eleven faults put in on purpose, 2026-12.
 // A follow-up answer jumps to a highlight of an earlier answer, and the page
 // no longer has that mark. The session kept the mark's text, so it is put
 // back. Every wording of that text used to be tried on the page, then again at

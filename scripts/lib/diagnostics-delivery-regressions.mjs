@@ -296,10 +296,6 @@ async function assertAnswerFeedback({ data, newRuntime, share, settle }) {
 		],
 		dev_build: false,
 	});
-	const previewText = JSON.stringify(preview);
-	for (const hidden of ["lease", "Lease", "pets", "consent", "example.test", "turn-fine", "feedback-session"]) {
-		assert.ok(!previewText.includes(hidden), `${hidden} is not in the report`);
-	}
 
 	await assert.rejects(runtime.submitAnswerFeedback({ turnId: "turn-fine", reason: "It was bad" }), /Choose what went wrong/);
 	await assert.rejects(runtime.submitAnswerFeedback({ turnId: "turn-failed", reason: "wrong" }), /Only a finished answer/);

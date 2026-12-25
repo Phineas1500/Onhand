@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
 
+// GOOD TEST: fails when a method is missing from the Durable Object, 2026-12.
 export async function runLocalWorkerRegressions(modulePath) {
 	const day = new Date().toISOString().slice(0, 10);
 	try {
