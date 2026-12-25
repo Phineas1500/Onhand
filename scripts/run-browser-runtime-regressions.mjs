@@ -11355,48 +11355,6 @@ async function assertSessionReplaySnapshotPayload() {
 	assert.equal(detail.artifact.annotations[0].noteLabel, "Onhand");
 }
 
-async function assertSuccessfulAnnotatedTurnAutoPersistsReviewSnapshot() {
-	installChromeStorageStub();
-	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
-	const host = createReplayHost();
-	const runtime = createOnhandBrowserRuntime(host);
-	await runtime.updateSettings({
-		aiProvider: "onhand-smoke",
-		aiModel: "onhand-smoke-1",
-		aiApiKey: "test",
-		authMode: "api-key",
-	});
-	await runtime.submitPrompt({
-		prompt: "Highlight Alpha smoke content and answer briefly.",
-		displayPrompt: "auto snapshot regression",
-		attachments: [],
-		learningMode: false,
-		targetWindowId: 3,
-	});
-	const completedState = await waitForRuntimeCompletion(runtime);
-	assert.equal(completedState?.activeRequestId, null, "runtime did not complete auto snapshot regression");
-
-	const store = getStoredStore();
-	const session = store.sessions[store.currentSessionId];
-	assert.equal(session.artifactIds.length, 1, "expected successful annotated turn to save one review snapshot");
-	assert.equal(
-		host.calls.some((call) => call.name === "capture_state" && call.args.persist === true && call.args.includeHtml === true && call.args.includeScreenshot === true && call.args.windowId === 3),
-		true,
-	);
-	assert.equal(host.calls.some((call) => call.name === "get_dom" && call.args.windowId === 3), true);
-	assert.equal(host.calls.some((call) => call.name === "capture_screenshot" && call.args.windowId === 3), true);
-
-	const artifacts = globalThis.chrome.storage.local.data.onhandBrowserArtifacts;
-	const artifact = artifacts[session.artifactIds[0]];
-	assert.equal(artifact.sessionId, session.id);
-	assert.match(artifact.label, /^Review snapshot:/);
-	assert.equal(artifact.outerHTML.includes("Replay smoke page"), true);
-	assert.equal(artifact.screenshotDataUrl, "data:image/png;base64,UkVQTEFZ");
-
-	const replay = await runtime.getSessionReplay(session.id);
-	assert.equal(replay.session.artifactCount, 1);
-}
-
 // Review shows a saved picture 220 px high, so a full-size PNG of the window is not kept for it.
 async function assertSavedPictureIsSmall() {
 	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
@@ -11453,6 +11411,48 @@ async function assertSavedPictureIsSmall() {
 	} finally {
 		Object.assign(globalThis, original);
 	}
+}
+
+async function assertSuccessfulAnnotatedTurnAutoPersistsReviewSnapshot() {
+	installChromeStorageStub();
+	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+	const host = createReplayHost();
+	const runtime = createOnhandBrowserRuntime(host);
+	await runtime.updateSettings({
+		aiProvider: "onhand-smoke",
+		aiModel: "onhand-smoke-1",
+		aiApiKey: "test",
+		authMode: "api-key",
+	});
+	await runtime.submitPrompt({
+		prompt: "Highlight Alpha smoke content and answer briefly.",
+		displayPrompt: "auto snapshot regression",
+		attachments: [],
+		learningMode: false,
+		targetWindowId: 3,
+	});
+	const completedState = await waitForRuntimeCompletion(runtime);
+	assert.equal(completedState?.activeRequestId, null, "runtime did not complete auto snapshot regression");
+
+	const store = getStoredStore();
+	const session = store.sessions[store.currentSessionId];
+	assert.equal(session.artifactIds.length, 1, "expected successful annotated turn to save one review snapshot");
+	assert.equal(
+		host.calls.some((call) => call.name === "capture_state" && call.args.persist === true && call.args.includeHtml === true && call.args.includeScreenshot === true && call.args.windowId === 3),
+		true,
+	);
+	assert.equal(host.calls.some((call) => call.name === "get_dom" && call.args.windowId === 3), true);
+	assert.equal(host.calls.some((call) => call.name === "capture_screenshot" && call.args.windowId === 3), true);
+
+	const artifacts = globalThis.chrome.storage.local.data.onhandBrowserArtifacts;
+	const artifact = artifacts[session.artifactIds[0]];
+	assert.equal(artifact.sessionId, session.id);
+	assert.match(artifact.label, /^Review snapshot:/);
+	assert.equal(artifact.outerHTML.includes("Replay smoke page"), true);
+	assert.equal(artifact.screenshotDataUrl, "data:image/png;base64,UkVQTEFZ");
+
+	const replay = await runtime.getSessionReplay(session.id);
+	assert.equal(replay.session.artifactCount, 1);
 }
 
 // The answer is complete before its review snapshot is taken. The panel is told
@@ -15942,9 +15942,9 @@ async function main() {
 	await assertCrossPageLearningSourceActivationOpensMissingPage();
 	await assertTruncatedActionActivationRetriesEllipsislessExactPrefix();
 	await assertRestoreSessionFallsBackToReplayWhenArtifactRestoreFails();
+	await assertSavedPictureIsSmall();
 	await assertSessionReplaySnapshotPayload();
 	await assertSuccessfulAnnotatedTurnAutoPersistsReviewSnapshot();
-	await assertSavedPictureIsSmall();
 	await assertNextQuestionWaitsForTheReviewSnapshot();
 	await assertCompleteAnswerCanBeUsedBeforeItIsRecorded();
 	await assertReplayActionActivationCanTargetSavedSession();
