@@ -195,6 +195,107 @@ export async function runLinkedPdfRegressions() {
 		await wait(100);
 		assert.equal(requests.at(-1).thrownAway, "stopped");
 
+		// Some sites refuse a file while a few others download. Downloads that are
+		// thrown away cost no search a file there, nor one that follows at once.
+		const refusals = {
+			busy: () => new Response("", { status: 503 }),
+			"too-many": () => new Response("", { status: 429 }),
+			forbidden: () => new Response("", { status: 403 }),
+			closed: failures.offline,
+			cut: failures.cutoff,
+		};
+		const siteWithLimit = (name, limit, refusal, { count = 9, arrives = () => 0, lasts = () => 1000 } = {}) => {
+			let going = 0;
+			let asked = 0;
+			return Array.from({ length: count }, (_, index) => serve(`${name}-${index}`, async ({ signal }) => {
+				await wait(arrives(index, asked++));
+				if (going >= limit) return refusal();
+				going += 1;
+				const { answer, release } = held(good);
+				const end = () => { going -= 1; release(); };
+				const timer = setTimeout(end, lasts(index));
+				signal.addEventListener("abort", () => { clearTimeout(timer); end(); });
+				await wait(50);
+				return answer({ signal });
+			}));
+		};
+		for (const limit of [3, 4]) {
+			for (const [name, refusal] of Object.entries(refusals)) {
+				// A new connection takes longer, so one request can overtake another.
+				const site = siteWithLimit(`${name}-${limit}`, limit, refusal, { arrives: (_, asked) => asked % 3 * 100 });
+				// The last file sends no version, so it is read every time.
+				versions.set(site.at(-1).url, {});
+				for (const question of ["first", "second", "third"]) {
+					const answered = await search(site, "entropy surprise", { concurrency: 3 });
+					assert.equal(answered.readableSourceCount, 9, `${question} question, ${name} beyond ${limit} downloads`);
+					// Cut off after the headers, a file whose text is known was not refused.
+					if (name !== "cut") assert.ok(requests.every(({ thrownAway }) => thrownAway !== "started"), "a PDF opened next is not refused either");
+				}
+				await wait(2000);
+			}
+		}
+		// Refused after the last of them has ended, or overtaken by the one that
+		// came on top.
+		const lateRefusal = siteWithLimit("late-refusal", 1, async () => { await wait(1500); return refusals.busy(); }, { count: 2 });
+		const overtaken = siteWithLimit("overtaken", 2, refusals.busy, { count: 3, arrives: (index) => index === 1 ? 300 : 0 });
+		for (const [site, concurrency] of [[lateRefusal, 1], [overtaken, 2]]) {
+			for (const question of ["first", "second"]) {
+				assert.equal((await search(site, "entropy", { concurrency })).readableSourceCount, site.length, `${question} question, ${site[0].title}`);
+			}
+			await wait(2000);
+		}
+		// A site can count the requests in a time instead: eight here, and one more
+		// every 150 ms.
+		let left = 8;
+		let counted = Date.now();
+		const paced = siteWithLimit("paced", 99, null, { count: 12 });
+		for (const { url } of paced) {
+			const answer = files.get(url);
+			files.set(url, (request) => {
+				left = Math.min(8, left + (Date.now() - counted) / 150);
+				counted = Date.now();
+				if (left < 1) return refusals["too-many"]();
+				left -= 1;
+				return answer(request);
+			});
+		}
+		for (const question of ["first", "second", "third"]) {
+			assert.equal((await search(paced, "entropy", { concurrency: 3 })).readableSourceCount, 12, `${question} question, requests counted`);
+		}
+		await wait(2000);
+		// One long download does not hold up the others.
+		const withLong = siteWithLimit("with-long", 3, refusals.busy, { lasts: (index) => index ? 1000 : 12000 });
+		await search(withLong, "entropy", { concurrency: 3 });
+		const besideLong = await search(withLong, "entropy", { concurrency: 3, overallTimeoutMs: 8000 });
+		assert.deepEqual([besideLong.readableSourceCount, besideLong.deadlineExceeded], [9, false]);
+		await wait(10000);
+		// Nobody waits for a file that is not there, too large or no PDF, and one
+		// refused for good is asked for three times.
+		const site = siteWithLimit("open", 99);
+		await search(site, "entropy");
+		const links = {
+			"not-there": [() => new Response("", { status: 404 }), 1],
+			"too-large": [() => new Response(good, { headers: { "content-length": "50000000" } }), 1],
+			"sign-in": [failures["sign-in-page"], 1],
+			"refused-for-good": [refusals.forbidden, 3],
+		};
+		for (const [name, [answer, asks]] of Object.entries(links)) {
+			const link = serve(name, answer, {});
+			const [asked, before] = [Date.now(), requests.length];
+			assert.equal((await search([...site, link], "entropy")).readableSourceCount, 9);
+			assert.equal(requests.slice(before).filter(({ url }) => url === link.url).length, asks, name);
+			assert.equal(Date.now() - asked > 900, asks > 1, `${name}: ${Date.now() - asked} ms`);
+			await wait(2000);
+		}
+		// Whoever waits to ask again leaves at the deadline and asks for nothing more.
+		const slow = siteWithLimit("slow", 4, refusals.busy);
+		await search(slow, "entropy");
+		const outOfTime = await search(slow, "entropy", { overallTimeoutMs: 700 });
+		assert.equal(outOfTime.deadlineExceeded, true);
+		const asksBefore = requests.length;
+		await wait(5000);
+		assert.equal(requests.length, asksBefore, "no file is asked for after the deadline");
+
 		// Two searches at once share a download, and each keeps its own deadline.
 		const shared = held(good);
 		const sharedSource = serve("shared", shared.answer);

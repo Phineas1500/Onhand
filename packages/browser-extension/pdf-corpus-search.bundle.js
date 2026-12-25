@@ -84954,6 +84954,8 @@ async function readResponseBytes(response, controller, maxPdfBytes) {
   return data;
 }
 var activeReads = /* @__PURE__ */ new Map();
+var downloads = /* @__PURE__ */ new Set();
+var thrownAway = /* @__PURE__ */ new Set();
 var keptTexts = /* @__PURE__ */ new Map();
 var keptBytes = 0;
 var PAGE_BREAK = "\f";
@@ -84979,8 +84981,8 @@ function forgetLinkedPdfText() {
   activeReads.clear();
 }
 function startPdfRead(key, source, search) {
-  const read = { controller: new AbortController(), searches: /* @__PURE__ */ new Set(), version: "" };
-  read.pages = readPdfPages(source, search.fetchTimeoutMs, search.maxPdfBytes, read, search.privateWindow ? void 0 : key).then((pages) => {
+  const read = { controller: new AbortController(), searches: /* @__PURE__ */ new Set(), version: "", received: false };
+  read.pages = readPdfPagesInTurn(source, search, read, search.privateWindow ? void 0 : key).then((pages) => {
     if (read.version && activeReads.get(key) === read) keepText(key, pages, read.version);
     return pages;
   }).finally(() => {
@@ -84989,6 +84991,29 @@ function startPdfRead(key, source, search) {
   read.pages.catch(() => {
   });
   return read;
+}
+function track(download, ...sets) {
+  const ended = download.then(() => {
+  }, () => {
+  }).then(() => sets.forEach((set) => set.delete(ended)));
+  sets.forEach((set) => set.add(ended));
+}
+var FINAL_FAILURE = /^HTTP (401|404|410)$|size limit$/;
+async function readPdfPagesInTurn(source, search, read, key) {
+  const { signal } = read.controller;
+  for (let refusals = 0; ; refusals += 1) {
+    while (search.refused && thrownAway.size && (refusals > 1 || downloads.size >= search.concurrency)) await Promise.race(downloads);
+    if (signal.aborted) throw signal.reason;
+    const beside = thrownAway.size;
+    const pages = readPdfPages(source, search.fetchTimeoutMs, search.maxPdfBytes, read, key);
+    track(pages, downloads);
+    try {
+      return await pages;
+    } catch (error) {
+      if (refusals > 1 || read.received || !(beside || thrownAway.size) || FINAL_FAILURE.test(error?.message)) throw error;
+      search.refused = true;
+    }
+  }
 }
 function waitForPdfRead(read, search) {
   const { signal } = search.controller;
@@ -85083,10 +85108,11 @@ async function readPdfPages(source, fetchTimeoutMs, maxPdfBytes, read, key) {
     const kept = key && keptTexts.get(key);
     if (version2 && kept && kept.version === version2) {
       const searchEndsAt = Math.max(...Array.from(read.searches, (search) => search.deadlineAt));
-      void finishDownload(response, controller, maxPdfBytes, Math.min(fetchEndsAt, searchEndsAt));
+      track(finishDownload(response, controller, maxPdfBytes, Math.min(fetchEndsAt, searchEndsAt)), downloads, thrownAway);
       return keptPages(kept);
     }
     const data = await readResponseBytes(response, controller, maxPdfBytes);
+    read.received = true;
     clearTimeout(timeoutId);
     enforceCorpusDeadline();
     if (hasPdfEnd(data)) read.version = version2;
@@ -85143,13 +85169,18 @@ async function searchPdfCorpus(options) {
     deadlineAt: Date.now() + overallTimeoutMs,
     fetchTimeoutMs,
     maxPdfBytes,
-    privateWindow: options.privateWindow === true
+    privateWindow: options.privateWindow === true,
+    concurrency: Math.max(1, Math.min(4, Number(options.concurrency) || 2)),
+    refused: false
   };
   let deadlineExceeded = false;
-  const deadlineId = setTimeout(() => {
-    deadlineExceeded = true;
-    corpusController.abort(new Error("PDF corpus search deadline exceeded"));
-  }, overallTimeoutMs);
+  let deadlineId;
+  const deadline = new Promise((passed) => {
+    deadlineId = setTimeout(() => {
+      corpusController.abort(new Error("PDF corpus search deadline exceeded"));
+      passed();
+    }, overallTimeoutMs);
+  });
   let cursor = 0;
   let searchedSourceCount = 0;
   const worker = async () => {
@@ -85164,11 +85195,12 @@ async function searchPdfCorpus(options) {
     }
   };
   try {
-    await Promise.all(Array.from({ length: Math.max(1, Math.min(4, Number(options.concurrency) || 2)) }, worker));
+    await Promise.all(Array.from({ length: search.concurrency }, worker));
+    deadlineExceeded = corpusController.signal.aborted;
+    if (search.refused) await Promise.race([Promise.all(thrownAway), deadline]);
   } finally {
     clearTimeout(deadlineId);
   }
-  deadlineExceeded = deadlineExceeded || corpusController.signal.aborted;
   return {
     searchedSourceCount,
     readableSourceCount: readable.length,

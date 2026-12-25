@@ -239,12 +239,15 @@ async function readResponseBytes(response: Response, controller: AbortController
 	return data;
 }
 
-type CorpusSearch = { controller: AbortController; deadlineAt: number; fetchTimeoutMs: number; maxPdfBytes: number; privateWindow: boolean };
+type CorpusSearch = { controller: AbortController; deadlineAt: number; fetchTimeoutMs: number; maxPdfBytes: number; privateWindow: boolean; concurrency: number; refused: boolean };
 // One download, and the searches waiting for it.
-type PdfRead = { controller: AbortController; searches: Set<CorpusSearch>; version: string; pages: Promise<PdfCorpusPage[]> };
+type PdfRead = { controller: AbortController; searches: Set<CorpusSearch>; version: string; received: boolean; pages: Promise<PdfCorpusPage[]> };
 type KeptText = { bytes: Uint8Array; version: string; dropTimer: ReturnType<typeof setTimeout> };
 
 const activeReads = new Map<string, PdfRead>();
+// Files being asked for or read, and downloads that are thrown away; then only those.
+const downloads = new Set<Promise<void>>();
+const thrownAway = new Set<Promise<void>>();
 const keptTexts = new Map<string, KeptText>();
 let keptBytes = 0;
 // Between two pages. compactText leaves none of these in a page.
@@ -281,8 +284,8 @@ export function forgetLinkedPdfText() {
 }
 
 function startPdfRead(key: string, source: PdfCorpusSource, search: CorpusSearch) {
-	const read = { controller: new AbortController(), searches: new Set(), version: "" } as PdfRead;
-	read.pages = readPdfPages(source, search.fetchTimeoutMs, search.maxPdfBytes, read, search.privateWindow ? undefined : key).then((pages) => {
+	const read = { controller: new AbortController(), searches: new Set(), version: "", received: false } as PdfRead;
+	read.pages = readPdfPagesInTurn(source, search, read, search.privateWindow ? undefined : key).then((pages) => {
 		if (read.version && activeReads.get(key) === read) keepText(key, pages, read.version);
 		return pages;
 	}).finally(() => {
@@ -291,6 +294,36 @@ function startPdfRead(key: string, source: PdfCorpusSource, search: CorpusSearch
 	// Every search may have left by the time it fails.
 	read.pages.catch(() => {});
 	return read;
+}
+
+function track(download: Promise<unknown>, ...sets: Set<Promise<void>>[]) {
+	const ended = download.then(() => {}, () => {}).then(() => sets.forEach((set) => set.delete(ended)));
+	sets.forEach((set) => set.add(ended));
+}
+
+// Whatever else is running, these fail again.
+const FINAL_FAILURE = /^HTTP (401|404|410)$|size limit$/;
+
+// Some sites refuse a file while several others download, or after many requests
+// at once, and downloads that are thrown away come on top of what a search reads.
+// After such a refusal the search has no more running at a time than if it had to
+// read every file, and asks for that one again; the last time when none is thrown
+// away any more.
+async function readPdfPagesInTurn(source: PdfCorpusSource, search: CorpusSearch, read: PdfRead, key?: string) {
+	const { signal } = read.controller;
+	for (let refusals = 0; ; refusals += 1) {
+		while (search.refused && thrownAway.size && (refusals > 1 || downloads.size >= search.concurrency)) await Promise.race(downloads);
+		if (signal.aborted) throw signal.reason;
+		const beside = thrownAway.size;
+		const pages = readPdfPages(source, search.fetchTimeoutMs, search.maxPdfBytes, read, key);
+		track(pages, downloads);
+		try {
+			return await pages;
+		} catch (error: any) {
+			if (refusals > 1 || read.received || !(beside || thrownAway.size) || FINAL_FAILURE.test(error?.message)) throw error;
+			search.refused = true;
+		}
+	}
 }
 
 // A search that runs out of time leaves; the download stops with the last one.
@@ -406,10 +439,11 @@ async function readPdfPages(source: PdfCorpusSource, fetchTimeoutMs: number, max
 		const kept = key && keptTexts.get(key);
 		if (version && kept && kept.version === version) {
 			const searchEndsAt = Math.max(...Array.from(read.searches, (search) => search.deadlineAt));
-			void finishDownload(response, controller, maxPdfBytes, Math.min(fetchEndsAt, searchEndsAt));
+			track(finishDownload(response, controller, maxPdfBytes, Math.min(fetchEndsAt, searchEndsAt)), downloads, thrownAway);
 			return keptPages(kept);
 		}
 		const data = await readResponseBytes(response, controller, maxPdfBytes);
+		read.received = true;
 		clearTimeout(timeoutId);
 		enforceCorpusDeadline();
 		if (hasPdfEnd(data)) read.version = version;
@@ -484,12 +518,17 @@ export async function searchPdfCorpus(options: {
 		fetchTimeoutMs,
 		maxPdfBytes,
 		privateWindow: options.privateWindow === true,
+		concurrency: Math.max(1, Math.min(4, Number(options.concurrency) || 2)),
+		refused: false,
 	};
 	let deadlineExceeded = false;
-	const deadlineId = setTimeout(() => {
-			deadlineExceeded = true;
+	let deadlineId: ReturnType<typeof setTimeout> | undefined;
+	const deadline = new Promise<void>((passed) => {
+		deadlineId = setTimeout(() => {
 			corpusController.abort(new Error("PDF corpus search deadline exceeded"));
+			passed();
 		}, overallTimeoutMs);
+	});
 	let cursor = 0;
 	let searchedSourceCount = 0;
 	const worker = async () => {
@@ -504,11 +543,13 @@ export async function searchPdfCorpus(options: {
 		}
 	};
 	try {
-		await Promise.all(Array.from({ length: Math.max(1, Math.min(4, Number(options.concurrency) || 2)) }, worker));
+		await Promise.all(Array.from({ length: search.concurrency }, worker));
+		deadlineExceeded = corpusController.signal.aborted;
+		// Such a site would refuse the PDF that is opened next, too.
+		if (search.refused) await Promise.race([Promise.all(thrownAway), deadline]);
 	} finally {
 		clearTimeout(deadlineId);
 	}
-	deadlineExceeded = deadlineExceeded || corpusController.signal.aborted;
 	return {
 		searchedSourceCount,
 		readableSourceCount: readable.length,
