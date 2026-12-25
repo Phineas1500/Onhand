@@ -4509,6 +4509,38 @@ async function assertChangedPageSaysWhatItStillHolds() {
 	assert.equal((await framesHelper({ frames: twoFrames, scripting: () => ({ ...found, failedFrames: 1 }), debuggerRoute: () => found })).answer.complete, false, "a frame that failed to answer");
 	assert.equal((await framesHelper({ frames: [], scripting: () => found, debuggerRoute: () => found })).answer.complete, false, "the frames could not be listed");
 	assert.equal((await framesHelper({ frames: [...twoFrames, { frameId: 12, url: "https://ads.example.test/banner", errorOccurred: true }], scripting: () => found, debuggerRoute: () => found })).answer.complete, true, "a frame that failed to load holds nothing and is not waited for");
+
+	// A frame that is still loading does not answer at all. The page's own
+	// document has by then: its answer is told before the check gives up, with
+	// what only a frame could add marked as unsure.
+	const commandBody = commandSource.slice(commandSource.indexOf("{") + 1, commandSource.lastIndexOf("}"));
+	const askWithSilentFrame = async (items) => {
+		const own = { a: { found: 1 }, b: { found: 0 }, c: { found: 0 } };
+		const helpers = {
+			resolveReadTargetTab: async () => ({ id: 5, url: "https://news.example.test/story" }),
+			simplifyTab: (tab) => tab,
+			canRunPageToolkitOnTab: () => true,
+			isChromeWebStoreUrl: () => false,
+			isGoogleDocsDocumentUrl: () => false,
+			isOnhandPdfViewerLikeUrl: () => false,
+			withTabCommand: (_id, run) => run(),
+			pageMoveForTab: (move) => move,
+			getPageToolkitOptions: async () => ({}),
+			getAllFramesForTab: async () => [{ frameId: 0, url: "https://news.example.test/story" }, { frameId: 3, url: "https://ads.example.test/banner" }],
+			runPageToolkitMethod: async (_id, _method, asked) => ({ items: asked.map(({ key, pieces }) => ({ key, marked: false, found: own[key].found, pieces: pieces.length })), pageMove: { pageMoved: false, pageHeld: "reader" } }),
+			executePageToolkitMethodViaScriptingFrames: () => new Promise(() => {}),
+			executePageToolkitMethodViaGenericWebFrames: async () => { throw new Error("no time is left for the debugger"); },
+			withOperationTimeout: (promise, ms, message) => Promise.race([promise, new Promise((_resolve, reject) => setTimeout(() => reject(new Error(message)), ms))]),
+			chrome: { debugger: {} },
+			SCRIPT_EXECUTION_TIMEOUT_MS: 2500,
+			STILL_SHOWN_COMMAND_TIMEOUT_MS: 2000,
+		};
+		return await new Function(...Object.keys(helpers), `${await loadBackgroundFunction("checkStillShownInFrames")}\nreturn async (args) => {${commandBody}};`)(...Object.values(helpers))({ items, pageMove: { turn: "session-restore", since: 1 } });
+	};
+	const silent = await askWithSilentFrame([{ key: "a", pieces: ["x"], frame: true }, { key: "b", pieces: ["y"], frame: true }, { key: "c", annotationId: "mark-1", pieces: [] }]);
+	assert.equal(silent.known, true, "the page's own answer is not lost with the frame's");
+	assert.equal(silent.pageMove.pageHeld, "reader", "nor that the reader has used the page");
+	assert.deepEqual(silent.items.map(({ key, found, marked, unsure }) => [key, found, marked, unsure === true]), [["a", 1, false, false], ["b", 0, false, true], ["c", 0, false, false]]);
 	assert.match(await readSourceFile("packages/browser-extension/page-toolkit-content.js"), /const checkStillShown = /, "the generated toolkit file carries the check (run npm run build:browser-runtime)");
 	console.log("A page that changed under its address says what it still holds passed");
 }

@@ -281,6 +281,18 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 		assert.deepEqual(calls.filter(isScroll).map(scrolledTo), [0], "it is waited for, not scrolled about");
 		assert.equal(count(calls, isTry), 2 * SENTENCES.length, "each mark is tried again once its text is there");
 	}
+	// Its link leads on to another page after a second, and that one gets its text
+	// after five more.
+	{
+		const opened = Date.now();
+		const showsAt = (_y, page) => {
+			const age = Date.now() - opened;
+			if (age > 1000) page.document = 2;
+			return age > 6000 ? article : age > 1000 ? "Loading" : "One moment";
+		};
+		const { page } = await restore({ marks: marksOf(SENTENCES), showsAt, metrics: () => (Date.now() - opened > 6000 ? TALL : { ...TALL, scrollY: 0, maxY: 0 }), closed: true, readersPage: true });
+		assert.equal(page.restoredAnnotations, SENTENCES.length, "the page it leads to is the one that is waited for");
+	}
 	// The tab goes to another page: that one is not scrolled.
 	{
 		const { page, calls, endedAt } = await restore({
@@ -333,8 +345,10 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 		unsure: (_args, all) => ({ known: true, items: all().items.map((item) => ({ ...item, found: 0, unsure: true })) }),
 	};
 	for (const [name, answer] of Object.entries(doubts)) {
-		const found = await restore({ marks: marksOf([SENTENCES[8]]), showsAt: (y) => (y !== null && y > 5000 ? SENTENCES[8].replace("southern", "tropical") : "Loading"), answer });
+		// Nor can it say whether the mark is still there: the page stays at it.
+		const found = await restore({ marks: marksOf([SENTENCES[8]]), showsAt: (y) => (y !== null && y > 5000 ? SENTENCES[8].replace("southern", "tropical") : "Loading"), answer, list: true });
 		assert.equal(found.page.restoredAnnotations, 1, `${name}: found by a part of it at the place that has it`);
+		assert.equal(found.left.length, 1, "and still marked at the end");
 		const lost = await restore({ marks: marksOf([LOST[0]]), showsAt: () => article, answer });
 		const scrolls = count(lost.calls, isScroll);
 		assert.ok(count(lost.calls, isTry) > scrolls * 5, `${name}: every wording at every place`);

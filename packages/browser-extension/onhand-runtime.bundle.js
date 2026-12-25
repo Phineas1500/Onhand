@@ -91298,6 +91298,8 @@ var LATE_TEXT = {
   place: { every: 150, quiet: 10, more: 2 }
 };
 var LATE_TEXT_LOOKS_PER_PAGE = 200;
+var TRIES_WITHOUT_ANSWER = 22;
+var SILENT_FRAME_LIMIT_MS = 6e4;
 var YOUNG_PAGE_MS = 3e4;
 var STILL_SHOWN_PIECE_WORDS = 7;
 var STILL_SHOWN_PIECE_MIN_WORDS = 4;
@@ -97528,11 +97530,13 @@ function orderedSignificantWordOverlap(proposed, candidate) {
   return previous[right.length] / left.length;
 }
 function readsLikePassage(passage, candidate) {
-  const longWords = (value) => new Set(value.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]{4,}/gu) || []);
-  const wanted = longWords(passage);
-  const offered = longWords(candidate);
+  const wordsOf = (value, least2) => new Set((value.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]+/gu) || []).filter((word) => word.length >= least2));
+  const least = wordsOf(passage, 4).size < 3 ? 1 : 4;
+  const wanted = wordsOf(passage, least);
+  const offered = wordsOf(candidate, least);
   const shared = [...wanted].filter((word) => offered.has(word)).length;
-  if (shared && shared >= Math.min(3, wanted.size) && shared * 2 >= Math.min(wanted.size, offered.size)) return true;
+  const enough = least === 1 ? shared * 4 >= Math.max(wanted.size, offered.size) * 3 : shared * 2 >= Math.min(wanted.size, offered.size);
+  if (shared && shared >= Math.min(3, wanted.size) && enough) return true;
   const letters = (value) => value.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
   const [saved, shown] = [letters(passage), letters(candidate)];
   for (let count = Math.min(saved.length, shown.length); count >= 16; count -= 1) {
@@ -97542,7 +97546,9 @@ function readsLikePassage(passage, candidate) {
 }
 function passageWordPairs(passage) {
   const words = passage.match(/[\p{L}\p{N}]+/gu) || [];
-  const pairs = words.slice(1).map((word, index) => `${words[index]} ${word}`).filter((pair) => pair.length >= 10);
+  const groupsOf = (size) => words.slice(size - 1).map((_word, index) => words.slice(index, index + size).join(" ")).filter((group) => group.length >= 10);
+  const two = groupsOf(2);
+  const pairs = two.length ? two : groupsOf(3);
   const count = Math.min(8, pairs.length);
   return Array.from({ length: count }, (_unused, index) => pairs[Math.floor(index * pairs.length / count)]);
 }
@@ -103363,21 +103369,19 @@ ${notice}` : text;
         failures.push(error2?.message || String(error2));
       }
     }
-    let restoredAnnotations = 0;
-    let recoveredAnnotations = 0;
-    let restoredNotes = 0;
+    const back = /* @__PURE__ */ new Map();
     const targetsByMark = annotations.map(() => []);
     const resultsByMark = annotations.map(() => []);
     await placeSavedMarks(
       tabId,
       annotations.filter((annotation) => String(annotation?.matchedText || "").trim()),
       openedNow,
-      async (annotation, highlighted, again) => {
+      async (annotation, highlighted) => {
         const text = String(annotation.matchedText).trim();
-        if (!again) restoredAnnotations += 1;
         const restoredFallback = String(highlighted?.annotation?.fallback || "");
         const recovered = restoredFallback === "context";
-        if (recovered && !again) recoveredAnnotations += 1;
+        const counted = { recovered, note: false };
+        back.set(annotation, counted);
         resultsByMark[annotations.indexOf(annotation)] = [{
           annotationId: String(annotation?.annotationId || ""),
           matchedText: truncate2(text, 200),
@@ -103403,11 +103407,16 @@ ${notice}` : text;
             label: annotation?.note?.label || "Onhand",
             scrollIntoView: false
           });
-          if (!again) restoredNotes += 1;
+          counted.note = true;
         }
       },
-      (annotation, error2) => {
+      (annotation, error2, takenBack) => {
         const text = String(annotation.matchedText).trim();
+        if (takenBack) {
+          back.delete(annotation);
+          targetsByMark[annotations.indexOf(annotation)] = [];
+          resultsByMark[annotations.indexOf(annotation)] = [];
+        }
         host.log?.("artifact restore highlight failed", artifactEffectiveUrl(artifact), text.slice(0, 60), error2?.message || String(error2));
         failures.push(error2?.message || String(error2));
         resultsByMark[annotations.indexOf(annotation)].push({
@@ -103418,6 +103427,9 @@ ${notice}` : text;
         });
       }
     );
+    const restoredAnnotations = back.size;
+    const recoveredAnnotations = [...back.values()].filter(({ recovered }) => recovered).length;
+    const restoredNotes = [...back.values()].filter(({ note }) => note).length;
     const restoredTargets = targetsByMark.flat();
     const annotationResults = resultsByMark.flat();
     if (annotations.length > 0 && (typeof artifact.page?.scrollY === "number" || typeof artifact.page?.scrollX === "number" || artifact.page?.scrollContainer)) {
@@ -103755,6 +103767,7 @@ ${notice}` : text;
     let lastError = null;
     for (const candidate of candidates) {
       if (replayScanDeadlinePassed(options)) break;
+      if (options.skip?.(candidate)) continue;
       try {
         const result = await host.runCommand("highlight_text", {
           tabId,
@@ -104068,23 +104081,26 @@ ${notice}` : text;
   async function placeSavedMarks(tabId, marks, justOpened, place, miss) {
     const startedAt = Date.now();
     const errors = /* @__PURE__ */ new Map();
-    const placedIds = /* @__PURE__ */ new Map();
+    const takenBack = /* @__PURE__ */ new Set();
+    const placed = /* @__PURE__ */ new Map();
     const optionsFor = (mark) => ({ scrollIntoView: false, pdfAnchor: mark.pdfAnchor, anchor: mark.anchor });
-    const lookFor = (mark, error2, again) => ({
+    const lookFor = (mark, error2, again = "") => ({
       mark,
       wordings: replayWordings(mark.matchedText),
       around: savedMarkSurroundings(mark.anchor),
       pairs: passageWordPairs(mark.matchedText),
       held: /* @__PURE__ */ new Set(),
       pairsHeld: 0,
+      unanswered: 0,
       error: error2,
       again
     });
     const missing = [];
     const put = async (mark, highlighted, again = false) => {
-      placedIds.set(mark, String(highlighted?.annotation?.annotationId || ""));
+      const { annotationId, pageToolkitFrameFallback: by } = highlighted?.annotation || {};
+      placed.set(mark, { id: String(annotationId || ""), inFrame: by?.ok === true && by.frameId !== 0 });
       try {
-        await place(mark, highlighted, again);
+        await place(mark, highlighted);
       } catch (error2) {
         if (!again) errors.set(mark, error2);
       }
@@ -104092,38 +104108,56 @@ ${notice}` : text;
     const tryFor = async (mark, attempt) => {
       const first = await attempt(optionsFor(mark));
       const id = first.result?.annotation?.annotationId;
-      const taken = id && [...placedIds].some(([other, otherId]) => otherId === id && other.matchedText !== mark.matchedText);
-      if (!taken) return first;
+      const taken = id && [...placed].some(([other, { id: otherId }]) => otherId === id && other.matchedText !== mark.matchedText);
+      if (!taken) return { ...first, refused: false };
       const own = await attempt({ ...optionsFor(mark), reuseExisting: false });
-      return own.result || mark.noteText || mark.note?.text ? own : first;
+      if (own.result) return { ...own, refused: false };
+      return mark.noteText || mark.note?.text ? { ...own, refused: true } : { ...first, refused: false };
     };
     let readerMoved = false;
+    let waitedForFrames = 0;
     const look = async (entries, firstLook = false) => {
       const asked = /* @__PURE__ */ new Map();
       for (const { wordings, around, pairs } of entries) {
         for (const text of [...wordings, ...around]) asked.set(text, [text]);
         asked.set(pairs, pairs);
       }
-      const { held, readerMoved: moved } = await countHeldByPage(tabId, asked, startedAt);
+      let since = Date.now();
+      const { held, frameOnly, readerMoved: moved } = await countHeldByPage(tabId, asked, startedAt, waitedForFrames < SILENT_FRAME_LIMIT_MS);
       readerMoved ||= moved;
+      const countWait = () => {
+        waitedForFrames += Date.now() - since;
+        since = Date.now();
+      };
+      if (frameOnly.size) countWait();
       for (const entry of entries) {
         const whole = entry.wordings[0];
-        const here = entry.wordings.filter((wording) => held.get(wording) !== 0);
+        if (entry.wordings.some((wording) => !held.has(wording))) entry.unanswered += 1;
+        const doubted = entry.unanswered <= TRIES_WITHOUT_ANSWER;
+        const here = entry.wordings.filter((wording) => held.has(wording) ? held.get(wording) : doubted);
         const tries = here.filter((wording) => firstLook ? wording !== whole : !entry.held.has(wording) || !held.has(wording));
-        const pairsHeld = held.get(entry.pairs) ?? entry.pairs.length;
+        const pairsHeld = held.get(entry.pairs) ?? (doubted ? entry.pairs.length : 0);
         const edited = pairsHeld > 0 && pairsHeld * 4 >= entry.pairs.length;
         const cameAround = entry.around.every((text) => held.get(text)) && !entry.around.every((text) => entry.held.has(text));
         if (!firstLook && !tries.includes(whole) && (cameAround || edited && pairsHeld > entry.pairsHeld)) tries.unshift(whole);
         if (!firstLook && !tries.length && here.length) tries.push(here[0]);
         entry.held = /* @__PURE__ */ new Set([...here, ...entry.around.filter((text) => held.get(text))]);
         entry.pairsHeld = pairsHeld;
-        let attempt = await tryFor(entry.mark, (options) => tryReplayHighlightCandidates(tabId, tries, options));
-        if (!attempt.result && (tries.length || edited)) {
+        since = Date.now();
+        const skip = (wording) => frameOnly.has(wording) && waitedForFrames + Date.now() - since >= SILENT_FRAME_LIMIT_MS;
+        let attempt = await tryFor(entry.mark, (options) => tryReplayHighlightCandidates(tabId, tries, { ...options, skip }));
+        if (tries.some((wording) => frameOnly.has(wording))) countWait();
+        if (!attempt.result && !attempt.refused && (tries.length || edited)) {
           attempt = await tryFor(entry.mark, (options) => tryVisibleReplayTextCandidates(tabId, entry.mark.matchedText, { ...options, mustReadLike: true }));
         }
-        if (!attempt.result) continue;
+        if (!attempt.result && !attempt.refused) continue;
         missing.splice(missing.indexOf(entry), 1);
-        await put(entry.mark, attempt.result, entry.again);
+        if (attempt.result) {
+          await put(entry.mark, attempt.result, Boolean(entry.again));
+          continue;
+        }
+        errors.set(entry.mark, new Error(`Part of this passage already carries another highlight on this page: ${truncate2(compactActionText(entry.mark.matchedText), 96)}`));
+        if (entry.again) takenBack.add(entry.mark);
       }
     };
     for (const mark of marks) {
@@ -104140,7 +104174,7 @@ ${notice}` : text;
         await put(mark, result);
         continue;
       }
-      missing.push(lookFor(mark, lastError, false));
+      missing.push(lookFor(mark, lastError));
       await look(missing.slice(-1), true);
     }
     const lookForAll = async () => {
@@ -104152,50 +104186,62 @@ ${notice}` : text;
       const trip = await lookThroughPage(tabId, async () => {
         const before = missing.map((entry) => entry.mark);
         await look([...missing]);
-        const now = before.filter((mark) => placedIds.has(mark));
+        const now = before.filter((mark) => placed.has(mark));
         for (const mark of now) found.add(mark);
         return { over: readerMoved || !missing.length, found: now.length > 0 };
       });
       if (!trip || readerMoved) return;
       if (trip.places) await restoreScrollPlaces(tabId, trip.places);
+      let asked = [...placed].filter(([mark, { id }]) => id && !mark.pdfAnchor);
       let dropped = [];
-      for (let looks = LATE_TEXT.place.quiet; (trip.changed || found.size) && looks > 0 && !dropped.length; looks -= 1) {
+      for (let looks = LATE_TEXT.place.quiet; (trip.changed || found.size) && looks > 0 && asked.length && !dropped.length; looks -= 1) {
         await new Promise((resolve) => setTimeout(resolve, LATE_TEXT.place.every));
-        const answer = await marksDroppedByPage(tabId, placedIds, startedAt);
+        const answer = await marksDroppedByPage(tabId, asked, startedAt);
         dropped = answer.dropped;
         readerMoved ||= answer.readerMoved;
+        missing.push(...answer.unsure.map((mark) => lookFor(mark, null, "unsure")));
+        asked = asked.filter(([mark]) => !answer.unsure.includes(mark));
       }
-      if (!dropped.length || readerMoved) return;
-      const at = dropped.some((mark) => found.has(mark)) ? await scrollPageTo(tabId, trip.opened, trip.x, trip.foundAt) : await readPageText(tabId);
-      missing.push(...dropped.map((mark) => lookFor(mark, null, true)));
+      if (readerMoved) return;
+      const again = () => missing.filter((entry) => entry.again);
+      if (again().length) await look(again());
+      missing.push(...dropped.map((mark) => lookFor(mark, null, "dropped")));
+      if (!again().length) return;
+      const at = again().some(({ mark }) => found.has(mark)) ? await scrollPageTo(tabId, trip.opened, trip.x, trip.foundAt) : await readPageText(tabId);
       const lookAgain = async () => {
         await look([...missing]);
-        return !missing.some((entry) => entry.again);
+        return !again().length;
       };
       if (at && !await lookAgain()) await lookForLateText(tabId, at, LATE_TEXT.place, lookAgain);
-      for (const entry of missing.filter(({ again }) => again)) missing.splice(missing.indexOf(entry), 1);
     };
     const page = missing.length ? await readPageText(tabId) : null;
     if (page) {
       const young = justOpened || page.age < YOUNG_PAGE_MS;
-      const first = young ? await lookForLateText(tabId, page, LATE_TEXT.steady, lookForAll) : null;
-      const elsewhere = first?.gone && !justOpened;
-      if (!elsewhere && missing.length && !readerMoved) await goThrough();
-      const noneYet = () => missing.length === marks.length;
-      if (!elsewhere && young && noneYet()) {
+      const first = young ? await lookForLateText(tabId, page, LATE_TEXT.steady, lookForAll, justOpened) : null;
+      const pageNow = async () => {
         const now = await readPageText(tabId);
-        const late = now && now.opened === page.opened ? await lookForLateText(tabId, now, LATE_TEXT.opened, async () => {
+        return now && (justOpened || now.opened === page.opened) ? now : null;
+      };
+      if (!first?.gone && missing.length && !readerMoved) await goThrough();
+      const noneYet = () => !placed.size;
+      if (!first?.gone && young && noneYet()) {
+        const now = await pageNow();
+        const late = now ? await lookForLateText(tabId, now, LATE_TEXT.opened, async () => {
           await lookForAll();
           return !noneYet();
-        }) : null;
+        }, justOpened) : null;
         if (late?.came && missing.length && !readerMoved) await goThrough();
       } else if (readerMoved && missing.length) {
-        const now = await readPageText(tabId);
-        if (now && now.opened === page.opened) await lookForLateText(tabId, now, LATE_TEXT.place, lookForAll);
+        const now = await pageNow();
+        if (now) await lookForLateText(tabId, now, LATE_TEXT.place, lookForAll);
       }
     }
-    for (const { mark, error: error2 } of missing) errors.set(mark, await replayMissingSourceError(tabId, mark.matchedText) || error2);
-    for (const mark of marks) if (errors.has(mark)) miss(mark, errors.get(mark));
+    for (const { mark, error: error2, again } of missing) {
+      if (again === "dropped") continue;
+      if (again) takenBack.add(mark);
+      errors.set(mark, await replayMissingSourceError(tabId, mark.matchedText) || error2 || new Error(`This highlight could not be confirmed on the page: ${truncate2(compactActionText(mark.matchedText), 96)}`));
+    }
+    for (const mark of marks) if (errors.has(mark)) miss(mark, errors.get(mark), takenBack.has(mark));
   }
   async function lookThroughPage(tabId, look) {
     const metrics = await readReplayScrollMetrics(tabId).catch(() => null);
@@ -104221,7 +104267,7 @@ ${notice}` : text;
         };
         if (await lookHere()) return trip;
         if (!patience && (round || index < positions.length - 1)) continue;
-        const late = await lookForLateText(tabId, at, LATE_TEXT.place, lookHere, left);
+        const late = await lookForLateText(tabId, at, LATE_TEXT.place, lookHere, false, left);
         if (late.gone) return null;
         if (late.over) return trip;
         trip.changed ||= late.came;
@@ -104235,7 +104281,7 @@ ${notice}` : text;
     }
     return trip;
   }
-  async function lookForLateText(tabId, from, wait, look, left = { looks: wait.quiet * 2 }) {
+  async function lookForLateText(tabId, from, wait, look, follow = false, left = { looks: wait.quiet * 2 }) {
     let came = false;
     let before = from;
     for (let looks = wait.quiet; looks > 0 && left.looks > 0; looks -= 1) {
@@ -104243,11 +104289,12 @@ ${notice}` : text;
       await new Promise((resolve) => setTimeout(resolve, wait.every));
       const now = await readPageText(tabId);
       if (!now) continue;
-      if (now.opened !== from.opened) return { came, over: true, gone: true };
-      if (!pageTextChanged(before, now)) continue;
+      const another = now.opened !== before.opened;
+      if (another && !follow) return { came, over: true, gone: true };
+      if (!another && !pageTextChanged(before, now)) continue;
       came = true;
       before = now;
-      looks = wait.more + 1;
+      looks = (another ? wait.quiet : wait.more) + 1;
       if (await look()) return { came, over: true, gone: false };
     }
     return { came, over: await look(), gone: false };
@@ -104282,23 +104329,27 @@ ${notice}` : text;
     const quote = anchor?.textQuote;
     return quote?.prefix && quote?.suffix ? [String(quote.prefix), String(quote.suffix)] : [];
   }
-  async function countHeldByPage(tabId, asked, since) {
+  async function countHeldByPage(tabId, asked, since, inFrames) {
     const texts = [...asked].filter(([, pieces]) => pieces.length);
-    const { answers, readerMoved } = await askStillShown(tabId, texts.map(([text, pieces]) => ({ pieces, ...typeof text === "string" ? { markable: true } : {} })), since);
+    const { answers, readerMoved } = await askStillShown(tabId, texts.map(([text, pieces]) => typeof text === "string" ? { pieces, markable: true, frame: inFrames } : { pieces, frame: false }), since);
     const held = /* @__PURE__ */ new Map();
-    for (const [index, answer] of answers) if (Number(answer.pieces) > 0) held.set(texts[index][0], Number(answer.found) || 0);
-    return { held, readerMoved };
+    const frameOnly = /* @__PURE__ */ new Set();
+    for (const [index, answer] of answers) {
+      if (answer.unsure === true) frameOnly.add(texts[index][0]);
+      else if (Number(answer.pieces) > 0) held.set(texts[index][0], Number(answer.found) || 0);
+    }
+    return { held, frameOnly, readerMoved };
   }
-  async function marksDroppedByPage(tabId, placedIds, since) {
-    const placed = [...placedIds].filter(([mark, annotationId]) => annotationId && !mark.pdfAnchor);
-    const { answers, readerMoved } = await askStillShown(tabId, placed.map(([, annotationId]) => ({ annotationId, pieces: [] })), since);
-    return { dropped: placed.filter((_entry, index) => answers.get(index)?.marked === false).map(([mark]) => mark), readerMoved };
+  async function marksDroppedByPage(tabId, placed, since) {
+    const { answers, readerMoved } = await askStillShown(tabId, placed.map(([, { id, inFrame }]) => ({ annotationId: id, pieces: [], frame: inFrame })), since);
+    const marksOf = (found) => placed.filter((_entry, index) => (answers.get(index)?.unsure ? void 0 : answers.get(index)?.marked) === found).map(([mark]) => mark);
+    return { dropped: marksOf(false), unsure: marksOf(void 0), readerMoved };
   }
   async function askStillShown(tabId, items, since) {
     const answers = /* @__PURE__ */ new Map();
     let readerMoved = false;
     for (let start = 0; start < items.length; start += STILL_SHOWN_ITEMS_PER_QUESTION) {
-      const some = items.slice(start, start + STILL_SHOWN_ITEMS_PER_QUESTION).map((item, index) => ({ ...item, key: String(start + index), frame: true }));
+      const some = items.slice(start, start + STILL_SHOWN_ITEMS_PER_QUESTION).map((item, index) => ({ frame: true, ...item, key: String(start + index) }));
       try {
         const answer = await withToolCommandTimeout(
           "check_still_shown",
@@ -104307,7 +104358,7 @@ ${notice}` : text;
         );
         if (answer?.known !== true) continue;
         if (answer.pageMove?.pageHeld === "reader") readerMoved = true;
-        for (const item of answer.items) if (item?.unsure !== true) answers.set(Number(item.key), item);
+        for (const item of answer.items) if (item) answers.set(Number(item.key), item);
       } catch {
       }
     }
@@ -104605,17 +104656,15 @@ ${notice}` : text;
         }
         await noteConnectorTabChat(tabId, session.connector ? connectorLayerKey(session) : "");
       }
-      let restoredAnnotations = 0;
-      let recoveredAnnotations = 0;
-      let restoredNotes = 0;
+      const back = /* @__PURE__ */ new Map();
       const restoredIds = [];
       await placeSavedMarks(
         tabId,
         annotations,
         openedNow,
-        async (annotation, highlighted, again) => {
-          if (!again) restoredAnnotations += 1;
-          if (!again && String(highlighted?.annotation?.fallback || "") === "context") recoveredAnnotations += 1;
+        async (annotation, highlighted) => {
+          const counted = { recovered: String(highlighted?.annotation?.fallback || "") === "context", note: false };
+          back.set(annotation, counted);
           const annotationId = highlighted?.annotation?.annotationId;
           if (annotationId) restoredIds.push(String(annotationId));
           updateSessionReplayActionTargets(session, annotation, tab, highlighted?.annotation);
@@ -104628,10 +104677,11 @@ ${notice}` : text;
               scrollIntoView: false,
               ...annotation.noteFramed ? { framed: true } : {}
             });
-            if (!again) restoredNotes += 1;
+            counted.note = true;
           }
         },
-        (_annotation, error2) => {
+        (annotation, error2, takenBack) => {
+          if (takenBack) back.delete(annotation);
           failures.push(error2?.message || String(error2));
         }
       );
@@ -104641,9 +104691,9 @@ ${notice}` : text;
         tab,
         artifact: buildReplayArtifact(session, targetKey, tab, annotations),
         artifactId: "",
-        restoredAnnotations,
-        recoveredAnnotations,
-        restoredNotes,
+        restoredAnnotations: back.size,
+        recoveredAnnotations: [...back.values()].filter(({ recovered }) => recovered).length,
+        restoredNotes: [...back.values()].filter(({ note }) => note).length,
         failures
       });
     }

@@ -18,10 +18,14 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 
 	// "rows(y, page)": the page's rows with the window at y, each with its own
 	// place ("y") and "html". They are drawn "delay" ms after a scroll, and "page"
-	// keeps what the page knows between two of them.
-	const restore = async ({ rows, marks, delay = 0, height = 8000, begins }) => {
+	// keeps what the page knows between two of them. "frame": a frame of the page
+	// does not answer. A question that has to ask it comes back "unsure", or
+	// ("silent") not at all. With "loading" that takes a while, and so does each
+	// try that misses, as it looks in the frame too. "marksInFrame": the marks are made in a frame, not in
+	// the page's own document.
+	const restore = async ({ rows, marks, delay = 0, height = 8000, begins, frame = "", marksInFrame = false }) => {
 		installChromeStorageStub();
-		const dom = new JSDOM("<!doctype html><html><body><main></main></body></html>", { url: tab.url, pretendToBeVisual: true, runScripts: "outside-only" });
+		const dom = new JSDOM("<!doctype html><html><head><style>* { opacity: 1 }</style></head><body><main></main></body></html>", { url: tab.url, pretendToBeVisual: true, runScripts: "outside-only" });
 		const { window } = dom;
 		const { document } = window;
 		const page = { y: 0, height };
@@ -41,6 +45,9 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 			return { x: 16, y: top, top, left: 16, right: 16 + size.width, bottom: top + size.height, ...size };
 		};
 		let drawing = 0;
+		let silences = 0;
+		let tries = 0;
+		let scrolls = 0;
 		// A row that stays keeps its marks. One that is drawn again has none.
 		const draw = () => {
 			const main = document.querySelector("main");
@@ -58,6 +65,7 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 			const y = Math.max(0, Math.min(page.height - WINDOW, Number(typeof first === "object" ? first.top : top)));
 			if (y === page.y) return;
 			page.y = y;
+			scrolls += 1;
 			clearTimeout(drawing);
 			if (delay) drawing = setTimeout(draw, delay);
 			else draw();
@@ -68,9 +76,23 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 		const commands = {
 			highlight_text: async (args) => {
 				await new Promise((resolve) => setTimeout(resolve, 30));
-				return { annotation: await toolkit.highlightText(args.text, args) };
+				tries += 1;
+				const annotation = await toolkit.highlightText(args.text, args).catch(async (error) => {
+					if (frame === "loading") await new Promise((resolve) => setTimeout(resolve, 12_000));
+					throw error;
+				});
+				return { annotation: marksInFrame ? { ...annotation, pageToolkitFrameFallback: { ok: true, frameId: 4 } } : annotation };
 			},
-			check_still_shown: async (args) => ({ known: true, ...toolkit.checkStillShown(args.items, { pageMove: args.pageMove }) }),
+			check_still_shown: async (args) => {
+				const answer = { known: true, ...toolkit.checkStillShown(args.items, { pageMove: args.pageMove }) };
+				const open = answer.items.filter((item, index) => frame && args.items[index].frame && !item.marked && !item.found);
+				for (const item of open) item.unsure = true;
+				if (frame === "loading" && open.length) await new Promise((resolve) => setTimeout(resolve, 1750));
+				if (frame !== "silent" || !open.length) return answer;
+				silences += 1;
+				await new Promise((resolve) => setTimeout(resolve, 2000));
+				throw new Error("Timed out asking the page what it still shows");
+			},
 			show_note: async (args) => ({ note: await toolkit.showNote(args.annotationId, args.note, args) }),
 			clear_annotations: async () => toolkit.clearAnnotations(),
 			run_js: async (args) => ({ result: await window.eval(args.expression) }),
@@ -91,14 +113,16 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 				...(note ? [{ ...saved, key: `note:saved-${index}`, type: "note", label: "Note", citationText: note }] : []),
 			];
 		});
+		const began = Date.now();
 		const result = (await runtime.restoreSession()).restoredPages[0];
+		const took = Date.now() - began;
 		await new Promise((resolve) => setTimeout(resolve, delay + 100));
 		const plain = (element) => element.textContent.replace(/\s+/g, " ").trim();
 		const shown = [...new Set([...document.querySelectorAll("[data-onhand-highlight-kind]")].map((element) => element.dataset.onhandAnnotationId))]
 			.map((id) => [...document.querySelectorAll(`[data-onhand-annotation-id="${id}"][data-onhand-highlight-kind]`)].map(plain).join(" ").trim());
 		const notes = [...document.querySelectorAll('[data-onhand-note-kind="card"]')].map(plain);
 		window.close();
-		return { result, shown, notes, y: page.y };
+		return { result, shown, notes, y: page.y, silences, scrolls, tries, took };
 	};
 
 	const TEXT = [
@@ -125,6 +149,39 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 		assert.ok(shown.length === 1 && TEXT[5].includes(shown[0].replace(/\.$/, "")), `rows drawn ${delay} ms late: ${shown}`);
 		assert.ok(has(notes, "Who pays."), "with its note");
 		assert.ok(Math.abs(y - 5 * WINDOW) <= 900, `at its place: ${y}`);
+	}
+
+	// The same list on a page with a frame that does not answer (an advert that
+	// is still loading): the mark is in the page's own document, which does.
+	for (const frame of ["unsure", "silent"]) {
+		const { result, shown, notes, y, silences } = await restore({ rows: near, frame, marks: [{ text: TEXT[5], note: "Who pays." }] });
+		assert.equal(result.restoredAnnotations, 1);
+		assert.ok(shown.length === 1 && TEXT[5].includes(shown[0].replace(/\.$/, "")), `a frame is ${frame}: ${shown}`);
+		assert.ok(has(notes, "Who pays."), "with its note");
+		assert.ok(Math.abs(y - 5 * WINDOW) <= 900, `at its place: ${y}`);
+		assert.ok(silences <= 12, `asked where the passage is not, and not about the mark: ${silences}`);
+	}
+	// Two passages are gone from such a page, and one was edited. The frame is not
+	// waited for at every place: a restore ends, and the edited one is found.
+	{
+		const edited = TEXT[2].replace("instruments", "gauges");
+		const page = [...all.filter((row, index) => index !== 2), { y: 2 * WINDOW, html: `<p>${edited}</p>` }];
+		const { result, shown, took, tries } = await restore({ rows: () => page, frame: "loading", marks: [{ text: LOST }, { text: TEXT[2] }, { text: TEXT[6] }, { text: `${LOST} It never came.` }] });
+		assert.equal(result.restoredAnnotations, 2);
+		assert.equal(result.failedCount, 2);
+		assert.ok(has(shown, TEXT[6]) && shown.some((text) => edited.includes(text.replace(/\.$/, ""))), `${shown}`);
+		assert.ok(took < 180_000, `it took ${took} ms and ${tries} tries`);
+	}
+	// Marks in a frame, and nobody can say whether they are still there. The last
+	// one is put back where it was found. The other is not called restored.
+	for (const frame of ["unsure", "silent"]) {
+		const { result, shown, notes } = await restore({ rows: near, frame, marksInFrame: true, marks: [{ text: TEXT[3], note: "The bolt." }, { text: TEXT[6], note: "The hole." }] });
+		assert.equal(shown.length, 1, `${shown}`);
+		assert.ok(TEXT[6].includes(shown[0].replace(/\.$/, "")) && has(notes, "The hole."), `${shown}`);
+		assert.equal(result.restoredAnnotations, 1);
+		assert.equal(result.restoredNotes, 1);
+		assert.equal(result.failedCount, 1);
+		assert.match(result.failures[0], /quadrat/);
 	}
 
 	// A page that is still drawing itself when the restore begins.
@@ -165,6 +222,14 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 		const { shown } = await restore({ rows: (y, page) => ((page.scrolled ||= y > 0) ? [{ y: 2400, html }] : [{ y: 5, html: "<p>Loading</p>" }]), marks: [{ text: "Glaciers hold much fresh water[12] and feed large rivers[13] in summer." }] });
 		assert.deepEqual(shown, ["Glaciers hold much fresh water[12] and feed large rivers[13] in summer."]);
 	}
+	// A short passage without one long word, with its number changed.
+	for (const late of [false, true]) {
+		const row = { y: late ? 2400 : 0, html: `<p>Set the fee to 45 USD per lot.</p><p>${TEXT[0]}</p>` };
+		const { shown } = await restore({ rows: (y, page) => ((page.scrolled ||= !late || y > 0) ? [row] : [{ y: 5, html: "<p>Loading</p>" }]), marks: [{ text: "Set the fee to 40 USD per lot." }] });
+		assert.ok(has(shown, "Set the fee to 45 USD per lot"), `the edited sentence: ${shown}`);
+		const other = await restore({ rows: () => [{ y: 0, html: "<p>Set the bar low for us all. The cost to us per day is not set.</p>" }], marks: [{ text: "Set the fee to 40 USD per lot." }] });
+		assert.deepEqual(other.shown, [], "not another one of short words");
+	}
 	// A table row that comes late, with one cell changed: the page finds it by the others.
 	{
 		const html = "<table><tr><td>Shanghai Tower</td><td>632 m</td><td>2015</td><td>China, updated</td></tr><tr><td>Taipei 101</td><td>508 m</td><td>2004</td><td>Taiwan</td></tr></table>";
@@ -196,6 +261,8 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 		assert.ok(has(shared.notes, "The first."));
 		const own = await restore({ rows: () => [{ y: 0, html }], marks: [marks[0], { ...marks[1], note: "The second." }] });
 		assert.equal(own.result.failedCount, 1);
+		assert.match(own.result.failures[0], /already carries another highlight/, "it is there: the page is not searched for it");
+		assert.equal(own.scrolls, 0);
 		assert.ok(has(own.notes, "The first."));
 	}
 

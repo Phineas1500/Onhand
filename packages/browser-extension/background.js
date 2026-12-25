@@ -12431,20 +12431,21 @@ const STILL_SHOWN_COMMAND_TIMEOUT_MS = 2000;
 // and the browser has a debugger (Chromium), they are asked through it. A frame
 // that failed to load (an ad blocker leaves such frames) shows the browser's own
 // error page: it holds nothing, never answers and is not waited for.
-async function checkStillShownInFrames(tabId, items, toolkitOptions) {
+async function checkStillShownInFrames(tabId, items, toolkitOptions, timeoutMs = SCRIPT_EXECUTION_TIMEOUT_MS) {
+	const until = Date.now() + timeoutMs;
 	const webFrames = (await getAllFramesForTab(tabId)).filter((frame) => /^(?:https?|file):/i.test(String(frame?.url || "")) && frame.errorOccurred !== true).length;
 	let merged = null;
 	try {
 		merged = await withOperationTimeout(
 			executePageToolkitMethodViaScriptingFrames(tabId, "checkStillShown", [items], toolkitOptions),
-			SCRIPT_EXECUTION_TIMEOUT_MS,
+			timeoutMs,
 			"Page toolkit frame scripting timed out: checkStillShown",
 		);
 	} catch {}
-	if (!(Number(merged?.frameCount) > 0) && chrome.debugger) {
+	if (!(Number(merged?.frameCount) > 0) && chrome.debugger && until - Date.now() > 100) {
 		merged = await withOperationTimeout(
 			executePageToolkitMethodViaGenericWebFrames(tabId, "checkStillShown", [items], toolkitOptions),
-			SCRIPT_EXECUTION_TIMEOUT_MS,
+			until - Date.now(),
 			"Page toolkit debugger-frame timed out: checkStillShown",
 		);
 	}
@@ -17712,6 +17713,7 @@ async function handleCommandInner(name, args = {}) {
 			return await withTabCommand(tab.id, () =>
 				withOperationTimeout(
 					(async () => {
+						const askedAt = Date.now();
 						// By the route every page tool takes. A bare scripting call
 						// builds the toolkit with eval, which Chromium refuses to an
 						// extension's page scripts: every answer was then "unknown".
@@ -17726,7 +17728,10 @@ async function handleCommandInner(name, args = {}) {
 						const mayBeGone = (item) => !item || (item.marked !== true && Number(item.found) === 0);
 						const askFrames = items.filter((item) => item.frame && mayBeGone(answers.get(item.key)));
 						if (askFrames.length) {
-							const frames = await checkStillShownInFrames(tab.id, askFrames, await getPageToolkitOptions(tab)).catch(() => null);
+							// A frame that is still loading may not answer for a long
+							// time. What the page's own document said is then still told.
+							const left = STILL_SHOWN_COMMAND_TIMEOUT_MS - 250 - (Date.now() - askedAt);
+							const frames = await checkStillShownInFrames(tab.id, askFrames, await getPageToolkitOptions(tab), left).catch(() => null);
 							for (const item of askFrames) {
 								const own = answers.get(item.key) || { key: item.key, marked: false, found: 0, pieces: item.pieces.length };
 								const framed = frames?.complete ? frames.items.find((entry) => entry?.key === item.key) : null;
