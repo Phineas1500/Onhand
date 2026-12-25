@@ -22,6 +22,7 @@ import { runStaleHighlightRegressions } from "./lib/stale-highlight-regressions.
 import { runChangedPageRegressions } from "./lib/changed-page-regressions.mjs";
 import { runMissedQuoteRegressions } from "./lib/missed-quote-regressions.mjs";
 import { runMissingMarkRegressions } from "./lib/missing-mark-regressions.mjs";
+import { runRepeatedTextWorkRegressions } from "./lib/repeated-text-work-regressions.mjs";
 import assert from "node:assert/strict";
 import { getModels } from "@earendil-works/pi-ai/compat";
 import { startFixtureServer } from "./serve-browser-runtime-fixture.mjs";
@@ -1966,6 +1967,7 @@ async function assertSentryDiagnosticsGateAndScrub() {
 			'400: {"error":{"message":"Private provider echo","code":"invalid_request_error"}}',
 			"Lookup failed for “curly private words” today",
 			"No visible PDF text matched: private pdf words",
+			"Lookup failed for reader.one@example.org%2Creader.two@example.org",
 		];
 		fetchCalls.length = 0;
 		for (const message of leakyMessages) {
@@ -1983,7 +1985,8 @@ async function assertSentryDiagnosticsGateAndScrub() {
 		}
 		assert.equal(sentryCalls().length, leakyMessages.length, "every leaky message should still reach Sentry, redacted");
 		const leakyPayload = sentryCalls().map((call) => call.body).join("\n");
-		assert.doesNotMatch(leakyPayload, /Krebs|photosynthesis|Global distribution|Private Lecture|Private provider echo|curly private|private pdf words/i);
+		assert.doesNotMatch(leakyPayload, /Krebs|photosynthesis|Global distribution|Private Lecture|Private provider echo|curly private|private pdf words|reader\.(?:one|two)/i);
+		assert.match(leakyPayload, /Lookup failed for \[redacted_email\]\[redacted_email\]/);
 		assert.match(leakyPayload, /No image or figure matched \[redacted text\]/);
 		assert.match(leakyPayload, /No visible PDF text matched: \[redacted text\]/);
 		assert.match(leakyPayload, /invalid_request_error/, "JSON error codes should survive quote redaction");
@@ -15992,6 +15995,7 @@ async function main() {
 	await runChangedPageRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion, getStoredStore });
 	await runMissedQuoteRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
 	await runMissingMarkRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
+	await runRepeatedTextWorkRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
 	await assertPreparationCanBeStoppedWithoutLateContinuation();
 	await assertColdSubmissionAndSessionTransitionsAreExclusive();
 	await assertStorageFailuresDoNotWedgeRequests();
