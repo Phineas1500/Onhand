@@ -70,17 +70,21 @@ jobs:
       - name: Emit Chrome acceptance plan
         run: npm run acceptance:chrome -- --suite=all --run-id=ci-${{ github.run_id }} --json
 
-  # The PDF alignment matrix takes longer than everything else together, so
-  # each of its two documents has a job. The lighter one also runs the side
-  # panel workflows.
+  # The side panel workflows, and the PDF alignment matrix with a job for each
+  # of its two documents. In one job they took longer than everything else.
   browser-workflows:
-    name: browser-workflows (${{ matrix.document }})
+    name: browser-workflows (${{ matrix.part }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        document: [standard, printed]
+        part: [side panel, PDF standard, PDF printed]
+        include:
+          - part: PDF standard
+            document: standard
+          - part: PDF printed
+            document: printed
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -100,7 +104,7 @@ jobs:
           install-dependencies: false
 
       - name: Test native sidebar, PDF citations, scrolling, and restart
-        if: matrix.document == 'standard'
+        if: ${{ !matrix.document }}
         run: xvfb-run -a npm run test:real-sidebar-workflows
         env:
           ONHAND_TEST_BROWSER: ${{ steps.chrome.outputs.chrome-path }}
@@ -112,6 +116,7 @@ jobs:
 
       # Headless, so no Xvfb. The pictures land with the evidence saved below.
       - name: Measure PDF highlight alignment
+        if: matrix.document
         run: npm run test:pdf-highlight-alignment -- --document ${{ matrix.document }} --out tmp/browser-workflows/pdf-highlight-alignment
         env:
           ONHAND_TEST_BROWSER: ${{ steps.chrome.outputs.chrome-path }}
@@ -121,6 +126,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: browser-workflows-${{ github.run_id }}-${{ matrix.document }}
+          name: browser-workflows-${{ github.run_id }}-${{ matrix.document || 'side-panel' }}
           path: tmp/browser-workflows
           if-no-files-found: warn
