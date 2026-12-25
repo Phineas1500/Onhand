@@ -217,7 +217,6 @@ async function assertPdfJsLetsGoWhenDrawingStops() {
 		// PDF.js refuses when a page began to draw after it was asked.
 		pdfDocument: { cleanup: async () => { cleanups += 1; throw new Error("Page 1 is currently rendering."); } },
 	};
-	const viewer = loadFunctions(["isPendingPage", "ensurePageRendered", "scheduleIdleCleanup"], dependencies);
 	const elapse = async () => {
 		const [[id, timer]] = timers;
 		timers.delete(id);
@@ -225,17 +224,20 @@ async function assertPdfJsLetsGoWhenDrawingStops() {
 		timer.run();
 		await new Promise((resolve) => setTimeout(resolve, 0));
 	};
+	const names = ["isPendingPage", "ensurePageRendered", "scheduleIdleCleanup"];
+	const viewer = loadFunctions(names, dependencies);
 	await viewer.ensurePageRendered(1);
 	await viewer.ensurePageRendered(2);
 	assert.equal(timers.size, 1, "the time runs from the last page drawn");
-	for (const busy of [dependencies.pageRenderPromises, dependencies.pageTextReads]) {
-		busy.set(3, Promise.resolve());
-		await elapse();
-		assert.deepEqual([cleanups, timers.size], [0, 1], "while a page is drawn or read the clean-up is put off");
-		busy.clear();
-	}
 	await elapse();
 	assert.deepEqual([cleanups, timers.size], [1, 0], "then it runs once, and not again until something is drawn");
+
+	for (const busy of [{ pageRenderPromises: new Map([[3, null]]) }, { pageTextReads: new Map([[3, null]]) }, { textFillSequence: 1 }, { activeToolkitCommands: 1 }]) {
+		loadFunctions(names, { ...dependencies, ...busy }).scheduleIdleCleanup();
+		await elapse();
+		assert.deepEqual([cleanups, timers.size], [1, 1], `it is put off while a page is drawn or read, or a tool runs: ${Object.keys(busy)}`);
+		timers.clear();
+	}
 }
 
 // Pages without an image get their text layer, built from one read of the
