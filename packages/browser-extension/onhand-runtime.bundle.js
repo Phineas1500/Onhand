@@ -94803,37 +94803,37 @@ async function compressImageDataUrlForFreeTier(dataUrl) {
     }
   }
 }
-async function jpegDullsColors(image, width, height, jpegDataUrl) {
-  const jpeg = await loadImageForFreeTierCompression(jpegDataUrl);
-  try {
-    const context = new OffscreenCanvas(width, height).getContext("2d", { willReadFrequently: true });
-    context.fillStyle = "#fff";
-    context.fillRect(0, 0, width, height);
-    context.drawImage(image, 0, 0, width, height);
-    context.globalCompositeOperation = "difference";
-    context.drawImage(jpeg, 0, 0);
-    const { data } = context.getImageData(0, 0, width, height);
-    let dulled = 0;
-    for (let index = 0; index < data.length; index += 4) {
-      if (data[index] > 80 || data[index + 1] > 80 || data[index + 2] > 80) dulled += 1;
-    }
-    return dulled > 100;
-  } finally {
-    jpeg?.close?.();
+async function jpegDullsColors(context, width, height, blob) {
+  const jpeg = await createImageBitmap(blob);
+  context.globalCompositeOperation = "difference";
+  context.drawImage(jpeg, 0, 0);
+  jpeg.close();
+  const { data } = context.getImageData(0, 0, width, height);
+  let dulled = 0;
+  for (let index = 0; index < data.length; index += 4) {
+    if (data[index] > 80 || data[index + 1] > 80 || data[index + 2] > 80) dulled += 1;
   }
+  return dulled > 100;
 }
 async function shrinkImageDataUrl(dataUrl, maxEdge = Infinity) {
   const png = /^data:image\/png;/i.test(dataUrl);
   if (!png && !(Number.isFinite(maxEdge) && /^data:image\/jpe?g;/i.test(dataUrl))) return dataUrl;
-  if (dataUrlBase64Length(dataUrl) <= MODEL_IMAGE_SMALL_BASE64_CHARS) return dataUrl;
+  const size = dataUrlBase64Length(dataUrl);
+  if (size <= MODEL_IMAGE_SMALL_BASE64_CHARS) return dataUrl;
   const image = await loadImageForFreeTierCompression(dataUrl);
   try {
     const dimensions = scaledImageDimensions(image?.width, image?.height, maxEdge);
     if (!dimensions || !png && dimensions.width === image.width) return dataUrl;
-    const jpeg = await encodeImageAsJpegDataUrl(image, dimensions.width, dimensions.height, MODEL_IMAGE_JPEG_QUALITY);
-    if (!jpeg || jpeg.length > (png ? dataUrl.length / 2 : dataUrl.length)) return dataUrl;
-    const exact = png && dataUrl.length <= MODEL_IMAGE_EXACT_BASE64_CHARS && await jpegDullsColors(image, dimensions.width, dimensions.height, jpeg);
-    return exact ? dataUrl : jpeg;
+    const { width, height } = dimensions;
+    const canvas = new OffscreenCanvas(width, height);
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    context.fillStyle = "#fff";
+    context.fillRect(0, 0, width, height);
+    context.drawImage(image, 0, 0, width, height);
+    const jpeg = await canvas.convertToBlob({ type: "image/jpeg", quality: MODEL_IMAGE_JPEG_QUALITY });
+    if (jpeg.size * 4 / 3 > (png ? size / 2 : size)) return dataUrl;
+    if (png && size <= MODEL_IMAGE_EXACT_BASE64_CHARS && await jpegDullsColors(context, width, height, jpeg)) return dataUrl;
+    return await blobToDataUrl(jpeg);
   } finally {
     image?.close?.();
   }

@@ -10365,24 +10365,18 @@ async function compressImageDataUrlForFreeTier(dataUrl: string) {
 
 // JPEG stores colours at half the resolution, which turns the thin red line of a chart brown.
 // True when that shows. Photos, scans, black print and links stay well below these numbers.
-async function jpegDullsColors(image: any, width: number, height: number, jpegDataUrl: string) {
-	const jpeg = await loadImageForFreeTierCompression(jpegDataUrl);
-	try {
-		const context: any = new OffscreenCanvas(width, height).getContext("2d", { willReadFrequently: true });
-		context.fillStyle = "#fff";
-		context.fillRect(0, 0, width, height);
-		context.drawImage(image, 0, 0, width, height);
-		context.globalCompositeOperation = "difference";
-		context.drawImage(jpeg, 0, 0);
-		const { data } = context.getImageData(0, 0, width, height);
-		let dulled = 0;
-		for (let index = 0; index < data.length; index += 4) {
-			if (data[index] > 80 || data[index + 1] > 80 || data[index + 2] > 80) dulled += 1;
-		}
-		return dulled > 100;
-	} finally {
-		jpeg?.close?.();
+// The context holds the picture; the comparison is drawn over it.
+async function jpegDullsColors(context: any, width: number, height: number, blob: Blob) {
+	const jpeg = await createImageBitmap(blob);
+	context.globalCompositeOperation = "difference";
+	context.drawImage(jpeg, 0, 0);
+	jpeg.close();
+	const { data } = context.getImageData(0, 0, width, height);
+	let dulled = 0;
+	for (let index = 0; index < data.length; index += 4) {
+		if (data[index] > 80 || data[index + 1] > 80 || data[index + 2] > 80) dulled += 1;
 	}
+	return dulled > 100;
 }
 
 // The same picture in a smaller file: a large PNG as a JPEG with every pixel. A picture that is a
@@ -10390,15 +10384,22 @@ async function jpegDullsColors(image: any, width: number, height: number, jpegDa
 async function shrinkImageDataUrl(dataUrl: string, maxEdge = Infinity) {
 	const png = /^data:image\/png;/i.test(dataUrl);
 	if (!png && !(Number.isFinite(maxEdge) && /^data:image\/jpe?g;/i.test(dataUrl))) return dataUrl;
-	if (dataUrlBase64Length(dataUrl) <= MODEL_IMAGE_SMALL_BASE64_CHARS) return dataUrl;
+	const size = dataUrlBase64Length(dataUrl);
+	if (size <= MODEL_IMAGE_SMALL_BASE64_CHARS) return dataUrl;
 	const image = await loadImageForFreeTierCompression(dataUrl);
 	try {
 		const dimensions = scaledImageDimensions(image?.width, image?.height, maxEdge);
 		if (!dimensions || (!png && dimensions.width === image.width)) return dataUrl;
-		const jpeg = await encodeImageAsJpegDataUrl(image, dimensions.width, dimensions.height, MODEL_IMAGE_JPEG_QUALITY);
-		if (!jpeg || jpeg.length > (png ? dataUrl.length / 2 : dataUrl.length)) return dataUrl;
-		const exact = png && dataUrl.length <= MODEL_IMAGE_EXACT_BASE64_CHARS && (await jpegDullsColors(image, dimensions.width, dimensions.height, jpeg));
-		return exact ? dataUrl : jpeg;
+		const { width, height } = dimensions;
+		const canvas = new OffscreenCanvas(width, height);
+		const context: any = canvas.getContext("2d", { willReadFrequently: true });
+		context.fillStyle = "#fff";
+		context.fillRect(0, 0, width, height);
+		context.drawImage(image, 0, 0, width, height);
+		const jpeg = await canvas.convertToBlob({ type: "image/jpeg", quality: MODEL_IMAGE_JPEG_QUALITY });
+		if ((jpeg.size * 4) / 3 > (png ? size / 2 : size)) return dataUrl;
+		if (png && size <= MODEL_IMAGE_EXACT_BASE64_CHARS && (await jpegDullsColors(context, width, height, jpeg))) return dataUrl;
+		return await blobToDataUrl(jpeg);
 	} finally {
 		image?.close?.();
 	}
