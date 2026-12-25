@@ -84744,6 +84744,8 @@ globalThis.pdfjsWorker ||= { WorkerMessageHandler: __webpack_exports__WorkerMess
 var DEFAULT_PDF_FETCH_TIMEOUT_MS = 15e3;
 var DEFAULT_MAX_PDF_BYTES = 40 * 1024 * 1024;
 var DEFAULT_CORPUS_SEARCH_TIMEOUT_MS = 3e4;
+var KEPT_TEXT_LIFE_MS = 10 * 60 * 1e3;
+var MAX_KEPT_TEXT_CHARS = 5e6;
 var STOP_WORDS = /* @__PURE__ */ new Set([
   "a",
   "an",
@@ -84951,7 +84953,76 @@ async function readResponseBytes(response, controller, maxPdfBytes) {
   }
   return data;
 }
-async function readPdfPages(source, fetchTimeoutMs, maxPdfBytes, corpusController, corpusDeadlineAt = 0) {
+var activeReads = /* @__PURE__ */ new Map();
+var keptTexts = /* @__PURE__ */ new Map();
+var keptChars = 0;
+function dropKeptText(key) {
+  const kept = keptTexts.get(key);
+  if (!kept) return;
+  clearTimeout(kept.dropTimer);
+  keptTexts.delete(key);
+  keptChars -= kept.chars;
+}
+function keepText(key, pages) {
+  dropKeptText(key);
+  const chars2 = pages.reduce((sum, page) => sum + page.text.length + 100, 0);
+  if (keptChars + chars2 > MAX_KEPT_TEXT_CHARS) return;
+  keptChars += chars2;
+  keptTexts.set(key, { pages, chars: chars2, readAt: Date.now(), dropTimer: setTimeout(() => dropKeptText(key), KEPT_TEXT_LIFE_MS) });
+}
+function forgetLinkedPdfText() {
+  for (const key of [...keptTexts.keys()]) dropKeptText(key);
+  activeReads.clear();
+}
+function startPdfRead(key, source, search) {
+  const read = { controller: new AbortController(), searches: /* @__PURE__ */ new Set(), whole: false };
+  read.pages = readPdfPages(source, search.fetchTimeoutMs, search.maxPdfBytes, read).then((pages) => {
+    if (read.whole && activeReads.get(key) === read) keepText(key, pages);
+    return pages;
+  }).finally(() => {
+    if (activeReads.get(key) === read) activeReads.delete(key);
+  });
+  read.pages.catch(() => {
+  });
+  return read;
+}
+function waitForPdfRead(read, search) {
+  const { signal } = search.controller;
+  let leave = () => {
+  };
+  read.searches.add(search);
+  return new Promise((resolve, reject) => {
+    leave = () => {
+      read.searches.delete(search);
+      if (!read.searches.size) read.controller.abort(signal.reason);
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", leave, { once: true });
+    read.pages.then(resolve, reject);
+  }).finally(() => signal.removeEventListener("abort", leave));
+}
+async function linkedPdfPages(source, search) {
+  const key = source.url.replace(/#.*$/, "");
+  if (search.privateWindow) return await waitForPdfRead(startPdfRead(key, source, search), search);
+  const kept = keptTexts.get(key);
+  if (kept && Date.now() - kept.readAt < KEPT_TEXT_LIFE_MS) return kept.pages;
+  const shared = activeReads.get(key);
+  if (!shared) {
+    const read = startPdfRead(key, source, search);
+    activeReads.set(key, read);
+    return await waitForPdfRead(read, search);
+  }
+  try {
+    return await waitForPdfRead(shared, search);
+  } catch (error) {
+    if (search.controller.signal.aborted) throw error;
+    return await linkedPdfPages(source, search);
+  }
+}
+function hasPdfEnd(data) {
+  return new TextDecoder("latin1").decode(data.subarray(-1024)).includes("%%EOF");
+}
+async function readPdfPages(source, fetchTimeoutMs, maxPdfBytes, read) {
   const controller = new AbortController();
   let timeoutTriggered = false;
   let corpusDeadlineTriggered = false;
@@ -84966,18 +85037,17 @@ async function readPdfPages(source, fetchTimeoutMs, maxPdfBytes, corpusControlle
   };
   const abortForCorpusDeadline = () => {
     corpusDeadlineTriggered = true;
-    controller.abort(corpusSignal?.reason || new Error("PDF corpus search deadline exceeded"));
+    controller.abort(corpusSignal.reason || new Error("PDF corpus search deadline exceeded"));
     void destroyLoadingTask();
   };
-  const corpusSignal = corpusController?.signal;
+  const corpusSignal = read.controller.signal;
   const enforceCorpusDeadline = () => {
-    if (corpusDeadlineAt > 0 && Date.now() >= corpusDeadlineAt && !corpusSignal?.aborted) {
-      corpusController?.abort(new Error("PDF corpus search deadline exceeded"));
+    for (const search of read.searches) {
+      if (Date.now() >= search.deadlineAt) search.controller.abort(new Error("PDF corpus search deadline exceeded"));
     }
-    if (corpusSignal?.aborted) throw new Error("PDF corpus search deadline exceeded");
+    if (corpusSignal.aborted) throw new Error("PDF corpus search deadline exceeded");
   };
-  if (corpusSignal?.aborted) abortForCorpusDeadline();
-  else corpusSignal?.addEventListener("abort", abortForCorpusDeadline, { once: true });
+  corpusSignal.addEventListener("abort", abortForCorpusDeadline, { once: true });
   const timeoutId = setTimeout(
     () => {
       timeoutTriggered = true;
@@ -84991,6 +85061,7 @@ async function readPdfPages(source, fetchTimeoutMs, maxPdfBytes, corpusControlle
     const data = await readResponseBytes(response, controller, maxPdfBytes);
     clearTimeout(timeoutId);
     enforceCorpusDeadline();
+    read.whole = hasPdfEnd(data);
     loadingTask = __webpack_exports__getDocument({ data });
     const document2 = await loadingTask.promise;
     enforceCorpusDeadline();
@@ -85011,11 +85082,11 @@ async function readPdfPages(source, fetchTimeoutMs, maxPdfBytes, corpusControlle
     return pages;
   } catch (error) {
     if (timeoutTriggered) throw new Error(`PDF fetch timed out after ${fetchTimeoutMs}ms`);
-    if (corpusDeadlineTriggered || corpusSignal?.aborted) throw new Error("PDF corpus search deadline exceeded");
+    if (corpusDeadlineTriggered || corpusSignal.aborted) throw new Error("PDF corpus search deadline exceeded");
     throw error;
   } finally {
     clearTimeout(timeoutId);
-    corpusSignal?.removeEventListener("abort", abortForCorpusDeadline);
+    corpusSignal.removeEventListener("abort", abortForCorpusDeadline);
     await destroyLoadingTask();
   }
 }
@@ -85039,7 +85110,13 @@ async function searchPdfCorpus(options) {
   const maxPdfBytes = Math.max(1024, Math.min(DEFAULT_MAX_PDF_BYTES, Number(options.maxPdfBytes) || DEFAULT_MAX_PDF_BYTES));
   const overallTimeoutMs = Number(options.overallTimeoutMs) > 0 ? Math.max(100, Math.min(12e4, Number(options.overallTimeoutMs))) : DEFAULT_CORPUS_SEARCH_TIMEOUT_MS;
   const corpusController = new AbortController();
-  const corpusDeadlineAt = Date.now() + overallTimeoutMs;
+  const search = {
+    controller: corpusController,
+    deadlineAt: Date.now() + overallTimeoutMs,
+    fetchTimeoutMs,
+    maxPdfBytes,
+    privateWindow: options.privateWindow === true
+  };
   let deadlineExceeded = false;
   const deadlineId = setTimeout(() => {
     deadlineExceeded = true;
@@ -85052,7 +85129,7 @@ async function searchPdfCorpus(options) {
       const source = sources[cursor++];
       searchedSourceCount += 1;
       try {
-        readable.push({ ...source, pages: await readPdfPages(source, fetchTimeoutMs, maxPdfBytes, corpusController, corpusDeadlineAt) });
+        readable.push({ ...source, pages: await linkedPdfPages(source, search) });
       } catch (error) {
         failures.push({ ...source, error: compactText(error?.message || error, 300) });
       }
@@ -85075,6 +85152,7 @@ async function searchPdfCorpus(options) {
   };
 }
 export {
+  forgetLinkedPdfText,
   rankPdfCorpusTextPages,
   searchPdfCorpus
 };

@@ -5,7 +5,7 @@ import { uploadLiveImage, uploadLiveText } from "./live-responses-files.js";
 import { createPanelPageCapture } from "./panel-page-capture.js";
 import { ONHAND_EXTENSION_RUNTIME_REVISION } from "./runtime-revision.js";
 import { createOnhandBrowserRuntime } from "./onhand-runtime.bundle.js";
-import { searchPdfCorpus } from "./pdf-corpus-search.bundle.js";
+import { forgetLinkedPdfText, searchPdfCorpus } from "./pdf-corpus-search.bundle.js";
 
 const SCREENSHOT_DELAY_MS = 150;
 const SCRIPT_EXECUTION_TIMEOUT_MS = 2500;
@@ -17019,6 +17019,7 @@ async function handleCommandInner(name, args = {}) {
 				maxMatchesPerSlot: args.maxMatchesPerSlot,
 				concurrency: args.concurrency,
 				overallTimeoutMs: Math.max(100, remainingOverallMs()),
+				privateWindow: tab.incognito === true,
 			});
 			if (!corpus.readableSourceCount && corpus.failures?.length) {
 				console.warn("Onhand linked-PDF corpus search could not read any sources", corpus.failures.slice(0, 4));
@@ -18796,6 +18797,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 				targetWindowId: typeof message.windowId === "number" ? message.windowId : undefined,
 			});
 			await chrome.storage.local.remove(`onhandLiveTranscript:${response.deletedSessionId}`);
+			forgetLinkedPdfText();
 			sendResponse({
 				ok: true,
 				deletedSessionId: response.deletedSessionId,
