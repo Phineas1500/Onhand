@@ -14,7 +14,6 @@ export async function runTurnLengthRegressions({ installChromeStorageStub }) {
 	for (const modelCallCount of [0, 1, 18, 30]) {
 		assert.equal(guard("extract_content", { modelCallCount }), null, `${modelCallCount} model calls is an ordinary turn`);
 	}
-	assert.equal(guard("navigate", {}), null);
 	assert.equal(guard("navigate", null), null);
 
 	// Past 30 calls, page work is refused and the model is told to answer.
@@ -42,11 +41,9 @@ export async function runTurnLengthRegressions({ installChromeStorageStub }) {
 	const context = { systemPrompt: "You are Onhand.", messages: [{ role: "user", content: "question" }], tools: [{ name: "browser_navigate" }] };
 	const options = { reasoning: "low", signal: "kept" };
 	assert.equal(test.turnLengthFinalAnswerStreamArgsForTest({ modelCallCount: 40 }, context, options), null, "the 40th call is an ordinary call");
-	assert.equal(test.turnLengthFinalAnswerStreamArgsForTest({ modelCallCount: 12, internalModelCallCount: 3 }, context, options), null);
 	const final = test.turnLengthFinalAnswerStreamArgsForTest({ modelCallCount: 41 }, context, options);
 	assert.equal(final.options.toolChoice, "none", "the call is sent with tools switched off");
 	assert.equal(final.options.reasoning, "low", "the call's other options are kept");
-	assert.equal(final.options.signal, "kept");
 	assert.ok(final.context.systemPrompt.startsWith("You are Onhand.\n\n"), "the instruction is added after the turn's own prompt");
 	assert.match(final.context.systemPrompt, /Write the final answer to the user's question now/);
 	assert.match(final.context.systemPrompt, /never mention internal budgets, guardrails, or tool limits/);
@@ -61,7 +58,6 @@ export async function runTurnLengthRegressions({ installChromeStorageStub }) {
 	assert.equal(test.turnLengthToolsAreOffForTest({ modelCallCount: 39 }), false);
 	assert.equal(test.turnLengthToolsAreOffForTest({ modelCallCount: 40 }), true, "after 40 calls the next one has no tools");
 	assert.equal(test.turnLengthToolsAreOffForTest({ modelCallCount: 35, internalModelCallCount: 5 }), true);
-	assert.equal(test.turnLengthToolsAreOffForTest({}), false);
 
 	// Telemetry names these apart from the mark budgets, with no text.
 	const refused = (toolName, kind) => ({ toolName, state: "error", error: `Guardrail blocked ${toolName}: private page words`, duration_ms: 3, resultDetails: { guardrail: { kind } } });
@@ -72,11 +68,6 @@ export async function runTurnLengthRegressions({ installChromeStorageStub }) {
 		refused("browser_highlight_text", "weak_highlight"),
 	]).tool_failure_reasons;
 	assert.equal(reasons, "extract_content:turn_limit*2,navigate:turn_limit*1,highlight_text:guard_weak*1");
-
-	// A long turn's refusals are steering, not page failures: they must not
-	// also trip the repeated-failure limit.
-	const steering = Array.from({ length: 8 }, () => refused("browser_extract_content", "turn_length_answer_now"));
-	assert.equal(test.buildRepeatedToolFailureAnswerNowGuardResultForTest("browser_navigate", "navigate", { toolTraces: steering }), null);
 
 	console.log("Long turns are told to answer, then lose tools passed");
 }

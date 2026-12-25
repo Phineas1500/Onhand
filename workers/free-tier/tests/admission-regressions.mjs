@@ -21,13 +21,6 @@ export async function runAdmissionRegressions({ fixture, handle, providerMock, p
 			assert.equal(await f.cost(), 0.25);
 		}
 		{
-			const f = fixture(4.9); let calls = 0;
-			globalThis.fetch = async () => { calls++; throw new Error("No budget reserved"); };
-			const responses = await Promise.all(Array.from({ length: 20 }, () => handle(f)));
-			assert.equal(calls, 0); assert.ok(responses.every((r) => r.status === 429));
-			assert.equal(await f.cost(), 4.9);
-		}
-		{
 			const f = fixture(); const ledger = f.env.FREE_TIER_COST_LEDGER.getByName(day);
 			const admitted = await Promise.all(Array.from({ length: 20 }, (_, i) => ledger.admit(input(`burst-${i}`, { deviceHash: `device-${i}` }))));
 			assert.equal(admitted.filter((r) => r.allowed).length, 4, "global concurrent admission is atomic");

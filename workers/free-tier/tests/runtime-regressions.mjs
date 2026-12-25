@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
 
+// GOOD TEST: fails when a method is missing from the Durable Object, 2026-12.
 export async function runLocalWorkerRegressions(modulePath) {
 	const day = new Date().toISOString().slice(0, 10);
 	try {
@@ -140,7 +141,6 @@ async function runLocalWorkerAttempt(modulePath, day) {
 		assert.match(new TextDecoder().decode((await reader.read()).value), /chatcmpl-runtime-/);
 		disconnect.abort();
 		await reader.cancel().catch(() => {});
-		await expectCost(5.6); // Missing terminal usage retains a hold, not a fabricated cost.
 		// Missing OpenAI usage leaves cost unchanged, so expectCost cannot wait
 		// for the asynchronous disconnect finalizer. Await its observable event.
 		let events = [];

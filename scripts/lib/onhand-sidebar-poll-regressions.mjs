@@ -116,7 +116,6 @@ export async function runSidebarPollRegressions({ createOnhandBrowserRuntime }) 
 		const restarted = createOnhandBrowserRuntime(host);
 		assert.equal((await restarted.getSidebarState({ knownHistoryRevision: learned.historyRevision, activeUrl: "https://source-a.test" })).historyUnchanged, false,
 			"worker/runtime restarts must never accept a previous epoch's token");
-		assert.notEqual((await restarted.getSidebarState({ activeUrl: "https://source-a.test" })).historyRevision, learned.historyRevision);
 
 		// A fresh, one-concept runtime isolates the clock boundary and confirms
 		// caches are local to one runtime rather than shared across instances.

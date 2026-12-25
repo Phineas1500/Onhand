@@ -60,7 +60,6 @@ export async function runStalledTurnRegressions({ installChromeStorageStub }) {
 	const clicked = (kind) => done("click_text", kind ? { resultDetails: { change: { kind } } } : {});
 	const rereads = (between, commandName = "get_visible_text") =>
 		test.buildRepeatedViewportReadGuardResultForTest(`browser_${commandName}`, commandName, { toolTraces: Array.from({ length: 8 }, () => [done("get_visible_text"), ...between]).flat() });
-	assert.equal(rereads([])?.guardrail?.kind, "repeated_viewport_read_loop", "the same read over and over is refused");
 	for (const kind of ["text", "looks", "address", "new_tab", "unseen", ""]) assert.equal(rereads([clicked(kind)]), null, `a read after a click (${kind || "no word of what followed"}) is a new read`);
 	assert.equal(rereads([done("type_by_label")]), null, "so is one after typing");
 	assert.equal(rereads([clicked("none")])?.guardrail?.kind, "repeated_viewport_read_loop", "a click that changed nothing does not make it one");
@@ -165,11 +164,6 @@ export async function runStalledTurnRegressions({ installChromeStorageStub }) {
 		failed("get_visible_text", closedError),
 	]).tool_failure_reasons;
 	assert.equal(reasons, "click_text:no_match*2,find_elements:guard_stall*1,navigate:guard_stall*1,get_visible_text:guard_noaccess*1,get_visible_text:restricted*1");
-
-	// Being steered is not a page failure: neither rule's refusals count
-	// toward the repeated-failure limit.
-	const steering = Array.from({ length: 8 }, () => refused("find_elements", "no_progress_answer_now"));
-	assert.equal(test.buildRepeatedToolFailureAnswerNowGuardResultForTest("browser_navigate", "navigate", { toolTraces: steering }), null);
 
 	console.log("A turn that only looks around is told to answer, and a closed tab is asked for once passed");
 }

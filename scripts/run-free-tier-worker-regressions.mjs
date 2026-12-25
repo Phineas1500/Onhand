@@ -1,3 +1,4 @@
+// GOOD TEST: caught, 2026-12: the survey page and the Worker checked an email address differently. Also failed on each spending rule broken on purpose.
 import assert from "node:assert/strict";
 import worker, { __freeTierTest } from "../workers/free-tier/src/index.mjs";
 

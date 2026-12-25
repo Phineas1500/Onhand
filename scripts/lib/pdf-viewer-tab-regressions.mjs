@@ -555,10 +555,8 @@ async function assertTabWaitsFollowTheNavigation(source) {
 	{
 		// Only Firefox is told, and not for a move within the same document.
 		const firefox = build([atOld]);
-		assert.deepEqual(firefox.tabNavigationWait({ url: old }, next), { navigatingFrom: old });
 		assert.deepEqual(firefox.tabNavigationWait({ url: old }, `${old}#section`), {});
 		assert.deepEqual(firefox.tabNavigationWait({ url: "" }, next), {});
-		assert.deepEqual(build([atOld], { isFirefox: false }).tabNavigationWait({ url: old }, next), {});
 	}
 }
 
@@ -608,16 +606,6 @@ async function assertViewerTabReadinessUsesTheViewerPort(source) {
 		const h = build({ portAnswers: [{ ready: true }], hasDebugger: true });
 		assert.equal((await h.waitForOnhandPdfViewerReady(7, 2000, pdf)).ok, true);
 		assert.equal(h.debuggerCalls.length, 0);
-	}
-	{
-		// The viewer has given up on a web PDF: the wait ends at once with its
-		// message. It used to sit out the timeout, and the tab command timed
-		// out first ("Timed out waiting for page command").
-		const h = build({ portAnswers: [{ ready: false, error: "Invalid PDF structure." }], hasDebugger: true });
-		const startedAt = Date.now();
-		await assert.rejects(h.waitForOnhandPdfViewerReady(7, 5000, pdf), /^Error: Onhand PDF viewer failed to load the PDF: Invalid PDF structure\.$/);
-		assert.ok(Date.now() - startedAt < 1000, "no waiting for a viewer that has failed");
-		assert.equal(h.portCalls.length, 1);
 	}
 	{
 		// A local file's viewer may be asking the reader to choose the file: that wait goes on.

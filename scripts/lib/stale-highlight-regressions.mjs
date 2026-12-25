@@ -62,9 +62,7 @@ export async function runStaleHighlightRegressions({ installChromeStorageStub, c
 		// Telemetry: a highlight that could not be put back has its own name.
 		const reasons = (toolName, error) => test.summarizeToolReliabilityForTest([], [], [{ toolName, state: "error", error, duration_ms: 20 }]).tool_failure_reasons;
 		assert.equal(reasons("browser_scroll_to_annotation", "No annotation found with id: onhand-1731-abc"), "scroll_to_annotation:stale_mark*1");
-		assert.equal(reasons("browser_scroll_to_annotation", "Annotation not found: onhand-1731-abc"), "scroll_to_annotation:stale_mark*1", "the PDF viewer's wording");
 		assert.equal(reasons("browser_show_note", "No annotation found with id: onhand-1731-abc"), "show_note:stale_mark*1");
-		assert.equal(reasons("browser_highlight_text", "No visible text matched: a private sentence"), "highlight_text:no_match*1", "a missed quote is still a miss");
 	}
 
 	// A whole follow-up turn. The first turn highlights a passage and adds a

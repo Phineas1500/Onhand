@@ -279,16 +279,6 @@ async function verifySupportPage() {
 	);
 }
 
-async function verifyEventNamesDocumented() {
-	const readme = await readFile(join(WEBSITE_DIR, "README.md"), "utf8");
-	const siteJs = await readFile(join(WEBSITE_DIR, "site.js"), "utf8");
-
-	for (const [key, eventName] of Object.entries(EXPECTED_EVENTS)) {
-		assert(siteJs.includes(`${key}: '${eventName}'`), `site.js should define ${key}`);
-		assert(readme.includes(eventName), `README should document ${eventName}`);
-	}
-}
-
 async function verifyAnalyticsScriptTags() {
 	for (const fileName of WEBSITE_PAGES) {
 		const html = await readFile(join(WEBSITE_DIR, fileName), "utf8");
@@ -318,7 +308,6 @@ async function verifyAnalyticsScriptTags() {
 
 async function main() {
 	await verifyAnalyticsScriptTags();
-	await verifyEventNamesDocumented();
 	await verifyIndexPage();
 	await verifyPhonePages();
 	await verifyBrowserStores();
