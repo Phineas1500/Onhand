@@ -25,8 +25,9 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 	// the page's own document. "young": the page was opened a moment ago.
 	// "bare": a row is the paragraph itself, with nothing around it, so that a note
 	// stands beside the row. "notesThatWork": the notes after these fail.
-	// "startAt": where the page stands when the restore begins.
-	const restore = async ({ rows, marks, delay = 0, height = 8000, begins, frame = "", marksInFrame = false, young = false, bare = false, notesThatWork = Infinity, startAt = 0 }) => {
+	// "startAt": where the page stands when the restore begins. "act": what is done
+	// instead of a restore, with the runtime.
+	const restore = async ({ rows, marks, delay = 0, height = 8000, begins, frame = "", marksInFrame = false, young = false, bare = false, notesThatWork = Infinity, startAt = 0, act }) => {
 		installChromeStorageStub();
 		const dom = new JSDOM("<!doctype html><html><head><style>* { opacity: 1 }</style></head><body><main></main></body></html>", { url: tab.url, pretendToBeVisual: true, runScripts: "outside-only" });
 		const { window } = dom;
@@ -108,6 +109,7 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 				return toolkit.removeAnnotations(args.annotationIds);
 			},
 			clear_annotations: async () => toolkit.clearAnnotations(),
+			scroll_to_annotation: async (args) => ({ annotation: await toolkit.scrollToAnnotation(args.annotationId, args) }),
 			run_js: async (args) => ({ result: await window.eval(args.expression) }),
 		};
 		const runtime = createOnhandBrowserRuntime({
@@ -127,7 +129,7 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 			];
 		});
 		const began = Date.now();
-		const result = (await runtime.restoreSession()).restoredPages[0];
+		const result = act ? await act(runtime).catch((error) => error.message) : (await runtime.restoreSession()).restoredPages[0];
 		const took = Date.now() - began;
 		await new Promise((resolve) => setTimeout(resolve, delay + 100));
 		const plain = (element) => element.textContent.replace(/\s+/g, " ").trim();
@@ -310,6 +312,21 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 		const { result, shown } = await restore({ rows: (y, page) => ((page.scrolled ||= y > 0) ? [{ y: 2400, html: `<p>${html}</p>` }] : [{ y: 5, html: "<p>Loading</p>" }]), marks: [{ text }] });
 		assert.equal(result.restoredAnnotations, 1, name);
 		assert.equal(shown.length, 1, name);
+	}
+	// Going to one source from an answer: its text comes a while after the page is
+	// scrolled, unchanged or with accents that were not saved.
+	for (const [html, text] of [
+		[TEXT[2], TEXT[2]],
+		["Élève très âgé, Léa écrit à Noël près du café fermé.", "Eleve tres age, Lea ecrit a Noel pres du cafe ferme."],
+	]) {
+		const { result, shown } = await restore({
+			rows: (y, page) => ((page.scrolled ||= y > 0) ? [{ y: 2400, html: `<p>${html}</p>` }] : [{ y: 5, html: "<p>Loading</p>" }]),
+			delay: 300,
+			marks: [{ text }],
+			act: (runtime) => runtime.jumpToLearnerSource({ annotationId: "saved-0", url: tab.url }),
+		});
+		assert.equal(result.mode, "text", `the source is found: ${result}`);
+		assert.ok(shown.length === 1 && html.includes(shown[0]), `and marked, at least a part of it: ${shown}`);
 	}
 	// A short passage without one long word, with its number changed.
 	for (const late of [false, true]) {

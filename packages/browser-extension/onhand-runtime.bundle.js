@@ -106632,7 +106632,7 @@ Mark and answer from this text. Call browser_extract_content again only to conti
           const highlighted = await highlightTextWithReplayCandidates(tabId, matchedText, {
             scrollIntoView: true,
             scanPage: true,
-            ...recoveredPdfAnchor ? { pdfAnchor: recoveredPdfAnchor } : { keepPlace: true, stayWhereFound: true, scanPieces: stillShownPieces(matchedText, 3) }
+            ...recoveredPdfAnchor ? { pdfAnchor: recoveredPdfAnchor } : {}
           });
           if (highlighted?.annotation) return { ok: true, mode: "text", annotation: highlighted.annotation };
         } catch (error2) {
