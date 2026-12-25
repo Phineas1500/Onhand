@@ -95415,6 +95415,10 @@ async function renderBrowserContextDetails(host, options = {}) {
       const isGoogleDocsDocument = isGoogleDocsDocumentUrlForContext(activeTab.url);
       try {
         selection = await runBrowserContextCommand(host, "get_selection", { tabId: activeTab.id });
+        const earlier = options.earlier;
+        if (selection?.selection?.viewer === "onhand-pdf-viewer" && !getSelectionText(selection.selection) && getSelectionText(earlier?.selection) && earlier?.activeTab?.id === activeTab.id) {
+          selection = { ...selection, selection: { ...earlier.selection, viewer: "onhand-pdf-viewer" } };
+        }
       } catch (error2) {
         warning = error2?.message || String(error2);
       }
@@ -105812,7 +105816,8 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
                 targetWindowId,
                 includeVisualRegionImage: promptAsksAboutVisualRegion(prompt),
                 prompt,
-                learningMode
+                learningMode,
+                earlier: browserContextDetails
               });
               requestContext.abortController.signal.throwIfAborted();
               if (unknownPdfSelectionHandoffNeedsReselect(unknownSelectionHandoff, browserContextDetails)) {
@@ -105828,7 +105833,8 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
               targetWindowId,
               includeVisualRegionImage: true,
               prompt,
-              learningMode
+              learningMode,
+              earlier: browserContextDetails
             });
           }
           preparationTiming.captureMs = Date.now() - preparationStartedAt;

@@ -25248,6 +25248,10 @@ for (const type of ["wheel", "touchstart", "touchmove", "keydown", "pointerdown"
     if (event.isTrusted) lastReaderInputAt = Date.now();
   }, { capture: true, passive: true });
 }
+var handedOverSelection = null;
+window.addEventListener("pointerdown", () => {
+  handedOverSelection = null;
+}, true);
 function decidePageMove(options, annotationId = "") {
   if (options.scrollIntoView === false) return { move: false, held: "", turn: "" };
   const turn = String(options.pageMove?.turn || "");
@@ -27102,6 +27106,10 @@ function pdfGetSelectionInfo() {
     scrollY: window.scrollY,
     viewport: { width: window.innerWidth, height: window.innerHeight }
   };
+  if (handedOverSelection && !normalizeText(String(selection || ""))) {
+    const { text: text2, pdfAnchor: pdfAnchor2 } = handedOverSelection;
+    return { ...base, hasSelection: true, isCollapsed: false, text: text2, rangeCount: 0, rect: null, container: null, pageNumber: pdfAnchorPageNumber(pdfAnchor2), pdfAnchor: pdfAnchor2 };
+  }
   if (!selection || selection.rangeCount === 0) {
     return {
       ...base,
@@ -27898,8 +27906,13 @@ async function runPdfToolkitMethod(methodName, args = []) {
       return await pdfJumpToPage(args[0] || {});
     case "capturePdfPageImage":
       return await pdfCapturePageImage(args[0] || {});
-    case "highlightText":
-      return await pdfHighlightText(String(args[0] || ""), args[1] || {});
+    case "highlightText": {
+      const handedOver = args[1]?.readerSelection === true ? { text: normalizeText(args[0]), pdfAnchor: args[1].pdfAnchor } : null;
+      if (handedOver) handedOverSelection = handedOver;
+      const annotation = await pdfHighlightText(String(args[0] || ""), args[1] || {});
+      if (handedOver && annotation?.pdfAnchor) handedOver.pdfAnchor = annotation.pdfAnchor;
+      return annotation;
+    }
     case "showNote":
       return await pdfShowNote(String(args[0] || ""), String(args[1] || ""), args[2] || {});
     case "scrollToAnnotation":
@@ -27907,6 +27920,7 @@ async function runPdfToolkitMethod(methodName, args = []) {
     case "captureState":
       return pdfCaptureState();
     case "clearAnnotations":
+      handedOverSelection = null;
       return pdfClearAnnotations();
     case "removeAnnotations":
       return pdfRemoveAnnotations(args[0] || []);

@@ -11131,6 +11131,8 @@ async function renderBrowserContextDetails(
 		includeVisualRegionImage?: boolean;
 		prompt?: string;
 		learningMode?: boolean;
+		// What an earlier read for the same question found.
+		earlier?: { activeTab?: any; selection?: any };
 	} = {},
 ) {
 	try {
@@ -11146,6 +11148,12 @@ async function renderBrowserContextDetails(
 			const isGoogleDocsDocument = isGoogleDocsDocumentUrlForContext(activeTab.url);
 			try {
 				selection = await runBrowserContextCommand(host, "get_selection", { tabId: activeTab.id });
+				// Onhand's viewer has opened over the PDF since, and nothing is selected
+				// in it. The question is still about the passage selected before.
+				const earlier = options.earlier;
+				if (selection?.selection?.viewer === "onhand-pdf-viewer" && !getSelectionText(selection.selection) && getSelectionText(earlier?.selection) && earlier?.activeTab?.id === activeTab.id) {
+					selection = { ...selection, selection: { ...earlier.selection, viewer: "onhand-pdf-viewer" } };
+				}
 			} catch (error: any) {
 				warning = error?.message || String(error);
 			}
@@ -23749,6 +23757,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 								includeVisualRegionImage: promptAsksAboutVisualRegion(prompt),
 								prompt,
 								learningMode,
+								earlier: browserContextDetails,
 							});
 							requestContext.abortController.signal.throwIfAborted();
 							if (unknownPdfSelectionHandoffNeedsReselect(unknownSelectionHandoff, browserContextDetails)) {
@@ -23765,6 +23774,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 							includeVisualRegionImage: true,
 							prompt,
 							learningMode,
+							earlier: browserContextDetails,
 						});
 					}
 					preparationTiming.captureMs = Date.now() - preparationStartedAt;
