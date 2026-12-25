@@ -672,11 +672,13 @@ async function assertPageStepsRunWithoutTheDebugger() {
 
 	// A quote that is nowhere in the tab. The page, all its frames and three
 	// debugger routes used to search the same text for it, one after the other.
-	// Each frame here runs the script Onhand puts into it, on a page of its own.
+	// Each frame here runs the script Onhand puts into it, on a page of its own,
+	// and the quote comes in as the answer sends it: as a highlight_text command.
 	const QUOTE = "the rate doubles every ten degrees";
 	const missDeclarations = await Promise.all(
 		["executePageToolkitMethodViaScripting", "executePageToolkitMethodViaScriptingFrames", "isHighlightMiss", "everyFrameMissed", "pickBestPageToolkitFramePayload", "annotatePageToolkitFrameValue"].map(loadBackgroundFunction),
 	);
+	const commandDeclarations = await Promise.all(["handleCommandInner", "runPdfViewerToolkitMethod"].map(loadBackgroundFunction));
 	const lookFor = async ({ frames, tabFrames = frames, method = "highlightText", searchOnce = true }) => {
 		const inFrame = async (frame, func, args) => {
 			toolkit.calls.push(`frame ${frame.frameId}`);
@@ -706,7 +708,18 @@ async function assertPageStepsRunWithoutTheDebugger() {
 					await Promise.all(frames.filter((frame) => !frame.silent).map(async (frame) => ({ frameId: frame.frameId, documentId: frame.documentId, result: await inFrame(frame, func, args) }))),
 			},
 		});
-		const result = await toolkit.run(7, method, QUOTE, { searchOnce }).then((value) => value.matchedText, (error) => error.message);
+		const command = new Function("deps", `with (deps) {\n${commandDeclarations.join("\n")}\nreturn handleCommandInner;\n}`)({
+			resolveTargetTab: async () => ({ id: 7, url: "https://course.example.test/week-1" }),
+			withTabCommand: async (tabId, steps) => await steps(),
+			isGoogleDocsDocumentUrl: () => false,
+			isLikelyPdfResourceUrl: () => false,
+			pageMoveForTab: () => ({}),
+			waitForRestOfPage: async () => false,
+			simplifyTab: (tab) => tab,
+			runPageToolkitMethod: toolkit.run,
+		});
+		const asked = method === "highlightText" ? command("highlight_text", { text: QUOTE, searchOnce }).then(({ annotation }) => annotation) : toolkit.run(7, method, QUOTE, { searchOnce });
+		const result = await asked.then((value) => value.matchedText, (error) => error.message);
 		return { result, calls: toolkit.calls };
 	};
 	const alone = { frameId: 0, documentId: "A" };
