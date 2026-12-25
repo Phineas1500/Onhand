@@ -13876,9 +13876,24 @@ function looseHighlightMatchText(value: unknown) {
 		.trim();
 }
 
-function significantWordOverlap(left: unknown, right: unknown) {
-	const leftWords = new Set(entityWords(left));
-	const rightWords = new Set(entityWords(right));
+// Every mark of an answer looks through everything the answer has read, so a
+// block is cut into its candidates once. They are kept by the block's text,
+// which cannot go out of date, and with the request, so they go when it does.
+type ReadableBlockPhrases = { loose: string; candidates: { text: string; loose: string; words: Set<string> }[] };
+const readablePhrasesByRequest = new WeakMap<object, Map<string, ReadableBlockPhrases>>();
+
+function readableBlockPhrases(request: any, block: string) {
+	let known = readablePhrasesByRequest.get(request);
+	if (!known) readablePhrasesByRequest.set(request, (known = new Map()));
+	let phrases = known.get(block);
+	if (!phrases) {
+		const candidates = splitReadablePhraseCandidates(block).map((text) => ({ text, loose: looseHighlightMatchText(text), words: new Set(entityWords(text)) }));
+		known.set(block, (phrases = { loose: looseHighlightMatchText(block), candidates }));
+	}
+	return phrases;
+}
+
+function significantWordOverlap(leftWords: Set<string>, rightWords: Set<string>) {
 	if (!leftWords.size || !rightWords.size) return 0;
 	let matches = 0;
 	for (const word of leftWords) if (rightWords.has(word)) matches += 1;
@@ -13959,9 +13974,9 @@ function findRecentReadableExactPhrase(request: any, proposed: unknown) {
 	// Text the page already contains exactly is never swapped for a similar
 	// sentence elsewhere on the page.
 	for (const block of blocks) {
-		for (const candidate of splitReadablePhraseCandidates(block)) {
-			if (looksLikeExpandedMathExtractionCandidate(candidate, proposedText)) continue;
-			if (looseHighlightMatchText(candidate) === proposedLoose) return candidate !== proposedText ? candidate : "";
+		for (const { text: candidate, loose: candidateLoose } of readableBlockPhrases(request, block).candidates) {
+			if (candidateLoose !== proposedLoose || looksLikeExpandedMathExtractionCandidate(candidate, proposedText)) continue;
+			return candidate !== proposedText ? candidate : "";
 		}
 	}
 	// Nor is a quote the read holds word for word across sentences or blocks
@@ -13969,7 +13984,8 @@ function findRecentReadableExactPhrase(request: any, proposed: unknown) {
 	// lose a formula, which the page draws in its own way. A quote held but for
 	// its punctuation may be cut to a sentence of it. Either is done only when
 	// what is left stands nowhere else in the read.
-	const readLoose = blocks.map(looseHighlightMatchText).join(" ");
+	const reads = blocks.map((block) => readableBlockPhrases(request, block));
+	const readLoose = reads.map((read) => read.loose).join(" ");
 	const timesRead = (loose: string) => readLoose.split(loose).length - 1;
 	const heldAsQuoted = readLoose.includes(proposedLoose);
 	const hasFormula = FORMULA_NOISE_PATTERN.test(proposedText);
@@ -13978,10 +13994,14 @@ function findRecentReadableExactPhrase(request: any, proposed: unknown) {
 	// when two different sentences are equally near: on a page whose rows read
 	// alike the mark went to another row and was reported as placed (ONH-83).
 	let nearest = { text: "", loose: "", score: 0, tied: false };
-	for (const block of blocks) {
-		for (const candidate of splitReadablePhraseCandidates(block)) {
-			const candidateLoose = looseHighlightMatchText(candidate);
+	const proposedWords = new Set(entityWords(proposedText));
+	for (const read of reads) {
+		for (const { text: candidate, loose: candidateLoose, words } of read.candidates) {
 			if (!candidateLoose) continue;
+			// Most of a page neither holds the quote, nor stands in it, nor
+			// reads like it, and needs none of the closer looks below.
+			const near = significantWordOverlap(proposedWords, words) >= 0.82;
+			if (!near && !candidateLoose.includes(proposedLoose) && !proposedLoose.includes(candidateLoose)) continue;
 			if (looksLikeExpandedMathExtractionCandidate(candidate, proposedText)) continue;
 			if (candidateLoose === proposedLoose) {
 				if (candidate !== proposedText) return candidate;
@@ -13998,14 +14018,14 @@ function findRecentReadableExactPhrase(request: any, proposed: unknown) {
 				if (heldAsQuoted ? mayBeCut && timesRead(candidateLoose) <= timesRead(proposedLoose) : hasFormula || keepsNumbersOf(proposedText, candidate)) return candidate;
 				continue;
 			}
-			if (heldAsQuoted || !keepsNumbersOf(proposedText, candidate)) continue;
+			if (heldAsQuoted || !near || !keepsNumbersOf(proposedText, candidate)) continue;
 			// The same holds for a near-match: extraction glues headings and
 			// captions onto the next sentence ("Eighth Amendment to the United
 			// States Constitution Excessive bail shall not be required..."), and
 			// that rewrite matched nowhere, so the mark drifted to a summary.
 			if (looksLikeCompleteSentence(proposedText) && entityWords(candidate).length > entityWords(proposedText).length + 3) continue;
 			const ordered = orderedSignificantWordOverlap(proposedText, candidate);
-			if (significantWordOverlap(proposedText, candidate) < 0.82 || ordered < 0.82) continue;
+			if (ordered < 0.82) continue;
 			const score = ordered + orderedSignificantWordOverlap(candidate, proposedText);
 			if (score > nearest.score) nearest = { text: candidate, loose: candidateLoose, score, tied: false };
 			else if (score === nearest.score && candidateLoose !== nearest.loose) nearest.tied = true;
@@ -14731,6 +14751,7 @@ export const __browserRuntimeTest = {
 	looksLikeWeakCompactTeachingHighlightTextForTest: looksLikeWeakCompactTeachingHighlightText,
 	looksLikeCompleteSentenceForTest: looksLikeCompleteSentence,
 	splitReadablePhraseCandidatesForTest: splitReadablePhraseCandidates,
+	redactEmailAddressesForTest: (text: string) => text.replace(EMAIL_ADDRESSES_PATTERN, redactedEmailAddresses),
 	getSelectionText,
 	getSelectionPageNumber,
 	inferPdfPageNumberFromBrowserContextDetails,
@@ -16664,6 +16685,16 @@ async function withAbortSignal<T>(signal: AbortSignal | undefined, run: () => Pr
 	}
 }
 
+// An email address, with any that run straight on from it ("a@b.com%2Cc@d.org").
+// It starts only at the first letter or digit of an unbroken run of text. With
+// every place in the run tried, the time grew with its length squared, and one
+// long percent-encoded value could freeze the worker for seconds.
+const EMAIL_ADDRESSES_PATTERN = /\b(?<!\w[.%+-]*)(?:[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b)+/gi;
+
+function redactedEmailAddresses(addresses: string) {
+	return "[redacted_email]".repeat(addresses.split("@").length - 1);
+}
+
 export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	freeTierAccountHeaderSource = typeof host.getFreeTierAccountHeader === "function" ? host.getFreeTierAccountHeader : null;
 	let storePromise: Promise<any> | null = null;
@@ -17148,7 +17179,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			.replace(/(No element matches selector:|no longer exists for selector:)\s*[\s\S]+/gi, "$1 [redacted selector]")
 			.replace(/(Element matched)\s+[\s\S]+?\s+(but is not visible|but is not text-editable)/gi, "$1 [redacted selector] $2")
 			.replace(/\b(?:sk|sk-or|sk-ant|AIza)[A-Za-z0-9._-]{12,}\b/g, "[redacted_key]")
-			.replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, "[redacted_email]")
+			.replace(EMAIL_ADDRESSES_PATTERN, redactedEmailAddresses)
 			.replace(/https?:\/\/[^\s)'"<>]+/gi, "[redacted_url]")
 			.replace(/chrome-extension:\/\/[a-z]{32}/gi, "chrome-extension://[extension]")
 			.replace(/moz-extension:\/\/[0-9a-f-]{36}/gi, "moz-extension://[extension]")
@@ -17199,7 +17230,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		if (!text) return "";
 		text = text
 			.replace(/\b(?:sk|sk-or|sk-ant|AIza)[A-Za-z0-9._-]{12,}\b/g, "[redacted_key]")
-			.replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, "[redacted_email]")
+			.replace(EMAIL_ADDRESSES_PATTERN, redactedEmailAddresses)
 			.replace(/([?&](?:key|token|secret|api_key|access_token|refresh_token)=)[^&\s)'"<>]+/gi, "$1[redacted]")
 			.replace(/chrome-extension:\/\/[a-z]{32}/gi, "chrome-extension://[extension]")
 			.replace(/moz-extension:\/\/[0-9a-f-]{36}/gi, "moz-extension://[extension]")
