@@ -653,6 +653,8 @@ const ONHAND_FREE_VISUAL_IMAGE_QUALITY_STEPS = [0.76, 0.66, 0.56];
 // The other providers get every pixel, in a smaller file. A file up to this size is not worth the work.
 const MODEL_IMAGE_SMALL_BASE64_CHARS = 600000;
 const MODEL_IMAGE_JPEG_QUALITY = 0.9;
+// Beyond this a PNG is never kept: some routes to Claude refuse a picture of over 5 MB.
+const MODEL_IMAGE_EXACT_BASE64_CHARS = 5000000;
 // Claude scales a picture to 2,576 px or less itself, and refuses one of over 10 MB.
 const CLAUDE_IMAGE_MAX_EDGE_PX = 3000;
 // The hosted workers/free-tier proxy is injected only into packaged store builds
@@ -10361,6 +10363,28 @@ async function compressImageDataUrlForFreeTier(dataUrl: string) {
 	}
 }
 
+// JPEG stores colours at half the resolution, which turns the thin red line of a chart brown.
+// True when that shows. Photos, scans, black print and links stay well below these numbers.
+async function jpegDullsColors(image: any, width: number, height: number, jpegDataUrl: string) {
+	const jpeg = await loadImageForFreeTierCompression(jpegDataUrl);
+	try {
+		const context: any = new OffscreenCanvas(width, height).getContext("2d", { willReadFrequently: true });
+		context.fillStyle = "#fff";
+		context.fillRect(0, 0, width, height);
+		context.drawImage(image, 0, 0, width, height);
+		context.globalCompositeOperation = "difference";
+		context.drawImage(jpeg, 0, 0);
+		const { data } = context.getImageData(0, 0, width, height);
+		let dulled = 0;
+		for (let index = 0; index < data.length; index += 4) {
+			if (data[index] > 80 || data[index + 1] > 80 || data[index + 2] > 80) dulled += 1;
+		}
+		return dulled > 100;
+	} finally {
+		jpeg?.close?.();
+	}
+}
+
 // The same picture in a smaller file: a large PNG as a JPEG with every pixel. A picture that is a
 // JPEG already changes only when it has more pixels than maxEdge. Everything else stays as it is.
 async function shrinkImageDataUrl(dataUrl: string, maxEdge = Infinity) {
@@ -10372,8 +10396,9 @@ async function shrinkImageDataUrl(dataUrl: string, maxEdge = Infinity) {
 		const dimensions = scaledImageDimensions(image?.width, image?.height, maxEdge);
 		if (!dimensions || (!png && dimensions.width === image.width)) return dataUrl;
 		const jpeg = await encodeImageAsJpegDataUrl(image, dimensions.width, dimensions.height, MODEL_IMAGE_JPEG_QUALITY);
-		// JPEG dulls thin coloured lines. Print and charts, which it hardly makes smaller, stay exact.
-		return jpeg && jpeg.length < (png ? dataUrl.length / 2 : dataUrl.length) ? jpeg : dataUrl;
+		if (!jpeg || jpeg.length > (png ? dataUrl.length / 2 : dataUrl.length)) return dataUrl;
+		const exact = png && dataUrl.length <= MODEL_IMAGE_EXACT_BASE64_CHARS && (await jpegDullsColors(image, dimensions.width, dimensions.height, jpeg));
+		return exact ? dataUrl : jpeg;
 	} finally {
 		image?.close?.();
 	}

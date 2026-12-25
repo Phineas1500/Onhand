@@ -88009,6 +88009,7 @@ var ONHAND_FREE_VISUAL_IMAGE_EDGE_STEPS = [1440, 1200, 960];
 var ONHAND_FREE_VISUAL_IMAGE_QUALITY_STEPS = [0.76, 0.66, 0.56];
 var MODEL_IMAGE_SMALL_BASE64_CHARS = 6e5;
 var MODEL_IMAGE_JPEG_QUALITY = 0.9;
+var MODEL_IMAGE_EXACT_BASE64_CHARS = 5e6;
 var CLAUDE_IMAGE_MAX_EDGE_PX = 3e3;
 var ONHAND_FREE_TIER_DEFAULT_BASE_URL = true ? "" : "";
 var ONHAND_FREE_BASE_URL_STORAGE_KEY = "onhandFreeTierBaseUrl";
@@ -94802,6 +94803,25 @@ async function compressImageDataUrlForFreeTier(dataUrl) {
     }
   }
 }
+async function jpegDullsColors(image, width, height, jpegDataUrl) {
+  const jpeg = await loadImageForFreeTierCompression(jpegDataUrl);
+  try {
+    const context = new OffscreenCanvas(width, height).getContext("2d", { willReadFrequently: true });
+    context.fillStyle = "#fff";
+    context.fillRect(0, 0, width, height);
+    context.drawImage(image, 0, 0, width, height);
+    context.globalCompositeOperation = "difference";
+    context.drawImage(jpeg, 0, 0);
+    const { data } = context.getImageData(0, 0, width, height);
+    let dulled = 0;
+    for (let index = 0; index < data.length; index += 4) {
+      if (data[index] > 80 || data[index + 1] > 80 || data[index + 2] > 80) dulled += 1;
+    }
+    return dulled > 100;
+  } finally {
+    jpeg?.close?.();
+  }
+}
 async function shrinkImageDataUrl(dataUrl, maxEdge = Infinity) {
   const png = /^data:image\/png;/i.test(dataUrl);
   if (!png && !(Number.isFinite(maxEdge) && /^data:image\/jpe?g;/i.test(dataUrl))) return dataUrl;
@@ -94811,7 +94831,9 @@ async function shrinkImageDataUrl(dataUrl, maxEdge = Infinity) {
     const dimensions = scaledImageDimensions(image?.width, image?.height, maxEdge);
     if (!dimensions || !png && dimensions.width === image.width) return dataUrl;
     const jpeg = await encodeImageAsJpegDataUrl(image, dimensions.width, dimensions.height, MODEL_IMAGE_JPEG_QUALITY);
-    return jpeg && jpeg.length < (png ? dataUrl.length / 2 : dataUrl.length) ? jpeg : dataUrl;
+    if (!jpeg || jpeg.length > (png ? dataUrl.length / 2 : dataUrl.length)) return dataUrl;
+    const exact = png && dataUrl.length <= MODEL_IMAGE_EXACT_BASE64_CHARS && await jpegDullsColors(image, dimensions.width, dimensions.height, jpeg);
+    return exact ? dataUrl : jpeg;
   } finally {
     image?.close?.();
   }

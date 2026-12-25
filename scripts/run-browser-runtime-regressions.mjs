@@ -1619,6 +1619,7 @@ async function assertPicturesGoOutSmall() {
 	const saved = { createImageBitmap: globalThis.createImageBitmap, OffscreenCanvas: globalThis.OffscreenCanvas };
 	let size = { width: 1286, height: 1664 };
 	let jpegBytes = 60000;
+	let dulledPixels = 0;
 	let decoded = 0;
 	let encoded = [];
 	globalThis.createImageBitmap = async () => {
@@ -1632,7 +1633,12 @@ async function assertPicturesGoOutSmall() {
 		}
 		getContext() {
 			const canvas = this;
-			return { fillStyle: "", fillRect() { canvas.ground = this.fillStyle; }, drawImage() {} };
+			return {
+				fillStyle: "",
+				fillRect() { canvas.ground = this.fillStyle; },
+				drawImage() {},
+				getImageData: () => ({ data: new Uint8ClampedArray(4 * 2000).map((_, index) => (index < 4 * dulledPixels && index % 4 === 0 ? 90 : 0)) }),
+			};
 		}
 		async convertToBlob({ type, quality }) {
 			encoded.push({ width: this.width, height: this.height, ground: this.ground, type, quality });
@@ -1678,11 +1684,16 @@ async function assertPicturesGoOutSmall() {
 			assert.equal((await send(openai, block))[0], block, `${label} should go out untouched`);
 			assert.equal(decoded, 0, `${label} should not be opened`);
 		}
-		// 300,000 bytes are 400,000 characters. A JPEG dulls thin coloured lines, so print and
-		// charts, which it hardly makes smaller, stay exact.
+		// A JPEG turns the thin red line of a chart brown.
+		dulledPixels = 500;
+		const chart = picture(3_000_000);
+		assert.equal((await send(openai, chart))[0], chart, "a chart whose lines would lose their colours should go out as it is");
+		assert.equal((await send(openai, picture(7_000_000)))[0].mimeType, "image/jpeg", "a picture that some routes refuse should shrink all the same");
+		dulledPixels = 0;
+		// 300,000 bytes are 400,000 characters.
 		jpegBytes = 300_000;
-		const chart = picture(700_000);
-		assert.equal((await send(openai, chart))[0], chart, "a PNG that a JPEG would not halve should go out as it is");
+		const page = picture(700_000);
+		assert.equal((await send(openai, page))[0], page, "a PNG that a JPEG would not halve should go out as it is");
 		size = null;
 		const broken = picture(3_000_000);
 		assert.equal((await send(openai, broken))[0], broken, "a picture that cannot be opened should go out as it is");
