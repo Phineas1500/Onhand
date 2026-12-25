@@ -4472,8 +4472,8 @@ function settleZoomRender(sequence: number, expectedZoomRevision: number) {
 		zoomRenderTimer = null;
 		if (sequence !== renderSequence || expectedZoomRevision !== zoomRevision) return;
 		commitTransientZoom();
-		layOutTextInView();
 		refreshPdfAnnotationLayers();
+		layOutTextInView();
 		// While the background fill runs, sharpening waits for it to finish
 		// (renderRemainingPages schedules it). A long PDF keeps pages unrendered
 		// for good, so pending pages alone say nothing.

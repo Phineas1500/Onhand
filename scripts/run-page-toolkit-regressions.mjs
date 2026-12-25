@@ -1497,7 +1497,6 @@ async function assertPdfViewerShowNoteKeepsExpandedLayoutOrder() {
 	assert.match(source, /function restorePdfViewSnapshot/, "PDF viewer should restore page position and annotations after re-rendering");
 	assert.match(source, /window\.addEventListener\("resize",\s*scheduleResizeRender/, "PDF viewer should handle resize without resetting the document");
 	assert.match(source, /anchor = captureZoomAnchor\(\)/, "PDF viewer zoom re-renders should anchor the current view before rescaling");
-	assert.match(source, /commitTransientZoom\(\);\s*refreshPdfAnnotationLayers\(\);/, "PDF zoom should refresh the existing annotation geometry before asynchronous sharpening");
 	assert.doesNotMatch(source, /rebuildPdfAnnotationLayers\(annotations, sequence\)/, "PDF zoom must not replace live edits with a stale snapshot");
 	assert.match(source, /function describePdfTextLayer/, "the viewer must diagnose missing text layers instead of reporting bare no-match results");
 	assert.match(source, /likelyScanned: extractableChars >= 40 \? false : failedPageNumbers\.length \? null : true/, "scan detection should distinguish near-zero text from failed extraction");

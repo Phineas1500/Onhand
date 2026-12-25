@@ -28741,8 +28741,8 @@ function settleZoomRender(sequence, expectedZoomRevision) {
     zoomRenderTimer = null;
     if (sequence !== renderSequence || expectedZoomRevision !== zoomRevision) return;
     commitTransientZoom();
-    layOutTextInView();
     refreshPdfAnnotationLayers();
+    layOutTextInView();
     if (backgroundFillRunning(sequence)) {
       setStatus(`Rendered ${Number(pdfDocument?.numPages || 0) - countPendingPages()}/${pdfDocument?.numPages || 0}`);
       return;

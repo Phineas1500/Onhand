@@ -497,6 +497,7 @@ async function assertZoomPreservesLiveEdits(pendingPages) {
 	const startedRender = new Promise((resolve) => { reachedRender = resolve; });
 	const positioned = [];
 	const textLaidOut = [];
+	const markWhenDrawing = [];
 	const dependencies = {
 		document, Element: dom.window.Element, CSS: { escape: (value) => value },
 		getPdfPages: () => [page], getPageLayoutSize: () => ({ width: 200, height: 300 }),
@@ -511,7 +512,7 @@ async function assertZoomPreservesLiveEdits(pendingPages) {
 		backgroundFillRunning: () => Boolean(pendingPages), scheduleBackgroundFill() {},
 		pagesNearViewport: () => [page], pageNeedsSharperRender: () => true, setStatus() {}, layOutTextInView: () => textLaidOut.push(page),
 		pdfDocument: { numPages: 3 },
-		async renderSharpPagesNearViewport() { reachedRender(); await blockedRender; },
+		async renderSharpPagesNearViewport() { markWhenDrawing.push(keep.style.left, keep.style.width); reachedRender(); await blockedRender; },
 	};
 	const viewer = loadFunctions(["parsePdfAnchor", "clampPdfRectToPageSize", "unionRects", "makePdfHighlightPassive", "applyHighlightStyles", "refreshPdfAnnotationLayers", "settleZoomRender", "pdfRemoveAnnotations"], dependencies);
 	viewer.settleZoomRender(1, 1);
@@ -520,6 +521,7 @@ async function assertZoomPreservesLiveEdits(pendingPages) {
 	assert.equal(document.querySelector('[data-onhand-annotation-id="keep"]'), keep, "zoom must retain the actual mark element");
 	assert.equal(keep.style.left, "20px");
 	assert.equal(keep.style.width, "60px");
+	assert.deepEqual(markWhenDrawing, pendingPages ? [] : ["20px", "60px"], "after a zoom the marks sit at their new places before any page is drawn again");
 	assert.equal(layer.style.transform, "none");
 	assert.equal(layer.getAttribute("data-onhand-pdf-coordinate-scale"), "2");
 	assert.equal(document.querySelector('[data-onhand-note-for="keep"]'), note);
