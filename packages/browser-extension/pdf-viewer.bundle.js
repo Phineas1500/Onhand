@@ -25099,6 +25099,10 @@ var PDF_LOAD_TIMEOUT_MS = 2e4;
 var CREDENTIALED_PDF_LOAD_RETRY_TIMEOUT_MS = 12e3;
 var PDF_LOAD_PROGRESS_BYTES = 20 * 1024;
 var PDF_LOAD_PATIENCE_MAX_BYTES = 512 * 1024 * 1024;
+var SAVED_PDF_COPY_AFTER_MS = 5e3;
+var PDF_NEARLY_HERE_MS = 1e4;
+var PDF_TAB_LOAD_WAIT_MS = 12e4;
+var KEEP_PDF_PERMISSION_EVERY_MS = 2e4;
 var PDF_FETCHING_FROM_SITE_ATTRIBUTE = "data-onhand-pdf-fetching-from-site";
 var PDF_SLOW_SITE_NOTICE_MS = 5e3;
 var PDF_VIEWER_ANNOTATION_THEME = "light";
@@ -28101,12 +28105,12 @@ function describePdfDownload(download) {
   return download.total >= download.loaded ? `${megabytes(download.loaded)} of ${megabytes(download.total)} MB` : `${megabytes(download.loaded)} MB`;
 }
 function pdfDownloadStatus() {
-  if (!pdfDownload?.loaded) return null;
+  if (!pdfDownload) return null;
   const { loaded, total, startedAt, lastBytesAt } = pdfDownload;
   return {
-    progress: describePdfDownload(pdfDownload),
-    quietMs: Date.now() - lastBytesAt,
-    restMs: total >= loaded ? Math.round((lastBytesAt - startedAt) * (total - loaded) / loaded) : null
+    progress: loaded ? describePdfDownload(pdfDownload) : "",
+    quietMs: Date.now() - (lastBytesAt || startedAt),
+    restMs: loaded && total >= loaded ? Math.round((lastBytesAt - startedAt) * (total - loaded) / loaded) : null
   };
 }
 function pdfNotLoadedMessage() {
@@ -28114,12 +28118,18 @@ function pdfNotLoadedMessage() {
   if (failure) return `Onhand PDF viewer failed to load the PDF: ${failure}`;
   return `This PDF has not finished downloading${pdfDownload?.loaded ? ` (${describePdfDownload(pdfDownload)} so far)` : ""}, so nothing in it can be read, searched or marked yet. Do not call PDF tools on it again this turn: tell the user it is still downloading, and to ask again once the viewer shows it.`;
 }
-async function getPdfDocumentWithTimeout(options, timeoutMs) {
+async function getPdfDocumentWithTimeout(options, timeoutMs, instead = null) {
   const loadingTask = __webpack_exports__getDocument(options);
   let timeoutId = null;
+  let download = null;
   try {
     return await Promise.race([
       loadingTask.promise,
+      ...instead ? [instead.then((other) => {
+        void loadingTask.destroy().catch(() => {
+        });
+        return other;
+      })] : [],
       new Promise((_, reject) => {
         const startTimeLimit = () => {
           if (timeoutId !== null) window.clearTimeout(timeoutId);
@@ -28127,14 +28137,14 @@ async function getPdfDocumentWithTimeout(options, timeoutMs) {
         };
         startTimeLimit();
         if (!options.url) return;
-        const download = { loaded: 0, total: 0, startedAt: Date.now(), lastBytesAt: 0 };
-        pdfDownload = download;
+        const current = { loaded: 0, total: 0, startedAt: Date.now(), lastBytesAt: 0 };
+        pdfDownload = download = current;
         let counted = 0;
         loadingTask.onProgress = (progress) => {
           const loaded = Number(progress?.loaded) || 0;
-          if (loaded <= download.loaded) return;
-          Object.assign(download, { loaded, total: Number(progress?.total) || 0, lastBytesAt: Date.now() });
-          const status = `Loading PDF... ${describePdfDownload(download)}`;
+          if (loaded <= current.loaded) return;
+          Object.assign(current, { loaded, total: Number(progress?.total) || 0, lastBytesAt: Date.now() });
+          const status = `Loading PDF... ${describePdfDownload(current)}`;
           if (statusElement.textContent !== status) setStatus(status);
           if (loaded - counted < PDF_LOAD_PROGRESS_BYTES || loaded > PDF_LOAD_PATIENCE_MAX_BYTES) return;
           counted = loaded;
@@ -28151,7 +28161,57 @@ async function getPdfDocumentWithTimeout(options, timeoutMs) {
   } finally {
     if (timeoutId !== null) window.clearTimeout(timeoutId);
     loadingTask.onProgress = null;
-    pdfDownload = null;
+    if (pdfDownload === download) pdfDownload = null;
+  }
+}
+async function openSavedPdfCopy(baseOptions) {
+  const saved = await chrome.runtime.sendMessage({ type: "pdf-viewer:load-authorized-source", url: baseOptions.url, savedCopyOnly: true });
+  if (!saved?.ok || !saved.dataBase64) return null;
+  const { url: _url, ...optionsWithoutUrl } = baseOptions;
+  return await getPdfDocumentWithTimeout({ ...optionsWithoutUrl, data: decodeBase64PdfBytes(String(saved.dataBase64)) }, PDF_LOAD_TIMEOUT_MS);
+}
+async function savedPdfCopyOnceLoaded(baseOptions, tabIsLoading) {
+  const until = Date.now() + PDF_TAB_LOAD_WAIT_MS;
+  while (true) {
+    const askedAt = Date.now();
+    const copy = await openSavedPdfCopy(baseOptions).catch(() => null);
+    if (copy || Date.now() - askedAt < 1e4 || Date.now() > until || !tabIsLoading()) return copy;
+  }
+}
+async function downloadPdfOrOpenSavedCopy(baseOptions) {
+  if (!isHttpsUrl(baseOptions.url)) return await getPdfDocumentWithTimeout(baseOptions, PDF_LOAD_TIMEOUT_MS);
+  let over = false;
+  let copying = null;
+  let savedCopyTimer = null;
+  const instead = new Promise((resolve) => {
+    savedCopyTimer = window.setTimeout(async () => {
+      copying = savedPdfCopyOnceLoaded(baseOptions, () => {
+        const { progress = "", restMs = null } = pdfDownloadStatus() || {};
+        if (!progress || restMs !== null && restMs > PDF_NEARLY_HERE_MS) resolve(null);
+        return !over;
+      });
+      const copy = await copying;
+      if (copy && over) void copy.destroy();
+      else if (copy) resolve(copy);
+    }, SAVED_PDF_COPY_AFTER_MS);
+  });
+  const keepPermission = window.setInterval(() => {
+    void Promise.resolve(chrome.runtime.sendMessage({ type: "pdf-viewer:authorize-credentialed-source", url: baseOptions.url, stillDownloading: true })).catch(() => {
+    });
+  }, KEEP_PDF_PERMISSION_EVERY_MS);
+  try {
+    const opened = await getPdfDocumentWithTimeout(baseOptions, PDF_LOAD_TIMEOUT_MS, instead);
+    if (opened) return opened;
+    setStatus("Loading PDF...");
+    document.body?.setAttribute(PDF_FETCHING_FROM_SITE_ATTRIBUTE, "true");
+    const copy = await copying;
+    if (!copy) throw new Error("Timed out loading the PDF.");
+    return copy;
+  } finally {
+    over = true;
+    document.body?.removeAttribute(PDF_FETCHING_FROM_SITE_ATTRIBUTE);
+    if (savedCopyTimer !== null) window.clearTimeout(savedCopyTimer);
+    window.clearInterval(keepPermission);
   }
 }
 async function loadLocalFilePdfBytes(value) {
@@ -28257,7 +28317,7 @@ async function loadPdfDocumentFromUrl(value) {
     }
   }
   try {
-    return await getPdfDocumentWithTimeout(baseOptions, PDF_LOAD_TIMEOUT_MS);
+    return await downloadPdfOrOpenSavedCopy(baseOptions);
   } catch (initialError) {
     if (!isHttpsUrl(value)) throw initialError;
     let authorized = false;

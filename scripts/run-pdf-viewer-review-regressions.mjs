@@ -626,12 +626,16 @@ async function assertCitationAndHighlightSearchSurvivePageFailures() {
 		"a failed pending page must not hide a matching later page");
 	assert.deepEqual(failedPageNumbers, [2]);
 	let textLayerVerdict = async () => ({ likelyScanned: false });
-	const highlightViewer = loadFunctions(["pdfHighlightText", "findNearPdfTextMatch"], {
+	const highlightViewerWith = (changes) => loadFunctions(["pdfHighlightText", "findNearPdfTextMatch"], {
 		layOutPageText() {},
 		...dependencies, ...viewer, normalizePdfRegionRect: () => null, pdfAnchorPageNumber: () => null,
 		visibleEnough: () => false, window: { innerHeight: 600 },
 		describePdfTextLayer: () => textLayerVerdict(), PDF_SCAN_MISS_NOTE: constant("PDF_SCAN_MISS_NOTE"),
+		...changes,
 	});
+	const highlightViewer = highlightViewerWith({});
+	await assert.rejects(highlightViewerWith({ pdfDocument: null, findPendingPageWithText: async () => null, pdfNotLoadedMessage: () => "not here yet" }).pdfHighlightText("Absent passage"),
+		/^Error: No visible text matched: Absent passage \(not here yet\)$/, "a mark on a PDF that has not arrived says so");
 	await assert.rejects(highlightViewer.pdfHighlightText("Absent passage"), /search is incomplete: could not read pages 2/,
 		"a pending-page miss must preserve the extraction failure instead of claiming a complete no-match");
 	failures.clear();
@@ -1392,36 +1396,57 @@ function assertSelectionStaysNearThePointerInBlankSpace() {
 // 300 KB a second take 27 s and could never be opened. The time now counts
 // from the last bytes.
 async function assertPdfsThatKeepArrivingAreWaitedFor() {
-	const names = ["megabytes", "describePdfDownload", "pdfDownloadStatus", "pdfNotLoadedMessage", "getPdfDocumentWithTimeout"];
-	const build = () => {
+	const names = ["megabytes", "describePdfDownload", "pdfDownloadStatus", "pdfNotLoadedMessage", "getPdfDocumentWithTimeout", "isHttpsUrl", "decodeBase64PdfBytes", "openSavedPdfCopy", "savedPdfCopyOnceLoaded", "downloadPdfOrOpenSavedCopy"];
+	// answer: what background.js says to a message from the viewer.
+	const build = (answer = () => null) => {
 		let now = 0;
 		let timers = [];
-		const task = { destroyed: false, onProgress: null, destroy: async () => { task.destroyed = true; } };
-		task.promise = new Promise((resolve, reject) => Object.assign(task, { resolve, reject }));
-		task.promise.catch(() => {});
+		const newTask = () => {
+			const task = { destroyed: false, onProgress: null, destroy: async () => { task.destroyed = true; } };
+			task.promise = new Promise((resolve, reject) => Object.assign(task, { resolve, reject }));
+			task.promise.catch(() => {});
+			return task;
+		};
+		const task = newTask(), copyTask = newTask();
+		const sent = [];
+		const setTimer = (run, ms, every = 0) => { const timer = { run, at: now + ms, every }; timers.push(timer); return timer; };
+		const clearTimer = (timer) => { if (timer) timer.cleared = true; timers = timers.filter((other) => other !== timer); };
+		const settle = async () => { for (let turn = 0; turn < 20; turn += 1) await Promise.resolve(); };
 		const statusElement = { textContent: "Loading PDF..." };
 		const dom = new JSDOM("<body></body>");
 		const viewer = loadFunctions(names, {
-			window: { setTimeout: (run, ms) => { const timer = { run, at: now + ms }; timers.push(timer); return timer; }, clearTimeout: (timer) => { timers = timers.filter((other) => other !== timer); } },
+			window: { setTimeout: setTimer, clearTimeout: clearTimer, setInterval: (run, ms) => setTimer(run, ms, ms), clearInterval: clearTimer },
+			chrome: { runtime: { sendMessage: async (message) => { sent.push([now, message]); return answer(message); } } },
 			Date: { now: () => now },
 			document: dom.window.document,
 			statusElement,
 			setStatus: (text) => { statusElement.textContent = text; },
-			getDocument: () => task,
+			getDocument: (options) => (options.data ? copyTask : task),
 			pdfDownload: null,
+			PDF_LOAD_TIMEOUT_MS: constant("PDF_LOAD_TIMEOUT_MS"),
+			SAVED_PDF_COPY_AFTER_MS: constant("SAVED_PDF_COPY_AFTER_MS"),
+			KEEP_PDF_PERMISSION_EVERY_MS: constant("KEEP_PDF_PERMISSION_EVERY_MS"),
+			PDF_NEARLY_HERE_MS: constant("PDF_NEARLY_HERE_MS"),
+			PDF_TAB_LOAD_WAIT_MS: constant("PDF_TAB_LOAD_WAIT_MS"),
+			PDF_FETCHING_FROM_SITE_ATTRIBUTE: "data-fetching",
 			PDF_LOAD_PROGRESS_BYTES: constant("PDF_LOAD_PROGRESS_BYTES"),
 			PDF_LOAD_PATIENCE_MAX_BYTES: constant("PDF_LOAD_PATIENCE_MAX_BYTES"),
 		});
 		const pass = async (ms) => {
 			now += ms;
 			const due = timers.filter((timer) => timer.at <= now);
-			timers = timers.filter((timer) => timer.at > now);
-			for (const timer of due) timer.run();
-			for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+			timers = timers.filter((timer) => timer.at > now || timer.every);
+			for (const timer of due) {
+				if (timer.cleared) continue;
+				timer.at = now + timer.every;
+				timer.run();
+				await settle();
+			}
+			await settle();
 		};
 		const start = (options = { url: "https://papers.example/slow.pdf" }) => {
 			const outcome = { done: "" };
-			viewer.getPdfDocumentWithTimeout(options, 20000).then(() => { outcome.done = "open"; }, (error) => { outcome.done = error.message; });
+			(options.load || ((load) => viewer.getPdfDocumentWithTimeout(load, 20000)))(options).then((opened) => { outcome.done = "open"; outcome.opened = opened; }, (error) => { outcome.done = error.message; });
 			return outcome;
 		};
 		// `bytes` every second, as PDF.js reports them, until the load ends.
@@ -1434,7 +1459,7 @@ async function assertPdfsThatKeepArrivingAreWaitedFor() {
 			}
 			return loaded;
 		};
-		return { ...viewer, task, statusElement, dom, pass, start, stream, clock: () => now, pending: () => timers.length };
+		return { ...viewer, task, copyTask, sent, statusElement, dom, pass, start, stream, clock: () => now, pending: () => timers.length };
 	};
 	{
 		const h = build();
@@ -1466,6 +1491,138 @@ async function assertPdfsThatKeepArrivingAreWaitedFor() {
 		await h.pass(20_000);
 		assert.equal(outcome.done, "Timed out loading the PDF.", "a server that sends nothing gets the same 20 s as before");
 	}
+	{
+		// The retry with cookies counts the same way.
+		const h = build();
+		const outcome = h.start({ url: "https://papers.example/slow.pdf", withCredentials: true });
+		await h.stream(outcome, 300_000, 26, 8_000_000);
+		assert.equal(outcome.done, "");
+		assert.equal(h.pdfDownloadStatus().progress, "7.8 of 8.0 MB");
+	}
+	{
+		// Whoever waits is told when nothing has come, and for how long.
+		const h = build();
+		h.start();
+		await h.pass(9000);
+		assert.deepEqual(h.pdfDownloadStatus(), { progress: "", quietMs: 9000, restMs: null });
+	}
+	const url = "https://papers.example/slow.pdf";
+	const kept = (message) => (message.savedCopyOnly ? { ok: true, dataBase64: btoa("%PDF-1.7") } : { ok: true });
+	const loadOrCopy = (h) => h.start({ url, load: ({ url: address }) => h.downloadPdfOrOpenSavedCopy({ url: address }) });
+	{
+		// The tab has the whole PDF and the browser kept it: no need to wait
+		// for a second download of it on a slow line.
+		const h = build(kept);
+		const outcome = loadOrCopy(h);
+		await h.stream(outcome, 100_000, 4, 8_000_000);
+		assert.deepEqual(h.sent, [], "a download that is soon done asks for nothing");
+		await h.stream(outcome, 100_000, 1, 8_000_000, 400_000);
+		assert.deepEqual(h.sent, [[5000, { type: "pdf-viewer:load-authorized-source", url, savedCopyOnly: true }]]);
+		assert.equal(h.pdfDownloadStatus().progress, "0.5 of 8.0 MB", "the download goes on beside it");
+		h.copyTask.resolve("the copy");
+		await h.pass(0);
+		assert.deepEqual([outcome.done, outcome.opened], ["open", "the copy"]);
+		assert.equal(h.task.destroyed, true, "the download is ended");
+		assert.equal(h.pending(), 0);
+		assert.equal(h.pdfDownloadStatus(), null);
+	}
+	{
+		// No copy: the download goes on, and so does the permission for the
+		// ways round it, which lasts two minutes.
+		const h = build((message) => (message.savedCopyOnly ? { ok: false, error: "The browser kept no copy of this PDF." } : { ok: true }));
+		const outcome = loadOrCopy(h);
+		await h.stream(outcome, 50_000, 140, 8_000_000);
+		assert.equal(outcome.done, "", "still loading");
+		assert.deepEqual(h.sent.map(([at, message]) => [at, message.type, message.stillDownloading]), [
+			[5000, "pdf-viewer:load-authorized-source", undefined],
+			...[20000, 40000, 60000, 80000, 100000, 120000, 140000].map((at) => [at, "pdf-viewer:authorize-credentialed-source", true]),
+		]);
+		h.task.reject(new Error("network error"));
+		await h.pass(0);
+		assert.equal(outcome.done, "network error");
+		await h.pass(60_000);
+		assert.equal(h.sent.length, 8, "and it is not kept alive after the download");
+	}
+	// The question came while the tab itself is still loading the PDF. The
+	// browser is asked for the copy from 5 s on and says no after 20 s each
+	// time, until the tab has it (tabDoneAt).
+	const whileTabLoads = (tabDoneAt = Infinity) => {
+		const asked = [];
+		const h = build((message) => {
+			if (!message.savedCopyOnly) return { ok: true };
+			return new Promise((resolve) => { asked.push({ at: h.clock(), resolve }); });
+		});
+		h.outcome = loadOrCopy(h);
+		h.asked = asked;
+		h.fetching = () => h.dom.window.document.body.hasAttribute("data-fetching");
+		h.second = async (loaded, total) => {
+			if (loaded) h.task.onProgress?.({ loaded, total });
+			await h.pass(1000);
+			const last = asked.at(-1);
+			if (last && h.clock() >= tabDoneAt) last.resolve({ ok: true, dataBase64: btoa("%PDF-1.7") });
+			else if (last && h.clock() - last.at >= 20_000) last.resolve({ ok: false });
+			await h.pass(0);
+		};
+		return h;
+	};
+	{
+		const h = whileTabLoads(60_000);
+		for (let second = 1; second <= 24; second += 1) await h.second(second * 100_000, 8_000_000);
+		assert.equal(h.task.destroyed, false);
+		await h.second(2_500_000, 8_000_000);
+		assert.equal(h.task.destroyed, true, "the browser waited for the tab's load: the tab gets the line for itself");
+		assert.deepEqual([h.outcome.done, h.fetching()], ["", true], "whoever waits hears that the PDF is on its way");
+		h.copyTask.resolve("the copy");
+		while (!h.outcome.done && h.clock() < 100_000) await h.second();
+		assert.deepEqual([h.outcome.opened, h.clock(), h.fetching(), h.pending()], ["the copy", 60_000, false, 0], "and it opens when the tab has it");
+		assert.deepEqual(h.asked.map(({ at }) => at), [5000, 25_000, 45_000]);
+	}
+	for (const [total, name] of [[8_000_000, "one that is nearly here goes on"], [undefined, "and one of unknown size: nobody can tell"]]) {
+		const h = whileTabLoads();
+		for (let second = 1; second <= 26; second += 1) await h.second(second * 300_000, total);
+		assert.deepEqual([h.outcome.done, h.task.destroyed, h.asked.length], ["", false, 2], name);
+		h.task.resolve("the download");
+		await h.second();
+		assert.equal(h.outcome.opened, "the download");
+		for (let second = 0; second < 30; second += 1) await h.second();
+		assert.equal(h.asked.length, 2, "nothing is asked for after that");
+	}
+	{
+		const h = whileTabLoads();
+		while (!h.outcome.done && h.clock() < 300_000) await h.second(h.clock() < 25_000 ? 1000 + h.clock() * 100 : 0, 80_000_000);
+		assert.deepEqual([h.outcome.done, h.clock(), h.fetching(), h.pending()], ["Timed out loading the PDF.", 145_000, false, 0], "a tab that never has it: the ways round a failed download follow");
+	}
+	{
+		// The download is done first: the copy is let go.
+		const h = build(kept);
+		const outcome = loadOrCopy(h);
+		await h.stream(outcome, 100_000, 5, 8_000_000);
+		h.task.resolve("the download");
+		await h.pass(0);
+		assert.equal(outcome.opened, "the download");
+		let released = false;
+		h.copyTask.resolve({ destroy: async () => { released = true; } });
+		await h.pass(0);
+		assert.equal(released, true);
+	}
+	{
+		// A copy that turns out not to open changes nothing for the download.
+		const h = build(kept);
+		const outcome = loadOrCopy(h);
+		await h.stream(outcome, 300_000, 6, 8_000_000);
+		h.copyTask.reject(new Error("Invalid PDF structure."));
+		await h.pass(0);
+		assert.equal(outcome.done, "");
+		assert.equal(h.pdfDownloadStatus().progress, "1.8 of 8.0 MB");
+	}
+	{
+		// Without https there is no copy to be had, as before.
+		const h = build(kept);
+		h.start({ load: () => h.downloadPdfOrOpenSavedCopy({ url: "http://papers.example/slow.pdf" }) });
+		await h.pass(19_000);
+		assert.deepEqual(h.sent, []);
+	}
+	assert.match(code, /return await downloadPdfOrOpenSavedCopy\(baseOptions\);\s+\} catch \(initialError\) \{/, "every web PDF goes this way");
 	{
 		const h = build();
 		const outcome = h.start();
@@ -1513,6 +1670,9 @@ async function assertPdfsThatKeepArrivingAreWaitedFor() {
 			await assert.rejects(run(null)(method, [{}]), /^Error: not here yet$/);
 			assert.equal(await run({ numPages: 3 })(method, [{}]), answer);
 		}
+		// The status command carries it to whoever waits.
+		const status = loadFunctions(["runViewerCommand"], { document: h.dom.window.document, statusElement: h.statusElement, pageCountElement: { textContent: "" }, pageInput: null, pdfDocument: null, pdfSections: [], sourceUrl: "", PDF_FETCHING_FROM_SITE_ATTRIBUTE: "x", pdfDownloadStatus: () => ({ progress: "3.0 of 8.0 MB" }) });
+		assert.deepEqual((await status.runViewerCommand({ command: "status" })).download, { progress: "3.0 of 8.0 MB" });
 		assert.equal(await run(null)("getSelectionInfo"), "selection", "what the reader has selected can still be asked");
 	}
 }

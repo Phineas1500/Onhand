@@ -31,6 +31,15 @@ const CREDENTIALED_PDF_LOAD_RETRY_TIMEOUT_MS = 12000;
 // does: an address that never stops sending must not fill the memory.
 const PDF_LOAD_PROGRESS_BYTES = 20 * 1024;
 const PDF_LOAD_PATIENCE_MAX_BYTES = 512 * 1024 * 1024;
+// A download not done by then is on a slow line, and the browser often still
+// has the copy that the PDF's own tab was drawn from.
+const SAVED_PDF_COPY_AFTER_MS = 5000;
+const PDF_NEARLY_HERE_MS = 10000;
+const PDF_TAB_LOAD_WAIT_MS = 120000;
+// The permission for the ways round a failed download lasts two minutes. A
+// download may take longer, so it asks again in time; more often than that,
+// so that the extension's worker stays awake to hand over a copy.
+const KEEP_PDF_PERMISSION_EVERY_MS = 20000;
 const PDF_FETCHING_FROM_SITE_ATTRIBUTE = "data-onhand-pdf-fetching-from-site";
 const PDF_SLOW_SITE_NOTICE_MS = 5000;
 const PDF_VIEWER_ANNOTATION_THEME = "light";
@@ -3690,15 +3699,16 @@ function describePdfDownload(download: { loaded: number; total: number }) {
 	return download.total >= download.loaded ? `${megabytes(download.loaded)} of ${megabytes(download.total)} MB` : `${megabytes(download.loaded)} MB`;
 }
 
-// For whoever waits for this viewer: how much is here, how long ago the last
-// of it came, and how long the rest takes at this pace (null: size unknown).
+// For whoever waits for this viewer: how much is here (empty: nothing), how
+// long ago the last of it came, and how long the rest takes at this pace
+// (null: size unknown).
 function pdfDownloadStatus() {
-	if (!pdfDownload?.loaded) return null;
+	if (!pdfDownload) return null;
 	const { loaded, total, startedAt, lastBytesAt } = pdfDownload;
 	return {
-		progress: describePdfDownload(pdfDownload),
-		quietMs: Date.now() - lastBytesAt,
-		restMs: total >= loaded ? Math.round(((lastBytesAt - startedAt) * (total - loaded)) / loaded) : null,
+		progress: loaded ? describePdfDownload(pdfDownload) : "",
+		quietMs: Date.now() - (lastBytesAt || startedAt),
+		restMs: loaded && total >= loaded ? Math.round(((lastBytesAt - startedAt) * (total - loaded)) / loaded) : null,
 	};
 }
 
@@ -3710,12 +3720,18 @@ function pdfNotLoadedMessage() {
 	return `This PDF has not finished downloading${pdfDownload?.loaded ? ` (${describePdfDownload(pdfDownload)} so far)` : ""}, so nothing in it can be read, searched or marked yet. Do not call PDF tools on it again this turn: tell the user it is still downloading, and to ask again once the viewer shows it.`;
 }
 
-async function getPdfDocumentWithTimeout(options: Record<string, any>, timeoutMs: number) {
+// instead: another way to the same PDF. Whichever is first ends the other.
+async function getPdfDocumentWithTimeout(options: Record<string, any>, timeoutMs: number, instead: Promise<any> | null = null) {
 	const loadingTask = getDocument(options);
 	let timeoutId: number | null = null;
+	let download: typeof pdfDownload = null;
 	try {
 		return await Promise.race([
 			loadingTask.promise,
+			...(instead ? [instead.then((other) => {
+				void loadingTask.destroy().catch(() => {});
+				return other;
+			})] : []),
 			new Promise((_, reject) => {
 				const startTimeLimit = () => {
 					if (timeoutId !== null) window.clearTimeout(timeoutId);
@@ -3726,14 +3742,14 @@ async function getPdfDocumentWithTimeout(options: Record<string, any>, timeoutMs
 				// Counted from the last bytes, not from the start: from a server
 				// that sends a file only whole, 8 MB at 300 KB a second take 27 s
 				// and could never be opened, however often the reader tried.
-				const download = { loaded: 0, total: 0, startedAt: Date.now(), lastBytesAt: 0 };
-				pdfDownload = download;
+				const current = { loaded: 0, total: 0, startedAt: Date.now(), lastBytesAt: 0 };
+				pdfDownload = download = current;
 				let counted = 0;
 				loadingTask.onProgress = (progress: any) => {
 					const loaded = Number(progress?.loaded) || 0;
-					if (loaded <= download.loaded) return;
-					Object.assign(download, { loaded, total: Number(progress?.total) || 0, lastBytesAt: Date.now() });
-					const status = `Loading PDF... ${describePdfDownload(download)}`;
+					if (loaded <= current.loaded) return;
+					Object.assign(current, { loaded, total: Number(progress?.total) || 0, lastBytesAt: Date.now() });
+					const status = `Loading PDF... ${describePdfDownload(current)}`;
 					if (statusElement.textContent !== status) setStatus(status);
 					if (loaded - counted < PDF_LOAD_PROGRESS_BYTES || loaded > PDF_LOAD_PATIENCE_MAX_BYTES) return;
 					counted = loaded;
@@ -3749,7 +3765,65 @@ async function getPdfDocumentWithTimeout(options: Record<string, any>, timeoutMs
 	} finally {
 		if (timeoutId !== null) window.clearTimeout(timeoutId);
 		loadingTask.onProgress = null;
-		pdfDownload = null;
+		if (pdfDownload === download) pdfDownload = null;
+	}
+}
+
+// The file as its own tab got it, if the browser kept it: read without a
+// request leaving the browser. Null when there is no such copy.
+async function openSavedPdfCopy(baseOptions: Record<string, any>) {
+	const saved: any = await chrome.runtime.sendMessage({ type: "pdf-viewer:load-authorized-source", url: baseOptions.url, savedCopyOnly: true });
+	if (!saved?.ok || !saved.dataBase64) return null;
+	const { url: _url, ...optionsWithoutUrl } = baseOptions;
+	return await getPdfDocumentWithTimeout({ ...optionsWithoutUrl, data: decodeBase64PdfBytes(String(saved.dataBase64)) }, PDF_LOAD_TIMEOUT_MS);
+}
+
+// The browser says at once that it has no copy. When the tab is still loading
+// the PDF itself, it waits 20 s for that load first, and only then says no.
+async function savedPdfCopyOnceLoaded(baseOptions: Record<string, any>, tabIsLoading: () => boolean) {
+	const until = Date.now() + PDF_TAB_LOAD_WAIT_MS;
+	while (true) {
+		const askedAt = Date.now();
+		const copy = await openSavedPdfCopy(baseOptions).catch(() => null);
+		if (copy || Date.now() - askedAt < 10000 || Date.now() > until || !tabIsLoading()) return copy;
+	}
+}
+
+async function downloadPdfOrOpenSavedCopy(baseOptions: Record<string, any>) {
+	if (!isHttpsUrl(baseOptions.url)) return await getPdfDocumentWithTimeout(baseOptions, PDF_LOAD_TIMEOUT_MS);
+	let over = false;
+	let copying: Promise<any> | null = null;
+	let savedCopyTimer: number | null = null;
+	const instead = new Promise((resolve) => {
+		savedCopyTimer = window.setTimeout(async () => {
+			copying = savedPdfCopyOnceLoaded(baseOptions, () => {
+				// The tab's load and this one share a slow line. Unless this one
+				// is nearly here (or can't say), it leaves the line to the tab.
+				const { progress = "", restMs = null } = pdfDownloadStatus() || {};
+				if (!progress || (restMs !== null && restMs > PDF_NEARLY_HERE_MS)) resolve(null);
+				return !over;
+			});
+			const copy = await copying;
+			if (copy && over) void copy.destroy();
+			else if (copy) resolve(copy);
+		}, SAVED_PDF_COPY_AFTER_MS);
+	});
+	const keepPermission = window.setInterval(() => {
+		void Promise.resolve(chrome.runtime.sendMessage({ type: "pdf-viewer:authorize-credentialed-source", url: baseOptions.url, stillDownloading: true })).catch(() => {});
+	}, KEEP_PDF_PERMISSION_EVERY_MS);
+	try {
+		const opened = await getPdfDocumentWithTimeout(baseOptions, PDF_LOAD_TIMEOUT_MS, instead);
+		if (opened) return opened;
+		setStatus("Loading PDF...");
+		document.body?.setAttribute(PDF_FETCHING_FROM_SITE_ATTRIBUTE, "true");
+		const copy = await copying;
+		if (!copy) throw new Error("Timed out loading the PDF.");
+		return copy;
+	} finally {
+		over = true;
+		document.body?.removeAttribute(PDF_FETCHING_FROM_SITE_ATTRIBUTE);
+		if (savedCopyTimer !== null) window.clearTimeout(savedCopyTimer);
+		window.clearInterval(keepPermission);
 	}
 }
 
@@ -3874,7 +3948,7 @@ async function loadPdfDocumentFromUrl(value: string) {
 		}
 	}
 	try {
-		return await getPdfDocumentWithTimeout(baseOptions, PDF_LOAD_TIMEOUT_MS);
+		return await downloadPdfOrOpenSavedCopy(baseOptions);
 	} catch (initialError) {
 		if (!isHttpsUrl(value)) throw initialError;
 		let authorized = false;

@@ -95235,6 +95235,13 @@ function askFeatureNames(input) {
   return names;
 }
 var PDF_STILL_DOWNLOADING_PATTERN = /PDF has not finished downloading/i;
+var PDF_NOT_ARRIVING_PATTERN = /PDF has not finished downloading \([^)]*\bnothing\b/i;
+function pdfStillDownloadingText(message, tabId, pdfUrl = "") {
+  const arriving = !PDF_NOT_ARRIVING_PATTERN.test(message);
+  return `${message}${tabId ? ` It ${arriving ? "goes on loading" : "is being loaded"} in tabId ${tabId}.` : ""}${pdfUrl ? `
+PDF source: ${pdfUrl}` : ""}
+${arriving ? "It has not failed, it has only not arrived yet." : "It may still arrive, or the viewer may soon give up on it."} Nothing in it can be read, searched or marked until then: do not call PDF tools on it or open it again this turn. Tell the user ${arriving ? "how much has arrived" : "that it is not arriving"}, and to ask again once the viewer shows it.`;
+}
 function buildUnloadedPdfViewerContext(handoff) {
   const error2 = String(handoff?.viewerReady?.ok === false ? handoff.viewerReady.error || "" : "");
   if (!PDF_STILL_DOWNLOADING_PATTERN.test(error2) && !/viewer failed to load the pdf/i.test(error2)) return "";
@@ -96711,15 +96718,17 @@ Destination blocked: ${blocked.detail}`;
         return `Navigated to: ${formatCompactTab(tab)}
 Opened in the Onhand PDF viewer in the background. Read, search and mark it with browser_pdf_read_pages, browser_pdf_search and browser_highlight_text using tabId ${tab.id}; do not call browser_open_pdf_in_onhand_viewer for it.`;
       }
+      if (PDF_STILL_DOWNLOADING_PATTERN.test(String(pdfViewer?.error || ""))) {
+        return `Navigated to: ${formatCompactTab(tab)}
+It is a PDF, and Onhand is opening it in its viewer. ${pdfStillDownloadingText(String(pdfViewer.error), tab?.id)}`;
+      }
       return `Navigated to: ${formatCompactTab(tab)}`;
     }
     case "browser_open_pdf_in_onhand_viewer": {
       if (details.viewerReady?.ok === false) {
         const failure = truncate2(String(details.viewerReady.error || "The PDF did not finish loading."), 500);
         if (PDF_STILL_DOWNLOADING_PATTERN.test(failure)) {
-          return `${failure}${tab?.id ? ` It goes on loading in tabId ${tab.id}.` : ""}${details.pdfUrl ? `
-PDF source: ${details.pdfUrl}` : ""}
-It has not failed, it has only not arrived yet. Nothing in it can be read, searched or marked until then: do not call PDF tools on it or open it again this turn. Tell the user how much has arrived, and to ask again once the viewer shows it.`;
+          return pdfStillDownloadingText(failure, tab?.id, details.pdfUrl);
         }
         return `Onhand PDF viewer failed to load the PDF: ${failure}${details.pdfUrl ? `
 PDF source: ${details.pdfUrl}` : ""}
@@ -99869,7 +99878,7 @@ function buildPageAction(toolName2, result) {
         tabId: tab?.id || null,
         windowId: tab?.windowId || null,
         ...pageActionTabFields(tab),
-        label: viewerFailed && PDF_STILL_DOWNLOADING_PATTERN.test(String(details.viewerReady.error || "")) ? "PDF still downloading" : viewerFailed ? "PDF viewer failed" : details.alreadyOpen ? "Using PDF viewer" : "Opened PDF viewer",
+        label: viewerFailed && PDF_NOT_ARRIVING_PATTERN.test(String(details.viewerReady.error || "")) ? "PDF not arriving" : viewerFailed && PDF_STILL_DOWNLOADING_PATTERN.test(String(details.viewerReady.error || "")) ? "PDF still downloading" : viewerFailed ? "PDF viewer failed" : details.alreadyOpen ? "Using PDF viewer" : "Opened PDF viewer",
         detail
       };
     }
@@ -100277,14 +100286,22 @@ function createOnhandBrowserRuntime(host) {
     });
     return opening;
   }
+  function hostCountingPdfWaits(request2) {
+    const pdfWait = request2.pdfWait ||= { spentMs: 0, signal: request2.abortController?.signal };
+    return {
+      ...host,
+      runCommand: (name, args) => host.runCommand(name, name === "navigate" || name === "open_pdf_in_onhand_viewer" ? { ...args, pdfWait } : args)
+    };
+  }
   function requestHostFor(request2) {
     const run = (operation) => {
       if (activeRequest !== request2) return Promise.reject(new Error("Onhand request is no longer active."));
       return withAbortSignal(request2.abortController?.signal, operation);
     };
+    const answerHost = hostCountingPdfWaits(request2);
     return {
       ...host,
-      runCommand: (name, args) => run(() => host.runCommand(name, args)),
+      runCommand: (name, args) => run(() => answerHost.runCommand(name, args)),
       snapshotState: (args) => run(() => host.snapshotState(args))
     };
   }
@@ -102768,7 +102785,8 @@ ${notice}` : text;
           {
             ...activeRequest.toolSelectionOptions || {},
             forceToolNames: forcedToolNames
-          }
+          },
+          hostCountingPdfWaits(activeRequest)
         );
         const existingToolNames = new Set((activeAgent.state.tools || []).map((tool) => tool.name));
         activeAgent.state.tools = [
@@ -106009,7 +106027,7 @@ Mark and answer from this text. Call browser_extract_content again only to conti
           activeRequest.toolSelectionOptions = toolSelectionOptions;
           const tools = selectToolsForPrompt(
             createTools(
-              host,
+              hostCountingPdfWaits(activeRequest),
               artifactHooks,
               withRequestBrowserContext,
               (event) => recordLearningEventForSession(
