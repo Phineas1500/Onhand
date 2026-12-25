@@ -50,12 +50,23 @@ key's OpenAI project and draws from its applicable API credits.
     gzip) gets a 415 `body_encoding`, before anything is counted or set aside.
   - **The extension's fallback:** after a 415, or the 400 "Request body must
     be JSON." of a Worker from before packed bodies, it sends the same request
-    again plain, once, and packs nothing more until its own worker restarts.
-    Until one packed body has been answered, a call that gets no reply at all
-    has its next try sent plain, in case something on the way drops them.
+    again plain, once, and packs nothing more until its own worker restarts,
+    unless something on the way turned the plain one down too.
+  - **No reply to a packed body** (a dropped connection, or a model call that
+    hears nothing within its first-reply limit) may mean that something on the
+    way drops packed ones, so the next request goes plain. If that one is
+    answered and no packed one ever was, the extension packs nothing more. If
+    packed ones were answered before, the rest of that question goes plain and
+    the next question packs again; only a second failure in a row settles it.
+  - **A filter or gateway on the way** may answer in the Worker's place. The
+    extension knows such a reply by its form: every error of the Worker is JSON
+    with an `error.message`, and none of its replies is HTML. A page, or a 4xx
+    in another form, is treated like the 415. A 5xx in another form may come
+    after the Worker counted the request, so it is treated like no reply.
   - **Order:** deploy the Worker first, then release the extension. The other
     way round still answers, with one wasted upload each time the extension's
-    worker starts.
+    worker starts. Packaging asks the Worker which texts it has (the same
+    header, in its reply to `OPTIONS`) and says so when it lacks this version's.
 - The instructions and tools are the same in every call: 78 KB of its JSON, 18 KB
   gzipped. The Worker keeps those of the last eight released versions in
   `workers/free-tier/src/fixed-texts.mjs`, each under an id (the start of its

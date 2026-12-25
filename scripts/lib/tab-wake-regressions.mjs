@@ -83,6 +83,13 @@ export async function runTabWakeRegressions() {
 	const clicked = harness({ id: 13, status: "loading", active: true, url: "https://example.test/f", pendingUrl: "https://example.test/g" }, { loadsAfterMs: 60000 });
 	await assert.rejects(clicked.withTabCommand(13, async () => { throw new Error("Request timed out"); }, 5000), /Request timed out/);
 	assert.equal(clicked.stuckPendingTabs.size, 0);
+	// The state of the tabs says where one is going while that page has not answered.
+	const cut = (name) => source.slice(source.indexOf(`function ${name}(`), source.indexOf("\n}", source.indexOf(`function ${name}(`)) + 2);
+	const simplifyWindow = new Function(`${cut("simplifyTab")}\n${cut("simplifyWindow")}\nreturn simplifyWindow;`)();
+	const [going, there] = simplifyWindow({ id: 1, tabs: [clicked.state, fine.state] }).tabs;
+	assert.equal(going.url, "https://example.test/f");
+	assert.equal(going.nextUrl, "https://example.test/g");
+	assert.equal("nextUrl" in there, false);
 	console.log("Discarded and still-opening tabs wake for page commands passed");
 }
 

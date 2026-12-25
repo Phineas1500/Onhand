@@ -119,6 +119,10 @@ function getOnhandBrowserRuntime() {
 			onSidebarStateChanged: ({ now }) => {
 				chrome.runtime.sendMessage({ type: "sidebar:state-changed", now }).catch(() => {});
 			},
+			// Firefox stops a background that has made no extension call for 30 s,
+			// and one that waits for a model makes none. Chrome has the offscreen
+			// page's heartbeat instead (offscreen.js).
+			stayAwake: IS_FIREFOX ? () => void chrome.runtime.getPlatformInfo().catch(() => {}) : undefined,
 		});
 	}
 	return onhandBrowserRuntime;
@@ -497,7 +501,8 @@ function simplifyWindow(windowInfo) {
 		focused: Boolean(windowInfo.focused),
 		type: windowInfo.type,
 		state: windowInfo.state,
-		tabs: (windowInfo.tabs || []).map(simplifyTab),
+		// nextUrl: where the tab is going, while that page has not answered.
+		tabs: (windowInfo.tabs || []).map((tab) => ({ ...simplifyTab(tab), ...(tab.pendingUrl ? { nextUrl: tab.pendingUrl } : {}) })),
 	};
 }
 
@@ -6073,6 +6078,11 @@ const createPageToolkit = (options = {}) => {
 			  transition: background 150ms ease-out !important;
 			}
 
+			/* A display formula drawn inside a mark is a block: the mark's own wash does not reach it */
+			span[data-onhand-highlight-kind="inline"] :is(.katex-display, mjx-container[display="true"], .MathJax_Display, .MathJax_SVG_Display, .MJXc-display) {
+			  background: var(--onhand-hl-bg) !important;
+			}
+
 			/* Block highlight — left gold rail + faint wash, preserves surrounding text */
 			[data-onhand-highlight-kind="block"] {
 			  background: var(--onhand-hl-bg) !important;
@@ -9508,6 +9518,53 @@ const createPageToolkit = (options = {}) => {
 		};
 	};
 
+	// An engine draws a formula only when it finds it whole in one text node. A
+	// mark that begins or ends inside raw TeX would split it, and the reader would
+	// never see that formula drawn. So the mark takes the whole formula in.
+	const RAW_FORMULA = /\\\([^]*?\\\)|\\\[[^]*?\\\]|\\begin\{(\w+\*?)\}[^]*?\\end\{\1\}|\$\$[^]*?\$\$/g;
+	const takeInRawFormulas = (range) => {
+		// A shell's "$$" can stand on both sides of a few words or of a sentence.
+		const isFormula = (tex) => {
+			const inner = tex.replace(/^\$\$|\$\$$/g, "");
+			if (!isMathLikeHighlightQuery(inner) && /\p{L}{2}/u.test(inner)) return false;
+			// The words of a command or in an index ("P_{total}") are no sentence.
+			return !isProseDominantHighlightQuery(inner.replace(/\\[a-z]+\*?(?:\{[^{}]*\})?|[_^]\{[^{}]*\}/gi, " "));
+		};
+		const formulaAround = (node, offset) => {
+			if (node.nodeType !== Node.TEXT_NODE || node.parentElement?.closest("pre, code")) return null;
+			for (const { 0: tex, index } of node.data.matchAll(RAW_FORMULA)) {
+				if (offset <= index) return null;
+				if (offset < index + tex.length) return isFormula(tex) ? { start: index, end: index + tex.length } : null;
+			}
+			return null;
+		};
+		// A mark that took a formula in can hold where another quote begins or ends:
+		// that quote's mark goes around it, for one cut in two would be there twice.
+		const markAround = (node, otherEnd) => {
+			let outermost = null;
+			for (let mark = node.parentElement; mark; mark = mark.parentElement) {
+				if (mark.hasAttribute("data-onhand-quote") && !mark.contains(otherEnd)) outermost = mark;
+			}
+			return outermost;
+		};
+		const { startContainer, startOffset, endContainer, endOffset } = range;
+		const first = formulaAround(startContainer, startOffset);
+		const last = formulaAround(endContainer, endOffset);
+		const markBefore = markAround(startContainer, endContainer);
+		const markAfter = markAround(endContainer, startContainer);
+		if (!first && !last && !markBefore && !markAfter) return null;
+		const whole = range.cloneRange();
+		if (markBefore) whole.setStartBefore(markBefore);
+		else if (first) whole.setStart(startContainer, first.start);
+		if (markAfter) whole.setEndAfter(markAfter);
+		else if (last) whole.setEnd(endContainer, last.end);
+		return whole;
+	};
+
+	// A mark that took a formula in is still the mark of its quote: two quotes from
+	// one formula are two marks, and each is saved and found again by its own words.
+	const getMarkText = (mark) => mark.getAttribute("data-onhand-quote") || getElementText(mark);
+
 	const wrapRangeInHighlight = (range, annotationId) => {
 		const highlight = document.createElement("span");
 		highlight.setAttribute("data-onhand-highlight-kind", "inline");
@@ -9674,7 +9731,7 @@ const createPageToolkit = (options = {}) => {
 		return {
 			annotationId,
 			kind,
-			matchedText: getElementText(annotationElement).slice(0, 500) || normalizeText(rawQuery),
+			matchedText: getMarkText(annotationElement).slice(0, 500) || normalizeText(rawQuery),
 			container: summarizeElement(findAnnotationContainer(annotationElement)),
 			rect: rectToObject(annotationElement.getBoundingClientRect()),
 			scrollY: window.scrollY,
@@ -9695,7 +9752,7 @@ const createPageToolkit = (options = {}) => {
 		for (const annotationElement of Array.from(document.querySelectorAll("[data-onhand-highlight-kind]"))) {
 			if (!(annotationElement instanceof Element)) continue;
 			if (!isVisible(annotationElement)) continue;
-			const text = getElementText(annotationElement);
+			const text = getMarkText(annotationElement);
 			if (!text) continue;
 			const lower = lowerText(text);
 			const searchText = normalizeHighlightSearchText(text);
@@ -9949,8 +10006,12 @@ const createPageToolkit = (options = {}) => {
 			});
 		}
 		const annotationId = nextAnnotationId();
-		const highlight = wrapRangeInHighlight(range, annotationId);
-		const matchedText = getElementText(highlight).slice(0, 500) || normalizeText(options.fallbackText || rawQuery);
+		const whole = takeInRawFormulas(range);
+		const quoted = document.createElement("span");
+		if (whole) quoted.appendChild(range.cloneContents());
+		const highlight = wrapRangeInHighlight(whole || range, annotationId);
+		if (whole) highlight.setAttribute("data-onhand-quote", getElementText(quoted));
+		const matchedText = getMarkText(highlight).slice(0, 500) || normalizeText(options.fallbackText || rawQuery);
 		applyHighlightAnchorAttributes(highlight, matchedText, options);
 		if (options.scrollIntoView !== false) {
 			highlight.scrollIntoView({ behavior: "auto", block: "center", inline: "nearest" });
@@ -11423,11 +11484,21 @@ const createPageToolkit = (options = {}) => {
 		let frameLoaded = null;
 		if (frame) {
 			note.setAttribute("data-onhand-note-framed", "true");
-			note.append(createNoteFrameElement(frame));
+			const frameElement = createNoteFrameElement(frame);
+			// A sleeping tab that is loaded again in the background has no
+			// viewport until it is shown, so its columns are 0 wide. The frame
+			// has a width of its own while it is waited for, in px because a
+			// page may take its rem from the viewport too.
+			if (!window.innerWidth) frameElement.style.setProperty("min-width", "512px", "important");
+			note.append(frameElement);
 			const frameReady = waitForNoteFrame(frame);
 			insertNoteAtPlacement(note, insertionPlacement);
 			note.style.boxSizing = "border-box";
+			// Asks for the page to be laid out. A hidden tab does not do that
+			// by itself, and the frame cannot measure its note before then.
+			void note.offsetWidth;
 			frameLoaded = await frameReady;
+			frameElement.style.removeProperty("min-width");
 			watchNoteFrameWidth(note);
 		} else {
 			const parts = await buildNoteParts(rawNoteText, options.label);
@@ -12620,6 +12691,7 @@ async function transferPdfSelectionToOnhandViewer(tabId, selection, pdfUrl = "")
 				pdfAnchor: handoffSelection.pdfAnchor,
 				scrollIntoView: true,
 				reuseExisting: true,
+				readerSelection: true,
 			},
 		]);
 		return {
@@ -13523,10 +13595,12 @@ const TAB_NAVIGATION_START_GRACE_MS = 3000;
 
 // The navigatingFrom option for a tab that was just sent to url. Only
 // Firefox needs it, and a move within the same document never loads.
-function tabNavigationWait(tab, url) {
+// With commits (watchMainFrameCommits), it also waits out the moment in which
+// Firefox has given up on an address and does not show its error page yet.
+function tabNavigationWait(tab, url, commits = null) {
 	const from = String(tab?.url || "");
 	if (!IS_FIREFOX || !from || stripUrlHash(from) === stripUrlHash(String(url || ""))) return {};
-	return { navigatingFrom: from };
+	return { navigatingFrom: from, ...(commits ? { showing: ({ id }) => !commits.errorPageDue(id) } : {}) };
 }
 
 async function waitForTabComplete(tabId, timeoutMs = 15000, options = {}) {
@@ -13613,17 +13687,39 @@ function isDownloadLinkUrl(value) {
 	return false;
 }
 
-// Which tabs' main frames commit a navigation while watched.
+// How Firefox reports a navigation that was dropped, not refused: an empty
+// reply (204), or another navigation in its place.
+const FIREFOX_NAVIGATION_DROPPED = "Error code 2152398850";
+// The error page follows the error within a few hundredths of a second, or not
+// at all (an address that another add-on blocks).
+const FIREFOX_ERROR_PAGE_WAIT_MS = 1000;
+
+// Which tabs' main frames commit a navigation while watched. In Firefox also
+// which could not open their address (no such site, no answer, a refused
+// certificate): the tab reads as loaded, still where it started, just before
+// it commits the error page. Chrome's tab goes straight to its error page.
 function watchMainFrameCommits() {
 	const committed = new Set();
+	const failed = new Map();
 	const onCommitted = (details) => {
 		if (details?.frameId === 0 && typeof details.tabId === "number") committed.add(details.tabId);
 	};
+	const onErrorOccurred = (details) => {
+		// One after the commit is a page that was cut off while it loaded.
+		if (details?.frameId === 0 && !committed.has(details.tabId) && details.error !== FIREFOX_NAVIGATION_DROPPED) failed.set(details.tabId, Date.now());
+	};
 	const event = chrome.webNavigation?.onCommitted;
+	const errorEvent = IS_FIREFOX ? chrome.webNavigation?.onErrorOccurred : null;
 	event?.addListener?.(onCommitted);
+	errorEvent?.addListener?.(onErrorOccurred);
 	return {
 		committed: (tabId) => committed.has(tabId),
-		stop: () => event?.removeListener?.(onCommitted),
+		failed: (tabId) => failed.has(tabId),
+		errorPageDue: (tabId) => failed.has(tabId) && !committed.has(tabId) && Date.now() - failed.get(tabId) < FIREFOX_ERROR_PAGE_WAIT_MS,
+		stop: () => {
+			event?.removeListener?.(onCommitted);
+			errorEvent?.removeListener?.(onErrorOccurred);
+		},
 	};
 }
 
@@ -13865,7 +13961,7 @@ function assertSafeBrowserNavigationUrl(url) {
 // (Cloudflare "Just a moment...") are real pages with telltale titles. The
 // agent must report these and move on — only the user may click through a
 // security warning.
-function classifyBlockedNavigation(tab, probeError) {
+function classifyBlockedNavigation(tab, probeError, addressFailed = false) {
 	const url = String(tab?.url || "");
 	const title = String(tab?.title || "").trim();
 	if (probeError) {
@@ -13876,7 +13972,7 @@ function classifyBlockedNavigation(tab, probeError) {
 				detail: "The page is not responding to scripts, usually because it opened a dialog such as a print prompt. Do not retry this URL; read the same source from a plain URL (for example without print parameters) or use another source.",
 			};
 		}
-		if (/chrome-error:\/\/chromewebdata|showing error page/i.test(message)) {
+		if (addressFailed || /chrome-error:\/\/chromewebdata|showing error page/i.test(message)) {
 			// A plain-HTTP address shows the same unscriptable page for a site
 			// that could not be reached as for the browser's not-secure warning,
 			// so the wording covers both. It used to name only the warning, and a
@@ -13979,7 +14075,9 @@ async function navigateBrowser(args = {}) {
 				active: args.active !== false,
 				windowId,
 			});
-			finalTab = await (waitForLoad ? waitForTabComplete(createdTab.id, timeoutMs) : chrome.tabs.get(createdTab.id)).catch((error) => {
+			// Firefox shows a new tab as a loaded empty page before it sets off.
+			const newTabWait = tabNavigationWait({ url: "about:blank" }, args.url, commits);
+			finalTab = await (waitForLoad ? waitForTabComplete(createdTab.id, timeoutMs, newTabWait) : chrome.tabs.get(createdTab.id)).catch((error) => {
 				// A tab opened for an address the browser saves closes itself.
 				if (!isMissingTabError(error)) throw error;
 				return null;
@@ -13996,6 +14094,7 @@ async function navigateBrowser(args = {}) {
 			tab: finalTab,
 			createdNewTab: true,
 			reusedExistingTab: false,
+			addressFailed: commits.failed(finalTab.id),
 		};
 	}
 
@@ -14008,7 +14107,7 @@ async function navigateBrowser(args = {}) {
 			active: args.active === true ? true : undefined,
 		});
 		finalTab = waitForLoad
-			? await waitForTabComplete(updatedTab.id, timeoutMs, tabNavigationWait(targetTab, args.url))
+			? await waitForTabComplete(updatedTab.id, timeoutMs, tabNavigationWait(targetTab, args.url, commits))
 			: await chrome.tabs.get(updatedTab.id);
 	} finally {
 		commits.stop();
@@ -14017,6 +14116,7 @@ async function navigateBrowser(args = {}) {
 		tab: finalTab,
 		createdNewTab: false,
 		reusedExistingTab: false,
+		addressFailed: commits.failed(finalTab.id),
 		// The tab is still on the page it was sent from.
 		...(waitForLoad && tabWasHandedAFile(targetTab.url, args.url, finalTab, commits.committed(finalTab.id)) ? { savedAddress: true } : {}),
 	};
@@ -14573,6 +14673,7 @@ async function openPdfInOnhandViewer(args = {}) {
 					active: args.active !== false,
 					windowId: typeof sourceTab.windowId === "number" ? sourceTab.windowId : undefined,
 				});
+				targetTabWait = tabNavigationWait({ url: "about:blank" }, pdfUrl);
 			} else if (sourceShowsAddress) {
 				targetTab = args.active === false ? sourceTab : await focusTab(sourceTab.id);
 			} else {
@@ -17499,7 +17600,7 @@ async function handleCommandInner(name, args = {}) {
 				const navigation = await navigateBrowser(args);
 				if (navigation.savedAddress) return await openSavedAddressAfterNavigation(args, navigation);
 				const probeError = await probeTabScriptable(navigation.tab?.id);
-				const blocked = classifyBlockedNavigation(navigation.tab, probeError);
+				const blocked = classifyBlockedNavigation(navigation.tab, probeError, navigation.addressFailed);
 				const onhandPdfViewer = await mountOnhandPdfViewerForBackgroundPdf(navigation, blocked);
 				return {
 					tab: simplifyTab(navigation.tab),
