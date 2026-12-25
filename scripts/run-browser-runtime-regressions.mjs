@@ -2,6 +2,7 @@ import { inRealTime } from "./lib/skip-idle-time.mjs"; // first, so everything a
 import { runRuntimeReviewRegressions } from "./lib/onhand-review-regressions.mjs";
 import { runSidebarPollRegressions } from "./lib/onhand-sidebar-poll-regressions.mjs";
 import { runSidebarToldOfChangesRegressions } from "./lib/sidebar-told-of-changes-regressions.mjs";
+import { runStayAwakeRegressions } from "./lib/stay-awake-regressions.mjs";
 import { runVoiceTranscriptRegressions } from "./lib/voice-transcript-regressions.mjs";
 import { runSessionPageActionRestoreRegressions } from "./lib/session-page-action-restore-regressions.mjs";
 import { runPdfViewerTabRegressions } from "./lib/pdf-viewer-tab-regressions.mjs";
@@ -1929,6 +1930,16 @@ async function assertSentryDiagnosticsGateAndScrub() {
 				label: "Restore pages in a new session",
 				messageType: "sidebar:restore-session",
 				message: "This session has no saved pages or highlights to restore yet.",
+			},
+			{
+				label: "question whose tab was closed while it waited",
+				messageType: "sidebar:submit-prompt",
+				message: "Not sent: the tab you asked about was closed.",
+			},
+			{
+				label: "question whose page changed while it waited",
+				messageType: "sidebar:submit-prompt",
+				message: "Not sent: the page you asked about has changed. Send again to ask about the new one.",
 			},
 		];
 		for (const entry of suppressedCases) {
@@ -11355,6 +11366,64 @@ async function assertSessionReplaySnapshotPayload() {
 	assert.equal(detail.artifact.annotations[0].noteLabel, "Onhand");
 }
 
+// Review shows a saved picture 220 px high, so a full-size PNG of the window is not kept for it.
+async function assertSavedPictureIsSmall() {
+	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+	const windowPng = `data:image/png;base64,${Buffer.alloc(600000, 1).toString("base64")}`;
+	const original = { createImageBitmap: globalThis.createImageBitmap, OffscreenCanvas: globalThis.OffscreenCanvas };
+	// A 1272 x 930 window on a 2x screen; the drawn picture takes a byte for every 8 pixels.
+	const savedPicture = async ({ writes = ["image/webp", "image/jpeg"], png = windowPng, opens = true, html = true } = {}) => {
+		installChromeStorageStub();
+		const browser = { opened: 0, closed: 0, sizes: [] };
+		globalThis.createImageBitmap = async () => {
+			if (!opens) throw new Error("The source image could not be decoded.");
+			browser.opened += 1;
+			return { width: 2544, height: 1860, close: () => { browser.closed += 1; } };
+		};
+		globalThis.OffscreenCanvas = class {
+			constructor(width, height) { Object.assign(this, { width, height }); }
+			getContext() { return { fillRect() {}, drawImage() {} }; }
+			async convertToBlob({ type }) {
+				browser.sizes.push([this.width, this.height]);
+				return new Blob([Buffer.alloc((this.width * this.height) / 8, 2)], { type: writes.includes(type) ? type : "image/png" });
+			}
+		};
+		const host = createReplayHost();
+		const runtime = createOnhandBrowserRuntime({
+			...host,
+			async runCommand(name, args) {
+				if (name === "get_dom" && !html) throw new Error("Cannot access contents of the page.");
+				const result = await host.runCommand(name, args);
+				return name === "capture_screenshot" ? { ...result, dataUrl: png } : result;
+			},
+		});
+		await runtime.updateSettings({ aiProvider: "onhand-smoke", aiModel: "onhand-smoke-1", aiApiKey: "test", authMode: "api-key" });
+		await runtime.submitPrompt({ prompt: "Highlight Alpha smoke content and answer briefly.", displayPrompt: "small picture", attachments: [], learningMode: false, targetWindowId: 3 });
+		await waitForRuntimeCompletion(runtime);
+		const copies = Object.values(globalThis.chrome.storage.local.data.onhandBrowserArtifacts);
+		assert.equal(copies.length, 1);
+		return { ...browser, picture: copies[0].screenshotDataUrl, html: copies[0].outerHTML };
+	};
+	try {
+		const small = await savedPicture();
+		assert.match(small.picture, /^data:image\/webp;base64,/);
+		assert.ok(small.picture.length * 10 < windowPng.length, "a 2x screen's picture is saved at a tenth of its size or less");
+		assert.deepEqual(small.sizes, [[800, 585]]);
+		assert.deepEqual([small.opened, small.closed], [1, 1]);
+		assert.match(small.html, /Alpha smoke content/, "the page's HTML is saved as before");
+
+		assert.match((await savedPicture({ writes: ["image/jpeg"] })).picture, /^data:image\/jpeg;base64,/, "JPEG where the browser cannot write WebP");
+		assert.equal((await savedPicture({ writes: [] })).picture, windowPng, "neither: the picture as it was taken");
+		assert.equal((await savedPicture({ opens: false })).picture, windowPng, "a picture that cannot be opened is saved as it was taken");
+		const plain = `data:image/png;base64,${Buffer.alloc(9000, 1).toString("base64")}`;
+		assert.equal((await savedPicture({ png: plain })).picture, plain, "a PNG that is already smaller stays");
+		const alone = await savedPicture({ html: false });
+		assert.deepEqual([alone.html, alone.picture, alone.opened], [null, windowPng, 0], "without its HTML the page is read from the picture, which keeps its size");
+	} finally {
+		Object.assign(globalThis, original);
+	}
+}
+
 async function assertSuccessfulAnnotatedTurnAutoPersistsReviewSnapshot() {
 	installChromeStorageStub();
 	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
@@ -11446,6 +11515,101 @@ async function assertNextQuestionWaitsForTheReviewSnapshot() {
 	await waitForCondition(async () => (await runtime.getState()).answeredRequestId === third.requestId, "the third answer");
 	await runtime.startNewSession();
 	assert.equal(getStoredStore().sessions[store.currentSessionId].turns.length, 3, "a new session waits until the answer is saved");
+}
+
+// A question that waits is about the page it was asked on, wherever the reader
+// goes meanwhile. When that page is gone, the question is not sent.
+async function assertWaitingQuestionKeepsItsPage() {
+	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+	const show = (tabs, id) => { for (const tab of tabs) if (tab.windowId === 3) tab.active = tab.id === id; };
+	const close = (tabs) => { show(tabs, 42); tabs[0].closed = true; };
+	const next = "https://example.test/next";
+	const viewer = (page) => `chrome-extension://onhand/pdf-viewer.html?url=${encodeURIComponent("https://example.test/paper.pdf")}&page=${page}`;
+	const usual = "Highlight Alpha smoke content and answer briefly.";
+	const pdf = "https://example.test/paper.pdf";
+	const changed = /^Not sent: the page you asked about has changed/;
+	// meanwhile: during the wait. later: once the question has been let through.
+	for (const { name, meanwhile = () => {}, later = () => {}, refuses, fails, opens, prompt = usual, tab = {}, inFront = 3 } of [
+		{ name: "the reader stays" },
+		{ name: "another tab", meanwhile: (tabs) => show(tabs, 42) },
+		{ name: "another tab, and back", meanwhile: (tabs) => show(tabs, 42), later: (tabs) => show(tabs, 41) },
+		{ name: "another tab, and then a third", meanwhile: (tabs) => show(tabs, 42), later: (tabs) => show(tabs, 44) },
+		{ name: "another tab once it is let through", later: (tabs) => show(tabs, 42) },
+		{ name: "another window in front", inFront: 9 },
+		{ name: "the tab moved to another window, behind another tab", meanwhile: (tabs) => { show(tabs, 42); Object.assign(tabs[0], { windowId: 9, active: false }); } },
+		{ name: "the tab moved to a window of its own", meanwhile: (tabs) => { show(tabs, 42); Object.assign(tabs[0], { windowId: 10, active: true }); } },
+		{ name: "another place in the same page", meanwhile: (tabs) => { tabs[0].url += "#part-2"; } },
+		{ name: "a PDF scrolled in Onhand's viewer", tab: { url: viewer(2) }, meanwhile: (tabs) => { tabs[0].url = viewer(3); } },
+		{ name: "another PDF in Onhand's viewer", tab: { url: viewer(2) }, meanwhile: (tabs) => { tabs[0].url = viewer(2).replace("paper", "other"); }, refuses: changed },
+		{ name: "a tab that was going to another page already", tab: { status: "loading", nextUrl: next }, meanwhile: (tabs) => { Object.assign(tabs[0], { url: next, status: "complete", nextUrl: undefined }); } },
+		{ name: "a new tab whose page had not come yet", tab: { status: "loading", url: "" }, meanwhile: (tabs) => { Object.assign(tabs[0], { url: next, status: "complete" }); } },
+		{ name: "another page in the tab", meanwhile: (tabs) => { tabs[0].url = next; }, refuses: changed },
+		{ name: "another page that has not answered yet", meanwhile: (tabs) => { Object.assign(tabs[0], { status: "loading", nextUrl: next }); }, refuses: changed },
+		{ name: "another page in a tab whose page was still loading a picture", tab: { status: "loading" }, meanwhile: (tabs) => { tabs[0].url = next; }, refuses: changed },
+		{ name: "another view of an app that keeps it after the #", tab: { url: "https://example.test/#inbox/1" }, meanwhile: (tabs) => { tabs[0].url = "https://example.test/#inbox/2"; }, refuses: changed },
+		{ name: "the tab closed", meanwhile: close, refuses: /^Not sent: the tab you asked about was closed/ },
+		{ name: "the tab moved once it is let through", later: (tabs) => { show(tabs, 42); Object.assign(tabs[0], { windowId: 9, active: false }); } },
+		{ name: "the tab closed once it is let through", later: close, fails: /tab you asked about was closed before Onhand had read it/ },
+		{ name: "another tab, and the question opens a PDF", prompt: "Use browser_open_pdf_in_onhand_viewer with pdfUrl: https://example.test/paper.pdf", meanwhile: (tabs) => show(tabs, 42), opens: "behind" },
+		{ name: "a PDF, and the reader stays", tab: { url: pdf }, opens: "in front" },
+		{ name: "a PDF, and another tab", tab: { url: pdf }, meanwhile: (tabs) => show(tabs, 42), opens: "behind" },
+		{ name: "a PDF, and another tab once it is let through", tab: { url: pdf }, later: (tabs) => show(tabs, 42), opens: "behind" },
+		{ name: "a PDF, and another window in front", tab: { url: pdf }, inFront: 9, opens: "behind" },
+	]) {
+		installChromeStorageStub();
+		const page = (id, windowId, active, more) => ({ id, windowId, active, title: `Page ${id}`, url: `https://example.test/${id}`, ...more });
+		const tabs = [page(41, 3, true, tab), page(42, 3, false), page(44, 3, false), page(43, 9, true)];
+		const replay = createReplayHost({ tabs, pdfViewerTabId: 41 });
+		let takeScreenshot;
+		let waited = false;
+		let cameLater = false;
+		const screenshot = new Promise((resolve) => { takeScreenshot = resolve; });
+		const runtime = createOnhandBrowserRuntime({
+			...replay,
+			async snapshotState(args) {
+				const state = structuredClone(await replay.snapshotState(args));
+				for (const entry of state.windows) {
+					entry.focused = entry.id === inFront;
+					entry.tabs = entry.tabs.filter((candidate) => !candidate.closed);
+				}
+				// Once the copy of the page is saved, the question can be let through.
+				if (waited && Object.keys(globalThis.chrome.storage.local.data.onhandBrowserArtifacts || {}).length) { later(tabs); cameLater = true; }
+				return state;
+			},
+			async runCommand(command, args) {
+				if (command === "capture_screenshot") await screenshot;
+				if (waited) await new Promise((resolve) => setTimeout(resolve, 20));
+				return await replay.runCommand(command, args);
+			},
+		});
+		await runtime.updateSettings({ aiProvider: "onhand-smoke", aiModel: "onhand-smoke-1", aiApiKey: "test", authMode: "api-key" });
+		const ask = (text) => runtime.submitPrompt({ prompt: text, attachments: [], learningMode: false, targetWindowId: 3 }).then(() => "", (error) => error.message);
+		assert.equal(await ask(usual), "");
+		await waitForCondition(async () => { const state = await runtime.getState(); return state.answeredRequestId && state.answeredRequestId === state.activeRequestId; }, "the answer to be complete");
+		const outcome = ask(prompt);
+		const oneTooMany = ask("Another question at once.");
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		const before = replay.calls.length;
+		meanwhile(tabs);
+		waited = true;
+		takeScreenshot();
+		if (refuses) assert.match(await outcome, refuses, name);
+		else assert.equal(await outcome, "", name);
+		assert.match(await oneTooMany, refuses || (fails ? /already responding|^Not sent/ : /already responding/), `${name}: one question is taken`);
+		await waitForRuntimeCompletion(runtime);
+		if (!refuses) assert.equal(cameLater, true, `${name}: what comes later came`);
+		const calls = replay.calls.slice(before);
+		const read = [...new Set(calls.filter((call) => /^(?:get_visible_text|get_selection|extract_content)$/.test(call.name)).map((call) => call.args.tabId))];
+		assert.deepEqual(read, refuses || fails ? [] : [41], `${name}: the page read for the question`);
+		const opened = calls.find((call) => call.name === "open_pdf_in_onhand_viewer");
+		assert.equal(opened?.args.tabId, opens && 41, `${name}: the tab the PDF is opened from`);
+		if (opens) assert.equal(opened.args.active === false ? "behind" : "in front", opens, `${name}: the reader is not taken back to it`);
+		const { turns } = await runtime.getState();
+		assert.equal(turns.length, refuses ? 1 : 2, `${name}: the answer before it is kept`);
+		if (fails) assert.match(turns[1].reply, fails, name);
+		else assert.doesNotMatch(turns.at(-1).reply, /Error/, name);
+		if (fails) assert.equal(calls.some((call) => call.name === "highlight_text"), false, `${name}: no page is marked`);
+	}
 }
 
 // What a reader can do with a complete answer whose request still takes its
@@ -12417,6 +12581,89 @@ async function assertPdfMarkupRequestDoesNotRequireExistingSelection() {
 	assert.ok(host.calls.some((call) => call.name === "open_pdf_in_onhand_viewer"), "markup still opens the PDF viewer normally");
 	assert.ok(state.turns.at(-1)?.modelCalls > 0, "markup must reach the answering model when no selection exists");
 	assert.doesNotMatch(state.turns.at(-1)?.reply || "", /could not transfer selected or highlighted text|highlight it once in the Onhand viewer/i);
+}
+
+// A reader selects a passage in the browser's own PDF viewer and asks about it.
+// Onhand opens its viewer over the PDF before the question goes to the model,
+// and nothing is selected there.
+async function assertPassageSelectedInTheBrowsersViewerReachesTheModel() {
+	const PASSAGE = "Flash caches wear out by being written";
+	const paper = () => replaySmokeTab({ id: 11, windowId: 3, active: true, title: "paper.pdf", url: "https://papers.example.test/paper.pdf" });
+	const native = { surface: "pdf", viewer: "browser-pdf-selection", source: "browser-selection-keyboard-copy", hasSelection: true, text: PASSAGE, pageNumber: 3 };
+	const none = { surface: "pdf", viewer: "onhand-pdf-viewer", source: "onhand-pdf-viewer", hasSelection: false, text: "" };
+	const originalFetch = globalThis.fetch;
+	const handedOver = { ok: true, text: PASSAGE, pdfAnchor: { surface: "pdf", pageNumber: 3 } };
+	const run = async ({ prompts, inViewer = none, handoff = handedOver, onOpen = () => {}, pagesInView = [3], pagesWithText = pagesInView, captured = [] }) => {
+		installChromeStorageStub();
+		const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+		const tabs = [paper()];
+		const host = createReplayHost({ tabs, visibleText: "A page of the paper.", pdfViewerTabId: 11, pdfViewerInitialPageNumber: pagesInView.at(-1), pdfViewerSelectionHandoff: handoff });
+		const runCommand = host.runCommand.bind(host);
+		let open = false;
+		host.runCommand = async (name, args) => {
+			const result = await runCommand(name, args);
+			if (name === "open_pdf_in_onhand_viewer") { open = true; onOpen(host); }
+			if (name === "pdf_capture_page_image") captured.push(args.pageNumber);
+			if (name === "get_visible_text" && open) Object.assign(result.visible, { pagesInView, blocks: pagesWithText.map((pageNumber) => ({ pageNumber, text: "A page of the paper." })) });
+			if (name !== "get_selection") return result;
+			if (open && !inViewer) throw new Error("Timed out while preparing page context: get_selection");
+			return { selection: open ? inViewer : native };
+		};
+		const runtime = createOnhandBrowserRuntime(host);
+		await runtime.updateSettings({ aiProvider: "anthropic", aiModel: "claude-opus-5-5", authMode: "api-key", aiApiKeys: { anthropic: "sk-ant-test" } });
+		const asked = [];
+		globalThis.fetch = async (url, init = {}) => {
+			const body = String(url).includes("api.anthropic.com") ? JSON.parse(String(init.body || "{}")) : {};
+			if (body.tools?.length) asked.push(JSON.stringify(body.messages.filter((message) => message.role === "user").at(-1)));
+			return new Response(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "stubbed" } }), { status: 400, headers: { "content-type": "application/json" } });
+		};
+		try {
+			const told = [];
+			for (const prompt of prompts) {
+				asked.length = 0;
+				await runtime.submitPrompt({ prompt, displayPrompt: prompt, attachments: [], learningMode: false, targetWindowId: 3 });
+				await waitForRuntimeCompletion(runtime);
+				assert.ok(asked.length, `the question reaches the model: ${prompt}`);
+				told.push(asked[0].match(/Selected text[^:]*: \\"(.*?)\\"/)?.[1] || "");
+			}
+			assert.ok(open, "Onhand's viewer was opened over the PDF");
+			return told;
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
+	};
+	for (const prompt of ["What does this mean?", "Explain the selected text.", "What does the formula in the selected text show?", "Summarize this paper for me."]) {
+		assert.deepEqual(await run({ prompts: [prompt] }), [PASSAGE], `the model is told what was selected: ${prompt}`);
+	}
+	assert.deepEqual(await run({ prompts: ["What does this mean?"], handoff: { ok: false, reason: "no-selection" } }), [PASSAGE], "the passage could not be handed over to the viewer");
+	assert.deepEqual(await run({ prompts: ["What does this mean?"], inViewer: null }), [PASSAGE], "the viewer is too busy to say what is selected");
+	// The viewer says what is selected for the later questions.
+	assert.deepEqual(await run({ prompts: ["What does this mean?", "What does this mean?", "Explain the selected text."] }), [PASSAGE, "", ""], "a later question, nothing selected in Onhand's viewer");
+	const other = { ...none, hasSelection: true, text: "endurance" };
+	assert.deepEqual(await run({ prompts: ["What does this mean?"], inViewer: other }), ["endurance"], "a newer selection in Onhand's viewer");
+	assert.deepEqual(
+		await run({
+			prompts: ["What does this mean?"],
+			onOpen: (host) => host.runCommand("navigate", { url: "https://papers.example.test/other.pdf" }),
+		}),
+		[""],
+		"the reader has gone to another tab meanwhile",
+	);
+	// The viewer still reports the passage on page 3 after the reader has read on.
+	const kept = { ...none, hasSelection: true, text: PASSAGE, pageNumber: 3, pdfAnchor: { surface: "pdf", pageNumber: 3 } };
+	for (const [prompt, pagesInView, pagesWithText, pictures] of [
+		["What does this figure show?", [10, 11], [10, 11], [11]],
+		["What does this figure show?", [11], [], [11]],
+		// Onhand's viewer is not asked for its page here.
+		["Explain the figure on the current page.", [10, 11], [10, 11], []],
+		["What does this figure show?", [3, 4], [3, 4], [3]],
+		["Explain the figure in the selected text.", [2, 3], [2], [3]],
+	]) {
+		const captured = [];
+		await run({ prompts: ["What does this mean?", prompt], inViewer: kept, pagesInView, pagesWithText, captured });
+		assert.deepEqual(captured, pictures, `the picture is of a page the reader sees: ${prompt} ${pagesInView}`);
+	}
+	console.log("PDF selection: a passage selected in the browser's own viewer reaches the model");
 }
 
 async function assertUnknownPdfSelectionOpensViewerAndAsksForReselect() {
@@ -15740,6 +15987,7 @@ async function main() {
 		buildRecentConversationContext: voiceRuntime.__browserRuntimeTest.buildRecentConversationContextForTest });
 	await runSidebarPollRegressions({ createOnhandBrowserRuntime: (await import("../packages/browser-extension/onhand-runtime.bundle.js")).createOnhandBrowserRuntime });
 	await runSidebarToldOfChangesRegressions({ installChromeStorageStub, configureSmokeRuntime, createReplayHost, waitForRuntimeCompletion });
+	await runStayAwakeRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
 	await assertPdfScrollRestoreUsesViewerCoordinates();
 	await assertMarkupWithMarginNotesBypassesOptionalNoteBudget();
 	await assertPdfMarkupRequestDoesNotRequireExistingSelection();
@@ -15884,9 +16132,11 @@ async function main() {
 	await assertCrossPageLearningSourceActivationOpensMissingPage();
 	await assertTruncatedActionActivationRetriesEllipsislessExactPrefix();
 	await assertRestoreSessionFallsBackToReplayWhenArtifactRestoreFails();
+	await assertSavedPictureIsSmall();
 	await assertSessionReplaySnapshotPayload();
 	await assertSuccessfulAnnotatedTurnAutoPersistsReviewSnapshot();
 	await assertNextQuestionWaitsForTheReviewSnapshot();
+	await assertWaitingQuestionKeepsItsPage();
 	await assertCompleteAnswerCanBeUsedBeforeItIsRecorded();
 	await assertReplayActionActivationCanTargetSavedSession();
 	await assertConnectorMarksBecomeAHistorySession();
@@ -15912,6 +16162,7 @@ async function main() {
 	await assertExactExtractContentPromptsInjectQuery();
 	await assertPdfQuestionsReadOpeningPagesDuringPreparation();
 	await assertUnknownPdfSelectionOpensViewerAndAsksForReselect();
+	await assertPassageSelectedInTheBrowsersViewerReachesTheModel();
 	await assertVisualPdfQuestionsCaptureCurrentPageImageBeforeAnswering();
 	await assertExplicitPdfHandoffRunsBeforeAgentContext();
 	await assertAutomaticPdfHandoffRunsForDirectPdfBeforeAgentContext();
