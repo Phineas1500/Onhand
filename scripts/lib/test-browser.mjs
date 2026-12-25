@@ -18,21 +18,27 @@ const running = new Map();
 const profiles = new Set();
 let watching = false;
 
+// Every process of the browser on this profile. The browser itself is the one
+// without a --type; its helpers name the profile too.
 function browserProcesses(profile) {
-	const literal = profile.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-	const found = spawnSync("pgrep", ["-f", "--", `--user-data-dir=${literal}( |$)`], { encoding: "utf8" });
-	return String(found.stdout || "").split("\n").map(Number).filter((pid) => pid > 1 && pid !== process.pid);
+	const listed = spawnSync("ps", ["-Awwo", "pid=,args="], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+	return String(listed.stdout || "").split("\n")
+		.filter((line) => `${line} `.includes(` --user-data-dir=${profile} `))
+		.map((line) => ({ pid: Number.parseInt(line, 10), helper: line.includes(" --type=") }))
+		.filter(({ pid }) => pid > 1 && pid !== process.pid);
+}
+
+function signal(pid, name) {
+	try {
+		process.kill(pid, name);
+	} catch {}
 }
 
 function killNow(child, profile) {
 	try {
 		if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
 	} catch {}
-	for (const pid of browserProcesses(profile)) {
-		try {
-			process.kill(pid, "SIGKILL");
-		} catch {}
-	}
+	for (const { pid } of browserProcesses(profile)) signal(pid, "SIGKILL");
 }
 
 function watchForExit() {
@@ -70,7 +76,10 @@ export async function stopTestBrowser(child) {
 	const profile = running.get(child);
 	if (!profile) return;
 	const expires = Date.now() + STOP_WAIT_MS;
-	if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+	// Behind a wrapper, the process we started is not the one to ask.
+	const asked = new Set(browserProcesses(profile).filter(({ helper }) => !helper).map(({ pid }) => pid));
+	if (child.exitCode === null && child.signalCode === null) asked.add(child.pid);
+	for (const pid of asked) signal(pid, "SIGTERM");
 	while (Date.now() < expires) {
 		if ((child.exitCode !== null || child.signalCode !== null) && !browserProcesses(profile).length) break;
 		await new Promise((resolve) => setTimeout(resolve, 50));

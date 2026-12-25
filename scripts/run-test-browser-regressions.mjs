@@ -3,12 +3,13 @@
 // needs none installed and opens no window.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 if (process.platform === "win32") {
-	console.log("Test browser clean-up: SKIP (needs pgrep)");
+	console.log("Test browser clean-up: SKIP (needs ps and pgrep)");
 	process.exit(0);
 }
 
@@ -19,10 +20,15 @@ await mkdir(profiles);
 
 // A browser that closes when asked, one that has to be stopped, and a wrapper
 // that hands the browser to somebody else and goes, as `open -g` does.
+const asked = join(work, "asked-to-close");
 const browser = join(work, "browser.mjs");
 await writeFile(browser, `import { writeFileSync } from "node:fs";
 const profile = process.argv.find((arg) => arg.startsWith("--user-data-dir=")).split("=")[1];
-if (process.argv.includes("--stubborn")) process.on("SIGTERM", () => {});
+process.on("SIGTERM", () => {
+	if (process.argv.includes("--stubborn")) return;
+	writeFileSync(${JSON.stringify(asked)}, "");
+	process.exit(0);
+});
 writeFileSync(profile + "/started", String(process.pid));
 setInterval(() => {}, 1000);
 `);
@@ -71,7 +77,9 @@ try {
 	await writeFile(suite, source.replace("startTestBrowser(process.execPath,", `startTestBrowser(${JSON.stringify(direct)},`));
 
 	for (const kind of ["plain", "wrapper"]) {
+		await rm(asked, { force: true });
 		assert.equal(await runSuite("finish", kind), 0);
+		assert.ok(existsSync(asked), `${kind} browser: the browser itself is asked to close, so it can finish writing its profile`);
 		assert.equal(await runSuite("throw", kind), 1);
 		assert.equal(await runSuite("exit", kind), 1);
 		assert.equal(await runSuite("signal", kind, "SIGINT"), 130);
