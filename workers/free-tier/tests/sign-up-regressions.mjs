@@ -9,6 +9,7 @@ import { DailyCostLedger } from "../src/daily-cost-ledger.mjs";
 const BROWSER = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
 const DAY_MS = 86_400_000;
 
+// GOOD TEST: failed on each sign-up limit broken on purpose, 2026-12.
 export async function runSignUpRegressions({ fixture, providerResponse, completionPayload, worker, day, token, freeTierTest }) {
 	const { ACCOUNT_HEADER, clientNetwork, forgetAccountChecks } = freeTierTest;
 	const originalFetch = globalThis.fetch;
