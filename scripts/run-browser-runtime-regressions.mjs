@@ -546,6 +546,8 @@ async function assertChromeWebStoreTabGetsPlainContextNote() {
 	};
 	const listed = (await test.renderBrowserContextDetailsForTest(withOptions, { prompt: "explain this" })).text;
 	assert.doesNotMatch(listed, /Onhand Options/, "unreadable extension pages are not offered as sources");
+	const halfRead = { ...withOptions, runCommand: async (command) => (command === "get_visible_text" ? { visible: { text: "Leaves take in light.", unfinished: true } } : {}) };
+	assert.match((await test.renderBrowserContextDetailsForTest(halfRead, { prompt: "explain this" })).text, /Leaves take in light\.[\s\S]*\(Note: this page had not finished loading when it was read/, "a page read while it loads is not taken for the whole page");
 	assert.match(listed, /paper\.pdf/, "Onhand's own PDF viewer tabs stay in the open-tab list");
 	const extractText = test.toolResultTextForModelForTest("browser_extract_content", { content: { unsupported: true, surface: "chrome-web-store", reason: "This tab is the Chrome Web Store.", text: "This tab is the Chrome Web Store." } });
 	assert.match(extractText, /^Page text unavailable .*a browser limit, not page content/);
@@ -561,6 +563,16 @@ async function assertChromeWebStoreTabGetsPlainContextNote() {
 		assert.match(text, /Search result links \(open a source with browser_navigate on one of these exact URLs; never type a guessed URL\):\n1\. Android vs iPhone: here's what TechRadar readers prefer\n   https:\/\/www\.techradar\.com\/phones\/android-vs-iphone\n   Android Army wins\./, `${tool} lists each search result's real URL`);
 	}
 	assert.doesNotMatch(test.toolResultTextForModelForTest("browser_get_visible_text", { tab: searchTab, visible: { text: "Plain page" } }), /Search result links/, "ordinary pages add no link list");
+	// A page read before it had finished loading says so, once, after its text.
+	const bothReads = (unfinished) => [
+		test.toolResultTextForModelForTest("browser_get_visible_text", { tab: searchTab, visible: { text: "Bees dance.", ...unfinished } }),
+		test.toolResultTextForModelForTest("browser_extract_content", { tab: searchTab, content: { markdown: "Bees dance.", ...unfinished } }),
+	];
+	for (const text of bothReads({ unfinished: true })) {
+		assert.match(text, /Bees dance\.\n+\(Note: this page had not finished loading when it was read, so text may be missing from it\./);
+		assert.equal(text.split("had not finished loading").length, 2);
+	}
+	for (const text of bothReads({})) assert.doesNotMatch(text, /finished loading/);
 	assert.match(
 		test.toolResultTextForModelForTest("browser_get_visible_text", { tab: searchTab, visible: { text: "Results", searchResults: [{ title: "The great Android vs. iPhone debate", url: "https://www.google.com/goto?url=CAES", redirect: true, site: "tomsguide.com" }] } }),
 		/1\. The great Android vs\. iPhone debate — tomsguide\.com\n   https:\/\/www\.google\.com\/goto\?url=CAES \(Google's redirect to the article: open this exact link, not the site's homepage\)/,

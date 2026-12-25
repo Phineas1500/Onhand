@@ -1807,6 +1807,14 @@ function formatVisibleTextForModel(visible: any, maxChars = VISIBLE_TEXT_TOOL_MA
 	return truncateStructuredText([primaryText, ...diagnostics.filter((diagnostic) => diagnostic !== primaryText)].filter(Boolean).join("\n"), maxChars);
 }
 
+// A page read before it had finished loading may lack any part of its text.
+// Said with the read, so that the part is not taken for the whole.
+function unfinishedPageNote(read: any, lead = "") {
+	return read?.unfinished === true
+		? `${lead}(Note: this page had not finished loading when it was read, so text may be missing from it. If you need what is not here, read the page again; if it is still missing, tell the user that the page has not loaded in full.)`
+		: "";
+}
+
 // The buttons and answer choices in view, on a line of their own: they are not
 // page text, and a quote from one cannot be highlighted.
 function formatControlsForModel(controls: unknown, heading = "Buttons and choices in view (not text to highlight; click one only if the reader asked you to click, and a question about the page does not ask that)") {
@@ -10884,6 +10892,8 @@ async function renderBrowserContextDetails(
 			lines.push("Visible text snapshot:");
 			lines.push(visibleText);
 		}
+		const unfinishedNote = unfinishedPageNote(extracted?.content || visible?.visible);
+		if (unfinishedNote) lines.push(unfinishedNote);
 		const visibleControls = formatControlsForModel((visible?.visible || visible)?.controls);
 		if (visibleControls) lines.push(visibleControls);
 		const readableText = extractReadableContentText(extracted);
@@ -12576,7 +12586,7 @@ function toolResultTextForModelRaw(toolName: string, result: any) {
 			const heading = `Visible text from ${formatCompactTab(tab || visible)}:`;
 			const links = `${formatSearchResultLinksForModel(visible.searchResults)}${formatCollapsedSectionLinksForModel(visible.collapsedLinks)}`;
 			const controls = formatControlsForModel(visible.controls);
-			return [heading, text || "(No visible text returned.)", controls].filter(Boolean).join("\n") + links;
+			return [heading, text || "(No visible text returned.)", unfinishedPageNote(visible), controls].filter(Boolean).join("\n") + links;
 		}
 		case "browser_get_visible_region_image": {
 			const region = details.region || {};
@@ -12625,13 +12635,14 @@ function toolResultTextForModelRaw(toolName: string, result: any) {
 					? `Source frame: ${[content.frameTitle || content.title, content.contextOrigin || content.frameUrl].filter(Boolean).join(" · ")}.\n`
 					: "";
 			const page = pageReadableExcerptForModel(content, text, startBlock);
+			const unfinished = unfinishedPageNote(content, "\n\n");
 			const links = startBlock > 0 ? "" : `${formatSearchResultLinksForModel(content.searchResults)}${formatCollapsedSectionLinksForModel(content.collapsedLinks)}`;
 			if (!page.text) {
 				return startBlock > 0 && content.pagingSupported
-					? `${heading}\n${frameSource}(No readable content after block ${startBlock}: this is the end of the page.)`
-					: `${heading}\n${frameSource}${outline || "(No readable content returned.)"}${links}`;
+					? `${heading}\n${frameSource}(No readable content after block ${startBlock}: this is the end of the page.)${unfinished}`
+					: `${heading}\n${frameSource}${outline || "(No readable content returned.)"}${unfinished}${links}`;
 			}
-			return `${heading}\n${frameSource}${outline}${startBlock > 0 ? `Readable body excerpt (continuing from block ${startBlock}):` : "Readable body excerpt:"}\n${page.text}${page.note}${links}`;
+			return `${heading}\n${frameSource}${outline}${startBlock > 0 ? `Readable body excerpt (continuing from block ${startBlock}):` : "Readable body excerpt:"}\n${page.text}${page.note}${unfinished}${links}`;
 		}
 		case "browser_textbook_search": {
 			const search = details.search || details || {};

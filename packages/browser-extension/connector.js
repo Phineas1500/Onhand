@@ -454,6 +454,7 @@
 			const lost = cut && shown.length === blocks.length ? "The passage above is too long to send whole, and its end is left out. " : "";
 			lines.push("", `${lost}The page continues. Call read_open_page with tab=${tab.id} and start=${next} for the next part.`);
 		}
+		if (content.unfinished) lines.push("", "This page had not finished loading when it was read, so text may be missing from it. If you need what is not here, read it again.");
 		return { text: lines.join("\n"), isError: false };
 	}
 

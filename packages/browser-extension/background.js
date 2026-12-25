@@ -4538,8 +4538,90 @@ async function evaluateExpressionViaScripting(executeScript, tabId, expression, 
 	return normalizeExecuteScriptValue(settledPayload.value);
 }
 
+// The browser holds an injected script back until the page has fired
+// DOMContentLoaded. A page whose HTML is still arriving has not, nor has one
+// waiting for a script of its own that no server answers, and one whose
+// connection broke off in the middle of the HTML never will, though its tab
+// reads "complete". The reader sees such a page and asks about it, and every
+// command waited out its own limit, one after another: the model was first
+// asked after 39 s. Scripts go into such a page at once, when it has had
+// PAGE_ARRIVAL_PATIENCE_MS to finish and has text to read. Any other page gets
+// them when it always did.
+const PAGE_ARRIVAL_PATIENCE_MS = 2000;
+const PAGE_ARRIVAL_POLL_MS = 250;
+// How long a quote that is not on such a page yet is waited for.
+const PAGE_REST_WAIT_MS = 4000;
+// Tabs whose page has fired it, so that an ordinary page is asked once.
+const arrivedTabs = new Set();
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+	if (changeInfo?.status === "loading") arrivedTabs.delete(tabId);
+});
+
+// Runs in the page. Null once DOMContentLoaded has fired. document.readyState
+// does not say: it is "loading" for good after a document.write() that was
+// never closed, and "interactive" while a deferred script is waited for.
+function readArrivalInPage() {
+	const { navigationStart, responseStart, domContentLoadedEventStart } = performance.timing;
+	// No response: a blank page, or a browser that hides the times.
+	if (domContentLoadedEventStart || !responseStart || document.readyState === "complete") return null;
+	let chars = 0;
+	const walker = document.body && document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+	while (walker && chars < 200 && walker.nextNode()) {
+		const { data, parentElement } = walker.currentNode;
+		if (!parentElement?.closest("script, style, noscript, template")) chars += data.trim().length;
+	}
+	return { arrivingMs: performance.now() - (responseStart - navigationStart), hasText: chars >= 200 };
+}
+
+// Null also for a page that cannot be asked: the real script then reports why.
+async function pageArrival(tabId) {
+	if (arrivedTabs.has(tabId)) return null;
+	const results = await chrome.scripting.executeScript({ target: { tabId }, func: readArrivalInPage, injectImmediately: true }).catch(() => null);
+	const arrival = results?.[0]?.result || null;
+	if (results && !arrival) arrivedTabs.add(tabId);
+	return arrival;
+}
+
+// Resolves when the browser would run a script in the page by itself, or when
+// the page is gone.
+function pageArrived(tabId) {
+	return chrome.scripting.executeScript({ target: { tabId }, func: () => true }).then(() => true, () => true);
+}
+
+// What to add to a script's injection so that it runs in this tab.
+async function injectionTiming(tabId) {
+	const startedAt = Date.now();
+	let arrived = null;
+	while (Date.now() - startedAt < TAB_COMMAND_TIMEOUT_MS) {
+		const arrival = await pageArrival(tabId);
+		if (!arrival) break;
+		const restMs = PAGE_ARRIVAL_PATIENCE_MS - arrival.arrivingMs;
+		// A page the tab is about to leave is not read in its place.
+		if (restMs <= 0 && arrival.hasText && !(await chrome.tabs.get(tabId)).pendingUrl) return { injectImmediately: true };
+		arrived ||= pageArrived(tabId);
+		if (await Promise.race([arrived, delay(Math.max(restMs, PAGE_ARRIVAL_POLL_MS))])) break;
+	}
+	return {};
+}
+
+// Whether more of a page may have come since it was searched, after giving it
+// the time to. The time is short enough for an answer's limits, and ends at an
+// age of the page, so that several misses do not each wait it out. An earlier
+// mark being put back has as long as it always had.
+async function waitForRestOfPage(tabId, puttingBack) {
+	const arrival = await pageArrival(tabId);
+	const limitMs = puttingBack ? PAGE_TOOLKIT_ANNOTATION_TIMEOUT_MS : PAGE_REST_WAIT_MS;
+	const waitMs = arrival ? Math.min(limitMs, PAGE_ARRIVAL_PATIENCE_MS + 2 * limitMs - arrival.arrivingMs) : 0;
+	// Nothing more comes over a connection that broke off.
+	if (waitMs <= 0 || (await chrome.tabs.get(tabId)).status !== "loading") return false;
+	await Promise.race([pageArrived(tabId), delay(waitMs)]);
+	return true;
+}
+
 async function executeScriptInTab(tabId, func, args = []) {
 	const results = await chrome.scripting.executeScript({
+		...(await injectionTiming(tabId)),
 		target: { tabId },
 		world: "ISOLATED",
 		func,
@@ -4553,6 +4635,7 @@ async function executeScriptInTab(tabId, func, args = []) {
 
 async function executeScriptInTabMainWorld(tabId, func, args = []) {
 	const results = await chrome.scripting.executeScript({
+		...(await injectionTiming(tabId)),
 		target: { tabId },
 		world: "MAIN",
 		func,
@@ -10476,6 +10559,8 @@ const createPageToolkit = (options = {}) => {
 			blocks,
 			text: visibleText.join("\n\n"),
 			...(controls.length ? { controls } : {}),
+			// Read before the page had finished loading (see readArrivalInPage).
+			...(document.readyState !== "complete" && performance.timing?.responseStart > 0 && !performance.timing.domContentLoadedEventStart ? { unfinished: true } : {}),
 		};
 	};
 
@@ -11479,7 +11564,7 @@ const PAGE_FUNCTIONS_FILE = "page-functions-content.js";
 async function runPageFunctionInExtensionWorld(tabId, pageFunction, timeoutMs) {
 	const payload = await withOperationTimeout(
 		(async () => {
-			await chrome.scripting.executeScript({ target: { tabId }, files: [PAGE_FUNCTIONS_FILE] });
+			await chrome.scripting.executeScript({ ...(await injectionTiming(tabId)), target: { tabId }, files: [PAGE_FUNCTIONS_FILE] });
 			return await executeScriptInTab(
 				tabId,
 				async (name, argument) => {
@@ -11659,7 +11744,7 @@ async function executePageToolkitMethodViaScripting(tabId, methodName, args = []
 
 async function injectPageToolkitFactoryFile(tabId) {
 	try {
-		await chrome.scripting.executeScript({ target: { tabId }, files: ["page-toolkit-content.js"] });
+		await chrome.scripting.executeScript({ ...(await injectionTiming(tabId)), target: { tabId }, files: ["page-toolkit-content.js"] });
 		return true;
 	} catch {
 		return false;
@@ -11697,6 +11782,7 @@ async function getOnhandPdfViewerFrameIds(tabId) {
 
 async function executeScriptInFrame(tabId, frameId, func, args = []) {
 	const results = await chrome.scripting.executeScript({
+		...(await injectionTiming(tabId)),
 		target: { tabId, frameIds: [frameId] },
 		world: "ISOLATED",
 		func,
@@ -11733,8 +11819,9 @@ async function getInjectableFrameIds(tabId) {
 // whole injection. Fall back to injecting per accessible frame so one foreign
 // frame cannot starve the rest.
 async function executeScriptInFramesWithFallback(tabId, world, func, args) {
+	const timing = await injectionTiming(tabId);
 	try {
-		const results = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, world, func, args });
+		const results = await chrome.scripting.executeScript({ ...timing, target: { tabId, allFrames: true }, world, func, args });
 		return Array.isArray(results) ? results : [];
 	} catch (error) {
 		if (!isRestrictedScriptingError(error)) throw error;
@@ -11743,7 +11830,7 @@ async function executeScriptInFramesWithFallback(tabId, world, func, args) {
 		const results = [];
 		for (const frameId of targets) {
 			try {
-				const frameResults = await chrome.scripting.executeScript({ target: { tabId, frameIds: [frameId] }, world, func, args });
+				const frameResults = await chrome.scripting.executeScript({ ...timing, target: { tabId, frameIds: [frameId] }, world, func, args });
 				if (Array.isArray(frameResults)) results.push(...frameResults);
 			} catch (frameError) {
 				if (!isRestrictedScriptingError(frameError)) throw frameError;
@@ -12493,14 +12580,15 @@ function pickBestPageToolkitFramePayload(payloads, methodName, args = []) {
 // frames, sandboxed embeds) reject the string-eval injection path, but
 // chrome.scripting `files` injection is not subject to page CSP.
 async function ensurePageToolkitFactoryFileInFrames(tabId) {
+	const timing = await injectionTiming(tabId);
 	try {
-		await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ["page-toolkit-content.js"] });
+		await chrome.scripting.executeScript({ ...timing, target: { tabId, allFrames: true }, files: ["page-toolkit-content.js"] });
 	} catch (error) {
 		if (!isRestrictedScriptingError(error)) throw error;
 		const frameIds = await getInjectableFrameIds(tabId);
 		for (const frameId of frameIds.length ? frameIds : [0]) {
 			try {
-				await chrome.scripting.executeScript({ target: { tabId, frameIds: [frameId] }, files: ["page-toolkit-content.js"] });
+				await chrome.scripting.executeScript({ ...timing, target: { tabId, frameIds: [frameId] }, files: ["page-toolkit-content.js"] });
 			} catch (frameError) {
 				if (!isRestrictedScriptingError(frameError)) throw frameError;
 			}
@@ -16082,6 +16170,8 @@ async function extractReadableContentInPage(options = {}) {
 		blocks,
 		markdown,
 		text: markdown,
+		// Read before the page had finished loading (see readArrivalInPage).
+		...(document.readyState !== "complete" && performance.timing?.responseStart > 0 && !performance.timing.domContentLoadedEventStart ? { unfinished: true } : {}),
 	};
 }
 
@@ -17255,7 +17345,7 @@ async function handleCommandInner(name, args = {}) {
 				}
 				// A PDF still in the browser's own viewer (opened before Onhand
 				// touched it) gets Onhand's viewer, as PDF reads already do.
-				const annotation = await runPdfViewerToolkitMethod(tab, "highlightText", args.text, {
+				const place = () => runPdfViewerToolkitMethod(tab, "highlightText", args.text, {
 					occurrence: args.occurrence,
 					clearExisting: args.clearExisting,
 					scrollIntoView: args.scrollIntoView,
@@ -17265,6 +17355,10 @@ async function handleCommandInner(name, args = {}) {
 					pdfAnchor: args.pdfAnchor,
 					anchor: args.anchor,
 					...pageMoveForTab(args.pageMove, tab),
+				});
+				const annotation = await place().catch(async (error) => {
+					if (!/No visible text matched/i.test(String(error?.message || error)) || !(await waitForRestOfPage(tab.id, args.exactOnly))) throw error;
+					return await place();
 				});
 				return {
 					tab: simplifyTab(tab),
@@ -17688,6 +17782,8 @@ async function handleCommandInner(name, args = {}) {
 			return await withTabCommand(tab.id, () =>
 				withOperationTimeout(
 					(async () => {
+						// What a page still arriving lacks may only be late.
+						if (await pageArrival(tab.id)) return unknown;
 						// By the route every page tool takes. A bare scripting call
 						// builds the toolkit with eval, which Chromium refuses to an
 						// extension's page scripts: every answer was then "unknown".
