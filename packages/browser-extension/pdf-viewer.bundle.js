@@ -28513,11 +28513,11 @@ function renderedPageImages() {
 function pageImagesExceedBudget(pageCount, bytes) {
   return pageCount > PAGE_IMAGE_MAX_PAGES || bytes > PAGE_IMAGE_BUDGET_BYTES;
 }
-function canReleasePageImage(image) {
+function canReleasePageImage(image, evenIfJustRendered = false) {
   const { pageElement, pageNumber, distance } = image;
   if (!pageNumber || distance <= 2) return false;
   if (pageRenderPromises.has(pageNumber)) return false;
-  if (Date.now() - (pageRenderedAt.get(pageNumber) || 0) < PAGE_IMAGE_RELEASE_GRACE_MS) return false;
+  if (!evenIfJustRendered && Date.now() - (pageRenderedAt.get(pageNumber) || 0) < PAGE_IMAGE_RELEASE_GRACE_MS) return false;
   if (pageElement.querySelector("[data-onhand-annotation-id], [data-onhand-note-for]")) return false;
   return !visibleEnough(pageElement.getBoundingClientRect());
 }
@@ -28533,7 +28533,7 @@ function releasePageImage(pageElement, pageNumber) {
   void Promise.resolve(pdfDocument?.getPage(pageNumber)).then((page) => page?.cleanup?.()).catch(() => {
   });
 }
-function trimPageImages() {
+function trimPageImages(evenIfJustRendered = false) {
   const images = renderedPageImages();
   let pageCount = images.length;
   let bytes = images.reduce((total, image) => total + image.bytes, 0);
@@ -28541,7 +28541,7 @@ function trimPageImages() {
   let released = 0;
   for (const image of images.sort((left, right) => right.distance - left.distance)) {
     if (pageCount <= PAGE_IMAGE_MIN_PAGES || !pageImagesExceedBudget(pageCount, bytes)) break;
-    if (!canReleasePageImage(image)) continue;
+    if (!canReleasePageImage(image, evenIfJustRendered)) continue;
     releasePageImage(image.pageElement, image.pageNumber);
     pageCount -= 1;
     bytes -= image.bytes;
@@ -28549,13 +28549,13 @@ function trimPageImages() {
   }
   return released;
 }
-function backgroundFillHasRoomFor(pageNumber) {
+function backgroundFillHasRoomFor(pageNumber, evenIfJustRendered = false) {
   const images = renderedPageImages();
   const bytes = images.reduce((total, image) => total + image.bytes, 0);
   const typicalBytes = images.length ? bytes / images.length : 0;
   if (!pageImagesExceedBudget(images.length + 1, bytes + typicalBytes)) return true;
   const distance = Math.abs(pageNumber - currentReadingPageNumber());
-  return images.some((image) => image.distance > distance && canReleasePageImage(image));
+  return images.some((image) => image.distance > distance && canReleasePageImage(image, evenIfJustRendered));
 }
 function backgroundFillRunning(sequence = renderSequence) {
   return backgroundFillSequence === sequence;
@@ -28588,7 +28588,11 @@ async function renderRemainingPages(sequence, options = {}) {
       if (sequence !== renderSequence) return;
       trimPageImages();
       const pageNumber = nextPendingPageNumber();
-      if (!pageNumber || !backgroundFillHasRoomFor(pageNumber)) break;
+      if (!pageNumber) break;
+      if (!backgroundFillHasRoomFor(pageNumber)) {
+        if (backgroundFillTimer === null && backgroundFillHasRoomFor(pageNumber, true)) scheduleBackgroundFill(PAGE_IMAGE_RELEASE_GRACE_MS);
+        break;
+      }
       await ensurePageRendered(pageNumber, sequence);
       if (sequence !== renderSequence) return;
       if (options.quiet) continue;
@@ -28605,7 +28609,7 @@ async function renderRemainingPages(sequence, options = {}) {
   scheduleViewportRender();
   if (countPendingPages()) void fillPendingPageText(sequence);
 }
-function scheduleBackgroundFill() {
+function scheduleBackgroundFill(delay = BACKGROUND_FILL_DELAY_MS) {
   if (!pdfDocument) return;
   if (backgroundFillTimer !== null) window.clearTimeout(backgroundFillTimer);
   const sequence = renderSequence;
@@ -28613,7 +28617,7 @@ function scheduleBackgroundFill() {
     backgroundFillTimer = null;
     if (sequence !== renderSequence || hasTransientZoom()) return;
     void renderRemainingPages(sequence, { quiet: true });
-  }, BACKGROUND_FILL_DELAY_MS);
+  }, delay);
 }
 async function waitForToolkitIdle() {
   const busy = () => activeToolkitCommands > 0 || Date.now() - lastToolkitCommandAt < TOOLKIT_QUIET_MS;
@@ -28739,17 +28743,25 @@ function layOutTextInView() {
   for (const pageElement of pagesNearViewport(Infinity)) layOutPageText(pageElement);
 }
 async function renderSharpPagesNearViewport(sequence = renderSequence, expectedZoomRevision = zoomRevision) {
-  const nearPages = pagesNearViewport();
-  for (const pageElement of nearPages) {
+  const nearPages = pagesNearViewport(Infinity);
+  let filledBlankPage = false;
+  for (const [index, pageElement] of nearPages.entries()) {
     if (sequence !== renderSequence || expectedZoomRevision !== zoomRevision) return;
     const pageNumber = getPageNumber(pageElement);
     if (!pageNumber) continue;
+    const isBlank = isPendingPage(pageElement) && visibleEnough(pageElement.getBoundingClientRect());
+    filledBlankPage ||= isBlank;
+    if (index >= 2) {
+      if (isBlank) await ensurePageRendered(pageNumber, sequence);
+      continue;
+    }
     await ensurePageRendered(pageNumber, sequence, { sharpen: true });
     if (sequence !== renderSequence || expectedZoomRevision !== zoomRevision) return;
     if (pageNeedsSharperRender(pageElement)) {
       await ensurePageRendered(pageNumber, sequence, { sharpen: true });
     }
   }
+  if (filledBlankPage && trimPageImages(activeToolkitCommands === 0)) scheduleBackgroundFill();
 }
 function settleZoomRender(sequence, expectedZoomRevision) {
   if (zoomRenderTimer !== null) window.clearTimeout(zoomRenderTimer);
@@ -29122,6 +29134,7 @@ window.addEventListener(
   { passive: true }
 );
 window.addEventListener("resize", scheduleResizeRender, { passive: true });
+window.addEventListener("resize", scheduleViewportRender, { passive: true });
 var notePositionFrame = 0;
 window.addEventListener(
   "resize",

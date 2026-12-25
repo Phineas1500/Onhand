@@ -4179,13 +4179,13 @@ function pageImagesExceedBudget(pageCount: number, bytes: number) {
 }
 
 // A page keeps its image while it is on screen or beside the reading position,
-// while it holds a mark or a note, while it renders, and for a moment after
-// it rendered.
-function canReleasePageImage(image: { pageElement: HTMLElement; pageNumber: number; distance: number }) {
+// while it holds a mark or a note, while it renders, and, unless a page in view
+// needs its place, for a moment after it rendered.
+function canReleasePageImage(image: { pageElement: HTMLElement; pageNumber: number; distance: number }, evenIfJustRendered = false) {
 	const { pageElement, pageNumber, distance } = image;
 	if (!pageNumber || distance <= 2) return false;
 	if (pageRenderPromises.has(pageNumber)) return false;
-	if (Date.now() - (pageRenderedAt.get(pageNumber) || 0) < PAGE_IMAGE_RELEASE_GRACE_MS) return false;
+	if (!evenIfJustRendered && Date.now() - (pageRenderedAt.get(pageNumber) || 0) < PAGE_IMAGE_RELEASE_GRACE_MS) return false;
 	if (pageElement.querySelector("[data-onhand-annotation-id], [data-onhand-note-for]")) return false;
 	return !visibleEnough(pageElement.getBoundingClientRect());
 }
@@ -4211,7 +4211,7 @@ function releasePageImage(pageElement: HTMLElement, pageNumber: number) {
 
 // Releases the images farthest from the reading position until the rendered
 // pages fit the budget again.
-function trimPageImages() {
+function trimPageImages(evenIfJustRendered = false) {
 	const images = renderedPageImages();
 	let pageCount = images.length;
 	let bytes = images.reduce((total, image) => total + image.bytes, 0);
@@ -4219,7 +4219,7 @@ function trimPageImages() {
 	let released = 0;
 	for (const image of images.sort((left, right) => right.distance - left.distance)) {
 		if (pageCount <= PAGE_IMAGE_MIN_PAGES || !pageImagesExceedBudget(pageCount, bytes)) break;
-		if (!canReleasePageImage(image)) continue;
+		if (!canReleasePageImage(image, evenIfJustRendered)) continue;
 		releasePageImage(image.pageElement, image.pageNumber);
 		pageCount -= 1;
 		bytes -= image.bytes;
@@ -4230,13 +4230,13 @@ function trimPageImages() {
 
 // The background fill renders a page when its image fits the budget, or when
 // a page farther from the reading position can give its place up.
-function backgroundFillHasRoomFor(pageNumber: number) {
+function backgroundFillHasRoomFor(pageNumber: number, evenIfJustRendered = false) {
 	const images = renderedPageImages();
 	const bytes = images.reduce((total, image) => total + image.bytes, 0);
 	const typicalBytes = images.length ? bytes / images.length : 0;
 	if (!pageImagesExceedBudget(images.length + 1, bytes + typicalBytes)) return true;
 	const distance = Math.abs(pageNumber - currentReadingPageNumber());
-	return images.some((image) => image.distance > distance && canReleasePageImage(image));
+	return images.some((image) => image.distance > distance && canReleasePageImage(image, evenIfJustRendered));
 }
 
 function backgroundFillRunning(sequence = renderSequence) {
@@ -4277,7 +4277,12 @@ async function renderRemainingPages(sequence: number, options: { quiet?: boolean
 			if (sequence !== renderSequence) return;
 			trimPageImages();
 			const pageNumber = nextPendingPageNumber();
-			if (!pageNumber || !backgroundFillHasRoomFor(pageNumber)) break;
+			if (!pageNumber) break;
+			if (!backgroundFillHasRoomFor(pageNumber)) {
+				// If only pages that were just rendered are in the way, go on when they may go.
+				if (backgroundFillTimer === null && backgroundFillHasRoomFor(pageNumber, true)) scheduleBackgroundFill(PAGE_IMAGE_RELEASE_GRACE_MS);
+				break;
+			}
 			await ensurePageRendered(pageNumber, sequence);
 			if (sequence !== renderSequence) return;
 			if (options.quiet) continue;
@@ -4303,7 +4308,7 @@ async function renderRemainingPages(sequence: number, options: { quiet?: boolean
 	if (countPendingPages()) void fillPendingPageText(sequence);
 }
 
-function scheduleBackgroundFill() {
+function scheduleBackgroundFill(delay = BACKGROUND_FILL_DELAY_MS) {
 	if (!pdfDocument) return;
 	if (backgroundFillTimer !== null) window.clearTimeout(backgroundFillTimer);
 	const sequence = renderSequence;
@@ -4311,7 +4316,7 @@ function scheduleBackgroundFill() {
 		backgroundFillTimer = null;
 		if (sequence !== renderSequence || hasTransientZoom()) return;
 		void renderRemainingPages(sequence, { quiet: true });
-	}, BACKGROUND_FILL_DELAY_MS);
+	}, delay);
 }
 
 // Resolves once no tool command is running and none has just ended (at most a
@@ -4470,11 +4475,21 @@ function layOutTextInView() {
 }
 
 async function renderSharpPagesNearViewport(sequence = renderSequence, expectedZoomRevision = zoomRevision) {
-	const nearPages = pagesNearViewport();
-	for (const pageElement of nearPages) {
+	const nearPages = pagesNearViewport(Infinity);
+	let filledBlankPage = false;
+	for (const [index, pageElement] of nearPages.entries()) {
 		if (sequence !== renderSequence || expectedZoomRevision !== zoomRevision) return;
 		const pageNumber = getPageNumber(pageElement);
 		if (!pageNumber) continue;
+		const isBlank = isPendingPage(pageElement) && visibleEnough(pageElement.getBoundingClientRect());
+		filledBlankPage ||= isBlank;
+		// Only the two nearest are made sharper. The others in view are drawn if
+		// they are blank, also when the image budget is spent: after a zoom out it
+		// can be, on the large images from before, and they stayed blank.
+		if (index >= 2) {
+			if (isBlank) await ensurePageRendered(pageNumber, sequence);
+			continue;
+		}
 		await ensurePageRendered(pageNumber, sequence, { sharpen: true });
 		// A page that was already rendering when zoom began is allowed to
 		// finish at its old scale. Upgrade it once more at the latest scale
@@ -4484,6 +4499,9 @@ async function renderSharpPagesNearViewport(sequence = renderSequence, expectedZ
 			await ensurePageRendered(pageNumber, sequence, { sharpen: true });
 		}
 	}
+	// They take the place of the images farthest away. A running command may be
+	// about to use one it just had rendered.
+	if (filledBlankPage && trimPageImages(activeToolkitCommands === 0)) scheduleBackgroundFill();
 }
 
 function settleZoomRender(sequence: number, expectedZoomRevision: number) {
@@ -4974,6 +4992,8 @@ window.addEventListener(
 	{ passive: true },
 );
 window.addEventListener("resize", scheduleResizeRender, { passive: true });
+// A larger window can bring pages into view that have no image.
+window.addEventListener("resize", scheduleViewportRender, { passive: true });
 // Width changes can open or close the space beside the page that margin notes use.
 let notePositionFrame = 0;
 window.addEventListener(
