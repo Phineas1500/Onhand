@@ -5064,7 +5064,9 @@ async function assertFramedNoteKeepsItsWordsOutOfThePage() {
 // tab lays nothing out until something asks where the note is or how big, and
 // until then the note's frame has no size to measure its text in. This page
 // gives a frame its size the same way: only once the note is asked about, and,
-// in a page without a viewport, only if the frame has a width of its own.
+// in a page without a viewport, only if the frame has a width of its own. That
+// one is in px: a page that takes its root font size from the viewport has a
+// rem of 0 there.
 async function assertFramedNoteIsLaidOutOnAHiddenTab() {
 	const origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
 	const hiddenPage = async (html, { viewportWidth = 1024 } = {}) => {
@@ -5076,7 +5078,7 @@ async function assertFramedNoteIsLaidOutOnAHiddenTab() {
 		const layOut = (element) => {
 			const frame = element.closest("[data-onhand-note-kind]")?.querySelector("iframe");
 			const token = frame?.getAttribute("data-onhand-note-frame");
-			if (!token || !element.isConnected || laidOut.has(token) || (!viewportWidth && !frame.style.minWidth)) return;
+			if (!token || !element.isConnected || laidOut.has(token) || (!viewportWidth && !/^[1-9]\d*px$/.test(frame.style.minWidth))) return;
 			laidOut.add(token);
 			setTimeout(() => window.dispatchEvent(new window.MessageEvent("message", { origin, data: { type: "onhand-note-frame-size", token, width: 300, height: 90 } })), 5);
 		};

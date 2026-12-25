@@ -124,7 +124,7 @@ async function serveFixtures() {
 				body = await readFile(join(EXTENSION, path.slice("/assets/".length)));
 				type = path.endsWith(".mjs") ? "text/javascript" : "font/woff2";
 			} else if (path === "/") { body = '<!doctype html><title>Generated garden handbook</title><h1>Generated garden handbook</h1><a href="/fixture.pdf">Open generated PDF</a>'; type = "text/html"; }
-			else if (path === "/article") { body = `<!doctype html><meta charset="utf-8"><title>Generated garden article</title>${QUOTES.map((quote) => `<p>${quote}</p>`).join("")}`; type = "text/html"; }
+			else if (path === "/article") { body = `<!doctype html><meta charset="utf-8"><title>Generated garden article</title><style>html{font-size:1.25vw}</style>${QUOTES.map((quote) => `<p>${quote}</p>`).join("")}`; type = "text/html"; }
 			else { response.writeHead(404).end(); return; }
 			response.writeHead(200, { "Content-Type": type, "Cache-Control": "no-store" }).end(body);
 		} catch { response.writeHead(500).end(); }
@@ -211,7 +211,8 @@ async function hiddenNotesGroup(ctx, base) {
 		return drawn;
 	};
 	assert.deepEqual(await drawNotes(tab.id), QUOTES.map(() => true), "a note on a hidden tab must be drawn before its wait ends");
-	// Put to sleep by the browser, the tab is loaded again without a viewport.
+	// Put to sleep by the browser, the tab is loaded again without a viewport,
+	// and this page's rem, which comes from the viewport, is 0 there.
 	const asleep = await ctx.driverEval(`chrome.tabs.discard(${tab.id})`);
 	assert.deepEqual(await drawNotes(asleep.id), QUOTES.map(() => true), "so must a note on a tab that was asleep");
 	const target = await attach(ctx, (t) => t.url === `${base}/article`);

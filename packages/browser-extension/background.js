@@ -11378,8 +11378,9 @@ const createPageToolkit = (options = {}) => {
 			const frameElement = createNoteFrameElement(frame);
 			// A sleeping tab that is loaded again in the background has no
 			// viewport until it is shown, so its columns are 0 wide. The frame
-			// has a width of its own while it is waited for.
-			if (!window.innerWidth) frameElement.style.setProperty("min-width", "32rem", "important");
+			// has a width of its own while it is waited for, in px because a
+			// page may take its rem from the viewport too.
+			if (!window.innerWidth) frameElement.style.setProperty("min-width", "512px", "important");
 			note.append(frameElement);
 			const frameReady = waitForNoteFrame(frame);
 			insertNoteAtPlacement(note, insertionPlacement);
