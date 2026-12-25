@@ -683,6 +683,215 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	assert.deepEqual(firefoxMiss.calls, ["scripting", "debugger"]);
 }
 
+// Every command on a PDF in Onhand's viewer used to look for the Google
+// Scholar reader's frame first: two debugger attaches and a fixed wait, about
+// 160 ms, before a viewer that answers in a few. 127 marks with notes took 49 s.
+async function assertPdfCommandsAskTheConnectedViewerFirst() {
+	const names = ["isFileUrl", "isHttpLikeUrl", "isGoogleDocsDocumentUrl", "isRestrictedScriptingError", "isOwnExtensionPdfViewerUrl", "isOnhandPdfViewerLikeUrl", "isLikelyPdfResourceUrl", "isLikelyPdfTabUrl",
+		"normalizePdfUrlCandidate", "extractPdfSourceUrlFromViewerLikeUrl", "stripUrlHash", "resolvePdfSourceUrlForViewer", "resolveInlineOnhandPdfViewerSourceUrl",
+		"onhandPdfViewerPortKey", "onhandPdfViewerSourcePortKey", "registerOnhandPdfViewerPort", "unregisterOnhandPdfViewerPort", "isOnhandPdfViewerConnected",
+		"normalizeExecuteScriptValue", "normalizeRemoteObject", "withOperationTimeout", "withoutInjectedScriptStack", "collectDebuggerFrameTree",
+		"frameOrContextLooksLikeGoogleScholarReader", "frameOrContextLooksLikeOnhandPdfViewer", "withDebuggerFrameContexts", "evaluateDebuggerExpression", "evaluateInMatchingDebuggerFrame", "evaluateInMatchingFrame",
+		"isUnsupportedPdfSurfacePayload", "shouldRetryGoogleScholarReaderFrame", "annotateGoogleScholarReaderFrameFallbackFailure", "annotateGoogleScholarReaderFrameFallbackFailureIfRelevant",
+		"isMissingOnhandPdfViewerFrameError", "annotateOnhandPdfViewerFrameFallbackFailure", "shouldTryGoogleScholarReaderFrameForTab", "shouldTryOnhandPdfViewerFrameForTab",
+		"callOnhandPdfViewerFrameViaRuntimePort", "isOnhandPdfViewerAnswer", "executePageToolkitMethodViaOnhandPdfViewerFrame", "executePageToolkitMethodViaGoogleScholarReaderFrame", "runPageToolkitMethod"];
+	const declarations = await Promise.all(names.map(loadBackgroundFunction));
+	const backgroundSource = await readSourceFile("packages/browser-extension/background.js");
+	const scholarConstants = /const GOOGLE_SCHOLAR_READER_EXTENSION_ID = [^\n]+/.exec(backgroundSource)?.[0] + "\n" + /const GOOGLE_SCHOLAR_READER_FRAME_PREFIX = [^\n]+/.exec(backgroundSource)?.[0];
+	const pdfUrl = "https://papers.example.test/trial.pdf";
+	const viewerRoot = "chrome-extension://onhand-test/";
+	const viewerUrl = (url) => `${viewerRoot}pdf-viewer.html?url=${encodeURIComponent(url)}`;
+	const restricted = `Cannot access contents of url "${viewerUrl(pdfUrl)}".`;
+
+	const make = ({ url = viewerUrl(pdfUrl), scholar = null, mainFrame = restricted } = {}) => {
+		const state = { url, attaches: 0, mainFrame: 0, bridge: 0 };
+		const deps = {
+			chrome: { tabs: { get: async (id) => ({ id, url: state.url, status: "complete" }) }, runtime: { getURL: (path) => `${viewerRoot}${path}` }, debugger: {} },
+			debuggerApi: { onEvent: { addListener() {}, removeListener() {} } },
+			delay: async () => {},
+			withDebugger: async (tabId, run) => {
+				state.attaches += 1;
+				return await run({
+					target: { tabId },
+					send: async (method) => {
+						if (method === "Page.getFrameTree") {
+							const childFrames = scholar ? [{ frame: { id: "scholar", url: `${deps.scholarPrefix}?file=1` } }] : [];
+							return { frameTree: { frame: { id: "top", url: state.url }, childFrames } };
+						}
+						if (method === "Page.createIsolatedWorld") return { executionContextId: 5 };
+						if (method === "Runtime.evaluate") return { result: { value: scholar } };
+						return {};
+					},
+				});
+			},
+			PDF_READER_FRAME_EXECUTION_TIMEOUT_MS: 6000,
+			UNSUPPORTED_TAB_READ_METHODS: [],
+			isChromeWebStoreUrl: () => false,
+			canRunPageToolkitOnTab: () => true,
+			isUnreadableTabError: () => false,
+			getPageToolkitOptions: async () => ({}),
+			pageToolkitExecutionTimeoutMs: () => 12000,
+			shouldPreferTextbookFramePageToolkit: () => false,
+			createPageToolkit: () => ({}),
+			log: () => {},
+			executePageToolkitMethodViaScripting: async () => {
+				state.mainFrame += 1;
+				throw new Error(mainFrame);
+			},
+			// The other two ways into the viewer find no frame in these tabs.
+			callOnhandPdfViewerFrameViaBridge: async (tabId, payload, missingMessage) => {
+				state.bridge += 1;
+				throw new Error(missingMessage);
+			},
+			evaluateInOnhandPdfViewerFrameViaScripting: async (tabId, expression, missingMessage) => {
+				throw new Error(missingMessage);
+			},
+			shouldTryGenericWebFramePageToolkit: () => false,
+			shouldAggregateGenericWebFramePageToolkit: () => false,
+			evaluateInTab: async () => {
+				throw new Error(mainFrame);
+			},
+			isDebuggerUnavailableError: () => false,
+		};
+		const loaded = new Function("deps", `with (deps) {\nconst onhandPdfViewerPortRecords = new Map();\n${scholarConstants}\n${declarations.join("\n")}\nreturn { runPageToolkitMethod, registerOnhandPdfViewerPort, unregisterOnhandPdfViewerPort, prefix: GOOGLE_SCHOLAR_READER_FRAME_PREFIX };\n}`)(deps);
+		deps.scholarPrefix = loaded.prefix;
+		// A viewer as the service worker sees it: a port that answers commands.
+		const connect = ({ tabId = 7, sourceUrl = pdfUrl, answer = (message) => ({ ok: true, value: { method: message.methodName } }) } = {}) => {
+			const listeners = new Set();
+			const port = {
+				asked: [],
+				closed: false,
+				sender: { tab: { id: tabId } },
+				onMessage: { addListener: (listener) => listeners.add(listener), removeListener: (listener) => listeners.delete(listener) },
+				postMessage: (message) => {
+					if (port.closed) throw new Error("Attempting to use a disconnected port object");
+					port.asked.push(message.methodName);
+					const reply = answer(message);
+					if (reply) queueMicrotask(() => [...listeners].forEach((listener) => listener({ type: "onhand-pdf-viewer-evaluate-result", requestId: message.requestId, ...reply })));
+				},
+				disconnect: () => {
+					port.closed = true;
+					loaded.unregisterOnhandPdfViewerPort(port);
+				},
+			};
+			loaded.registerOnhandPdfViewerPort(port, sourceUrl);
+			return port;
+		};
+		return { state, connect, run: (method, ...args) => loaded.runPageToolkitMethod(7, method, ...args) };
+	};
+	const fromScholar = { from: "scholar" };
+
+	// A run of marks attaches no debugger, in the viewer's own tab and in a viewer laid over the PDF's tab.
+	for (const url of [viewerUrl(pdfUrl), pdfUrl, viewerUrl("file:///papers/trial.pdf")]) {
+		const tab = make({ url });
+		const viewer = tab.connect({ sourceUrl: url.includes("file%3A") ? "file:///papers/trial.pdf" : pdfUrl });
+		for (let mark = 0; mark < 5; mark += 1) {
+			assert.deepEqual(await tab.run("highlightText", `quote ${mark}`, {}), { method: "highlightText" });
+			assert.deepEqual(await tab.run("showNote", `id-${mark}`, "why", {}), { method: "showNote" });
+		}
+		assert.deepEqual(await tab.run("searchPdf", {}), { method: "searchPdf" });
+		assert.equal(viewer.asked.length, 11, "each command reaches the viewer once");
+		assert.equal(tab.state.attaches, 0, `a connected viewer is asked without the debugger (${url})`);
+	}
+
+	// What the viewer says is the answer, also when it is "no": the same words, and nobody else is asked.
+	const missed = make({ scholar: fromScholar });
+	const refusing = missed.connect({ answer: () => ({ ok: false, error: "No visible text matched: the rate doubles" }) });
+	await assert.rejects(missed.run("highlightText", "the rate doubles", {}), (error) => error.message === "No visible text matched: the rate doubles");
+	await assert.rejects(missed.run("showNote", "gone", "why", {}), (error) => error.message === "No visible text matched: the rate doubles");
+	assert.deepEqual([refusing.asked.length, missed.state.attaches, missed.state.bridge], [2, 0, 0]);
+
+	// Without a viewer the Scholar reader is asked as before.
+	const scholarOnly = make({ url: pdfUrl, scholar: fromScholar });
+	assert.deepEqual(await scholarOnly.run("highlightText", "a quote", {}), fromScholar);
+	assert.equal(scholarOnly.state.attaches, 1);
+
+	// A viewer whose port closed in the middle of a run (the worker restarted,
+	// the tab moved on) is not waited for, and is used again once it is back.
+	const dropped = make({ scholar: fromScholar });
+	const first = dropped.connect();
+	await dropped.run("highlightText", "one", {});
+	first.disconnect();
+	assert.deepEqual(await dropped.run("highlightText", "two", {}), fromScholar);
+	assert.equal(dropped.state.attaches, 1);
+	const second = dropped.connect();
+	assert.deepEqual(await dropped.run("highlightText", "three", {}), { method: "highlightText" });
+	assert.deepEqual([first.asked.length, second.asked.length, dropped.state.attaches], [1, 1, 1]);
+
+	// A record left by a viewer that is gone, and a viewer that never answers: the Scholar reader still gets its turn.
+	const stale = make({ url: pdfUrl, scholar: fromScholar });
+	stale.connect().closed = true;
+	assert.deepEqual(await stale.run("highlightText", "a quote", {}), fromScholar);
+	const silent = make({ url: pdfUrl, scholar: fromScholar });
+	const mute = silent.connect({ answer: () => null });
+	assert.deepEqual(await silent.run("showNote", "id", "why", {}), fromScholar);
+	assert.equal(mute.asked.length, 1, "a viewer that did not answer is not asked twice");
+
+	// Only the viewer of this tab and this PDF counts.
+	const elsewhere = make({ url: pdfUrl, scholar: fromScholar });
+	const others = [elsewhere.connect({ tabId: 8 }), elsewhere.connect({ sourceUrl: "https://papers.example.test/other.pdf" })];
+	assert.deepEqual(await elsewhere.run("highlightText", "a quote", {}), fromScholar);
+	assert.deepEqual(others.map((port) => port.asked.length), [0, 0]);
+	assert.equal(elsewhere.state.attaches, 1, "nothing is looked for on behalf of another tab's viewer");
+
+	// An address that only looks like a PDF's names no viewer; the reader is still asked, and an ordinary page keeps its own error.
+	const folder = make({ url: "https://course.example.test/pdfs/2024", scholar: fromScholar });
+	folder.connect();
+	assert.deepEqual(await folder.run("highlightText", "a quote", {}), fromScholar);
+	const page = make({ url: "https://course.example.test/week-1", mainFrame: "No visible text matched: a quote" });
+	page.connect();
+	await assert.rejects(page.run("highlightText", "a quote", {}), (error) => error.message === "No visible text matched: a quote");
+	assert.equal(page.state.attaches, 0);
+}
+
+// Before every question the selection is read. With Onhand's viewer over the
+// PDF, what it says is final: the readers for other viewers cost 0.5 s, and
+// one of them copies through the reader's clipboard.
+async function assertSelectionInTheConnectedViewerIsFinal() {
+	const backgroundSource = await readSourceFile("packages/browser-extension/background.js");
+	const start = backgroundSource.indexOf('\t\tcase "get_selection": {');
+	const end = backgroundSource.indexOf('\t\tcase "get_viewport_headings": {', start);
+	assert.ok(start >= 0 && end > start, "the get_selection command is found");
+	const run = async (pageAnswer) => {
+		const asked = [];
+		const reader = (name) => async (tab, selection) => {
+			asked.push(name);
+			return { ...selection, askedLast: name };
+		};
+		const deps = {
+			resolveReadTargetTab: async () => ({ id: 7, url: "https://papers.example.test/trial.pdf" }),
+			withTabCommand: async (tabId, command) => await command(),
+			simplifyTab: (tab) => ({ id: tab.id }),
+			isRestrictedScriptingError: () => true,
+			isLikelyNativeChromePdfSelectionTab: () => true,
+			runPageToolkitMethod: async () => {
+				if (pageAnswer instanceof Error) throw pageAnswer;
+				return pageAnswer;
+			},
+			maybeGetGoogleScholarReaderSelection: reader("scholar"),
+			maybeGetNativeChromePdfViewerSelection: reader("native"),
+			maybeGetBrowserClipboardPdfSelection: reader("clipboard"),
+			maybeGetGoogleDocsClipboardSelection: reader("docs"),
+			maybeGetDebuggerFrameSelection: reader("frames"),
+		};
+		const getSelection = new Function("deps", `with (deps) { return async (args) => { switch ("get_selection") {\n${backgroundSource.slice(start, end)}\n} }; }`)(deps);
+		return { result: await getSelection({}), asked };
+	};
+	for (const answer of [
+		{ surface: "pdf", viewer: "onhand-pdf-viewer", hasSelection: false, text: "" },
+		{ surface: "pdf", viewer: "onhand-pdf-viewer", hasSelection: true, text: "the rate doubles", pageNumber: 3 },
+	]) {
+		const { result, asked } = await run(answer);
+		assert.deepEqual(result, { tab: { id: 7 }, selection: answer });
+		assert.deepEqual(asked, [], "nobody else is asked what is selected in Onhand's viewer");
+	}
+	const everyReader = ["scholar", "native", "clipboard", "docs", "frames"];
+	const browserViewer = await run({ surface: "pdf", viewer: "unknown-pdf", unsupported: true, hasSelection: false, text: "" });
+	assert.deepEqual(browserViewer.asked, everyReader, "a PDF in another viewer is read as before");
+	assert.equal(browserViewer.result.selection.askedLast, "frames");
+	assert.deepEqual((await run(new Error("Cannot access contents of url"))).asked, everyReader);
+}
+
 async function assertProtectedPdfLoadsWhenDebuggerIsRefused() {
 	const names = ["isHttpLikeUrl", "isFileUrl", "isLikelyPdfResourceUrl", "normalizePdfUrlCandidate", "isRestrictedScriptingError", "isOwnExtensionPdfViewerUrl",
 		"isOnhandPdfViewerLikeUrl", "extractPdfSourceUrlFromViewerLikeUrl", "stripUrlHash", "pdfUrlForAuthorizedViewerTab",
@@ -7348,6 +7557,8 @@ async function main() {
 	await assertFrozenTabIsWokenBeforeItsCommand();
 	await assertWebPageAtPdfAddressIsRecognised();
 	await assertCollapsedSectionLinksAreReported();
+	await assertPdfCommandsAskTheConnectedViewerFirst();
+	await assertSelectionInTheConnectedViewerIsFinal();
 	await assertProtectedPdfLoadsWhenDebuggerIsRefused();
 	await assertPageStepsRunWithoutTheDebugger();
 	await assertDownloadLinksOpenInOnhandViewer();

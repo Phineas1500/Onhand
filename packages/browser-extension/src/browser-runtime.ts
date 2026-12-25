@@ -11418,6 +11418,8 @@ function shouldCaptureVisualRegionForPdfSelectionFallback(prompt: unknown, detai
 	if (!details || !promptReferencesVisiblePdfSelectionOrPage(prompt) || !browserContextLooksLikePdf(details)) return false;
 	const selectionText = getSelectionText(details.selection);
 	if (pdfSelectionReaderShouldUseOnhandViewer(details.selection)) return false;
+	// Onhand's own viewer knows when nothing is selected in it. A picture would not show more.
+	if (!selectionText && details.selection?.viewer === "onhand-pdf-viewer") return false;
 	if (promptAsksAboutPdfPagePosition(prompt)) {
 		return !getSelectionPageNumber(details.selection);
 	}

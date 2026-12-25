@@ -12416,6 +12416,19 @@ async function assertUnknownPdfSelectionOpensViewerAndAsksForReselect() {
 		false,
 		"page-position questions on third-party PDF readers should not use the selected-text visual fallback",
 	);
+	// Onhand's own viewer, with nothing selected in it: the viewer is already
+	// open and its answer is certain, so there is nothing to hand over or look for in a picture.
+	for (const url of ["https://arxiv.org/pdf/1706.03762", "chrome-extension://onhand-test/pdf-viewer.html?url=https%3A%2F%2Farxiv.org%2Fpdf%2F1706.03762"]) {
+		const viewerDetails = {
+			activeTab: { url },
+			selection: { surface: "pdf", viewer: "onhand-pdf-viewer", source: "onhand-pdf-viewer", hasSelection: false, text: "" },
+			visible: { text: "Scaled dot-product attention" },
+		};
+		for (const prompt of ["What does this mean?", "Explain the highlighted text.", "What page am I on?"]) {
+			assert.equal(__browserRuntimeTest.shouldOpenPdfViewerForUnknownPdfSelection(prompt, viewerDetails), false, prompt);
+			assert.equal(__browserRuntimeTest.shouldCaptureVisualRegionForPrompt(prompt, viewerDetails), false, prompt);
+		}
+	}
 	const wrappedScholarReaderContext = {
 		activeTab: {
 			title: "Google Scholar Reader",
