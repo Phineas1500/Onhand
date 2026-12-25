@@ -9,6 +9,7 @@ import { runTabWakeRegressions } from "./lib/tab-wake-regressions.mjs";
 import { runWelcomeOpenRegressions } from "./lib/welcome-open-regressions.mjs";
 import { runFeatureUsageRegressions } from "./lib/feature-usage-regressions.mjs";
 import { runDiagnosticsDeliveryRegressions } from "./lib/diagnostics-delivery-regressions.mjs";
+import { runSessionStorageRegressions } from "./lib/session-storage-regressions.mjs";
 import { runContextMenuRegressions } from "./lib/context-menu-regressions.mjs";
 import { runSessionNotesRegressions } from "./lib/session-notes-regressions.mjs";
 import { runCodexSpeedRegressions } from "./lib/codex-speed-regressions.mjs";
@@ -15670,6 +15671,7 @@ async function main() {
 	await assertSentryDiagnosticsGateAndScrub();
 	// After the Sentry gate check: choosing Onhand Free turns diagnostics on,
 	// and Sentry keeps the fetch it first starts with.
+	await runSessionStorageRegressions({ installChromeStorageStub, createReplayHost });
 	await assertRejectedKeysAndFreeTierRegionAreExplained();
 	await assertConcurrentFreeTierRegistrationsShareOneDevice();
 	await assertFreeTierUsageIsKeptForTheSidePanel();
