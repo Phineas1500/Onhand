@@ -31,6 +31,57 @@ function constant(name) {
 	return new Function(`return (${match[1]});`)();
 }
 
+// Text selected in the browser's own viewer stays selected for Onhand's viewer
+// over it, until the reader clicks there or a new conversation clears the marks.
+async function assertHandedOverSelectionStaysUntilTheReaderClicks() {
+	const PASSAGE = "Flash caches wear out by being written";
+	const { window } = new JSDOM("<body></body>");
+	const live = { text: "", rangeCount: 0, isCollapsed: true, toString() { return this.text; } };
+	window.getSelection = () => live;
+	const markup = code.slice(code.indexOf("let handedOverSelection"), code.indexOf("function decidePageMove"));
+	const names = ["normalizeText", "pdfAnchorPageNumber", "pdfGetSelectionInfo", "runPdfToolkitMethod"];
+	let mark = async () => ({ annotationId: "a1", pdfAnchor: { surface: "pdf", pageNumber: 3 } });
+	const viewer = new Function("window", "document", "sourceUrl", "pdfHighlightText", "pdfClearAnnotations", `${markup}\n${names.map((name) => declaration(name)).join("\n")}\nreturn runPdfToolkitMethod;`)(
+		window, window.document, "https://papers.example.test/paper.pdf", (...args) => mark(...args), () => ({ cleared: 1 }));
+	const background = await readFile(new URL("../packages/browser-extension/background.js", import.meta.url), "utf8");
+	const handOver = new Function("normalizePdfSelectionForViewerHandoff", "executePageToolkitMethodViaOnhandPdfViewerFrame", `${declaration("transferPdfSelectionToOnhandViewer", background)}\nreturn transferPdfSelectionToOnhandViewer;`)(
+		(selection) => selection, (tabId, method, args) => viewer(method, args));
+	const selected = async () => { const info = await viewer("getSelectionInfo"); return [info.hasSelection, info.text, info.pageNumber ?? null]; };
+	const none = [false, "", null];
+
+	await viewer("highlightText", [PASSAGE, {}]);
+	assert.deepEqual(await selected(), none, "a mark of an answer is not a selection");
+	await handOver(7, { text: PASSAGE, pdfAnchor: { surface: "pdf" } });
+	assert.deepEqual(await selected(), [true, PASSAGE, 3], "the passage, with the page its mark is on");
+	await viewer("highlightText", ["endurance", {}]);
+	assert.deepEqual(await selected(), [true, PASSAGE, 3], "a second question, after the answer has marked something");
+	window.dispatchEvent(new window.Event("pointerdown"));
+	assert.deepEqual(await selected(), none, "the reader has clicked in the viewer");
+
+	await handOver(7, { text: PASSAGE, pdfAnchor: { surface: "pdf" } });
+	await viewer("clearAnnotations");
+	assert.deepEqual(await selected(), none, "a new conversation");
+
+	mark = async () => { throw new Error("No visible text matched"); };
+	assert.equal((await handOver(7, { text: PASSAGE, pdfAnchor: { surface: "pdf" } })).ok, false);
+	assert.deepEqual(await selected(), [true, PASSAGE, null], "a passage that could not be marked is still what the reader selected");
+	mark = async () => { window.dispatchEvent(new window.Event("pointerdown")); return { pdfAnchor: { surface: "pdf", pageNumber: 3 } }; };
+	await handOver(7, { text: PASSAGE, pdfAnchor: { surface: "pdf" } });
+	assert.deepEqual(await selected(), none, "a click while the passage is being marked");
+}
+
+// "This figure" is on a page in view, also when that page has no text or the
+// text read for the question had no room for it.
+function assertPagesInViewAreNamedWithoutTheirText() {
+	const { window } = new JSDOM(["Gone by", "Long ".repeat(500), "", "The figure's page", "Not yet"].map((text, index) => `<div class="page" data-page-number="${index + 1}">${text}</div>`).join(""));
+	window.innerHeight = 900;
+	window.document.querySelectorAll(".page").forEach((page, index) => { page.getBoundingClientRect = () => ({ width: 600, height: 400, top: -450 + index * 420, bottom: -50 + index * 420 }); });
+	const { pdfGetVisibleText } = loadFunctions(["pdfGetVisibleText", "getPdfPages", "visibleEnough", "getPageNumber", "pdfPageText", "normalizeText", "rectToObject"], { window, document: window.document, HTMLElement: window.HTMLElement, sourceUrl: "" });
+	const visible = pdfGetVisibleText({ maxChars: 1800, maxBlocks: 8 });
+	assert.deepEqual(visible.blocks.map((block) => block.pageNumber), [2], "the first page in view fills the text");
+	assert.deepEqual(visible.pagesInView, [2, 3, 4], "a page without text and one left out of it are in view");
+}
+
 // Every page of a long PDF used to be drawn and kept: 883 pages held 5.8 GB of
 // page images, and on a slower computer a highlight ran past its time limit
 // behind that work and behind a walk of every page's text. The viewer now
@@ -1417,6 +1468,8 @@ assertPdfPagesSlideForOneNoteColumn();
 assertPageRangesParse();
 await assertExtractionCoverage();
 await assertSectionsComeFromBookmarksOrNumberedHeadings();
+await assertHandedOverSelectionStaysUntilTheReaderClicks();
+assertPagesInViewAreNamedWithoutTheirText();
 await assertLongPdfsKeepOnlyNearbyPageImages();
 await assertPdfJsLetsGoWhenDrawingStops();
 await assertUnrenderedPagesKeepTextWithoutBeingWalked();

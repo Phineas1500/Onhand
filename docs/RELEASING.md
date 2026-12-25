@@ -19,7 +19,8 @@ than the shipped extension performs.
    version's instructions and tools, for the Onhand Free Worker. Deploy that
    Worker before the store submission, so that Free answers of this version
    stay fast on slow connections ([FREE_TIER.md](FREE_TIER.md)). Packaging
-   refuses a version whose texts are not in the file.
+   refuses a version whose texts are not in the file, and its last line says
+   whether the deployed Worker has them. Do not submit while it does not.
 3. Deploy the website (privacy.html changes go live here) **with or before**
    the store submission — over-disclosing during the review window is fine,
    the reverse is not.
