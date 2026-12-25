@@ -21183,10 +21183,10 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			}
 			if (marks) {
 				// The reader may have followed a link in the meantime. A site that only changed its own address
-				// still holds the marks.
+				// still holds the marks. A page that is still loading is not asked: the answer would wait for it.
 				const shown = flattenTabs(await host.snapshotState()).find((entry: any) => entry.id === tab.id);
 				const samePage = shown && (pageAddress(shown.url) === pageAddress(tab.url)
-					|| holdsMarks((await host.runCommand("capture_state", captureParams))?.page, marks));
+					|| (shown.status !== "loading" && holdsMarks((await host.runCommand("capture_state", captureParams))?.page, marks)));
 				if (!samePage) return { tab, page, persistedArtifact };
 			}
 			const now = nowIso();

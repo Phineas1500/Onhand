@@ -103549,7 +103549,7 @@ ${notice}` : text;
       }
       if (marks) {
         const shown = flattenTabs(await host.snapshotState()).find((entry) => entry.id === tab.id);
-        const samePage = shown && (pageAddress(shown.url) === pageAddress(tab.url) || holdsMarks((await host.runCommand("capture_state", captureParams))?.page, marks));
+        const samePage = shown && (pageAddress(shown.url) === pageAddress(tab.url) || shown.status !== "loading" && holdsMarks((await host.runCommand("capture_state", captureParams))?.page, marks));
         if (!samePage) return { tab, page, persistedArtifact };
       }
       const now = nowIso();

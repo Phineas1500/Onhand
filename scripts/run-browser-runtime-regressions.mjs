@@ -11568,6 +11568,9 @@ async function assertSavedCopyIsOfAMarkedPage() {
 	const leaving = await ask(() => {}, { beforeSave: (browser) => { Object.assign(browser.tab(11), { title: "Next page", url: "https://example.test/next" }); browser.marks.clear(); } });
 	assert.equal(leaving.copies.length, 0, "a link followed while the copy is taken: there is no copy");
 
+	const leavingSlowly = await ask(() => {}, { beforeSave: (browser) => { Object.assign(browser.tab(11), { title: "Next page", url: "https://example.test/next", status: "loading" }); browser.marks.clear(); } });
+	assert.deepEqual([leavingSlowly.copies.length, leavingSlowly.saving.map((call) => call.name)], [0, ["capture_state", "get_dom", "capture_screenshot"]], "that page is still loading: it is not asked for marks, which would wait for it");
+
 	const closing = await ask(() => {}, { beforeSave: (browser) => browser.close(11) });
 	assert.equal(closing.copies.length, 0, "the tab closed while the copy is taken: there is no copy");
 
