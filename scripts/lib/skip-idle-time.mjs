@@ -4,20 +4,23 @@
 // retry after 30 s, a scroll watched for 700 ms, a poll every 100 ms. Waiting
 // those out took ten times longer than the work between them.
 //
-// Import this module before anything else. Timers and Date then keep a time of
-// their own, which passes only while the process waits. When there is nothing
-// left to do but wait, it moves straight to the next timer. Every timer still
-// fires, in the same order, and a check such as "refused within 500 ms" means
-// what it did before.
+// Import this module before anything else. Timers, Date and performance.now()
+// then keep a time of their own, which passes only while the process waits.
+// When there is nothing left to do but wait, it moves straight to the next
+// timer. Every timer still fires, in the same order, and a check such as
+// "refused within 500 ms" means what it did before.
 //
 // While other work is under way (a file being read, a child process, a socket,
 // a digest) time passes no faster than it really does, so a limit cannot run
 // out early on work that is only slow. Running code takes no time at all, so a
 // busy computer cannot fail a check that a quiet one passes. Where how long the
 // code runs is the point, wrap that part in `inRealTime`, or measure it with
-// performance.now(), which counts both the running and the waiting. A page made
-// by jsdom has a Date of its own, which is given the same clock when the page
-// is made.
+// process.hrtime.bigint(), which is left alone. A page made by jsdom has a Date
+// of its own, which is given the same clock when the page is made.
+//
+// All three tell the same time on purpose. When performance.now() also counted
+// running code, code that watched it gave up before the timers of the test that
+// waited for that code, on a computer busy enough.
 //
 // ONHAND_TEST_REAL_TIME=1 turns it off and runs the suite in real time.
 import { performance } from "node:perf_hooks";
@@ -40,8 +43,8 @@ const MAX_DELAY_MS = 2 ** 31 - 1;
 const RESTING = new Set(["Immediate", "Timeout", "TTYWrap", "PipeWrap", "TCPServerWrap", "PipeServerWrap", "FSEventWrap"]);
 
 let clock = realNow();
+const performanceOffset = realPerformanceNow() - clock;
 let realSince = null;
-let skippedMs = 0;
 let sequence = 0;
 let looking = false;
 let pause = null;
@@ -118,7 +121,7 @@ function step() {
 	const held = [...waiting.values()].some((timer) => timer.held);
 	if (held && realSince === null && isResting()) {
 		// Looked at twice, so that a callback already queued gets its turn first.
-		if (++restingLooks >= 2) { restingLooks = 0; clock += wait; skippedMs += wait; }
+		if (++restingLooks >= 2) { restingLooks = 0; clock += wait; }
 		look();
 		return;
 	}
@@ -172,7 +175,7 @@ if (enabled) {
 	globalThis.clearTimeout = clear;
 	globalThis.clearInterval = clear;
 	globalThis.Date = skippingDate(Date);
-	performance.now = () => realPerformanceNow() + skippedMs;
+	performance.now = () => time() + performanceOffset;
 	const createContext = vm.createContext;
 	vm.createContext = (...args) => {
 		const context = createContext(...args);
