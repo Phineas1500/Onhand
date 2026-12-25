@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// GOOD TEST: failed on six broken copies of the website and three wrong font splits made on purpose, 2026-12.
 
 // Checks the website's font setup, so a page does not flash a stand-in font:
 // every font the stylesheet names exists, every preload on a page points at

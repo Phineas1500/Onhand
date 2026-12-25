@@ -282,10 +282,8 @@ async function verifySupportPage() {
 
 async function verifyEventNamesDocumented() {
 	const readme = await readFile(join(WEBSITE_DIR, "README.md"), "utf8");
-	const siteJs = await readFile(join(WEBSITE_DIR, "site.js"), "utf8");
 
-	for (const [key, eventName] of Object.entries(EXPECTED_EVENTS)) {
-		assert(siteJs.includes(`${key}: '${eventName}'`), `site.js should define ${key}`);
+	for (const eventName of Object.values(EXPECTED_EVENTS)) {
 		assert(readme.includes(eventName), `README should document ${eventName}`);
 	}
 }

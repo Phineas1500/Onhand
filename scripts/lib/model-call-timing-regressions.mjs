@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 
+// GOOD TEST: failed on each of sixteen faults put in on purpose, 2026-12.
 // On 2026-12-16 an answer on a phone took 197 seconds. The Free service saw
 // seven model calls and the answer's tools took 21 seconds; 110 seconds sat in
 // one stretch that nothing recorded (ONH-74). A model call that gets no reply

@@ -7,7 +7,84 @@ on:
       - main
 
 jobs:
+  # A merge usually puts exactly the files on main that the pull request was
+  # tested with. Testing them a second time says nothing new. Whenever this
+  # cannot tell, everything runs.
+  already-tested:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      skip: ${{ steps.look.outputs.skip }}
+    steps:
+      - name: Look for a pull request run that passed with the same files
+        id: look
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          api() { gh api "repos/$GITHUB_REPOSITORY/$1" --jq "$2"; }
+          skip=false
+          tree=$(api "git/commits/$GITHUB_SHA" .tree.sha)
+          for pull in $(api "commits/$GITHUB_SHA/pulls" ".[] | select(.merge_commit_sha == \"$GITHUB_SHA\") | \"\(.number):\(.head.sha)\""); do
+            number=${pull%%:*} head=${pull#*:}
+            [ "$(api "git/commits/$head" .tree.sha)" = "$tree" ] || continue
+            # The checks run on the pull request merged into its base. With
+            # another base than main, those were not these files.
+            moved=$(gh api graphql -F number="$number" -f owner="${GITHUB_REPOSITORY%/*}" -f name="${GITHUB_REPOSITORY#*/}" --jq '.data.repository.pullRequest.timelineItems.nodes | length' -f query='
+              query($owner: String!, $name: String!, $number: Int!) {
+                repository(owner: $owner, name: $name) {
+                  pullRequest(number: $number) {
+                    timelineItems(first: 1, itemTypes: [BASE_REF_CHANGED_EVENT, AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT]) { nodes { __typename } }
+                  }
+                }
+              }')
+            [ "$moved" = 0 ] || continue
+            passed=$(api "actions/workflows/browser-runtime.yml/runs?event=pull_request&status=success&head_sha=$head" .total_count)
+            if [ "$passed" -gt 0 ]; then
+              skip=true
+              echo "Pull request $number has the same files and passed."
+            fi
+          done
+          echo "skip=$skip" | tee -a "$GITHUB_OUTPUT"
+
+  # The browser suites load the extension, its build and their own scripts. A
+  # pull request that only changes the files named here cannot change what they
+  # find. A file that is not named, or a failed lookup, runs them.
+  browser-suites-needed:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      skip: ${{ steps.look.outputs.skip }}
+    steps:
+      - name: Look for a changed file that the browser suites could load
+        id: look
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          CHANGED: ${{ github.event.pull_request.changed_files }}
+        run: |
+          elsewhere='^(docs|website|workers|connector|evals)/|^[^/]+\.md$|^scripts/(run-(connector|free-tier|weekly-digest|usage-dashboard|live-voice|agent)-[^/]+|verify-website-[^/]+|check-website-[^/]+)\.mjs$'
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/files?per_page=100" --jq '.[] | [.filename, .previous_filename // .filename] | @tsv' > files.txt
+          skip=false
+          if [ "$CHANGED" -gt 0 ] && [ "$(wc -l < files.txt)" -eq "$CHANGED" ]; then
+            if tr '\t' '\n' < files.txt | grep -vE "$elsewhere"; then
+              echo "The browser suites run because of the files above."
+            else
+              skip=true
+            fi
+          fi
+          echo "skip=$skip" | tee -a "$GITHUB_OUTPUT"
+
   browser-runtime:
+    needs: already-tested
+    if: ${{ !cancelled() && needs.already-tested.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -64,15 +141,32 @@ jobs:
       - name: Run preflight checks
         run: npm run test:preflight
 
+      - name: Check that test browsers close with their suite
+        run: npm run test:test-browser
+
       - name: Check whitespace errors
         run: git diff --check
 
       - name: Emit Chrome acceptance plan
         run: npm run acceptance:chrome -- --suite=all --run-id=ci-${{ github.run_id }} --json
 
+  # The side panel workflows, and the PDF alignment matrix with a job for each
+  # of its two documents. In one job they took longer than everything else.
   browser-workflows:
+    name: browser-workflows (${{ matrix.part }})
+    needs: [already-tested, browser-suites-needed]
+    if: ${{ !cancelled() && needs.already-tested.outputs.skip != 'true' && needs.browser-suites-needed.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [side panel, PDF standard, PDF printed]
+        include:
+          - part: PDF standard
+            document: standard
+          - part: PDF printed
+            document: printed
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -84,13 +178,15 @@ jobs:
 
       # Chrome for Testing retains unpacked-extension automation support.
       # A headed browser under Xvfb also exercises the native side-panel UI.
+      # The runner image already has the libraries Chrome needs.
       - uses: browser-actions/setup-chrome@v2.1.2
         id: chrome
         with:
           chrome-version: stable
-          install-dependencies: true
+          install-dependencies: false
 
       - name: Test native sidebar, PDF citations, scrolling, and restart
+        if: ${{ !matrix.document }}
         run: xvfb-run -a npm run test:real-sidebar-workflows
         env:
           ONHAND_TEST_BROWSER: ${{ steps.chrome.outputs.chrome-path }}
@@ -102,7 +198,8 @@ jobs:
 
       # Headless, so no Xvfb. The pictures land with the evidence saved below.
       - name: Measure PDF highlight alignment
-        run: npm run test:pdf-highlight-alignment -- --out tmp/browser-workflows/pdf-highlight-alignment
+        if: matrix.document
+        run: npm run test:pdf-highlight-alignment -- --document ${{ matrix.document }} --out tmp/browser-workflows/pdf-highlight-alignment
         env:
           ONHAND_TEST_BROWSER: ${{ steps.chrome.outputs.chrome-path }}
           ONHAND_TEST_BROWSER_FLAGS: --disable-dev-shm-usage --no-sandbox
@@ -111,6 +208,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: browser-workflows-${{ github.run_id }}
+          name: browser-workflows-${{ github.run_id }}-${{ matrix.document || 'side-panel' }}
           path: tmp/browser-workflows
           if-no-files-found: warn
