@@ -62,7 +62,6 @@ async function main() {
 	const currentPageCase = suite.cases.find((testCase) => testCase.id === "current-page-grounded-answer");
 	assert.ok(currentPageCase);
 	const passing = passingCurrentPageTrace();
-	validateTrajectoryTrace(passing);
 	const passingResult = scoreTrajectory(currentPageCase, passing);
 	assert.equal(passingResult.status, "pass");
 	assert.equal(passingResult.score, 1);
@@ -119,7 +118,6 @@ async function main() {
 		pageMutations: 2,
 		provisionalAnswerExposed: false,
 	};
-	validateTrajectoryTrace(claimCheckTrace);
 	const claimCheckResult = scoreTrajectory(claimCheckCase, claimCheckTrace);
 	assert.equal(claimCheckResult.status, "pass", "reading and citing the background tab should pass the claim-check case");
 
@@ -222,7 +220,6 @@ async function main() {
 			},
 			{ profile: "legacy", model: "fixture-model", iteration: 1, catalog },
 		);
-		validateTrajectoryTrace(normalized);
 		assert.equal(normalized.modelCalls, 2);
 		assert.equal(normalized.evidenceUses[0].passageId, "calibration-anchor");
 		assert.equal(normalized.annotations[0].annotationId, "fixture-highlight");

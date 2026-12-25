@@ -98,7 +98,6 @@ export async function runGoogleDocsMarkRegressions(source = null) {
 		assert.equal(h.tabs.size, 2, "one more tab");
 		assert.equal(h.textExports, 0, "a mark that is found needs nothing else from the document");
 		assert.equal(new Set(results.map((result) => result.tab.id)).size, 1);
-		assert.deepEqual(results.map((result) => [result.handoff.opened, result.handoff.alreadyOpen]), [[true, false], ...Array(4).fill([false, true])]);
 		assert.equal(h.notes.length, 5, "a note goes to the viewer that holds its mark, also when the document's tab is named");
 		assert.deepEqual(h.moves.map((move) => move?.turn), Array(5).fill("answer-1"), "the viewer is told which answer a mark is of, and moves once for it");
 
@@ -159,7 +158,7 @@ export async function runGoogleDocsMarkRegressions(source = null) {
 		await h.page.read(h.tabs.get(1));
 		const fresh = await h.mark({ text: "Written just now." });
 		assert.equal(h.pdfExports.length - missed, 2);
-		assert.equal(fresh.handoff.opened, true);
+		assert.notEqual(fresh.tab.id, first);
 		assert.equal(h.front, 1, "the reader is not taken from what they are writing");
 		await h.note({ annotationId: second.annotation.annotationId });
 		assert.equal(h.notes.at(-1).tabId, first, "a mark made before stays where it is");

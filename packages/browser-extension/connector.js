@@ -10,8 +10,6 @@
 // A chat website finds this browser through an Onhand account: the reader
 // signs this browser in, and connects a chat app by signing in to the same
 // account there. A program on this computer is paired with a code instead.
-// (Until accounts, the relay was reached with a link that carried the
-// pairing code. This extension no longer makes or answers one.)
 //
 // Loaded by the service worker and by the options page. Nothing connects on
 // import.
@@ -27,7 +25,6 @@
 	// The pairing code a program on this computer is given.
 	const TOKEN_STORAGE_KEY = "onhandConnectorToken";
 	const RELAY_URL_STORAGE_KEY = "onhandConnectorRelayUrl";
-	const STATUS_STORAGE_KEY = "onhandConnectorStatus";
 	const LAST_READ_TAB_STORAGE_KEY = "onhandConnectorLastReadTab";
 	// The Onhand account this browser is signed in to, if any: the browser's
 	// id and key on that account, and the address to show ({ browserId,
@@ -1028,12 +1025,10 @@
 		LOCAL_ENABLED_STORAGE_KEY,
 		TOKEN_STORAGE_KEY,
 		RELAY_URL_STORAGE_KEY,
-		STATUS_STORAGE_KEY,
 		LAST_READ_TAB_STORAGE_KEY,
 		ACCOUNT_STORAGE_KEY,
 		ACCOUNT_PENDING_STORAGE_KEY,
 		PAIRING_CODE_PATTERN,
-		MAX_HIGHLIGHTS_PER_CALL,
 		MARK_LINK_DEFAULT_BASE,
 		relayUrlInUse,
 		relayWebBase,
@@ -1061,10 +1056,7 @@
 		readInWords,
 		savedPageAddress,
 		pageAddressKey,
-		isChatSiteUrl,
-		isReadableTab,
 		pickReadingTab,
-		formatWebRead,
 		formatPdfRead,
 		runTool,
 		generatePairingCode,

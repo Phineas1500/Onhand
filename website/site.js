@@ -130,12 +130,6 @@ function storeBrowser(){
       && !event.currentTarget.target;
   }
 
-  document.querySelectorAll('[data-onhand-version-label]').forEach((node) => {
-    node.textContent = versionLabel;
-  });
-  document.querySelectorAll('[data-onhand-release-file]').forEach((node) => {
-    node.textContent = fileName;
-  });
   document.querySelectorAll('[data-onhand-release-download]').forEach((node) => {
     node.href = downloadUrl;
     node.setAttribute('data-onhand-analytics-event', downloadEventName);
@@ -372,7 +366,6 @@ function storeBrowser(){
   const tabButton = (name) => tabButtons.find((button) => button.dataset.demoTabButton === name);
   const scrollBoxOf = (view) => (view.matches('[data-demo-scroll]') ? view : one('[data-demo-scroll]', view));
   function setTab(name){
-    if (!views[name]) return;
     activeTab = name;
     demo.dataset.demoTab = name;
     Object.keys(views).forEach((key) => { views[key].hidden = key !== name; });
@@ -409,7 +402,6 @@ function storeBrowser(){
   }
   function placeMark(id, movePage){
     const mark = marks[id];
-    if (!mark) return;
     mark.on = true;
     mark.el.classList.add('is-on');
     if (mark.view === activeTab) { flash(mark.el, 'is-new', 800); if (movePage) scrollToMark(id); }
@@ -418,7 +410,6 @@ function storeBrowser(){
   }
   function placeNote(id){
     const mark = marks[id];
-    if (!mark || !mark.note) return;
     mark.noteOn = true;
     mark.note.classList.add('is-on');
     if (mark.view === activeTab) flash(mark.note, 'is-new', 500);
@@ -439,7 +430,6 @@ function storeBrowser(){
   }
   function linkMark(id, on){
     const mark = marks[id];
-    if (!mark) return;
     mark.el.classList.toggle('is-linked', on);
     if (mark.note) mark.note.classList.toggle('is-linked', on);
     citeButtons.forEach((button) => { if (button.dataset.demoCite === String(id) && button.classList.contains('onhand-cite')) button.classList.toggle('is-linked', on); });
@@ -555,7 +545,6 @@ function storeBrowser(){
   // One prepared question, from the question box to the finished answer.
   async function playTurn(index, typed){
     const turn = turns[index];
-    if (!turn || busy) return;
     const id = run;
     asked = index + 1;
     fast = false;

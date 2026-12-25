@@ -314,7 +314,6 @@ export function createLocalConnector({ token = "", port = DEFAULT_PORT, log = ()
 			}
 			return await callExtensionDirect(tool, args, client);
 		}
-		return { text: NOT_CONNECTED_TEXT, isError: true };
 	}
 
 	return {
@@ -362,7 +361,6 @@ export function serveStdio(connector, { input = process.stdin, output = process.
 			});
 	});
 	lines.on("close", onEnd);
-	return lines;
 }
 
 function argumentValue(name) {

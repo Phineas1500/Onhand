@@ -15,7 +15,6 @@ import { removeTestProfile, startTestBrowser, stopTestBrowser } from "./lib/test
 
 const EXT_DIR = fileURLToPath(new URL("../packages/browser-extension", import.meta.url));
 const EXT_ID_FALLBACK = "hpjpjeehgbloadhdidmecpijppodibim";
-const VERBOSE = Boolean(process.env.ONHAND_TEST_VERBOSE);
 const OVERALL_TIMEOUT_MS = 360_000;
 
 const BROWSER_CANDIDATES = [
@@ -71,10 +70,6 @@ function findBrowser() {
 	for (const candidate of BROWSER_CANDIDATES) if (existsSync(candidate)) return candidate;
 	return null;
 }
-
-const log = (...args) => {
-	if (VERBOSE) console.log(...args);
-};
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -281,7 +276,6 @@ function summarizeSearch(search) {
 	return {
 		matchCount: Number(search?.matchCount || matches.length || 0),
 		firstPage: Number(matches[0]?.pageNumber || 0),
-		firstText: String(matches[0]?.matchedText || matches[0]?.snippet || ""),
 	};
 }
 
@@ -304,8 +298,6 @@ async function assertPassiveHighlightDom(ctx, sessionId, annotationId, label) {
 				tabIndex: target.getAttribute("tabindex") || "",
 				ariaHidden: target.getAttribute("aria-hidden") || "",
 				hitHighlightKind: hit?.getAttribute?.("data-onhand-highlight-kind") || "",
-				hitTag: hit?.tagName || "",
-				hitClass: String(hit?.className || ""),
 			});
 		})()`,
 	);
