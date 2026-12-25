@@ -104527,6 +104527,7 @@ ${notice}` : text;
     let positions = replayScrollScanPositions(metrics);
     if (!positions.length && first.text.length) positions = [metrics.scrollY];
     let maxY = metrics.maxY;
+    const endsNearStart = Math.abs(positions[positions.length - 1] - metrics.scrollY) < maxY / 2;
     for (let round = 0; positions.length; round += 1) {
       let patience = round ? 2 : 0;
       for (const [index, y] of positions.entries()) {
@@ -104541,12 +104542,12 @@ ${notice}` : text;
           return over;
         };
         if (await lookHere()) return trip;
-        if (!patience && (round || index < positions.length - 1)) continue;
+        if (round ? !patience : index < positions.length - 1 && !(endsNearStart && y === 0)) continue;
         const late = await lookForLateText(tabId, at, LATE_TEXT.place, lookHere, false, left);
         if (late.gone) return null;
         if (late.over) return trip;
         trip.changed ||= late.came;
-        patience = late.came ? 2 : patience - 1;
+        if (round) patience = late.came ? 2 : patience - 1;
       }
       const now = trip.changed ? await readReplayScrollMetrics(tabId).catch(() => null) : null;
       if (!now) break;

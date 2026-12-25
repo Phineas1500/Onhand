@@ -25,12 +25,13 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 	// the page's own document. "young": the page was opened a moment ago.
 	// "bare": a row is the paragraph itself, with nothing around it, so that a note
 	// stands beside the row. "notesThatWork": the notes after these fail.
-	const restore = async ({ rows, marks, delay = 0, height = 8000, begins, frame = "", marksInFrame = false, young = false, bare = false, notesThatWork = Infinity }) => {
+	// "startAt": where the page stands when the restore begins.
+	const restore = async ({ rows, marks, delay = 0, height = 8000, begins, frame = "", marksInFrame = false, young = false, bare = false, notesThatWork = Infinity, startAt = 0 }) => {
 		installChromeStorageStub();
 		const dom = new JSDOM("<!doctype html><html><head><style>* { opacity: 1 }</style></head><body><main></main></body></html>", { url: tab.url, pretendToBeVisual: true, runScripts: "outside-only" });
 		const { window } = dom;
 		const { document } = window;
-		const page = { y: 0, height };
+		const page = { y: startAt, height };
 		const fixed = (target, name, get) => Object.defineProperty(target, name, { configurable: true, get });
 		fixed(window, "innerHeight", () => WINDOW);
 		fixed(window, "scrollY", () => page.y);
@@ -163,7 +164,26 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 		assert.ok(Math.abs(y - 5 * WINDOW) <= 900, `at its place: ${y}`);
 	}
 
-	// The same with bare paragraphs as rows. The list takes a row away and leaves
+	// A longer list that stands at its end, like a chat. The last place of the first
+	// way through it shows the same rows as the end, and the rows of the other places
+	// come too late to be seen there: that it is a list is noticed all the same.
+	{
+		const height = 15 * WINDOW;
+		const long = Array.from({ length: 15 }, (_unused, index) => ({ y: index * WINDOW, html: `<p>${TEXT[index] || `Entry ${index} of the log speaks about weather, boats and other matters.`}</p>` }));
+		const rows = (y) => long.filter((row) => Math.abs(row.y - y) <= 900);
+		for (const delay of [200, 400, 800]) {
+			for (const startAt of [0, height / 2, height - WINDOW]) {
+				const { result } = await restore({ rows, delay, height, startAt, marks: [1, 3, 5].map((index) => ({ text: TEXT[index] })) });
+				assert.equal(result.restoredAnnotations, 3, `rows drawn ${delay} ms late, from ${startAt}: ${result.failures}`);
+			}
+		}
+		// It takes one wait more, and only from the lower half of a page.
+		const took = async (startAt) => (await restore({ rows: () => all, startAt, marks: [{ text: TEXT[1] }, { text: LOST }] })).took;
+		const [top, end] = [await took(0), await took(8000 - WINDOW)];
+		assert.ok(end - top <= 1600, `from the end ${end} ms, from the top ${top} ms`);
+	}
+
+	// A list with bare paragraphs as rows. It takes a row away and leaves
 	// its note, which stands beside it. One note is on the page at the end: the new
 	// one, or the old one when no new one could be made.
 	for (const [delay, notesThatWork] of [[0, Infinity], [400, Infinity], [0, 1]]) {

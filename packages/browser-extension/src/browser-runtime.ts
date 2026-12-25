@@ -22273,6 +22273,9 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		// A page of one window: nothing to scroll, but its text may still come.
 		if (!positions.length && first.text.length) positions = [metrics.scrollY];
 		let maxY = metrics.maxY;
+		// The last place may show what the page showed at first, when that was near its
+		// end. Whether the text changes is then seen at the top.
+		const endsNearStart = Math.abs(positions[positions.length - 1] - metrics.scrollY) < maxY / 2;
 		for (let round = 0; positions.length; round += 1) {
 			// Once two places in a row brought nothing late, no more is waited for.
 			let patience = round ? 2 : 0;
@@ -22288,12 +22291,12 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					return over;
 				};
 				if (await lookHere()) return trip;
-				if (!patience && (round || index < positions.length - 1)) continue;
+				if (round ? !patience : index < positions.length - 1 && !(endsNearStart && y === 0)) continue;
 				const late = await lookForLateText(tabId, at, LATE_TEXT.place, lookHere, false, left);
 				if (late.gone) return null;
 				if (late.over) return trip;
 				trip.changed ||= late.came;
-				patience = late.came ? 2 : patience - 1;
+				if (round) patience = late.came ? 2 : patience - 1;
 			}
 			const now = trip.changed ? await readReplayScrollMetrics(tabId).catch(() => null) : null;
 			if (!now) break;
