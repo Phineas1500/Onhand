@@ -11902,6 +11902,7 @@ async function pruneNoteFrames(closedTabId = null) {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
 	pruneNoteFrames(tabId).catch(() => {});
+	forgetGoogleDocsTab(tabId);
 });
 
 // A page's own account of its notes has no words for a framed one; put them
@@ -14694,31 +14695,92 @@ async function openPdfInOnhandViewer(args = {}) {
 	};
 }
 
-async function highlightGoogleDocsViaPdfViewer(sourceTab, args = {}) {
-	const pdfUrl = buildGoogleDocsPdfExportUrl(sourceTab?.url);
-	if (!pdfUrl) throw new Error("Could not build a Google Docs PDF export URL for this document.");
-	const handoff = await openPdfInOnhandViewer({
+// The viewers one answer opened for the Google Docs it marks. Each mark used to
+// export its document again and open one more tab. Kept in memory, for the last
+// answer only, and without anything of the document: tab numbers and a digest
+// of its text. The next answer exports again, as the document may have changed.
+let googleDocsAnswer = null;
+
+// answerId comes with a chat app's call; Onhand's own answer is named in pageMove.
+function googleDocsAnswerFor(args = {}) {
+	const id = String(args.answerId || args.pageMove?.turn || "");
+	if (id && googleDocsAnswer?.id === id) return googleDocsAnswer;
+	const answer = { id, broughtViewerToFront: false, viewers: new Map(), markTabs: new Map() };
+	if (id) googleDocsAnswer = answer;
+	return answer;
+}
+
+async function openGoogleDocsViewer(sourceTab, pdfUrl, answer, args) {
+	const textDigest = googleDocsTextDigests.get(sourceTab.id);
+	const opening = openPdfInOnhandViewer({
 		...args,
 		tabId: sourceTab.id,
 		pdfUrl,
 		newTab: true,
 		waitForLoad: true,
-		active: args.active,
+		// An answer brings one viewer to the front. Another one (for a second
+		// document, or because the reader closed the first or is writing in the
+		// document) opens behind the tab they are on.
+		active: answer.broughtViewerToFront ? false : args.active,
+	}).then((handoff) => {
+		if (typeof handoff?.tab?.id !== "number") throw new Error("Could not open the Google Doc in Onhand's PDF viewer.");
+		return { tabId: handoff.tab.id, viewerUrl: handoff.viewerUrl, ready: handoff.viewerReady?.ok === true, textDigest };
 	});
-	const viewerTabId = handoff?.tab?.id;
-	if (typeof viewerTabId !== "number") {
-		throw new Error("Could not open the Google Doc in Onhand's PDF viewer.");
+	answer.broughtViewerToFront = true;
+	// Kept while it opens, so that a mark that stopped waiting for a slow export
+	// leaves it to the next one.
+	answer.viewers.set(pdfUrl, opening);
+	const viewer = await opening.catch(() => null);
+	if (!viewer?.ready) {
+		answer.viewers.delete(pdfUrl);
+		// One that only shows an error does not count, unless the reader closed it.
+		if (viewer && (await chrome.tabs.get(viewer.tabId).catch(() => null))) answer.broughtViewerToFront = false;
 	}
-	const annotation = await runPageToolkitMethod(viewerTabId, "highlightText", args.text, {
-		occurrence: args.occurrence,
-		clearExisting: args.clearExisting,
-		scrollIntoView: args.scrollIntoView,
-		exactOnly: args.exactOnly,
-		allowApproximate: args.allowApproximate,
-		reuseExisting: args.reuseExisting,
-		pdfAnchor: args.pdfAnchor,
-	});
-	const viewerTab = await chrome.tabs.get(viewerTabId);
+	return await opening;
+}
+
+// The viewer this answer opened for the document, or null if it is gone.
+async function openedGoogleDocsViewer(pdfUrl, answer) {
+	const viewer = await answer.viewers.get(pdfUrl)?.catch(() => null);
+	if (!viewer) return null;
+	const tab = await chrome.tabs.get(viewer.tabId).then(wakeTabForPageCommand).catch(() => null);
+	if (!pdfTabMatchesSource(tab, pdfUrl)) return null;
+	return (await safeWaitForOnhandPdfViewerReady(viewer.tabId, 15000, pdfUrl)).ok ? viewer : null;
+}
+
+async function highlightGoogleDocsViaPdfViewer(sourceTab, args = {}) {
+	const pdfUrl = buildGoogleDocsPdfExportUrl(sourceTab?.url);
+	if (!pdfUrl) throw new Error("Could not build a Google Docs PDF export URL for this document.");
+	const answer = googleDocsAnswerFor(args);
+	const opened = answer.viewers.has(pdfUrl) && (await openedGoogleDocsViewer(pdfUrl, answer));
+	let viewer = opened || (await openGoogleDocsViewer(sourceTab, pdfUrl, answer, args));
+	const place = (options = {}) =>
+		runPageToolkitMethod(viewer.tabId, "highlightText", args.text, {
+			occurrence: args.occurrence,
+			// The viewer holds this answer's marks only: asked to clear, it would lose them.
+			clearExisting: false,
+			scrollIntoView: args.scrollIntoView,
+			exactOnly: args.exactOnly,
+			allowApproximate: args.allowApproximate,
+			reuseExisting: args.reuseExisting,
+			pdfAnchor: args.pdfAnchor,
+			...pageMoveForTab(args.pageMove, { id: viewer.tabId }),
+			...options,
+		});
+	let annotation;
+	if (opened) {
+		// The passage may have been written since this viewer's export. That is
+		// looked up before a near match is taken or a miss is reported.
+		annotation = await place({ exactOnly: true }).catch(async (error) => {
+			if (!/No (?:visible|readable) text matched/i.test(String(error?.message || error))) throw error;
+			if (await googleDocsTextChangedSince(sourceTab, opened)) viewer = await openGoogleDocsViewer(sourceTab, pdfUrl, answer, args);
+			return await place();
+		});
+	} else {
+		annotation = await place();
+	}
+	if (annotation?.annotationId) answer.markTabs.set(annotation.annotationId, viewer.tabId);
+	const viewerTab = await chrome.tabs.get(viewer.tabId);
 	return {
 		tab: simplifyTab(viewerTab),
 		sourceTab: simplifyTab(sourceTab),
@@ -14727,13 +14789,28 @@ async function highlightGoogleDocsViaPdfViewer(sourceTab, args = {}) {
 			surface: "google-docs",
 			mode: "pdf-export",
 			pdfUrl,
-			viewerUrl: handoff.viewerUrl,
-			opened: Boolean(handoff.opened),
-			alreadyOpen: Boolean(handoff.alreadyOpen),
-			replacedCurrentTab: Boolean(handoff.replacedCurrentTab),
+			viewerUrl: viewer.viewerUrl,
+			opened: viewer !== opened,
+			alreadyOpen: viewer === opened,
+			replacedCurrentTab: false,
 			preservedSourceUrl: true,
 		},
 	};
+}
+
+// Nothing about a document is kept longer than its tab.
+function forgetGoogleDocsTab(tabId) {
+	googleDocsTextDigests.delete(tabId);
+	const viewers = googleDocsAnswer?.viewers;
+	for (const [pdfUrl, opening] of viewers || []) {
+		opening.then((viewer) => viewer.tabId === tabId && viewers.get(pdfUrl) === opening && viewers.delete(pdfUrl), () => {});
+	}
+}
+
+// A note for a mark in a Google Doc goes where the mark is: to the viewer.
+async function googleDocsMarkTab(tab, annotationId) {
+	const viewerTabId = isGoogleDocsDocumentUrl(tab?.url) && googleDocsAnswer?.markTabs.get(annotationId.trim());
+	return (viewerTabId && (await chrome.tabs.get(viewerTabId).catch(() => null))) || tab;
 }
 
 async function getCookiesForTab(tabId) {
@@ -15489,6 +15566,24 @@ function googleDocsViewportHeadingsPayloadFromExport(tab, content, options = {})
 	};
 }
 
+// A digest of the text each document's tab gave when it was last read.
+const googleDocsTextDigests = new Map();
+
+async function noteGoogleDocsTextDigest(tabId, text) {
+	const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+	googleDocsTextDigests.set(tabId, Array.from(new Uint8Array(digest)).join(","));
+}
+
+async function googleDocsTextChangedSince(tab, viewer) {
+	// A quote that misses is tried in other wordings right after. One look at
+	// the text serves them all, unless the document was read again since.
+	if (Date.now() - (viewer.textCheckedAt || 0) < 5000 && googleDocsTextDigests.get(tab.id) === viewer.textDigest) return false;
+	const content = await extractGoogleDocsTextExportForTab(tab);
+	if (content?.unsupported) return false;
+	viewer.textCheckedAt = Date.now();
+	return googleDocsTextDigests.get(tab.id) !== viewer.textDigest;
+}
+
 async function extractGoogleDocsTextExportForTab(tab, options = {}) {
 	if (!isGoogleDocsDocumentUrl(tab?.url)) return null;
 	const exportUrl = buildGoogleDocsTextExportUrl(tab.url);
@@ -15504,6 +15599,7 @@ async function extractGoogleDocsTextExportForTab(tab, options = {}) {
 		}
 		const contentType = String(response.headers?.get?.("content-type") || "");
 		const text = await response.text();
+		await noteGoogleDocsTextDigest(tab.id, text);
 		if (/text\/html/i.test(contentType) || /^\s*<!doctype html/i.test(text) || /^\s*<html[\s>]/i.test(text)) {
 			return googleDocsTextExportUnsupportedPayload(tab, "Google Docs returned an HTML page instead of document text.", exportUrl);
 		}
@@ -17666,7 +17762,7 @@ async function handleCommandInner(name, args = {}) {
 			if (typeof args.note !== "string" || !args.note.trim()) {
 				throw new Error("show_note requires a non-empty 'note'");
 			}
-			const tab = await resolveTargetTab(args);
+			const tab = await googleDocsMarkTab(await resolveTargetTab(args), args.annotationId);
 			return await withTabCommand(tab.id, async () => {
 				// framed: the note may quote another tab (an outside app wrote it),
 				// so its title and text must not be readable by this page. They go

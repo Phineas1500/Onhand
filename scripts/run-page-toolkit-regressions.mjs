@@ -5,6 +5,7 @@ import { join } from "node:path";
 import vm from "node:vm";
 import { JSDOM } from "jsdom";
 import { scholarPdfHtml } from "./serve-browser-runtime-fixture.mjs";
+import { runGoogleDocsMarkRegressions } from "./lib/google-docs-mark-regressions.mjs";
 
 const PROJECT_ROOT = process.cwd();
 const GOOGLE_DOCS_FIXTURE_ID = "onhand-fixture-doc-id";
@@ -2991,9 +2992,10 @@ async function loadGoogleDocsBackgroundExportHelpers(fetchImpl) {
 		"googleDocsVisibleTextPayloadFromExport",
 		"googleDocsViewportHeadingsPayloadFromExport",
 		"extractGoogleDocsTextExportForTab",
+		"noteGoogleDocsTextDigest",
 	];
 	const declarations = await Promise.all(functionNames.map((functionName) => loadBackgroundFunction(functionName)));
-	return new Function("fetch", `${declarations.join("\n")}\nreturn { ${functionNames.join(", ")} };`)(fetchImpl);
+	return new Function("fetch", `const googleDocsTextDigests = new Map();\n${declarations.join("\n")}\nreturn { ${functionNames.join(", ")} };`)(fetchImpl);
 }
 
 async function assertGoogleDocsBackgroundExportReadsText() {
@@ -7968,6 +7970,7 @@ async function main() {
 	await assertExtractContentUsesDebuggerFrameReadableFallback();
 	await assertTextbookHighlightPrefersBodyFrameOverSearchUi();
 	await assertGoogleDocsHighlightUsesPdfViewerHandoff();
+	await runGoogleDocsMarkRegressions();
 	await assertGoogleDocsSelectionUsesTextEventClipboardFallback();
 
 	await assertHighlight({

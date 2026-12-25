@@ -691,6 +691,8 @@
 		// One entry per requested highlight: what to say about it, and for a
 		// placed one the command results that history is built from.
 		const entries = [];
+		// The marks of one call are one answer's.
+		const answerId = crypto.randomUUID();
 		let placed = 0;
 		for (const item of highlights) {
 			const quote = String(item?.quote || "").trim();
@@ -701,7 +703,7 @@
 			let highlight = null;
 			let annotationId = "";
 			try {
-				highlight = await deps.runCommand("highlight_text", { tabId: tab.id, text: quote, clearExisting: false, scrollIntoView: placed === 0, reuseExisting: true });
+				highlight = await deps.runCommand("highlight_text", { tabId: tab.id, text: quote, clearExisting: false, scrollIntoView: placed === 0, reuseExisting: true, answerId });
 				annotationId = String(highlight?.annotation?.annotationId || "");
 				if (!annotationId) throw new Error("no highlight was made");
 			} catch {
