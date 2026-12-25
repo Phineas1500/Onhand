@@ -4508,6 +4508,7 @@ async function assertChangedPageSaysWhatItStillHolds() {
 	assert.equal((await framesHelper({ frames: twoFrames, scripting: () => { throw new Error("refused"); }, debuggerRoute: () => ({ ...found, frameCount: 1 }) })).answer.complete, false, "a frame that was not reached");
 	assert.equal((await framesHelper({ frames: twoFrames, scripting: () => ({ ...found, failedFrames: 1 }), debuggerRoute: () => found })).answer.complete, false, "a frame that failed to answer");
 	assert.equal((await framesHelper({ frames: [], scripting: () => found, debuggerRoute: () => found })).answer.complete, false, "the frames could not be listed");
+	assert.equal((await framesHelper({ frames: [...twoFrames, { frameId: 12, url: "https://ads.example.test/banner", errorOccurred: true }], scripting: () => found, debuggerRoute: () => found })).answer.complete, true, "a frame that failed to load holds nothing and is not waited for");
 	assert.match(await readSourceFile("packages/browser-extension/page-toolkit-content.js"), /const checkStillShown = /, "the generated toolkit file carries the check (run npm run build:browser-runtime)");
 	console.log("A page that changed under its address says what it still holds passed");
 }

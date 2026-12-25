@@ -21,6 +21,7 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 	const isScroll = (call) => Number.isFinite(scrolledTo(call));
 	const isPlacesRead = (call) => expressionOf(call).includes('restoreProbe = "scroll-places"');
 	const isPlacesRestore = (call) => expressionOf(call).includes('restoreProbe = "scroll-places-restore"');
+	const isTextRead = (call) => expressionOf(call).includes("return { opened: performance.timeOrigin, letters }") && !isScroll(call);
 	const isMeasure = (call) => expressionOf(call).includes("maxY") && !isScroll(call) && !isPlacesRead(call);
 	const isTry = (call) => call.name === "highlight_text";
 	const isQuestion = (call) => call.name === "check_still_shown";
@@ -28,16 +29,35 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 	const TALL = { scrollX: 0, scrollY: START.y, innerHeight: 800, scrollHeight: 8000, maxY: 7200 };
 	const tab = { id: 7, windowId: 3, active: true, title: "A long article", url: "https://example.test/article" };
 
-	// "showsAt(y)": the page's text with the window at y; y is null until the
-	// page is first scrolled. "markable(text, y)": false for text the page holds
-	// and cannot mark there. "answer(args, all)": the page's answer to a
-	// question, when it is not the plain one.
-	const restore = async ({ marks, showsAt, markable = () => true, answer = null, metrics = TALL, artifact = false, breaksAfter = Infinity, readersPage = false }) => {
+	// The waits for text that comes late, forty times as fast.
+	const hurried = async (run) => {
+		const { setTimeout: wait, Date: { now } } = globalThis;
+		const from = now();
+		Date.now = () => from + (now() - from) * 40;
+		globalThis.setTimeout = (callback, ms = 0, ...rest) => wait(callback, ms / 40, ...rest);
+		try {
+			return await run();
+		} finally {
+			Date.now = now;
+			globalThis.setTimeout = wait;
+		}
+	};
+
+	// "showsAt(y, page)": the page's text with the window at y; y is null until
+	// the page is first scrolled, "page.since" is when it came to that place, and
+	// "page.document" the document the tab shows. "markable(text, y)": false for
+	// text the page holds and cannot mark there. "answer(args, all)": the page's
+	// answer to a question, when it is not the plain one. "closed": the restore
+	// opens the page.
+	const restore = async ({ marks, showsAt, markable = () => true, answer = null, metrics = () => TALL, artifact = false, closed = false, breaksAfter = Infinity, readersPage = false }) => {
 		installChromeStorageStub();
-		const page = { y: null, placed: [], at: START.y };
-		const holds = (text) => compact(showsAt(page.y)).includes(compact(text));
+		const page = { y: null, placed: [], at: START.y, since: 0, document: 1 };
+		const holds = (text) => compact(showsAt(page.y, page)).includes(compact(text));
+		const text = () => ({ opened: page.document, letters: showsAt(page.y, page).length });
 		const host = createReplayHost({
-			tabs: [tab],
+			tabs: [closed ? { ...tab, id: 5, title: "Another page", url: "https://example.test/other" } : tab],
+			navigateTabId: tab.id,
+			navigateTitle: tab.title,
 			strictTabIds: true,
 			rejectHighlightText: (text, args) => {
 				const around = args.anchor?.textQuote;
@@ -57,12 +77,25 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 					return { x: START.x, y: page.at };
 				}
 				if (isPlacesRead(call)) return START;
-				if (isScroll(call)) page.at = page.y = scrolledTo(call);
-				return isMeasure(call) ? metrics : { scrollY: page.y };
+				if (isScroll(call)) {
+					page.at = page.y = scrolledTo(call);
+					page.since = Date.now();
+					page.scrolls = (page.scrolls || 0) + 1;
+				}
+				return isMeasure(call) ? metrics(page) : text();
 			},
 		});
 		const runCommand = host.runCommand.bind(host);
 		host.runCommand = async (name, args = {}) => {
+			if (name === "navigate") page.since = Date.now();
+			// A place is stayed at for a moment, as in a browser.
+			if (isScroll({ name, args })) {
+				await new Promise((resolve) => setTimeout(resolve, 140));
+				if (Number(/performance\.timeOrigin === (\d+)/.exec(args.expression)[1]) !== page.document) {
+					host.calls.push({ name, args });
+					return { tab, result: null };
+				}
+			}
 			if (host.calls.length >= breaksAfter) {
 				host.calls.push({ name, args });
 				throw new Error("No tab with id: 7.");
@@ -92,7 +125,7 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 		}
 		const run = async () => {
 			const from = host.calls.length;
-			const result = await runtime.restoreSession();
+			const result = await hurried(() => runtime.restoreSession());
 			const calls = host.calls.slice(from);
 			for (const call of calls.filter((entry) => isTry(entry) || entry.name === "show_note")) assert.equal(call.args.scrollIntoView, false, `${call.name} must not move the page`);
 			return { page: result.restoredPages[0], restored: result.restored[0], placed: page.placed, calls, endedAt: page.at };
@@ -146,6 +179,7 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 		const scrolls = count(calls, isScroll);
 		assert.ok(scrolls >= 10 && scrolls <= 21, `the page is looked through: ${scrolls} places`);
 		assert.equal(count(calls, isQuestion), scrolls + 1, "one question on the page as it is and one at each place");
+		assert.equal(count(calls, isTextRead), 1, "its text stays the same, so it is not waited for");
 		assert.equal(count(calls, isPlacesRead), 1);
 		assert.equal(count(calls, isPlacesRestore), 1, "and the page is put back");
 		assert.ok(calls.findLastIndex(isPlacesRestore) > calls.findLastIndex(isScroll), "after the last scroll");
@@ -175,16 +209,62 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 		assert.equal(count(calls, isTry), SENTENCES.length + 1, "the first part the page holds is the one tried");
 	}
 
-	// A page that holds text only near the window. Every mark is found in one
-	// look through it, with its note, and the page is put back.
+	// A page that holds text only near the window. Every mark is found, with its
+	// note, and the page is put back. For the one that is lost the page is gone
+	// through once more: its text might have come late.
 	{
 		const { page, calls, placed } = await restore({ marks: marksOf([...SENTENCES, LOST[0]], { note: "Why it matters." }), showsAt: near });
 		assert.equal(page.restoredAnnotations, SENTENCES.length);
 		assert.equal(page.restoredNotes, SENTENCES.length);
 		assert.equal(page.failedCount, 1);
 		assert.deepEqual(placed.map((entry) => entry.text).sort(), [...SENTENCES].sort(), "each is marked whole");
-		assert.ok(count(calls, isScroll) <= 21);
+		assert.ok(count(calls, isScroll) <= 2 * 21);
 		assert.equal(count(calls, isPlacesRestore), 1);
+	}
+	// The same page, when its text comes half a second after it is scrolled to.
+	{
+		const late = (y, page) => (y === null || Date.now() - page.since > 500 ? near(y) : "");
+		const { page, calls, placed } = await restore({ marks: marksOf([...SENTENCES, LOST[0]]), showsAt: late });
+		assert.equal(page.restoredAnnotations, SENTENCES.length, "each place is waited at until its text is there");
+		assert.deepEqual(placed.map((entry) => entry.text).sort(), [...SENTENCES].sort());
+		assert.ok(count(calls, isScroll) <= 2 * 21);
+	}
+	// A page that adds text at its end when it is scrolled there, again and again.
+	{
+		const parts = (page) => {
+			if (page.due && Date.now() > page.due) Object.assign(page, { parts: Math.min(10, page.parts + 2), due: 0 });
+			page.parts ||= 2;
+			if (!page.due && page.y >= 1000 * page.parts - 800) page.due = Date.now() + 500;
+			return page.parts;
+		};
+		const { page, calls } = await restore({ marks: marksOf([...SENTENCES, LOST[0]]), showsAt: (_y, page) => SENTENCES.slice(0, parts(page)).join(" "), metrics: (page) => ({ ...TALL, scrollHeight: 1000 * parts(page), maxY: 1000 * parts(page) - 800 }) });
+		assert.equal(page.restoredAnnotations, SENTENCES.length, "it is followed down to its end");
+		assert.equal(page.failedCount, 1);
+		assert.equal(count(calls, isPlacesRestore), 1);
+	}
+	// A page the restore has just opened gets its text after five seconds.
+	{
+		const slow = (_y, page) => (Date.now() - page.since > 5000 || page.scrolls ? article : "Loading");
+		const { page, calls } = await restore({ marks: marksOf(SENTENCES), showsAt: slow, closed: true, readersPage: true });
+		assert.equal(page.restoredAnnotations, SENTENCES.length);
+		assert.equal(count(calls, isScroll), 0, "it is waited for, not searched");
+		assert.equal(count(calls, isTry), 2 * SENTENCES.length, "each mark is tried again once its text is there");
+		const open = await restore({ marks: marksOf(LOST), showsAt: () => article });
+		assert.ok(count(open.calls, isQuestion) <= 22, "a page that was open already is not waited for");
+	}
+	// The tab goes to another page: that one is not scrolled.
+	{
+		const { page, calls, endedAt } = await restore({
+			marks: marksOf(LOST),
+			showsAt: (y, page) => {
+				if (y !== null && y > 2000) page.document = 2;
+				return article;
+			},
+			readersPage: true,
+		});
+		assert.equal(page.failedCount, 3);
+		assert.ok(endedAt > 2000 && count(calls, isScroll) < 10, "the look ends");
+		assert.equal(count(calls, isPlacesRestore), 0);
 	}
 	// A mark found late keeps its place among the results.
 	{

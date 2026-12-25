@@ -4684,6 +4684,10 @@ const EARLIER_PAGE_CHECK_TIMEOUT_MS = 2500;
 const EARLIER_PAGE_CHECK_MARK_LIMIT = 40;
 // As many as the page answers at once (STILL_SHOWN_ITEM_LIMIT in the page toolkit).
 const STILL_SHOWN_ITEMS_PER_QUESTION = 60;
+// How long a restore waits for text that a page loads late (placeSavedMarks): on
+// a page it has just opened, at one place of a page that loads its text as it is
+// scrolled, there once some has come, and for the whole look through such a page.
+const LATE_TEXT_WAITS_MS = { opened: 8000, place: 1500, more: 300, page: 45000 };
 const STILL_SHOWN_PIECE_WORDS = 7;
 const STILL_SHOWN_PIECE_MIN_WORDS = 4;
 const STILL_SHOWN_PIECE_MIN_CHARS = 16;
@@ -20762,6 +20766,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		// can trigger a browser download before Onhand can wrap the PDF.
 		const url = artifactEffectiveUrl(artifact);
 		const openUrl = artifactOpenUrl(artifact);
+		const openedNow = !tab;
 		if (!tab) {
 			if (params.openIfNeeded === false || !url) {
 				throw new Error(`No matching tab is open for artifact ${artifact.id}.`);
@@ -20809,6 +20814,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			await placeSavedMarks<any>(
 				tabId,
 				annotations.filter((annotation: any) => String(annotation?.matchedText || "").trim()),
+				openedNow,
 				async (annotation, highlighted) => {
 				const text = String(annotation.matchedText).trim();
 				restoredAnnotations += 1;
@@ -21585,6 +21591,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	async function placeSavedMarks<T extends { matchedText: string; pdfAnchor?: any; anchor?: any }>(
 		tabId: number,
 		marks: T[],
+		justOpened: boolean,
 		place: (mark: T, highlighted: any) => Promise<void>,
 		miss: (mark: T, error: any) => void,
 	) {
@@ -21616,16 +21623,21 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			else missing.push({ mark, wordings, around: savedMarkSurroundings(mark.anchor), held: new Set(), error: lastError });
 		}
 
+		// The reader has used the page since: it is theirs, and the look ends.
+		let readerMoved = false;
+		const done = () => readerMoved || !missing.length;
 		// Tries every missing mark that the page, as it stands now, holds some
-		// wording of. True when the reader has used the page since.
-		const look = async (scrolled: boolean) => {
-			const { held, readerMoved } = await textsHeldByPage(tabId, missing.flatMap((entry) => [...entry.wordings, ...entry.around]), startedAt);
+		// wording of.
+		const look = async (again: boolean) => {
+			const answer = await textsHeldByPage(tabId, missing.flatMap((entry) => [...entry.wordings, ...entry.around]), startedAt);
+			const { held } = answer;
+			readerMoved = answer.readerMoved;
 			for (const entry of [...missing]) {
 				const whole = entry.wordings[0];
 				// Any doubt: it is tried, as it always was.
 				const here = entry.wordings.filter((wording) => held.get(wording) !== false);
-				const tries = here.filter((wording) => (scrolled ? !entry.held.has(wording) || !held.has(wording) : wording !== whole));
-				if (scrolled && !tries.length) {
+				const tries = here.filter((wording) => (again ? !entry.held.has(wording) || !held.has(wording) : wording !== whole));
+				if (again && !tries.length) {
 					// Held at the last look too, and could not be marked: it may only
 					// have been waiting to be shown. One wording is enough to tell.
 					if (here.length) tries.push(here[0]);
@@ -21641,24 +21653,96 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				missing.splice(missing.indexOf(entry), 1);
 				await put(entry.mark, attempt.result);
 			}
-			return readerMoved;
 		};
-		let readerMoved = missing.length > 0 && (await look(false));
-		if (missing.length && !readerMoved) {
-			const metrics = await readReplayScrollMetrics(tabId).catch(() => null);
-			const positions = metrics ? replayScrollScanPositions(metrics) : [];
-			const places = positions.length ? await readScrollPlaces(tabId) : null;
-			for (const y of positions) {
-				const scrolled = await host.runCommand("run_js", { tabId, expression: replayScrollPositionExpression(metrics?.scrollX || 0, y) }).catch(() => null);
-				if (!scrolled) continue;
-				readerMoved = await look(true);
-				if (readerMoved || !missing.length) break;
-			}
-			// A reader who has moved the page since keeps it where they have it.
-			if (places && !readerMoved) await restoreScrollPlaces(tabId, places);
+		if (missing.length) await look(false);
+		// A page that was just opened and holds nothing of any mark may not have
+		// its text yet.
+		while (justOpened && !done() && missing.length === marks.length && Date.now() - startedAt < LATE_TEXT_WAITS_MS.opened) {
+			await new Promise((resolve) => setTimeout(resolve, 500));
+			await look(true);
 		}
+		if (!done()) await lookThroughPage(tabId, async () => { await look(true); return done(); }, () => readerMoved);
 		for (const { mark, error } of missing) errors.set(mark, (await replayMissingSourceError(tabId, mark.matchedText)) || error);
 		for (const mark of marks) if (errors.has(mark)) miss(mark, errors.get(mark));
+	}
+
+	// Scrolls through a page and looks at each place, until "look" says that it is
+	// done, and puts the page back. Most pages hold all their text at once: they
+	// are gone through quickly, one time. A page whose text changed on the way
+	// loads it as it is scrolled: it is gone through again, with a wait at each
+	// place for text to come, and further down for as long as it grows.
+	async function lookThroughPage(tabId: number, look: () => Promise<boolean>, readerMoved: () => boolean) {
+		const metrics = await readReplayScrollMetrics(tabId).catch(() => null);
+		let positions = metrics ? replayScrollScanPositions(metrics) : [];
+		const first = positions.length ? await readPageText(tabId) : null;
+		if (!metrics || !first) return;
+		const places = await readScrollPlaces(tabId);
+		const until = Date.now() + LATE_TEXT_WAITS_MS.page;
+		const changed = (letters: number, since: number) => Math.abs(letters - since) > 40;
+		let maxY = metrics.maxY;
+		let gone = false;
+		let over = false;
+		// Waits at a place for text to come, and looks when some has.
+		const waitForText = async (letters: number) => {
+			let came = false;
+			let end = Date.now() + LATE_TEXT_WAITS_MS.place;
+			while (!over && Date.now() < end) {
+				await new Promise((resolve) => setTimeout(resolve, 150));
+				const now = await readPageText(tabId);
+				if (!now || !changed(now.letters, letters)) continue;
+				came = true;
+				letters = now.letters;
+				end = Date.now() + LATE_TEXT_WAITS_MS.more;
+				over = await look();
+			}
+			// The reader may have used the page meanwhile.
+			if (!over) over = await look();
+			return came;
+		};
+		for (let round = 0; !over && positions.length; round += 1) {
+			let someChanged = false;
+			// Once two places in a row brought nothing late, no more is waited for.
+			let patience = round ? 2 : 0;
+			for (const y of positions) {
+				if (round && Date.now() > until) break;
+				const at = await scrollPageTo(tabId, first.opened, metrics.scrollX, y);
+				if (at === null) gone = true;
+				over = gone || (at ? await look() : false);
+				if (over) break;
+				if (!at) continue;
+				someChanged ||= changed(at.letters, first.letters);
+				if (patience) patience = (await waitForText(at.letters)) ? 2 : patience - 1;
+				if (over) break;
+			}
+			const now = over || !someChanged || Date.now() > until ? null : await readReplayScrollMetrics(tabId).catch(() => null);
+			if (!now) break;
+			const all = replayScrollScanPositions({ innerHeight: now.innerHeight, maxY: now.maxY });
+			positions = !round ? all : now.maxY > maxY + 200 ? all.filter((y) => y > maxY - now.innerHeight) : [];
+			maxY = now.maxY;
+		}
+		if (places && !gone && !readerMoved()) await restoreScrollPlaces(tabId, places);
+	}
+
+	// The document a tab shows, by when it was opened, and how many letters it
+	// holds, scripts and Onhand's own notes left out.
+	const pageTextScript = `(() => {
+		let letters = (document.body?.textContent || "").length;
+		for (const element of document.body?.querySelectorAll("script, style, noscript, [data-onhand-note-kind]") || []) letters -= element.textContent.length;
+		return { opened: performance.timeOrigin, letters };
+	})()`;
+
+	async function readPageText(tabId: number): Promise<{ opened: number; letters: number } | null> {
+		const response = await host.runCommand("run_js", { tabId, expression: pageTextScript }).catch(() => null);
+		return response?.result || null;
+	}
+
+	// Scrolls a page and says how much text it holds there. null: the tab shows
+	// another document by now, and that one is left alone. undefined: no answer.
+	async function scrollPageTo(tabId: number, opened: number, x: number, y: number): Promise<{ letters: number } | null | undefined> {
+		const response = await host
+			.runCommand("run_js", { tabId, expression: `(async () => performance.timeOrigin === ${Number(opened)} ? { ...(await ${replayScrollPositionExpression(x, y)}), ...${pageTextScript} } : null)()` })
+			.catch(() => undefined);
+		return response?.result;
 	}
 
 	// What stood before and after a saved mark, when both are known.
@@ -22045,6 +22129,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			await placeSavedMarks(
 				tabId,
 				annotations,
+				openedNow,
 				async (annotation, highlighted) => {
 					restoredAnnotations += 1;
 					if (String(highlighted?.annotation?.fallback || "") === "context") recoveredAnnotations += 1;

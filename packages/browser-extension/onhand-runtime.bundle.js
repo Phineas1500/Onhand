@@ -91292,6 +91292,7 @@ function buildSessionNotesMarkdown(session, exportedAt = /* @__PURE__ */ new Dat
 var EARLIER_PAGE_CHECK_TIMEOUT_MS = 2500;
 var EARLIER_PAGE_CHECK_MARK_LIMIT = 40;
 var STILL_SHOWN_ITEMS_PER_QUESTION = 60;
+var LATE_TEXT_WAITS_MS = { opened: 8e3, place: 1500, more: 300, page: 45e3 };
 var STILL_SHOWN_PIECE_WORDS = 7;
 var STILL_SHOWN_PIECE_MIN_WORDS = 4;
 var STILL_SHOWN_PIECE_MIN_CHARS = 16;
@@ -103298,6 +103299,7 @@ ${notice}` : text;
     let tab = findArtifactTab(tabs, artifact, params);
     const url = artifactEffectiveUrl(artifact);
     const openUrl = artifactOpenUrl(artifact);
+    const openedNow = !tab;
     if (!tab) {
       if (params.openIfNeeded === false || !url) {
         throw new Error(`No matching tab is open for artifact ${artifact.id}.`);
@@ -103344,6 +103346,7 @@ ${notice}` : text;
     await placeSavedMarks(
       tabId,
       annotations.filter((annotation) => String(annotation?.matchedText || "").trim()),
+      openedNow,
       async (annotation, highlighted) => {
         const text = String(annotation.matchedText).trim();
         restoredAnnotations += 1;
@@ -104037,7 +104040,7 @@ ${notice}` : text;
     }
     throw lastError || new Error(`No visible text matched: ${text}`);
   }
-  async function placeSavedMarks(tabId, marks, place, miss) {
+  async function placeSavedMarks(tabId, marks, justOpened, place, miss) {
     const startedAt = Date.now();
     const errors = /* @__PURE__ */ new Map();
     const put = async (mark, highlighted) => {
@@ -104063,13 +104066,17 @@ ${notice}` : text;
       if (result) await put(mark, result);
       else missing.push({ mark, wordings, around: savedMarkSurroundings(mark.anchor), held: /* @__PURE__ */ new Set(), error: lastError });
     }
-    const look = async (scrolled) => {
-      const { held, readerMoved: readerMoved2 } = await textsHeldByPage(tabId, missing.flatMap((entry) => [...entry.wordings, ...entry.around]), startedAt);
+    let readerMoved = false;
+    const done = () => readerMoved || !missing.length;
+    const look = async (again) => {
+      const answer = await textsHeldByPage(tabId, missing.flatMap((entry) => [...entry.wordings, ...entry.around]), startedAt);
+      const { held } = answer;
+      readerMoved = answer.readerMoved;
       for (const entry of [...missing]) {
         const whole = entry.wordings[0];
         const here = entry.wordings.filter((wording) => held.get(wording) !== false);
-        const tries = here.filter((wording) => scrolled ? !entry.held.has(wording) || !held.has(wording) : wording !== whole);
-        if (scrolled && !tries.length) {
+        const tries = here.filter((wording) => again ? !entry.held.has(wording) || !held.has(wording) : wording !== whole);
+        if (again && !tries.length) {
           if (here.length) tries.push(here[0]);
           else if (entry.around.every((text) => held.get(text)) && !entry.around.every((text) => entry.held.has(text))) tries.push(whole);
         }
@@ -104081,23 +104088,79 @@ ${notice}` : text;
         missing.splice(missing.indexOf(entry), 1);
         await put(entry.mark, attempt.result);
       }
-      return readerMoved2;
     };
-    let readerMoved = missing.length > 0 && await look(false);
-    if (missing.length && !readerMoved) {
-      const metrics = await readReplayScrollMetrics(tabId).catch(() => null);
-      const positions = metrics ? replayScrollScanPositions(metrics) : [];
-      const places = positions.length ? await readScrollPlaces(tabId) : null;
-      for (const y of positions) {
-        const scrolled = await host.runCommand("run_js", { tabId, expression: replayScrollPositionExpression(metrics?.scrollX || 0, y) }).catch(() => null);
-        if (!scrolled) continue;
-        readerMoved = await look(true);
-        if (readerMoved || !missing.length) break;
-      }
-      if (places && !readerMoved) await restoreScrollPlaces(tabId, places);
+    if (missing.length) await look(false);
+    while (justOpened && !done() && missing.length === marks.length && Date.now() - startedAt < LATE_TEXT_WAITS_MS.opened) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      await look(true);
     }
+    if (!done()) await lookThroughPage(tabId, async () => {
+      await look(true);
+      return done();
+    }, () => readerMoved);
     for (const { mark, error: error2 } of missing) errors.set(mark, await replayMissingSourceError(tabId, mark.matchedText) || error2);
     for (const mark of marks) if (errors.has(mark)) miss(mark, errors.get(mark));
+  }
+  async function lookThroughPage(tabId, look, readerMoved) {
+    const metrics = await readReplayScrollMetrics(tabId).catch(() => null);
+    let positions = metrics ? replayScrollScanPositions(metrics) : [];
+    const first = positions.length ? await readPageText(tabId) : null;
+    if (!metrics || !first) return;
+    const places = await readScrollPlaces(tabId);
+    const until = Date.now() + LATE_TEXT_WAITS_MS.page;
+    const changed = (letters, since) => Math.abs(letters - since) > 40;
+    let maxY = metrics.maxY;
+    let gone = false;
+    let over = false;
+    const waitForText = async (letters) => {
+      let came = false;
+      let end = Date.now() + LATE_TEXT_WAITS_MS.place;
+      while (!over && Date.now() < end) {
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        const now = await readPageText(tabId);
+        if (!now || !changed(now.letters, letters)) continue;
+        came = true;
+        letters = now.letters;
+        end = Date.now() + LATE_TEXT_WAITS_MS.more;
+        over = await look();
+      }
+      if (!over) over = await look();
+      return came;
+    };
+    for (let round = 0; !over && positions.length; round += 1) {
+      let someChanged = false;
+      let patience = round ? 2 : 0;
+      for (const y of positions) {
+        if (round && Date.now() > until) break;
+        const at = await scrollPageTo(tabId, first.opened, metrics.scrollX, y);
+        if (at === null) gone = true;
+        over = gone || (at ? await look() : false);
+        if (over) break;
+        if (!at) continue;
+        someChanged ||= changed(at.letters, first.letters);
+        if (patience) patience = await waitForText(at.letters) ? 2 : patience - 1;
+        if (over) break;
+      }
+      const now = over || !someChanged || Date.now() > until ? null : await readReplayScrollMetrics(tabId).catch(() => null);
+      if (!now) break;
+      const all = replayScrollScanPositions({ innerHeight: now.innerHeight, maxY: now.maxY });
+      positions = !round ? all : now.maxY > maxY + 200 ? all.filter((y) => y > maxY - now.innerHeight) : [];
+      maxY = now.maxY;
+    }
+    if (places && !gone && !readerMoved()) await restoreScrollPlaces(tabId, places);
+  }
+  const pageTextScript = `(() => {
+		let letters = (document.body?.textContent || "").length;
+		for (const element of document.body?.querySelectorAll("script, style, noscript, [data-onhand-note-kind]") || []) letters -= element.textContent.length;
+		return { opened: performance.timeOrigin, letters };
+	})()`;
+  async function readPageText(tabId) {
+    const response = await host.runCommand("run_js", { tabId, expression: pageTextScript }).catch(() => null);
+    return response?.result || null;
+  }
+  async function scrollPageTo(tabId, opened, x, y) {
+    const response = await host.runCommand("run_js", { tabId, expression: `(async () => performance.timeOrigin === ${Number(opened)} ? { ...(await ${replayScrollPositionExpression(x, y)}), ...${pageTextScript} } : null)()` }).catch(() => void 0);
+    return response?.result;
   }
   function savedMarkSurroundings(anchor) {
     const quote = anchor?.textQuote;
@@ -104424,6 +104487,7 @@ ${notice}` : text;
       await placeSavedMarks(
         tabId,
         annotations,
+        openedNow,
         async (annotation, highlighted) => {
           restoredAnnotations += 1;
           if (String(highlighted?.annotation?.fallback || "") === "context") recoveredAnnotations += 1;

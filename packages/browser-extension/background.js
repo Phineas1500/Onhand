@@ -12408,9 +12408,11 @@ const STILL_SHOWN_COMMAND_TIMEOUT_MS = 2000;
 // checkStillShown in every web frame of a tab. "complete" says that each of
 // them answered: only then can a passage that none of them holds be called
 // gone. The frames are asked by script first; when no frame answers that way
-// and the browser has a debugger (Chromium), they are asked through it.
+// and the browser has a debugger (Chromium), they are asked through it. A frame
+// that failed to load (an ad blocker leaves such frames) shows the browser's own
+// error page: it holds nothing, never answers and is not waited for.
 async function checkStillShownInFrames(tabId, items, toolkitOptions) {
-	const webFrames = (await getAllFramesForTab(tabId)).filter((frame) => /^(?:https?|file):/i.test(String(frame?.url || ""))).length;
+	const webFrames = (await getAllFramesForTab(tabId)).filter((frame) => /^(?:https?|file):/i.test(String(frame?.url || "")) && frame.errorOccurred !== true).length;
 	let merged = null;
 	try {
 		merged = await withOperationTimeout(
@@ -12556,7 +12558,10 @@ async function executePageToolkitMethodViaScriptingFrames(tabId, methodName, arg
 				!visibleTextFrameAreas || payload.frameId === 0 || frameAreaIsDominant(visibleTextFrameAreas, payload.frameId),
 		);
 	if (methodName === "clearAnnotations") return aggregateClearAnnotationFrameValues(payloads.filter((payload) => payload.ok));
-	if (methodName === "checkStillShown") return mergeStillShownFrameValues(payloads.filter((payload) => payload.ok), payloads.filter((payload) => !payload.ok).length);
+	if (methodName === "checkStillShown") {
+		const failedToLoad = new Set(frameInfos.filter((frame) => frame.errorOccurred === true).map((frame) => frame.frameId));
+		return mergeStillShownFrameValues(payloads.filter((payload) => payload.ok), payloads.filter((payload) => !payload.ok && !failedToLoad.has(payload.frameId)).length);
+	}
 	const bestPayload = pickBestPageToolkitFramePayload(payloads, methodName, args);
 	if (bestPayload) {
 		return annotatePageToolkitFrameValue(bestPayload.value, bestPayload, "chrome-scripting-all-frames");
