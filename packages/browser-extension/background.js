@@ -576,20 +576,33 @@ async function refuseStuckPendingTab(tabId, options = {}) {
 	if (tabIsStuckPending(await chrome.tabs.get(tabId).catch(() => null))) throw new Error(TAB_STILL_LOADING_MESSAGE);
 }
 
+function tabIsAsleep(tab) {
+	return Boolean(tab?.discarded) || tab?.status === "unloaded";
+}
+
+// Waits for the page of a tab that was already open. The browser loads a
+// sleeping tab only when it is shown: waiting for one in the background without
+// reloading it ran out the whole limit (15 s) and returned it still asleep.
+async function waitForOpenTab(tab, timeoutMs) {
+	if (tabIsAsleep(tab)) {
+		log("Reloading a discarded tab", tab.id);
+		await chrome.tabs.reload(tab.id);
+	}
+	return await waitForTabComplete(tab.id, timeoutMs);
+}
+
 async function wakeTabForPageCommand(tab) {
-	const unloaded = Boolean(tab?.discarded) || tab?.status === "unloaded";
+	const unloaded = tabIsAsleep(tab);
 	const stillOpening = tab?.status === "loading" && (Boolean(tab.pendingUrl) || !tab.url || tab.url === "about:blank");
 	if (!tab?.id || (!unloaded && !stillOpening) || (unloaded && !tab.url)) return tab;
 	// Already found waiting on its site: the command is refused, not waited for.
 	if (tabIsStuckPending(tab)) return tab;
-	if (unloaded) {
-		log("Reloading a discarded tab for a page command", tab.id);
-		await chrome.tabs.reload(tab.id);
-	}
-	return await waitForTabComplete(tab.id, TAB_WAKE_TIMEOUT_MS);
+	return await waitForOpenTab(tab, TAB_WAKE_TIMEOUT_MS);
 }
 
-async function resolveTargetTab(args = {}) {
+// loadsTab: the command shows the tab or sends it to another address, which
+// loads it. A tab found by its title is then not woken first.
+async function resolveTargetTab(args = {}, { loadsTab = false } = {}) {
 	if (typeof args.tabId === "number") {
 		return await wakeTabForPageCommand(await chrome.tabs.get(args.tabId));
 	}
@@ -608,7 +621,8 @@ async function resolveTargetTab(args = {}) {
 		if (!matches.length) {
 			throw new Error(`No tab matched ${titleNeedle ? `title "${args.titleContains}"` : ""}${titleNeedle && urlNeedle ? " and " : ""}${urlNeedle ? `URL "${args.urlContains}"` : ""}`);
 		}
-		return matches.find((tab) => tab.active) || matches[0];
+		const match = matches.find((tab) => tab.active) || matches[0];
+		return loadsTab ? match : await wakeTabForPageCommand(match);
 	}
 
 	const [tab] = await chrome.tabs.query(
@@ -13914,7 +13928,7 @@ async function navigateBrowser(args = {}) {
 				args.active !== false
 					? await focusTab(existingTab.id)
 					: waitForLoad && existingTab.status !== "complete"
-						? await waitForTabComplete(existingTab.id, timeoutMs)
+						? await waitForOpenTab(existingTab, timeoutMs)
 						: existingTab;
 			return {
 				tab,
@@ -13951,7 +13965,7 @@ async function navigateBrowser(args = {}) {
 		};
 	}
 
-	const targetTab = await resolveTargetTab(args);
+	const targetTab = await resolveTargetTab(args, { loadsTab: true });
 	const commits = watchMainFrameCommits();
 	let finalTab;
 	try {
@@ -14457,6 +14471,8 @@ async function openPdfInOnhandViewer(args = {}) {
 		let viewerTab;
 		let created = false;
 		if (existing && isOwnExtensionPdfViewerUrl(existing.url)) {
+			// Woken, the viewer asks for the file again.
+			if (tabIsAsleep(existing)) grantOnhandPdfViewerCredentialedSource(existing.id, pdfUrl);
 			viewerTab = args.active === false ? existing : await focusTab(existing.id);
 		} else if (ownsSourceTab) {
 			grantOnhandPdfViewerCredentialedSource(sourceTab.id, pdfUrl);
@@ -14473,7 +14489,11 @@ async function openPdfInOnhandViewer(args = {}) {
 			viewerTab = await chrome.tabs.update(viewerTab.id, { url: viewerUrl });
 			created = true;
 		}
-		const loadedTab = waitForLoad ? await waitForTabComplete(viewerTab.id, timeoutMs, created ? viewerTabWait : {}) : await chrome.tabs.get(viewerTab.id);
+		const loadedTab = !waitForLoad
+			? await chrome.tabs.get(viewerTab.id)
+			: created
+				? await waitForTabComplete(viewerTab.id, timeoutMs, viewerTabWait)
+				: await waitForOpenTab(viewerTab, timeoutMs);
 		const viewerReady = waitForLoad && isOwnExtensionPdfViewerUrl(loadedTab?.url) ? await safeWaitForOnhandPdfViewerReady(loadedTab.id, timeoutMs, pdfUrl) : null;
 		if (created && viewerReady?.ok === false && /failed to load the pdf/i.test(String(viewerReady.error || ""))) {
 			// The file is not a PDF Onhand can read: don't leave a tab that
@@ -17413,7 +17433,7 @@ async function handleCommandInner(name, args = {}) {
 			};
 		}
 		case "activate_tab": {
-			const tab = await resolveTargetTab(args);
+			const tab = await resolveTargetTab(args, { loadsTab: true });
 			const focusedTab = await focusTab(tab.id);
 			return {
 				tab: simplifyTab(focusedTab),

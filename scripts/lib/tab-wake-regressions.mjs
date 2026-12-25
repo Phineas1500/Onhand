@@ -7,7 +7,7 @@ import { readFile } from "node:fs/promises";
 // run here against a fake chrome.tabs; no real browser is controlled.
 export async function runTabWakeRegressions() {
 	const source = await readFile(new URL("../../packages/browser-extension/background.js", import.meta.url), "utf8");
-	const functions = ["tabNavigationIsPending", "pendingTabAddress", "tabIsStuckPending", "markTabStuckPending", "refuseStuckPendingTab", "wakeTabForPageCommand", "waitForTabComplete", "withOperationTimeout", "withTabCommand"].map((name) => {
+	const functions = ["tabNavigationIsPending", "pendingTabAddress", "tabIsStuckPending", "markTabStuckPending", "refuseStuckPendingTab", "tabIsAsleep", "waitForOpenTab", "wakeTabForPageCommand", "waitForTabComplete", "withOperationTimeout", "withTabCommand"].map((name) => {
 		const match = new RegExp(`^(?:async )?function ${name}\\(`, "m").exec(source);
 		assert.ok(match, `Missing production function ${name}`);
 		return source.slice(match.index, source.indexOf("\n}", match.index) + 2);
@@ -84,4 +84,138 @@ export async function runTabWakeRegressions() {
 	await assert.rejects(clicked.withTabCommand(13, async () => { throw new Error("Request timed out"); }, 5000), /Request timed out/);
 	assert.equal(clicked.stuckPendingTabs.size, 0);
 	console.log("Discarded and still-opening tabs wake for page commands passed");
+}
+
+// An address already open in a tab the browser had put to sleep was waited for
+// without anyone reloading it: 15 s for nothing, and the tab came back still
+// asleep. The production lookup, wait and navigation run here against a browser
+// that loads a sleeping tab only when it is reloaded, shown or sent somewhere.
+export async function runSleepingTabReuseRegressions() {
+	const source = await readFile(new URL("../../packages/browser-extension/background.js", import.meta.url), "utf8");
+	const functions = ["focusTab", "tabNavigationIsPending", "pendingTabAddress", "tabIsStuckPending", "tabIsAsleep", "waitForOpenTab", "wakeTabForPageCommand", "resolveTargetTab",
+		"navigationUrlMatchKey", "findExistingNavigationTab", "stripUrlHash", "tabNavigationWait", "waitForTabComplete", "watchMainFrameCommits", "tabWasHandedAFile", "isMissingTabError", "navigateBrowser"].map((name) => {
+		const match = new RegExp(`^(?:async )?function ${name}\\(`, "m").exec(source);
+		assert.ok(match, `Missing production function ${name}`);
+		return source.slice(match.index, source.indexOf("\n}", match.index) + 2);
+	}).join("\n");
+	const address = "https://example.test/notes";
+	const front = { id: 1, windowId: 1, active: true, status: "complete", url: "https://example.test/front", title: "Front" };
+	const asleep = { id: 7, windowId: 1, active: false, status: "unloaded", discarded: true, url: address, title: "Notes" };
+	// answers: the site sends the page. arrives: what the tab has become once it has.
+	function browser(openTabs, { answers = true, arrives = {} } = {}) {
+		const tabs = new Map(openTabs.map((tab) => [tab.id, { ...tab }]));
+		const calls = { reloaded: [], created: [], loads: 0 };
+		const listeners = new Set();
+		const load = (tab) => {
+			const turn = (tab.turn = (tab.turn || 0) + 1);
+			Object.assign(tab, { status: "loading", discarded: false });
+			calls.loads++;
+			if (answers) setTimeout(() => {
+				// A second reload replaces the first.
+				if (tab.turn !== turn) return;
+				Object.assign(tab, { status: "complete" }, arrives);
+				for (const listener of listeners) listener(tab.id, { status: "complete" }, { ...tab });
+			}, 30);
+		};
+		const get = async (id) => { if (!tabs.has(id)) throw new Error(`No tab with id: ${id}.`); return { ...tabs.get(id) }; };
+		const chrome = {
+			windows: { getLastFocused: async () => ({ id: 1 }), update: async () => {} },
+			tabs: {
+				get,
+				query: async (query) => [...tabs.values()].filter((tab) => (query.windowId === undefined || tab.windowId === query.windowId) && (!query.active || tab.active) && (!query.lastFocusedWindow || tab.windowId === 1)).map((tab) => ({ ...tab })),
+				reload: async (id) => { calls.reloaded.push(id); load(tabs.get(id)); },
+				create: async (args) => { calls.created.push(args.url); const tab = { id: 100, windowId: 1, status: "loading", ...args }; tabs.set(tab.id, tab); load(tab); return { ...tab }; },
+				update: async (id, { url, active }) => {
+					const tab = tabs.get(id);
+					if (active) tab.active = true;
+					if (url) tab.url = url;
+					if (url || (active && tab.status === "unloaded")) load(tab);
+					return { ...tab };
+				},
+				onUpdated: { addListener: (fn) => listeners.add(fn), removeListener: (fn) => listeners.delete(fn) },
+			},
+			webNavigation: { onCommitted: { addListener: () => {}, removeListener: () => {} } },
+		};
+		const dependencies = {
+			chrome, log: () => {}, IS_FIREFOX: false, assertSafeBrowserNavigationUrl: () => {}, isHttpLikeUrl: (url) => /^https?:/i.test(String(url)),
+			clampNumber: (value, fallback) => value ?? fallback, TAB_WAKE_TIMEOUT_MS: 400, TAB_COMPLETE_POLL_MS: 20, TAB_NAVIGATION_START_GRACE_MS: 0,
+			STUCK_PENDING_TAB_MEMORY_MS: 60000, stuckPendingTabs: new Map(),
+		};
+		const api = new Function(...Object.keys(dependencies), `${functions}\nreturn { navigate: navigateBrowser, resolve: resolveTargetTab };`)(...Object.values(dependencies));
+		return { ...api, calls, tabs, listeners };
+	}
+	const open = { url: address, newTab: true, active: false, windowId: 1, timeoutMs: 400 };
+
+	{
+		// Memory Saver marks the tab as discarded; a tab restored after a restart is only "unloaded".
+		for (const tab of [asleep, { ...asleep, discarded: false }]) {
+			const h = browser([front, tab]);
+			const result = await h.navigate(open);
+			assert.deepEqual(h.calls.reloaded, [7], "the sleeping tab is reloaded, not only waited for");
+			assert.deepEqual([result.tab.id, result.tab.status, result.tab.discarded, result.tab.active], [7, "complete", false, false], "it comes back loaded, under the id it has now, still behind the reader's tab");
+			assert.deepEqual([result.createdNewTab, result.reusedExistingTab], [false, true]);
+			assert.equal(h.calls.created.length, 0);
+			assert.equal(h.listeners.size, 0);
+		}
+	}
+	{
+		// Awake, or on its way: nothing is reloaded.
+		const awake = browser([front, { ...asleep, status: "complete", discarded: false }]);
+		assert.equal((await awake.navigate(open)).tab.id, 7);
+		const loading = browser([front, { ...asleep, status: "loading", discarded: false }]);
+		setTimeout(() => { loading.tabs.get(7).status = "complete"; }, 40);
+		assert.equal((await loading.navigate(open)).tab.status, "complete", "a tab that is loading is waited for");
+		assert.deepEqual([awake.calls.loads, loading.calls.loads], [0, 0]);
+	}
+	{
+		// The caller's own limit holds, for a site that does not answer any more.
+		const h = browser([front, asleep], { answers: false });
+		const startedAt = Date.now();
+		const result = await h.navigate({ ...open, timeoutMs: 100 });
+		assert.equal(result.tab.status, "loading");
+		assert.ok(Date.now() - startedAt < 350, "not the wake's own, longer limit");
+		assert.deepEqual(h.calls.reloaded, [7]);
+	}
+	{
+		// The page may have moved since (signed out): the tab is reported as it is now.
+		const h = browser([front, asleep], { arrives: { url: "https://example.test/login", title: "Sign in" } });
+		assert.equal((await h.navigate(open)).tab.title, "Sign in");
+	}
+	{
+		// Two calls at once both get the loaded tab.
+		const h = browser([front, asleep]);
+		const results = await Promise.all([h.navigate(open), h.navigate(open), h.resolve({ tabId: 7 })]);
+		assert.deepEqual(results.map((result) => (result.tab || result).status), ["complete", "complete", "complete"]);
+	}
+	{
+		// Showing a sleeping tab loads it, and a call that does not wait leaves it alone.
+		const shown = browser([front, asleep]);
+		assert.equal((await shown.navigate({ ...open, active: true })).tab.active, true);
+		assert.deepEqual([shown.calls.reloaded, shown.calls.loads], [[], 1]);
+		const unwaited = browser([front, asleep]);
+		assert.equal((await unwaited.navigate({ ...open, waitForLoad: false })).tab.id, 7);
+		assert.equal(unwaited.calls.loads, 0);
+	}
+	{
+		// A sleeping tab in another window is not taken over.
+		const h = browser([front, { ...asleep, windowId: 2 }]);
+		assert.equal((await h.navigate(open)).tab.id, 100);
+		assert.deepEqual([h.calls.reloaded, h.tabs.get(7).status], [[], "unloaded"]);
+	}
+	{
+		// A page command that names the tab by its title or address woke nothing
+		// and failed after 9 s. One that shows the tab or sends it elsewhere loads
+		// it anyway: it does not wait for the old page first.
+		for (const selector of [{ titleContains: "notes" }, { urlContains: "/notes" }]) {
+			const h = browser([front, asleep]);
+			assert.equal((await h.resolve({ ...selector, windowId: 1 })).status, "complete");
+			assert.deepEqual(h.calls.reloaded, [7]);
+		}
+		const sent = browser([front, asleep]);
+		const result = await sent.navigate({ url: "https://example.test/next", titleContains: "Notes", windowId: 1, timeoutMs: 400 });
+		assert.deepEqual([result.tab.id, result.tab.url, result.tab.status], [7, "https://example.test/next", "complete"]);
+		assert.deepEqual([sent.calls.reloaded, sent.calls.loads], [[], 1]);
+		assert.match(source, /case "activate_tab": \{\s*const tab = await resolveTargetTab\(args, \{ loadsTab: true \}\);\s*const focusedTab = await focusTab\(tab\.id\);/);
+	}
+	console.log("Sleeping tabs are woken when their address is opened again passed");
 }
