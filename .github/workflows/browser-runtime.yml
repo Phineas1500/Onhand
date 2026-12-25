@@ -51,6 +51,37 @@ jobs:
           done
           echo "skip=$skip" | tee -a "$GITHUB_OUTPUT"
 
+  # The browser suites load the extension, its build and their own scripts. A
+  # pull request that only changes the files named here cannot change what they
+  # find. A file that is not named, or a failed lookup, runs them.
+  browser-suites-needed:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      skip: ${{ steps.look.outputs.skip }}
+    steps:
+      - name: Look for a changed file that the browser suites could load
+        id: look
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          CHANGED: ${{ github.event.pull_request.changed_files }}
+        run: |
+          elsewhere='^(docs|website|workers|connector|evals)/|^[^/]+\.md$|^scripts/(run-(connector|free-tier|weekly-digest|usage-dashboard|live-voice|agent)-[^/]+|verify-website-[^/]+|check-website-[^/]+)\.mjs$'
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/files?per_page=100" --jq '.[] | [.filename, .previous_filename // .filename] | @tsv' > files.txt
+          skip=false
+          if [ "$CHANGED" -gt 0 ] && [ "$(wc -l < files.txt)" -eq "$CHANGED" ]; then
+            if tr '\t' '\n' < files.txt | grep -vE "$elsewhere"; then
+              echo "The browser suites run because of the files above."
+            else
+              skip=true
+            fi
+          fi
+          echo "skip=$skip" | tee -a "$GITHUB_OUTPUT"
+
   browser-runtime:
     needs: already-tested
     if: ${{ !cancelled() && needs.already-tested.outputs.skip != 'true' }}
@@ -110,6 +141,9 @@ jobs:
       - name: Run preflight checks
         run: npm run test:preflight
 
+      - name: Check that test browsers close with their suite
+        run: npm run test:test-browser
+
       - name: Check whitespace errors
         run: git diff --check
 
@@ -120,8 +154,8 @@ jobs:
   # of its two documents. In one job they took longer than everything else.
   browser-workflows:
     name: browser-workflows (${{ matrix.part }})
-    needs: already-tested
-    if: ${{ !cancelled() && needs.already-tested.outputs.skip != 'true' }}
+    needs: [already-tested, browser-suites-needed]
+    if: ${{ !cancelled() && needs.already-tested.outputs.skip != 'true' && needs.browser-suites-needed.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
