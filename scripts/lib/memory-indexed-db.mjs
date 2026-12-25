@@ -3,6 +3,8 @@
 // - values are copied in and out;
 // - a transaction that writes keeps others off its stores, commits by itself
 //   once it has nothing left to do, and then takes no more requests;
+// - it takes requests only where it was made and in its own callbacks, not
+//   after a wait for something else;
 // - an aborted transaction leaves nothing behind;
 // - an index leaves out records that do not have its field;
 // - a database cannot be opened with a version below its own.
@@ -47,14 +49,21 @@ export function createMemoryIndexedDb(disk = new Map()) {
 			Object.assign(this, { database, names, mode, queue: [], error: null, state: "waiting", writes: new Map(names.map((name) => [name, new Map()])) });
 			waiting.push(this);
 			queueMicrotask(startWaiting);
+			this.takesRequests();
 		}
+		// Until every promise that is settled by then has run, as in a browser: a
+		// tick that is asked for from a microtask comes after all microtasks.
+		takesRequests() { this.open = true; queueMicrotask(() => process.nextTick(() => { this.open = false; })); }
 		begin() { this.state = "active"; setImmediate(() => this.turn()); }
 		records(name) {
 			const written = this.writes.get(name);
 			return [...new Map([...this.database.stores.get(name).records, ...written])].filter(([, value]) => value !== undefined).sort(([left], [right]) => compare(left, right));
 		}
+		mustBeOpen() {
+			if (this.state === "done" || !this.open) throw new DOMException("The transaction is not active.", "TransactionInactiveError");
+		}
 		request(kind, name, run) {
-			if (this.state === "done") throw new DOMException("The transaction has finished.", "TransactionInactiveError");
+			this.mustBeOpen();
 			const request = {};
 			this.queue.push({ request, kind, name, run });
 			return request;
@@ -77,6 +86,7 @@ export function createMemoryIndexedDb(disk = new Map()) {
 				this.abort();
 				return;
 			}
+			this.takesRequests();
 			request.onsuccess?.({ target: request });
 			setImmediate(() => this.turn());
 		}
@@ -128,7 +138,7 @@ export function createMemoryIndexedDb(disk = new Map()) {
 							const row = all[at++];
 							if (!row) return null;
 							note(kind, [row]);
-							return { key: row[1][field], primaryKey: row[0], ...(kind === "openCursor" ? { value: structuredClone(row[1]) } : {}), continue: () => { this.queue.push({ request, kind, name, run: step }); } };
+							return { key: row[1][field], primaryKey: row[0], ...(kind === "openCursor" ? { value: structuredClone(row[1]) } : {}), continue: () => { this.mustBeOpen(); this.queue.push({ request, kind, name, run: step }); } };
 						};
 						const request = ask(kind, step);
 						return request;

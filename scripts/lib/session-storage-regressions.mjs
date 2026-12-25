@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { createMemoryIndexedDb } from "./memory-indexed-db.mjs";
 
-// What the background reads from the database: nothing when it only wakes up,
-// and when a session is deleted, that session and no other conversation or
-// saved page. Counted in reads, because a slow way back in gives the same
-// answers.
+// What the background reads from the database: when it only wakes up, the open
+// conversation and the summaries, and when a session is deleted, that session.
+// No other conversation, and no saved page. Counted in reads, because a slow
+// way back in gives the same answers.
 
 const SESSIONS = "runtimeSessions";
 const PAGES = "browserArtifacts";
@@ -28,6 +28,7 @@ export async function runSessionStorageRegressions({ installChromeStorageStub, c
 		memory.log.length = 0;
 		return memory;
 	};
+	const pageKeys = (memory) => [...records(memory, PAGES).keys()].filter((key) => !key.startsWith("session-summary:"));
 	const records = (memory, name) => memory.disk.get("onhandBrowserRuntime").stores.get(name).records;
 	const wholeReads = (memory, name) => memory.log.filter((entry) => entry.values && entry.store === name).flatMap((entry) => entry.keys).sort();
 	const start = (settings = {}) => {
@@ -38,6 +39,21 @@ export async function runSessionStorageRegressions({ installChromeStorageStub, c
 	};
 
 	try {
+		// The stand-in is as strict as a browser: no request after a wait for something else.
+		{
+			const memory = createMemoryIndexedDb();
+			const opening = memory.indexedDB.open("strict", 1);
+			opening.onupgradeneeded = () => opening.result.createObjectStore("rows", { keyPath: "id" });
+			const answer = (request) => new Promise((resolve) => { request.onsuccess = () => resolve(request.result); });
+			const rows = (await answer(opening)).transaction("rows", "readwrite").objectStore("rows");
+			await answer(rows.put({ id: 1 }));
+			const reading = answer(rows.get(1));
+			assert.deepEqual(await reading, { id: 1 });
+			rows.get(1);
+			await new Promise((resolve) => setImmediate(resolve));
+			assert.throws(() => rows.get(1), { name: "TransactionInactiveError" });
+		}
+
 		// The background starts, as any page load can make it, and Onhand is not
 		// used: background.js's own start-up code, on the real runtime.
 		{
@@ -68,7 +84,9 @@ export async function runSessionStorageRegressions({ installChromeStorageStub, c
 				["shared, with events waiting", sharing, { onhandDiagnosticsActiveDay: today, onhandDiagnosticsQueue: waiting() }, ["session_started", "session_started"]],
 				["Onhand Free", { aiProvider: "onhand-free", authMode: "api-key", diagnosticsClientId: "client" }, {}, ["extension_active"]],
 			]) {
-				const memory = await databaseWith([sessionOf("s1", 1), sessionOf("s2", 2)]);
+				const memory = await databaseWith([sessionOf("s1", 1), sessionOf("s2", 2)], [pageOf("p1", "s1")]);
+				await start(settings).listSessions();
+				memory.log.length = 0;
 				const runtime = start(settings);
 				const { data } = globalThis.chrome.storage.local;
 				Object.assign(data, stored, { onhandFreeTierBaseUrl: "https://free.test/v1" });
@@ -78,7 +96,8 @@ export async function runSessionStorageRegressions({ installChromeStorageStub, c
 				await rest();
 				// What the browser's own start and the options page ask for.
 				await runtime.getSettings();
-				assert.deepEqual(memory.log, [], `a wake must not read the conversations: ${label}`);
+				assert.deepEqual(wholeReads(memory, SESSIONS), ["s1"], `a wake reads the open conversation, once, and no other: ${label}`);
+				assert.deepEqual(wholeReads(memory, PAGES).filter((key) => !key.startsWith("session-summary:")), [], `a wake reads no saved page: ${label}`);
 				assert.deepEqual(events.map((event) => event.event_name), sent, label);
 				if (sent.includes("extension_active")) {
 					assert.equal(events[0].client_id, "client");
@@ -86,15 +105,17 @@ export async function runSessionStorageRegressions({ installChromeStorageStub, c
 					assert.equal(data.onhandDiagnosticsActiveDay, today);
 				}
 				assert.equal(data.onhandDiagnosticsQueue, undefined, `the waiting events are sent, or dropped once sharing is off: ${label}`);
-				assert.equal((await runtime.listSessions()).totalCount, 2, "the conversations are read when they are asked for");
-				assert.notEqual(memory.log.length, 0);
+				memory.log.length = 0;
+				assert.equal((await runtime.listSessions()).totalCount, 2);
+				assert.deepEqual(memory.log, [], "the panel's first list is there before it is asked for");
 			}
 
 			// The first start after an update still brings old settings up to date.
-			await databaseWith([sessionOf("s1", 1)]);
+			const memory = await databaseWith([sessionOf("s1", 1), sessionOf("s2", 2)]);
 			const runtime = start({ modelLaneClassifierDefaultMigrated: undefined, voiceDefaultsMigrated: undefined });
 			wake(globalThis.chrome, () => runtime);
 			await rest();
+			assert.deepEqual([...records(memory, PAGES).keys()].sort(), ["session-summary:s1", "session-summary:s2"], "the summaries are made before the panel is opened");
 			const { settings } = globalThis.chrome.storage.local.data.onhandBrowserRuntime;
 			assert.deepEqual([settings.modelLaneClassifierDefaultMigrated, settings.experimentalModelLaneClassifier, settings.voiceDefaultsMigrated], [true, true, true]);
 		}
@@ -144,7 +165,7 @@ export async function runSessionStorageRegressions({ installChromeStorageStub, c
 			assert.deepEqual(wholeReads(memory, SESSIONS), ["s2"], "deleting a session must not read the others");
 			// Whose it is can only be told by reading it.
 			assert.deepEqual(wholeReads(memory, PAGES), ["borrowed"], "nor the pages that go with it");
-			assert.deepEqual([...records(memory, PAGES).keys()].sort(), ["borrowed", "other", "shared"]);
+			assert.deepEqual(pageKeys(memory).sort(), ["borrowed", "other", "shared"]);
 			assert.deepEqual([...records(memory, SESSIONS).keys()].sort(), ["s1", "s3", "s4", "s5"]);
 
 			// One without saved pages: no need to look at the others at all.
@@ -155,7 +176,7 @@ export async function runSessionStorageRegressions({ installChromeStorageStub, c
 
 			// The page's last user goes, long after the session that made it.
 			await runtime.deleteSession("s3");
-			assert.deepEqual([...records(memory, PAGES).keys()], ["borrowed"]);
+			assert.deepEqual(pageKeys(memory), ["borrowed"]);
 			await assert.rejects(runtime.deleteSession("s3"), /Session not found/);
 		}
 
@@ -174,7 +195,7 @@ export async function runSessionStorageRegressions({ installChromeStorageStub, c
 			});
 			memory.log.length = 0;
 			await runtime.deleteSession("s2");
-			assert.deepEqual([...records(memory, PAGES).keys()].sort(), ["a", "b"]);
+			assert.deepEqual(pageKeys(memory).sort(), ["a", "b"]);
 			assert.deepEqual(wholeReads(memory, SESSIONS), ["s2", "s3", "s8", "s9"]);
 		}
 
@@ -203,7 +224,7 @@ export async function runSessionStorageRegressions({ installChromeStorageStub, c
 				const inMemory = Object.fromEntries(sessions.filter(() => random(3)).map((session) => [session.id, structuredClone(session)]));
 				const memory = await databaseWith(sessions, pages);
 				await test.deleteSessionRecordsForTest(doomed, inMemory);
-				assert.deepEqual([[...records(memory, SESSIONS).keys()].sort(), [...records(memory, PAGES).keys()].sort()], expected, `round ${round}: ${JSON.stringify({ sessions, pages, doomed })}`);
+				assert.deepEqual([[...records(memory, SESSIONS).keys()].sort(), pageKeys(memory).sort()], expected, `round ${round}: ${JSON.stringify({ sessions, pages, doomed })}`);
 			}
 		}
 
@@ -220,14 +241,14 @@ export async function runSessionStorageRegressions({ installChromeStorageStub, c
 			if (cut === "the disk fails") await assert.rejects(deletion, /disk is full/);
 			else for (let look = 0; look < 5000 && !memory.control.dead; look += 1) await new Promise((resolve) => setImmediate(resolve));
 			assert.equal(deleting, true);
-			assert.deepEqual([[...records(memory, SESSIONS).keys()], [...records(memory, PAGES).keys()]], [["s1", "s2"], ["own"]]);
+			assert.deepEqual([[...records(memory, SESSIONS).keys()], pageKeys(memory)], [["s1", "s2"], ["own"]]);
 			const next = createMemoryIndexedDb(memory.disk);
 			useDatabase(next);
 			if (cut === "the browser closes") runtime = start();
 			await runtime.deleteSession("s2");
-			assert.deepEqual([[...records(next, SESSIONS).keys()], [...records(next, PAGES).keys()]], [["s1"], []]);
+			assert.deepEqual([[...records(next, SESSIONS).keys()], pageKeys(next)], [["s1"], []]);
 		}
-		console.log("Session storage: a wake reads no conversation, and deleting one reads no other, keeps the pages others use and happens whole or not at all");
+		console.log("Session storage: a wake reads the open conversation alone, and deleting one reads no other, keeps the pages others use and happens whole or not at all");
 	} finally {
 		for (const [name, value] of Object.entries(before)) if (value === undefined) delete globalThis[name]; else globalThis[name] = value;
 	}

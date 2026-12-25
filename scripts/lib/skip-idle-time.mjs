@@ -163,6 +163,13 @@ export async function inRealTime(run) {
 	}
 }
 
+// Moves the clock on by itself, for a check that has to tell apart what happened
+// before this moment and after it: running code takes no time on this clock.
+export function passTime(ms) {
+	if (enabled) { clock += ms; return; }
+	for (const until = realNow() + ms; realNow() < until;);
+}
+
 if (enabled) {
 	globalThis.__onhandIdleTimeSkipped = true;
 	const setTimer = (repeats) => (callback, delay, ...args) => {

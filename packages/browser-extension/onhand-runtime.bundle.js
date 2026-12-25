@@ -87885,6 +87885,9 @@ var RUNTIME_DB_NAME = "onhandBrowserRuntime";
 var RUNTIME_DB_VERSION = 2;
 var ARTIFACT_STORE_NAME = "browserArtifacts";
 var SESSION_STORE_NAME = "runtimeSessions";
+var SESSION_SUMMARY_KEY_PREFIX = "session-summary:";
+var SESSION_SUMMARY_VERSION = 1;
+var SESSION_SUMMARY_GROUP = 50;
 var OPENAI_API_PROVIDER = "openai";
 var OPENAI_API_MODEL = "gpt-6-luna";
 var OPENAI_CODEX_PROVIDER = "openai-codex";
@@ -91021,32 +91024,38 @@ async function readFallbackSessions() {
 async function writeFallbackSessions(sessions) {
   await chrome.storage.local.set({ [SESSIONS_FALLBACK_STORAGE_KEY]: sessions });
 }
-async function getAllSessionRecords() {
-  if (canUseIndexedDb()) {
-    const all = await withRuntimeStore(SESSION_STORE_NAME, "readonly", async (store2) => await requestToPromise(store2.getAll()));
-    return Array.isArray(all) ? all : [];
+function summarizeSession(session) {
+  let listItem;
+  let actions = [];
+  try {
+    listItem = buildSessionListItem(session, "");
+    actions = collectSessionPageActions(session);
+  } catch {
+    listItem = buildSessionListItem({ ...session, messages: [], turns: [], pageActions: [] }, "");
   }
-  return Object.values(await readFallbackSessions());
-}
-async function putSessionRecords(sessions) {
-  const records = (Array.isArray(sessions) ? sessions : []).filter((session) => session && typeof session.id === "string" && session.id);
-  if (!records.length) return;
-  if (canUseIndexedDb()) {
-    await withRuntimeStore(SESSION_STORE_NAME, "readwrite", async (store2) => {
-      await Promise.all(records.map((session) => requestToPromise(store2.put(session))));
-    });
-    return;
+  const markIds = /* @__PURE__ */ new Set();
+  const markUrls = /* @__PURE__ */ new Set();
+  for (const action of actions) {
+    if (!action) continue;
+    if (action.type === "annotation" || action.type === "note") markUrls.add(compactActionText(action.url).split("#")[0]);
+    const madeWith = compactActionText(action.key).match(/^(?:highlight|note):(.+)$/)?.[1];
+    for (const id of [compactActionText(action.annotationId), madeWith]) if (id) markIds.add(id);
   }
-  const stored = await readFallbackSessions();
-  for (const session of records) stored[session.id] = session;
-  await writeFallbackSessions(stored);
+  return {
+    id: session.id,
+    updatedAt: session.updatedAt,
+    ...session.connector ? { connector: session.connector } : {},
+    ...session.learnerState?.conceptsIntroduced?.length ? { learnerState: session.learnerState } : {},
+    listItem,
+    artifactIds: sessionArtifactReferences(session),
+    markIds: Array.from(markIds),
+    markUrls: Array.from(markUrls)
+  };
 }
-function sessionArtifactReferences(session) {
-  return Array.from(new Set([
-    ...Array.isArray(session?.artifactIds) ? session.artifactIds : [],
-    ...(Array.isArray(session?.pageActions) ? session.pageActions : []).map((action) => action?.artifactId),
-    ...(Array.isArray(session?.turns) ? session.turns : []).flatMap((turn) => (Array.isArray(turn?.pageActions) ? turn.pageActions : []).map((action) => action?.artifactId))
-  ].filter((id) => typeof id === "string" && Boolean(id))));
+function putSessionSummary(artifacts, summary) {
+  return requestToPromise(
+    artifacts.put({ id: `${SESSION_SUMMARY_KEY_PREFIX}${summary.id}`, sessionId: summary.id, version: SESSION_SUMMARY_VERSION, summary })
+  );
 }
 async function readUpdatedAt(sessions) {
   const updatedAt = /* @__PURE__ */ new Map();
@@ -91065,6 +91074,103 @@ async function readUpdatedAt(sessions) {
   });
   return updatedAt;
 }
+async function readSessionSummaries(sessions, artifacts) {
+  const [ids, stored, updatedAt] = await Promise.all([
+    requestToPromise(sessions.getAllKeys()),
+    requestToPromise(artifacts.getAll(IDBKeyRange.bound(SESSION_SUMMARY_KEY_PREFIX, `${SESSION_SUMMARY_KEY_PREFIX}\uFFFF`))),
+    readUpdatedAt(sessions)
+  ]);
+  const summaries = /* @__PURE__ */ new Map();
+  const known = new Set(ids);
+  const orphans = [];
+  for (const { id, sessionId, version, summary } of stored) {
+    if (!known.has(sessionId)) orphans.push(id);
+    else if (version === SESSION_SUMMARY_VERSION && summary?.updatedAt === updatedAt.get(sessionId)) summaries.set(sessionId, summary);
+  }
+  return { ids, summaries, orphans };
+}
+async function repairSessionSummaries(ids, log2) {
+  const made = /* @__PURE__ */ new Map();
+  let mode = "readwrite";
+  const repair = (group) => withRuntimeStore([SESSION_STORE_NAME, ARTIFACT_STORE_NAME], mode, async (store2, transaction) => {
+    const artifacts = transaction.objectStore(ARTIFACT_STORE_NAME);
+    await Promise.all(group.map(async (id) => {
+      const record = await requestToPromise(store2.get(id));
+      if (!record) return;
+      const summary = summarizeSession({ ...normalizeSession(record), learnerState: record.learnerState });
+      made.set(id, summary);
+      if (mode === "readwrite") await putSessionSummary(artifacts, summary);
+    }));
+  });
+  for (let start = 0; start < ids.length; start += SESSION_SUMMARY_GROUP) {
+    const group = ids.slice(start, start + SESSION_SUMMARY_GROUP);
+    try {
+      await repair(group);
+    } catch (error2) {
+      if (group.every((id) => made.has(id))) {
+        log2?.("onhand could not save session summaries", error2);
+        mode = "readonly";
+        continue;
+      }
+      for (const id of group) await repair([id]).catch((failure) => log2?.(`onhand could not read session ${id}`, failure));
+    }
+  }
+  return made;
+}
+async function readStoredSessions(currentSessionId, log2) {
+  if (!canUseIndexedDb()) {
+    const records = await readFallbackSessions();
+    return { ids: Object.keys(records), records: Object.values(records), summaries: [] };
+  }
+  const { ids, summaries, orphans, current } = await withRuntimeStore([SESSION_STORE_NAME, ARTIFACT_STORE_NAME], "readonly", async (store2, transaction) => {
+    const [known, current2] = await Promise.all([
+      readSessionSummaries(store2, transaction.objectStore(ARTIFACT_STORE_NAME)),
+      currentSessionId ? requestToPromise(store2.get(currentSessionId)) : void 0
+    ]);
+    return { ...known, current: current2 };
+  });
+  const made = await repairSessionSummaries(ids.filter((id) => !summaries.has(id)), log2);
+  if (orphans.length) {
+    await withArtifactStore("readwrite", async (store2) => {
+      await Promise.all(orphans.map((id) => requestToPromise(store2.delete(id))));
+    }).catch((error2) => log2?.("onhand could not remove summaries of deleted sessions", error2));
+  }
+  return {
+    ids,
+    records: current ? [current] : [],
+    summaries: ids.map((id) => summaries.get(id) || made.get(id)).filter((summary) => Boolean(summary))
+  };
+}
+async function getSessionRecord(sessionId) {
+  if (canUseIndexedDb()) {
+    return await withRuntimeStore(SESSION_STORE_NAME, "readonly", async (store2) => await requestToPromise(store2.get(sessionId)));
+  }
+  return (await readFallbackSessions())[sessionId];
+}
+async function putSessionRecords(sessions) {
+  const records = (Array.isArray(sessions) ? sessions : []).filter((session) => session && typeof session.id === "string" && session.id);
+  if (!records.length) return;
+  if (records.some((session) => ![session.turns, session.messages, session.pageActions].every(Array.isArray))) {
+    throw new Error("A conversation without its questions and answers was not saved.");
+  }
+  if (canUseIndexedDb()) {
+    await withRuntimeStore([SESSION_STORE_NAME, ARTIFACT_STORE_NAME], "readwrite", async (store2, transaction) => {
+      const artifacts = transaction.objectStore(ARTIFACT_STORE_NAME);
+      await Promise.all(records.flatMap((session) => [requestToPromise(store2.put(session)), putSessionSummary(artifacts, summarizeSession(session))]));
+    });
+    return;
+  }
+  const stored = await readFallbackSessions();
+  for (const session of records) stored[session.id] = session;
+  await writeFallbackSessions(stored);
+}
+function sessionArtifactReferences(session) {
+  return Array.from(new Set([
+    ...Array.isArray(session?.artifactIds) ? session.artifactIds : [],
+    ...(Array.isArray(session?.pageActions) ? session.pageActions : []).map((action) => action?.artifactId),
+    ...(Array.isArray(session?.turns) ? session.turns : []).flatMap((turn) => (Array.isArray(turn?.pageActions) ? turn.pageActions : []).map((action) => action?.artifactId))
+  ].filter((id) => typeof id === "string" && Boolean(id))));
+}
 async function deleteSessionRecords(sessionIds, inMemory = {}) {
   const ids = new Set((Array.isArray(sessionIds) ? sessionIds : []).map((id) => String(id || "").trim()).filter(Boolean));
   if (!ids.size) return;
@@ -91082,7 +91188,10 @@ async function deleteSessionRecords(sessionIds, inMemory = {}) {
       const read = (id) => requestToPromise(store2.get(id));
       const own = /* @__PURE__ */ new Set();
       for (const sessionId of ids) {
-        for (const key of await requestToPromise(artifacts2.index("sessionId").getAllKeys(IDBKeyRange.only(sessionId)))) own.add(key);
+        for (const key of await requestToPromise(artifacts2.index("sessionId").getAllKeys(IDBKeyRange.only(sessionId)))) {
+          if (key.startsWith(SESSION_SUMMARY_KEY_PREFIX)) await requestToPromise(artifacts2.delete(key));
+          else own.add(key);
+        }
       }
       const deleted = (await Promise.all([...ids].map(read))).filter(Boolean);
       if (own.size || deleted.some((session) => sessionArtifactReferences(session).length)) {
@@ -98092,7 +98201,9 @@ var __browserRuntimeTest = {
   buildCitedSourceRetryPrompt,
   buildRecentConversationContextForTest: buildRecentConversationContext,
   withRuntimeStoreForTest: withRuntimeStore,
+  putSessionRecordsForTest: putSessionRecords,
   deleteSessionRecordsForTest: deleteSessionRecords,
+  summarizeSessionForTest: summarizeSession,
   listBrowserArtifactsForTest: listBrowserArtifacts,
   onhandPdfViewerSourceUrlForTest: onhandPdfViewerSourceUrl,
   buildSessionNotesMarkdownForTest: buildSessionNotesMarkdown,
@@ -99989,6 +100100,7 @@ function redactedEmailAddresses(addresses) {
 function createOnhandBrowserRuntime(host) {
   freeTierAccountHeaderSource = typeof host.getFreeTierAccountHeader === "function" ? host.getFreeTierAccountHeader : null;
   let storePromise = null;
+  const deletedSessions = /* @__PURE__ */ new Set();
   let uiState = null;
   const sidebarHistoryEpoch = crypto.randomUUID();
   let sidebarHistoryRevision = 0;
@@ -100179,8 +100291,19 @@ function createOnhandBrowserRuntime(host) {
       const rawSettings = raw.settings && typeof raw.settings === "object" ? raw.settings : {};
       const settings2 = readStoredSettings(rawSettings);
       const sessions = {};
+      const summaries = {};
       const retiredReadSessionIds = [];
-      for (const record of await getAllSessionRecords()) {
+      let currentSessionId = typeof raw.currentSessionId === "string" ? raw.currentSessionId : "";
+      const { ids: storedIds, records, summaries: storedSummaries } = await readStoredSessions(currentSessionId, (message, error2) => host.log?.(message, error2));
+      for (const summary of storedSummaries) {
+        if (summary.connector?.reads === true) {
+          retiredReadSessionIds.push(summary.id);
+          continue;
+        }
+        if (summary.learnerState) summary.learnerState = normalizeLearnerState(summary.learnerState);
+        summaries[summary.id] = summary;
+      }
+      for (const record of records) {
         if (record?.connector?.reads === true) {
           retiredReadSessionIds.push(String(record.id || ""));
           continue;
@@ -100189,20 +100312,19 @@ function createOnhandBrowserRuntime(host) {
         sessions[session.id] = session;
       }
       if (retiredReadSessionIds.length) {
-        await deleteSessionRecords(retiredReadSessionIds, sessions).catch((error2) => host.log?.("onhand could not remove a retired read list", error2));
+        await deleteSessionRecords(retiredReadSessionIds, { ...summaries, ...sessions }).catch((error2) => host.log?.("onhand could not remove a retired read list", error2));
       }
       const legacySessions = raw.sessions && typeof raw.sessions === "object" ? raw.sessions : null;
       const migratedSessions = [];
       if (legacySessions) {
         for (const legacy of Object.values(legacySessions)) {
           const session = normalizeSession(legacy);
-          if (!sessions[session.id]) {
+          if (!storedIds.includes(session.id) && !sessions[session.id]) {
             sessions[session.id] = session;
             migratedSessions.push(session);
           }
         }
       }
-      let currentSessionId = typeof raw.currentSessionId === "string" ? raw.currentSessionId : "";
       let createdSession = null;
       if (!currentSessionId || !sessions[currentSessionId]) {
         const session = createSession();
@@ -100227,7 +100349,7 @@ function createOnhandBrowserRuntime(host) {
           host.log?.("onhand classifier default migration failed", error2);
         }
       }
-      return { settings: settings2, sessions, currentSessionId };
+      return { settings: settings2, sessions, summaries, currentSessionId };
     })();
     const loading = storePromise;
     try {
@@ -100246,10 +100368,9 @@ function createOnhandBrowserRuntime(host) {
   async function saveStore(store2, changed) {
     persistedStateRevision += 1;
     invalidateDueReviewCache();
-    storePromise = Promise.resolve(store2);
     try {
       await putSessionRecords(changed?.sessions || []);
-      await deleteSessionRecords(changed?.deletedSessionIds || [], store2.sessions);
+      await deleteSessionRecords(changed?.deletedSessionIds || [], { ...store2.summaries, ...store2.sessions });
       await chrome.storage.local.set({ [STORAGE_KEY]: { settings: store2.settings, currentSessionId: store2.currentSessionId } });
     } catch (error2) {
       host.log?.("onhand store save failed", error2);
@@ -100781,16 +100902,35 @@ function createOnhandBrowserRuntime(host) {
     const store2 = await loadStore();
     return store2.sessions[store2.currentSessionId];
   }
+  function knownSessions(store2) {
+    return Object.keys({ ...store2.summaries, ...store2.sessions }).map((id) => store2.sessions[id] || store2.summaries[id]);
+  }
+  const isSessionSummary = (session) => "listItem" in session;
+  async function readWholeSession(store2, sessionId) {
+    if (!sessionId || store2.sessions[sessionId]) return store2.sessions[sessionId] || null;
+    const record = await getSessionRecord(sessionId);
+    return record && record.connector?.reads !== true ? normalizeSession(record) : null;
+  }
   async function ensureSessionLoaded(store2, sessionId) {
     if (!sessionId || store2.sessions[sessionId]) return;
     try {
-      for (const record of await getAllSessionRecords()) {
-        if (record?.connector?.reads === true) continue;
-        const session = normalizeSession(record);
-        if (!store2.sessions[session.id]) store2.sessions[session.id] = session;
-      }
+      const session = await readWholeSession(store2, sessionId);
+      if (store2.sessions[sessionId] || deletedSessions.has(sessionId)) return;
+      if (session) store2.sessions[sessionId] = session;
+      else delete store2.summaries[sessionId];
     } catch (error2) {
       host.log?.("onhand session reload failed", error2);
+      if (store2.summaries[sessionId]) throw error2;
+    }
+  }
+  async function* readMatchingSessions(store2, matches) {
+    for (const known of knownSessions(store2)) {
+      if (!isSessionSummary(known)) {
+        yield known;
+      } else if (matches(known)) {
+        const session = await readWholeSession(store2, known.id).catch((error2) => host.log?.("onhand session read failed", error2));
+        if (session) yield session;
+      }
     }
   }
   async function replaceCurrentSession(session) {
@@ -101119,10 +101259,15 @@ function createOnhandBrowserRuntime(host) {
     return CONNECTOR_CHAT_CODE_PATTERN.test(code) ? code : "";
   };
   const newConnectorChatCode = () => Array.from(crypto.getRandomValues(new Uint8Array(8)), (value) => CONNECTOR_CHAT_CODE_ALPHABET[value % CONNECTOR_CHAT_CODE_ALPHABET.length]).join("");
-  function findConnectorSession(store2, call) {
-    const sessions = Object.values(store2.sessions).filter((candidate) => candidate?.connector);
-    if (call.chat) return sessions.find((candidate) => candidate.connector.chat === call.chat) || null;
-    const latest = sessions.filter((candidate) => candidate.connector.client === call.client).sort((left, right) => String(right.updatedAt || "").localeCompare(String(left.updatedAt || "")))[0];
+  async function findConnectorSession(store2, call) {
+    const sessions = knownSessions(store2).filter((candidate) => candidate.connector);
+    const known = call.chat ? sessions.find((candidate) => candidate.connector.chat === call.chat) : sessions.filter((candidate) => candidate.connector.client === call.client).sort((left, right) => String(right.updatedAt || "").localeCompare(String(left.updatedAt || "")))[0];
+    if (known && isSessionSummary(known)) {
+      await ensureSessionLoaded(store2, known.id);
+      return await findConnectorSession(store2, call);
+    }
+    const latest = known || null;
+    if (call.chat) return latest;
     const last = latest?.turns[latest.turns.length - 1];
     const sameAnswer = last && typeof last.connectorOrigin === "string" && Date.now() - (Date.parse(last.createdAt) || 0) < CONNECTOR_TURN_WINDOW_MS && (!call.question || !last.userPrompt || last.userPrompt === call.question);
     return sameAnswer ? latest : null;
@@ -101220,7 +101365,7 @@ function createOnhandBrowserRuntime(host) {
       const client = compactActionText(input.client).slice(0, 40) || CONNECTOR_GENERIC_CLIENT;
       const question = truncate2(compactActionText(input.question), 200);
       const given = cleanConnectorChatCode(input.chat);
-      const session = findConnectorSession(await loadStore(), { client, chat: given, question });
+      const session = await findConnectorSession(await loadStore(), { client, chat: given, question });
       let chat = session?.connector?.chat || given;
       if (!chat) {
         const opening = connectorOpeningCode;
@@ -101555,7 +101700,7 @@ function createOnhandBrowserRuntime(host) {
       const store2 = await loadStore();
       const now = Date.now();
       const age = (iso) => now - (Date.parse(iso) || 0);
-      let session = findConnectorSession(store2, { client, chat: given, question });
+      let session = await findConnectorSession(store2, { client, chat: given, question });
       const chat = session?.connector?.chat || given || newConnectorChatCode();
       const firstPage = compactActionText(placed[0].highlight.title) || compactActionText(placed[0].highlight.url);
       if (!session) {
@@ -101752,6 +101897,7 @@ function createOnhandBrowserRuntime(host) {
       const suggestion = parseFollowUpSuggestion(raw, turn.userPrompt);
       if (!suggestion) return;
       const store2 = await loadStore();
+      await ensureSessionLoaded(store2, sessionId);
       const session = store2.sessions[sessionId];
       if (!session?.turns?.some((entry) => entry.id === turn.id)) return;
       session.turns = session.turns.map((entry) => entry.id === turn.id ? { ...entry, suggestedFollowUp: suggestion } : entry);
@@ -103208,7 +103354,7 @@ ${notice}` : text;
       } catch {
       }
     }
-    const compute = async () => computeDueReviews(Object.values(store2.sessions), {
+    const compute = async () => computeDueReviews(knownSessions(store2), {
       now: params?.now,
       limit: params?.limit,
       activeUrl,
@@ -104874,6 +105020,11 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
     async sendQueuedDiagnostics() {
       return await sendQueuedDiagnostics();
     },
+    // The panel's messages and its list of sessions wait for this. Read when
+    // the background starts, it is there before the panel is opened.
+    async prepareSessions() {
+      await loadStore();
+    },
     async startErrorReporting() {
       await firefoxTechnicalDataConsentReady;
       syncSentryDiagnostics((await loadSettings()).settings);
@@ -105192,12 +105343,12 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
     },
     async listSessions(limit3) {
       const store2 = await loadStore();
-      const sortedSessions = Object.values(store2.sessions).sort(
-        (left, right) => String(right.updatedAt || "").localeCompare(String(left.updatedAt || ""))
-      );
+      const sortedSessions = knownSessions(store2).sort((left, right) => String(right.updatedAt || "").localeCompare(String(left.updatedAt || "")));
       const normalizedLimit = typeof limit3 === "number" && Number.isFinite(limit3) && limit3 > 0 ? Math.floor(limit3) : 0;
       const listedSessions = normalizedLimit ? sortedSessions.slice(0, normalizedLimit) : sortedSessions;
-      const sessions = listedSessions.map((session) => buildSessionListItem(session, store2.currentSessionId));
+      const sessions = listedSessions.map(
+        (session) => isSessionSummary(session) ? { ...session.listItem, isCurrent: session.id === store2.currentSessionId } : buildSessionListItem(session, store2.currentSessionId)
+      );
       return {
         currentSession: buildSessionState(store2.sessions[store2.currentSessionId]),
         sessions,
@@ -105208,8 +105359,7 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
     async getSessionReplay(sessionId) {
       const store2 = await loadStore();
       const targetSessionId = String(sessionId || store2.currentSessionId || "").trim();
-      await ensureSessionLoaded(store2, targetSessionId);
-      const session = store2.sessions[targetSessionId];
+      const session = await readWholeSession(store2, targetSessionId);
       if (!session) throw new Error("Session not found.");
       const artifactIds = Array.isArray(session.artifactIds) ? session.artifactIds : [];
       const artifacts = [];
@@ -105232,8 +105382,7 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
     async exportSessionNotes(sessionId) {
       const store2 = await loadStore();
       const targetSessionId = String(sessionId || store2.currentSessionId || "").trim();
-      await ensureSessionLoaded(store2, targetSessionId);
-      const session = store2.sessions[targetSessionId];
+      const session = await readWholeSession(store2, targetSessionId);
       if (!session) throw new Error("Session not found.");
       return buildSessionNotesMarkdown(session);
     },
@@ -105288,25 +105437,33 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
     async deleteSession(sessionId, options = {}) {
       return await runSessionTransition(async () => {
         if (activeRequest) throw new Error("Wait for the current Onhand reply to finish before deleting a session.");
-        const loadedStore = await loadStore();
-        const store2 = { ...loadedStore, sessions: { ...loadedStore.sessions } };
+        const store2 = await loadStore();
         const targetSessionId = String(sessionId || store2.currentSessionId || "").trim();
-        await ensureSessionLoaded(store2, targetSessionId);
-        const targetSession = store2.sessions[targetSessionId];
-        if (!targetSession) throw new Error("Session not found.");
+        if (!store2.summaries[targetSessionId]) await ensureSessionLoaded(store2, targetSessionId);
+        if (!store2.sessions[targetSessionId] && !store2.summaries[targetSessionId]) throw new Error("Session not found.");
         const wasCurrentSession = targetSessionId === store2.currentSessionId;
         if (wasCurrentSession) {
           const targetWindowId = typeof options?.targetWindowId === "number" && Number.isFinite(options.targetWindowId) ? options.targetWindowId : void 0;
           await clearActivePageAnnotations(targetWindowId);
         }
-        delete store2.sessions[targetSessionId];
-        let currentSession = store2.sessions[store2.currentSessionId];
-        if (wasCurrentSession || !currentSession) {
-          currentSession = Object.values(store2.sessions).sort((left, right) => String(right.updatedAt || "").localeCompare(String(left.updatedAt || "")))[0];
-          if (!currentSession) {
-            currentSession = createSession();
-            store2.sessions[currentSession.id] = currentSession;
+        let currentSession = wasCurrentSession ? void 0 : store2.sessions[store2.currentSessionId];
+        const openNext = !currentSession;
+        let created;
+        if (openNext) {
+          const others = knownSessions(store2).filter((session) => session.id !== targetSessionId).sort((left, right) => String(right.updatedAt || "").localeCompare(String(left.updatedAt || "")));
+          for (const { id } of others) {
+            await ensureSessionLoaded(store2, id).catch(() => {
+            });
+            currentSession = store2.sessions[id];
+            if (currentSession) break;
           }
+          if (!currentSession) currentSession = created = createSession();
+        }
+        const before = { session: store2.sessions[targetSessionId], summary: store2.summaries[targetSessionId], currentSessionId: store2.currentSessionId };
+        deletedSessions.add(targetSessionId);
+        delete store2.sessions[targetSessionId];
+        delete store2.summaries[targetSessionId];
+        if (openNext && currentSession) {
           currentSession.learnerState = setLearnerStateMode(currentSession.learnerState, store2.settings.learningMode ? "learning" : "answer");
           store2.sessions[currentSession.id] = currentSession;
           store2.currentSessionId = currentSession.id;
@@ -105314,7 +105471,15 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
         try {
           await saveStore(store2, { sessions: currentSession ? [currentSession] : [], deletedSessionIds: [targetSessionId] });
         } catch (error2) {
-          storePromise = null;
+          const isStored = await getSessionRecord(targetSessionId).then(Boolean, () => true);
+          const createdIsStored = created && await getSessionRecord(created.id).then(Boolean, () => false);
+          if (isStored) {
+            deletedSessions.delete(targetSessionId);
+            if (before.session) store2.sessions[targetSessionId] ||= before.session;
+            if (before.summary) store2.summaries[targetSessionId] = before.summary;
+            if (openNext && store2.currentSessionId === currentSession?.id) store2.currentSessionId = before.currentSessionId;
+            if (created && !createdIsStored) delete store2.sessions[created.id];
+          }
           uiState = null;
           throw error2;
         }
@@ -106027,7 +106192,7 @@ Mark and answer from this text. Call browser_extract_content again only to conti
       let recoveredPdfAnchor = null;
       if (!matchedText && annotationId) {
         const store2 = await loadStore();
-        for (const session of Object.values(store2.sessions)) {
+        for await (const session of readMatchingSessions(store2, (summary) => summary.markIds.includes(annotationId))) {
           const action = collectSessionPageActions(session).find(
             (candidate) => compactActionText(candidate?.annotationId) === annotationId || actionKeySuffix(candidate, "highlight:") === annotationId || actionKeySuffix(candidate, "note:") === annotationId
           );
@@ -106048,7 +106213,7 @@ Mark and answer from this text. Call browser_extract_content again only to conti
           const store2 = await loadStore();
           let best = null;
           const sameUrl = url.split("#")[0];
-          for (const session of Object.values(store2.sessions)) {
+          for await (const session of readMatchingSessions(store2, (summary) => summary.markUrls.includes(sameUrl))) {
             const actions = collectSessionPageActions(session);
             for (const action of actions) {
               if (compactActionText(action.url).split("#")[0] !== sameUrl) continue;

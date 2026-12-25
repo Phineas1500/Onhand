@@ -213,6 +213,9 @@ function initializeExtensionSurface() {
 		.catch(() => {})
 		.then(() => trackActiveDay())
 		.catch((error) => log("Could not record the active day", error?.message || String(error)));
+	getOnhandBrowserRuntime()
+		.prepareSessions()
+		.catch((error) => log("Could not read the sessions ahead", error?.message || String(error)));
 	configureSidePanelActionClick();
 	configureOperaSidebarAction();
 	ensureOffscreenDocument().catch((error) => {
