@@ -39,6 +39,21 @@ export async function runSessionStorageRegressions({ installChromeStorageStub, c
 	};
 
 	try {
+		// The stand-in is as strict as a browser: no request after a wait for something else.
+		{
+			const memory = createMemoryIndexedDb();
+			const opening = memory.indexedDB.open("strict", 1);
+			opening.onupgradeneeded = () => opening.result.createObjectStore("rows", { keyPath: "id" });
+			const answer = (request) => new Promise((resolve) => { request.onsuccess = () => resolve(request.result); });
+			const rows = (await answer(opening)).transaction("rows", "readwrite").objectStore("rows");
+			await answer(rows.put({ id: 1 }));
+			const reading = answer(rows.get(1));
+			assert.deepEqual(await reading, { id: 1 });
+			rows.get(1);
+			await new Promise((resolve) => setImmediate(resolve));
+			assert.throws(() => rows.get(1), { name: "TransactionInactiveError" });
+		}
+
 		// The background starts, as any page load can make it, and Onhand is not
 		// used: background.js's own start-up code, on the real runtime.
 		{

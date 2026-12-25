@@ -51,8 +51,9 @@ export function createMemoryIndexedDb(disk = new Map()) {
 			queueMicrotask(startWaiting);
 			this.takesRequests();
 		}
-		// Until the promises that are settled now have run: that is as long as a browser takes them.
-		takesRequests() { this.open = true; setImmediate(() => { this.open = false; }); }
+		// Until every promise that is settled by then has run, as in a browser: a
+		// tick that is asked for from a microtask comes after all microtasks.
+		takesRequests() { this.open = true; queueMicrotask(() => process.nextTick(() => { this.open = false; })); }
 		begin() { this.state = "active"; setImmediate(() => this.turn()); }
 		records(name) {
 			const written = this.writes.get(name);
