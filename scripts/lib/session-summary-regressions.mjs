@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createMemoryIndexedDb } from "./memory-indexed-db.mjs";
+import { passTime } from "./skip-idle-time.mjs";
 
 // The worker keeps one whole session in memory and knows the others by their
 // summaries. A reader must not be able to tell: every answer is the one that
@@ -68,6 +69,8 @@ export function createSessionSaveCheck() {
 		watch() {
 			const saved = new Map();
 			return (sessions) => {
+				// Who called storage.set: Onhand, or a test that writes a session itself.
+				const byOnhand = new Error().stack.split("\n")[3]?.includes("onhand-runtime.bundle.js");
 				for (const session of Object.values(sessions)) {
 					if (!Array.isArray(session?.turns)) continue;
 					const summary = JSON.parse(JSON.stringify(this.summarize(session)));
@@ -75,12 +78,11 @@ export function createSessionSaveCheck() {
 					delete summary.learnerState?.mode;
 					const says = JSON.stringify(summary);
 					const before = saved.get(session.id);
-					if (before && before.says !== says && before.updatedAt === session.updatedAt) wrong.push(`${before.says}\nbecame\n${says}`);
+					if (byOnhand && before && before.says !== says && before.updatedAt === session.updatedAt) wrong.push(`${before.says}\nbecame\n${says}`);
 					saved.set(session.id, { says, updatedAt: session.updatedAt });
 				}
 				// The next change gets a time of its own.
-				const now = Date.now();
-				for (const end = process.hrtime.bigint() + 3_000_000n; Date.now() === now && process.hrtime.bigint() < end;);
+				passTime(1);
 			};
 		},
 		finish() {

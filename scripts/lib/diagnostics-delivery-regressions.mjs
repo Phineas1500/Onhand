@@ -336,6 +336,7 @@ async function assertAnswerFeedback({ data, newRuntime, share, settle }) {
 	share(true);
 	// (The stored turn is the object above, so it carries the feedback just recorded.)
 	data.onhandBrowserSessions["feedback-session"].turns.push({ ...finished, id: "turn-shared", answerFeedback: undefined });
+	data.onhandBrowserSessions["feedback-session"].updatedAt = new Date().toISOString();
 	posts.length = 0;
 	const sharing = newRuntime({ getInstallType: async () => "development" });
 	await sharing.submitAnswerFeedback({ turnId: "turn-shared", reason: "wrong" });
