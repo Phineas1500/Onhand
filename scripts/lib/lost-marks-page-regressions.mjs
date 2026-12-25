@@ -172,8 +172,15 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 		assert.ok(notes.length === 1 && has(notes, "Who pays."), `rows drawn ${delay} ms late, ${notesThatWork} notes work: ${notes.length} notes`);
 		assert.equal(removals, notesThatWork === 1 ? 0 : 1);
 	}
-	// A page that drops nothing is not asked to remove anything.
-	assert.equal((await restore({ rows: () => all, marks: [{ text: LOST }, { text: TEXT[5], note: "Who pays." }] })).removals, 0);
+	// Several marks put back: their old notes are removed in one go. Where the rows
+	// took them along, or nothing was dropped, there is nothing to remove, and
+	// finding that out by a removal that fails takes seconds.
+	for (const [name, options, removed] of [["bare rows", { rows: near, bare: true }, 1], ["rows with their notes", { rows: near }, 0], ["a page that keeps its rows", { rows: () => all }, 0]]) {
+		const { shown, notes, removals } = await restore({ ...options, marks: [{ text: LOST }, ...[4, 5, 6].map((index) => ({ text: TEXT[index], note: `Note ${index}.` }))] });
+		assert.ok(shown.length > 1, `${name}: ${shown}`);
+		for (const index of [4, 5, 6]) assert.ok(notes.filter((note) => note.includes(`Note ${index}.`)).length <= 1, `${name}: ${notes}`);
+		assert.equal(removals, removed, name);
+	}
 
 	// The same list on a page with a frame that does not answer (an advert that
 	// is still loading): the mark is in the page's own document, which does.

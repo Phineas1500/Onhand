@@ -104100,6 +104100,7 @@ ${notice}` : text;
     const errors = /* @__PURE__ */ new Map();
     const takenBack = /* @__PURE__ */ new Set();
     const placed = /* @__PURE__ */ new Map();
+    const replaced = /* @__PURE__ */ new Set();
     const optionsFor = (mark) => ({ scrollIntoView: false, pdfAnchor: mark.pdfAnchor, anchor: mark.anchor });
     const lookFor = (mark, error2, again = "") => ({
       mark,
@@ -104119,8 +104120,7 @@ ${notice}` : text;
       placed.set(mark, { id: String(annotationId || ""), inFrame: by?.ok === true && by.frameId !== 0 });
       try {
         await place(mark, highlighted);
-        if (before && before !== annotationId) await host.runCommand("remove_annotations", { tabId, annotationIds: [before] }).catch(() => {
-        });
+        if (before) replaced.add(before);
       } catch (error2) {
         if (!again) errors.set(mark, error2);
       }
@@ -104255,6 +104255,13 @@ ${notice}` : text;
         const now = await pageNow();
         if (now) await lookForLateText(tabId, now, LATE_TEXT.place, lookForAll);
       }
+    }
+    for (const { id } of placed.values()) replaced.delete(id);
+    if (replaced.size) {
+      const answer = await host.runCommand("run_js", { tabId, expression: `Array.from(document.querySelectorAll("[data-onhand-note-for]"), (note) => note.getAttribute("data-onhand-note-for"))` }).catch(() => null);
+      const left = [...replaced].filter((id) => Array.isArray(answer?.result) && answer.result.includes(id));
+      if (left.length) await host.runCommand("remove_annotations", { tabId, annotationIds: left }).catch(() => {
+      });
     }
     for (const { mark, error: error2, again } of missing) {
       if (again === "dropped") continue;

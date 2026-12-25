@@ -21691,6 +21691,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		const errors = new Map<T, any>();
 		const takenBack = new Set<T>();
 		const placed = new Map<T, PlacedMark>();
+		// The ids of marks that the page dropped, from before they were put back.
+		const replaced = new Set<string>();
 		const optionsFor = (mark: T) => ({ scrollIntoView: false, pdfAnchor: mark.pdfAnchor, anchor: mark.anchor });
 		// "held", "pairsHeld": what the page held of the mark, and around it, at the
 		// last look.
@@ -21714,8 +21716,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			placed.set(mark, { id: String(annotationId || ""), inFrame: by?.ok === true && by.frameId !== 0 });
 			try {
 				await place(mark, highlighted);
-				// The page dropped its first mark, but may have left the note beside it.
-				if (before && before !== annotationId) await host.runCommand("remove_annotations", { tabId, annotationIds: [before] }).catch(() => {});
+				if (before) replaced.add(before);
 			} catch (error) {
 				if (!again) errors.set(mark, error);
 			}
@@ -21874,6 +21875,15 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				const now = await pageNow();
 				if (now) await lookForLateText(tabId, now, LATE_TEXT.place, lookForAll);
 			}
+		}
+		// A list can take a mark's row away and leave the note that stood beside it.
+		// To remove what is not there is slow, so the page is asked first. Two marks
+		// can share an id: one that is still in use stays.
+		for (const { id } of placed.values()) replaced.delete(id);
+		if (replaced.size) {
+			const answer: any = await host.runCommand("run_js", { tabId, expression: `Array.from(document.querySelectorAll("[data-onhand-note-for]"), (note) => note.getAttribute("data-onhand-note-for"))` }).catch(() => null);
+			const left = [...replaced].filter((id) => Array.isArray(answer?.result) && answer.result.includes(id));
+			if (left.length) await host.runCommand("remove_annotations", { tabId, annotationIds: left }).catch(() => {});
 		}
 		for (const { mark, error, again } of missing) {
 			// It was put back, and its row is not drawn now: it counts as that.
