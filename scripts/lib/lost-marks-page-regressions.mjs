@@ -22,8 +22,8 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 	// does not answer. A question that has to ask it comes back "unsure", or
 	// ("silent") not at all. With "loading" that takes a while, and so does each
 	// try that misses, as it looks in the frame too. "marksInFrame": the marks are made in a frame, not in
-	// the page's own document.
-	const restore = async ({ rows, marks, delay = 0, height = 8000, begins, frame = "", marksInFrame = false }) => {
+	// the page's own document. "young": the page was opened a moment ago.
+	const restore = async ({ rows, marks, delay = 0, height = 8000, begins, frame = "", marksInFrame = false, young = false }) => {
 		installChromeStorageStub();
 		const dom = new JSDOM("<!doctype html><html><head><style>* { opacity: 1 }</style></head><body><main></main></body></html>", { url: tab.url, pretendToBeVisual: true, runScripts: "outside-only" });
 		const { window } = dom;
@@ -32,7 +32,8 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 		const fixed = (target, name, get) => Object.defineProperty(target, name, { configurable: true, get });
 		fixed(window, "innerHeight", () => WINDOW);
 		fixed(window, "scrollY", () => page.y);
-		fixed(window.performance, "timeOrigin", () => 1);
+		const opened = young ? Date.now() : 1;
+		fixed(window.performance, "timeOrigin", () => opened);
 		fixed(document.documentElement, "scrollHeight", () => page.height);
 		fixed(document.documentElement, "clientHeight", () => WINDOW);
 		fixed(window.HTMLElement.prototype, "innerText", function () { return this.textContent; });
@@ -177,6 +178,18 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 	{
 		const { shown } = await restore({ rows: (y, page) => ((page.scrolled ||= y > 0) ? [{ y: 2400, html: `<p>${TEXT[0]} New words.</p>` }] : [{ y: 5, html: "<p>Loading</p>" }]), frame: "unsure", marks: [{ text: `${TEXT[0]} ${LOST}` }] });
 		assert.ok(shown.length === 1 && TEXT[0].includes(shown[0].replace(/\.$/, "")) && shown[0].length > 60, `${shown}`);
+	}
+	// A page opened a moment ago that draws its text in two steps, a second apart:
+	// the marks of the second one come back too.
+	{
+		const { result, shown } = await restore({
+			young: true,
+			height: WINDOW,
+			rows: (y, page) => TEXT.slice(0, page.steps || 0).map((text, index) => ({ y: 40 * index, html: `<p>${text}</p>` })),
+			begins: (page, draw) => [[500, 1], [1500, 4]].forEach(([after, steps]) => setTimeout(() => { page.steps = steps; draw(); }, after)),
+			marks: TEXT.slice(0, 4).map((text) => ({ text })),
+		});
+		assert.deepEqual([result.restoredAnnotations, shown.length], [4, 4], `${shown}`);
 	}
 	// Marks in a frame, and nobody can say whether they are still there. The last
 	// one is put back where it was found. The other is not called restored.

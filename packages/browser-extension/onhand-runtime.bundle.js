@@ -91293,6 +91293,7 @@ var EARLIER_PAGE_CHECK_TIMEOUT_MS = 2500;
 var EARLIER_PAGE_CHECK_MARK_LIMIT = 40;
 var STILL_SHOWN_ITEMS_PER_QUESTION = 60;
 var LATE_TEXT = {
+  steady: { every: 500, quiet: 3, more: 3 },
   opened: { every: 500, quiet: 16, more: 16 },
   place: { every: 150, quiet: 10, more: 2 }
 };
@@ -104216,7 +104217,7 @@ ${notice}` : text;
     const page = missing.length ? await readPageText(tabId) : null;
     if (page) {
       const young = justOpened || page.age < YOUNG_PAGE_MS;
-      const first = young ? await lookForLateText(tabId, page, LATE_TEXT.place, lookForAll, justOpened) : null;
+      const first = young ? await lookForLateText(tabId, page, LATE_TEXT.steady, lookForAll, justOpened) : null;
       const pageNow = async () => {
         const now = await readPageText(tabId);
         return now && (justOpened || now.opened === page.opened) ? now : null;
