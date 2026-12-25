@@ -6254,6 +6254,8 @@ async function assertPdfHighlightAndNoteUseOverlayAnchors() {
 			</div>
 		</main>
 	`);
+	// Every browser has it, and Onhand listens for a resized window beside it.
+	dom.window.ResizeObserver = class { observe() {} };
 	const page = dom.window.document.querySelector(".page");
 	const textSpans = Array.from(dom.window.document.querySelectorAll(".textLayer span"));
 	setElementRect(page, { left: 0, top: 0, width: 600, height: 800 });
@@ -7024,6 +7026,143 @@ async function assertPdfSourceJumpRehydratesVisibleSecondarySegmentWhenPrimaryPa
 	assert.equal(dom.window.document.querySelector('[data-onhand-highlight-kind="pdf"]').closest(".page")?.getAttribute("data-page-number"), "2");
 }
 
+// A mark of several lines on a site's own PDF page used to have its further
+// boxes made again on every sync, which called for the next sync: a loop on
+// every frame for as long as the tab was in view.
+async function assertPdfMarksOnASiteAreOnlyPlacedAgainWhenThePdfChanges() {
+	const { dom, toolkit } = await createToolkit(`
+		<div id="site"></div>
+		<main id="viewer" class="pdfViewer">
+			<div class="page" data-page-number="1"><div class="textLayer"><span>Cross-page PDF selection starts here.</span></div></div>
+			<div class="page" data-page-number="2"><div class="textLayer"><span>Cross-page PDF selection continues here.</span></div></div>
+		</main>
+	`);
+	const { window } = dom;
+	const { document } = window;
+	const nextFrame = window.requestAnimationFrame.bind(window);
+	let syncs = 0;
+	window.requestAnimationFrame = (callback) => {
+		syncs += 1;
+		return nextFrame(callback);
+	};
+	const watchedSizes = new Set();
+	let sizeChanged = null;
+	window.ResizeObserver = class {
+		constructor(callback) {
+			sizeChanged = callback;
+		}
+		observe(element) {
+			watchedSizes.add(element);
+		}
+	};
+	const changes = [];
+	const watcher = new window.MutationObserver((records) => changes.push(...records));
+	watcher.observe(document.body, { childList: true, attributes: true, characterData: true, subtree: true });
+	const frames = async (count) => {
+		for (let frame = 0; frame < count; frame += 1) await new Promise((resolve) => nextFrame(resolve));
+	};
+	// Lets what has begun come to rest, then counts what happens because of the step.
+	const during = async (step = () => {}) => {
+		await frames(6);
+		syncs = 0;
+		changes.length = 0;
+		await step();
+		await frames(10);
+		return { syncs, changes: changes.length };
+	};
+	const boxes = () => Array.from(document.querySelectorAll('[data-onhand-highlight-kind="pdf"], [data-onhand-pdf-segment-kind="highlight"], [data-onhand-note-kind="card"]'));
+	const pageOf = (element) => element.closest(".page")?.getAttribute("data-page-number");
+
+	const matchedText = "Cross-page PDF selection starts here. Cross-page PDF selection continues here.";
+	const mark = await toolkit.highlightText(matchedText, {
+		scrollIntoView: false,
+		pdfAnchor: {
+			surface: "pdf",
+			viewer: "pdfjs",
+			document: { url: "https://example.test/lecture.pdf", title: "Lecture PDF", pageCount: 2 },
+			pageNumber: 1,
+			matchedText,
+			textQuote: { exact: matchedText },
+			rects: [
+				{ pageNumber: 1, x: 0.1, y: 0.1, width: 0.4, height: 0.04, coordinateSpace: "page-normalized" },
+				{ pageNumber: 1, x: 0.1, y: 0.16, width: 0.36, height: 0.04, coordinateSpace: "page-normalized" },
+				{ pageNumber: 2, x: 0.14, y: 0.12, width: 0.48, height: 0.04, coordinateSpace: "page-normalized" },
+			],
+		},
+	});
+	await toolkit.showNote(mark.annotationId, "One note for the whole passage.", { scrollIntoView: false });
+	const madeBoxes = boxes();
+	assert.equal(madeBoxes.length, 4, "a first box, two more and a note");
+	assert.deepEqual(await during(), { syncs: 0, changes: 0 }, "a page left alone is left alone");
+
+	const resized = await during(() => window.dispatchEvent(new window.Event("resize")));
+	assert.equal(resized.syncs, 1, "one resize, one sync");
+	assert.equal(changes.filter((record) => record.type === "childList").length, 0, "a sync moves the boxes it has");
+	assert.deepEqual(boxes(), madeBoxes, "the same boxes in the same order");
+
+	const site = document.querySelector("#site");
+	const [firstPage, secondPage] = document.querySelectorAll(".page");
+	const ownChanges = await during(async () => {
+		for (let step = 0; step < 5; step += 1) {
+			site.innerHTML = `<p>Live row <b>${step}</b></p>`;
+			site.setAttribute("aria-label", `Row ${step}`);
+			firstPage.append(document.createElement("canvas"));
+			firstPage.querySelector("canvas").remove();
+			await frames(1);
+		}
+	});
+	assert.equal(ownChanges.syncs, 0, "a site changing the rest of its page places no mark again");
+
+	// A PDF.js zoom takes out Onhand's layer and keeps the page's own.
+	await during(() => firstPage.querySelector("[data-onhand-pdf-overlay-layer]").remove());
+	assert.deepEqual(boxes().map(pageOf).sort(), ["1", "1", "1", "2"], "a layer the viewer removed comes back whole");
+	await during(() => secondPage.querySelector("[data-onhand-pdf-segment-kind]").remove());
+	assert.deepEqual(boxes().map(pageOf).sort(), ["1", "1", "1", "2"], "and so does one box");
+	assert.deepEqual(await during(), { syncs: 0, changes: 0 }, "then the page is quiet again");
+
+	const redrawn = secondPage.cloneNode(true);
+	redrawn.querySelector("[data-onhand-pdf-overlay-layer]").remove();
+	await during(() => secondPage.remove());
+	assert.deepEqual(boxes().map(pageOf), ["1", "1", "1"], "a page thrown away takes only its own box");
+	await during(() => document.querySelector("#viewer").append(redrawn));
+	assert.deepEqual(boxes().map(pageOf).sort(), ["1", "1", "1", "2"], "a page drawn again gets its box");
+
+	// A viewer that hides its text while it draws, and text that comes late:
+	// both decide where the note may stand.
+	const textLayer = firstPage.querySelector(".textLayer");
+	assert.ok((await during(() => { textLayer.hidden = true; })).syncs > 0, "text hidden");
+	assert.ok((await during(() => { textLayer.hidden = false; })).syncs > 0, "text shown");
+	assert.ok((await during(() => textLayer.append(document.createElement("span")))).syncs > 0, "text that arrives");
+
+	// Page elements given to other pages: each line goes to the page it is on.
+	await during(() => {
+		firstPage.setAttribute("data-page-number", "2");
+		redrawn.setAttribute("data-page-number", "1");
+	});
+	assert.deepEqual(
+		Array.from(document.querySelectorAll('[data-onhand-pdf-segment-kind="highlight"]')).map((box) => [box.getAttribute("data-onhand-pdf-segment-index"), pageOf(box)]).sort(),
+		[["1", "1"], ["2", "2"]],
+	);
+
+	// A note's place depends on its own height.
+	const note = document.querySelector('[data-onhand-note-kind="card"]');
+	assert.ok(watchedSizes.has(note), "a note's size is watched");
+	assert.equal((await during(() => sizeChanged([]))).syncs, 1, "a note that grew is placed again");
+	note.querySelector("[data-onhand-note-toggle]").click();
+	assert.equal(note.getAttribute("data-onhand-note-collapsed"), "true");
+	assert.deepEqual(await during(), { syncs: 0, changes: 0 }, "a collapsed note is quiet too");
+	assert.equal((await during(() => window.dispatchEvent(new window.Event("resize")))).syncs, 1);
+	assert.equal(changes.filter((record) => record.type === "childList").length, 0, "and a sync leaves its button as it is");
+
+	toolkit.removeAnnotations([mark.annotationId]);
+	assert.equal(boxes().length, 0);
+	await during(() => firstPage.remove());
+	assert.equal(boxes().length, 0, "a removed mark does not come back");
+	watcher.disconnect();
+	window.close();
+	console.log("PDF marks on a site are placed again only when the PDF changes: passed");
+}
+
 async function assertPdfSourceJumpRequestsViewerRenderForVirtualizedPage() {
 	const { dom, toolkit } = await createToolkit(`
 		<div role="toolbar" aria-label="PDF controls">
@@ -7789,6 +7928,7 @@ async function main() {
 	await assertPdfOverlayReprojectsAfterPageResize();
 	await assertPdfAnnotationRehydratesAfterPageVirtualization();
 	await assertPdfAnnotationRehydratesWhenPageMutatesAsync();
+	await assertPdfMarksOnASiteAreOnlyPlacedAgainWhenThePdfChanges();
 	await assertPdfSourceJumpRequestsViewerRenderForVirtualizedPage();
 	await assertGoogleScholarReaderSourceJumpUsesUnlabelledPageInput();
 	await assertPdfSourceJumpRehydratesVisibleSecondarySegmentWhenPrimaryPageMissing();
