@@ -27,6 +27,7 @@ import { runChangedPageRegressions } from "./lib/changed-page-regressions.mjs";
 import { runMissedQuoteRegressions } from "./lib/missed-quote-regressions.mjs";
 import { runMissingMarkRegressions } from "./lib/missing-mark-regressions.mjs";
 import { runRepeatedTextWorkRegressions } from "./lib/repeated-text-work-regressions.mjs";
+import { runShownAnswerRegressions } from "./lib/shown-answer-regressions.mjs";
 import assert from "node:assert/strict";
 import { getModels } from "@earendil-works/pi-ai/compat";
 import { startFixtureServer } from "./serve-browser-runtime-fixture.mjs";
@@ -7802,9 +7803,10 @@ async function assertLearnerStateUpdates() {
 		const runtimeSourceForNets = String(browserRuntimeSourceTextForPhase1 || "");
 		assert.match(
 			runtimeSourceForNets,
-			/!activeRequest\.learningResearchPlan\?\.requiresWorkspaceResearch && shouldRequireLearningWorkspaceEvidence/,
+			/!request\?\.learningResearchPlan\?\.requiresWorkspaceResearch && shouldRequireLearningWorkspaceEvidence/,
 			"the workspace-evidence net must arm whenever the planner did not affirmatively require research (a false flag must not disarm both nets)",
 		);
+		assert.match(runtimeSourceForNets, /!activeRequest\.aborted && learningAnswerLacksWorkspaceEvidence\(activeRequest\)/, "the finish goes through that net");
 		assert.match(
 			runtimeSourceForNets,
 			/name what made the request look like graded work/,
@@ -15812,6 +15814,7 @@ async function main() {
 	await assertConcurrentFreeTierRegistrationsShareOneDevice();
 	await assertFreeTierUsageIsKeptForTheSidePanel();
 	await runFreeUploadRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
+	await runShownAnswerRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
 	await assertOAuthSignInSharesOneTabAndRecordsTimeoutPage();
 	await assertSelectionFormatting();
 	await assertDocumentReviewMarkupLane();

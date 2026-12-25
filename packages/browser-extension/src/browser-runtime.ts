@@ -191,6 +191,8 @@ interface UiMessage {
 interface AssistantDraftTextBlock {
 	contentIndex: number;
 	text: string;
+	// Only when the reader is shown something else than the text.
+	shownText?: string;
 }
 
 interface UiTurn {
@@ -5784,6 +5786,15 @@ function joinAssistantTextBlocks(blocks: AssistantDraftTextBlock[] = []) {
 function startAssistantDraftMessage(request: any) {
 	if (!request || typeof request !== "object") return;
 	const blocks: AssistantDraftTextBlock[] = Array.isArray(request.replyBlocks) ? request.replyBlocks : [];
+	// Words the last message wrote beside a tool call while it was hidden first
+	// show with this one, and then as the finished answer will have them: "Let
+	// me mark the passage first." is taken out there. Older words stay as they
+	// were shown.
+	if (request.draftHidden) {
+		for (const block of blocks) {
+			if (block.contentIndex >= normalizeAssistantTextBlockIndex(request.replyMessageBase)) block.shownText = sanitizeAssistantVisibleReply(block.text, request);
+		}
+	}
 	request.replyMessageBase = blocks.length ? Math.max(...blocks.map((block) => normalizeAssistantTextBlockIndex(block?.contentIndex))) + 1 : 0;
 }
 
@@ -5805,6 +5816,10 @@ function appendAssistantDraftTextDelta(request: any, event: any) {
 	block.text += String(event?.delta || "");
 	request.reply = joinAssistantTextBlocks(request.replyBlocks);
 	return request.reply;
+}
+
+function shownAssistantDraftText(request: any) {
+	return joinAssistantTextBlocks((Array.isArray(request?.replyBlocks) ? request.replyBlocks : []).map((block: AssistantDraftTextBlock) => ({ ...block, text: block.shownText ?? block.text })));
 }
 
 function resetAssistantDraftText(request: any) {
@@ -5998,6 +6013,11 @@ function shouldRequireLearningWorkspaceEvidence(request: any) {
 	if (!pageContextLooksLikeProblemOnlyMaterial(request) && !(Array.isArray(request.attachments) && request.attachments.length)) return false;
 	if (!learningWorkspaceCandidateTabs(request).length) return false;
 	return !hasCompletedNonActiveWorkspaceRead(request);
+}
+
+// With a research plan the evidence is judged by the model instead.
+function learningAnswerLacksWorkspaceEvidence(request: any) {
+	return request?.source !== "live-responses" && !request?.learningResearchPlan?.requiresWorkspaceResearch && shouldRequireLearningWorkspaceEvidence(request);
 }
 
 function buildLearningWorkspaceEvidenceRetryPrompt(request: any, assistantText: string) {
@@ -6257,12 +6277,6 @@ function isFinalizeGateEligibleRequest(request: any) {
 	);
 }
 
-// Buffer until final (Constitution P8), scoped to turns where a finalize gate
-// can fire: marker-prompt turns are gate-eligible up front, and a completed
-// PDF read arms the PDF-anchor gate mid-turn. Conversational turns keep
-// streaming; the unpredictable retries (missing-tool, transient-provider,
-// blank-reply) stay streamed and any clipped exposure is recorded on
-// provisionalAnswerExposed instead of suppressed.
 // "What does the source it cites say?" can only be answered from the cited
 // source. GPT-6 Luna sometimes skipped opening it and still wrote "the cited
 // explanation is ..." from the article alone.
@@ -6476,27 +6490,6 @@ function buildContentFilterFallbackReply(request: any) {
 	return `I marked ${ids.length} passage${ids.length === 1 ? "" : "s"} on the page${notes ? ` with ${notes} note${notes === 1 ? "" : "s"}` : ""}; they carry the answer. The model provider's content filter stopped the written summary, so it isn't shown here. ${ids.map((id) => `[[cite:${id}]]`).join("")}`;
 }
 
-// Turns the independent-source gate or the more-depth gate may send back.
-function mayRequireOutsideSourceRetry(request: any) {
-	if (!request) return false;
-	if (promptAsksToCheckTruth(request.displayPrompt)) return true;
-	return Boolean(request.followsEarlierTurn) && !request.learningMode && promptAsksForMoreDepth(request.displayPrompt);
-}
-
-function shouldBufferAssistantDraftUntilSettled(request: any) {
-	if (!request) return false;
-	if (typeof request.finalizeGateEligible !== "boolean") {
-		request.finalizeGateEligible = isFinalizeGateEligibleRequest(request);
-	}
-	if (request.finalizeGateEligible) return true;
-	// The independent-source and more-depth gates can replace a draft too.
-	if (typeof request.outsideSourceGateEligible !== "boolean") {
-		request.outsideSourceGateEligible = mayRequireOutsideSourceRetry(request);
-	}
-	if (request.outsideSourceGateEligible) return true;
-	return hasCompletedToolTrace(request, "browser_pdf_read_pages") && !promptForbidsPageChanges(request.displayPrompt);
-}
-
 // Top-level items of a drafted list answer ("1. ...", "- ..."); nested items
 // and code blocks do not count.
 function draftListItemCount(text: unknown) {
@@ -6507,10 +6500,14 @@ function draftListItemCount(text: unknown) {
 // A structured list answer that names many items with a couple of marks
 // (ten amendments, two highlights) leaves most points unanchored: require
 // marks on at least half the listed items, capped at six.
+const STRUCTURED_LIST_MARK_CAP = 6;
+
 function structuredListMarkFloor(request: any, draftText: unknown) {
 	if (!promptAsksForStructuredPageSourceMarker(request?.displayPrompt)) return 0;
+	// Still being written: the list may grow to any length.
+	if (draftText === null) return STRUCTURED_LIST_MARK_CAP;
 	const items = draftListItemCount(draftText);
-	return items >= 3 ? Math.min(6, Math.ceil(items / 2)) : 0;
+	return items >= 3 ? Math.min(STRUCTURED_LIST_MARK_CAP, Math.ceil(items / 2)) : 0;
 }
 
 function shouldRequirePageSourceMarkerRetry(request: any, draftText: unknown = "") {
@@ -6826,6 +6823,37 @@ function buildPdfAnchorRetryPrompt(request: any, assistantText: string) {
 		assistantText ? `Draft answer to preserve after highlighting:\n${truncateStructuredText(assistantText, 3000)}` : "",
 		pdfTraceText ? `Completed PDF context:\n${pdfTraceText}` : "",
 	].filter(Boolean).join("\n\n");
+}
+
+// Each of these rules sends a finished answer back to the model, once, for
+// work it left out. finalizeRequest asks them in this order, and
+// shouldBufferAssistantDraftUntilSettled asks the same list whether an answer
+// may be shown while it is written, so a rule added here counts for both.
+// applies() then gets null for the text, which is not known yet: a rule that
+// reads the text must say whether it could apply to any text.
+const ANSWER_SEND_BACK_RULES: Array<{
+	retry: string;
+	applies: (request: any, draftText: string | null) => boolean;
+	status: string;
+	buildPrompt: (request: any, assistantText: string) => string;
+}> = [
+	{ retry: "citedSourceRetry", applies: shouldRequireCitedSourceRetry, status: "Opening the cited source...", buildPrompt: buildCitedSourceRetryPrompt },
+	{ retry: "independentSourceRetry", applies: shouldRequireIndependentSourceRetry, status: "Checking another source...", buildPrompt: buildIndependentSourceRetryPrompt },
+	{ retry: "moreDepthRetry", applies: shouldRequireMoreDepthRetry, status: "Looking for more...", buildPrompt: buildMoreDepthRetryPrompt },
+	{ retry: "documentDepthRetry", applies: shouldRequireDocumentDepthRetry, status: "Reading further into the document...", buildPrompt: buildDocumentDepthRetryPrompt },
+	{ retry: "pageSourceMarkerRetry", applies: shouldRequirePageSourceMarkerRetry, status: "Adding source marks...", buildPrompt: buildPageSourceMarkerRetryPrompt },
+	{ retry: "pdfAnchorRetry", applies: shouldRequirePdfAnchorRetry, status: "Adding PDF source marks...", buildPrompt: buildPdfAnchorRetryPrompt },
+];
+
+// Buffer until final (Constitution P8): an answer is hidden while it is
+// written for as long as a rule could still send it back or replace it. What
+// the rules go by changes only when a tool runs, so the marks a rule asks for
+// end the hiding at the first word written after them. Failures nobody can
+// foresee (a lost connection, a provider error or filter) blank words already
+// shown, and are recorded on provisionalAnswerExposed.
+function shouldBufferAssistantDraftUntilSettled(request: any) {
+	if (!request) return false;
+	return learningAnswerLacksWorkspaceEvidence(request) || Boolean(missingToolToRetry(request)) || ANSWER_SEND_BACK_RULES.some((rule) => rule.applies(request, null));
 }
 
 function visibleReplyWordCount(value: unknown) {
@@ -8760,6 +8788,16 @@ function missingToolRetryToolNamesForPrompt(
 			: [];
 	}
 	return [];
+}
+
+// A tool the turn asked for and did not have, with the tools a second try gets.
+function missingToolToRetry(request: any) {
+	if (!request || request.aborted || request.missingToolRetry) return null;
+	const trace = findMissingKnownBrowserToolTrace(request);
+	if (!trace) return null;
+	const toolName = String(trace.toolName || "");
+	const toolNames = missingToolRetryToolNamesForPrompt(toolName, String(request.prompt || request.displayPrompt || ""), request.toolSelectionOptions || {});
+	return toolNames.length ? { toolName, toolNames } : null;
 }
 
 function buildMissingToolRetryPrompt(request: any, toolName: string) {
@@ -15023,7 +15061,9 @@ export const __browserRuntimeTest = {
 	extractTrailingCheckQuestion,
 	normalizeReviewConceptKey,
 	withFallbackOpenCheck,
+	startAssistantDraftMessageForTest: startAssistantDraftMessage,
 	appendAssistantDraftTextDeltaForTest: appendAssistantDraftTextDelta,
+	shownAssistantDraftTextForTest: shownAssistantDraftText,
 	joinAssistantTextBlocksForTest: joinAssistantTextBlocks,
 	resetAssistantDraftTextForTest: resetAssistantDraftText,
 	applyNavigateNewTabDefaultForTest: applyNavigateNewTabDefault,
@@ -15045,6 +15085,7 @@ export const __browserRuntimeTest = {
 		shouldRequirePageSourceMarkerRetryForTest: shouldRequirePageSourceMarkerRetry,
 		assessManagedAnswerGroundingForTest: assessManagedAnswerGrounding,
 		shouldBufferAssistantDraftUntilSettledForTest: shouldBufferAssistantDraftUntilSettled,
+		answerSendBackRulesForTest: ANSWER_SEND_BACK_RULES,
 		attachTurnAnchorToLearningCheckEventForTest: attachTurnAnchorToLearningCheckEvent,
 		buildPageSourceMarkerRetryPromptForTest: buildPageSourceMarkerRetryPrompt,
 		shouldRequirePdfAnchorRetryForTest: shouldRequirePdfAnchorRetry,
@@ -17264,7 +17305,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 						linkedPageNavigation: promptAsksForLinkedPageNavigation(normalizePageSourcePromptText(prompt)),
 					},
 					gateEligible: isFinalizeGateEligibleRequest(request),
-					bufferedUntilSettled: shouldBufferAssistantDraftUntilSettled(request),
+					bufferedUntilSettled: Boolean(request.draftHidden),
 				},
 				toolCalls: traces.map((trace: any) => ({
 					tool: trace.toolName,
@@ -20125,43 +20166,32 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 						finalError = null;
 					}
 				}
-				const missingToolTrace = !finalError && !activeRequest.aborted && !activeRequest.missingToolRetry && !toolsAreOff
-					? findMissingKnownBrowserToolTrace(activeRequest)
-					: null;
-				if (missingToolTrace && activeAgent) {
-					const missingToolName = String(missingToolTrace.toolName || "");
-					const promptText = String(activeRequest.prompt || activeRequest.displayPrompt || "");
-					const forcedToolNames = missingToolRetryToolNamesForPrompt(
-						missingToolName,
-						promptText,
-						activeRequest.toolSelectionOptions || {},
+				const missingTool = !finalError && !toolsAreOff ? missingToolToRetry(activeRequest) : null;
+				if (missingTool && activeAgent) {
+					activeRequest.missingToolRetry = true;
+					const retryTools = selectRuntimeToolsForRequest(
+						session,
+						String(activeRequest.prompt || activeRequest.displayPrompt || ""),
+						Array.isArray(activeRequest.attachments) ? activeRequest.attachments : [],
+						Boolean(activeRequest.learningMode),
+						session.learnerState,
+						{
+							...(activeRequest.toolSelectionOptions || {}),
+							forceToolNames: missingTool.toolNames,
+						},
 					);
-					if (forcedToolNames.length) {
-						activeRequest.missingToolRetry = true;
-						const retryTools = selectRuntimeToolsForRequest(
-							session,
-							promptText,
-							Array.isArray(activeRequest.attachments) ? activeRequest.attachments : [],
-							Boolean(activeRequest.learningMode),
-							session.learnerState,
-							{
-								...(activeRequest.toolSelectionOptions || {}),
-								forceToolNames: forcedToolNames,
-							},
-						);
-						const existingToolNames = new Set((activeAgent.state.tools || []).map((tool: AgentTool) => tool.name));
-						activeAgent.state.tools = [
-							...(activeAgent.state.tools || []),
-							...retryTools.filter((tool) => !existingToolNames.has(tool.name)),
-						];
-						resetAssistantDraftText(activeRequest);
-						blankSupersededAssistantDraft(requestId);
-						await publishState({ status: "Retrying with needed browser tool..." });
-						queueBlankReplyRetry(activeAgent, buildMissingToolRetryPrompt(activeRequest, missingToolName), (retryError) => {
-							void finalizeRequest(session, requestId, retryError);
-						}, activeRequest.abortController?.signal);
-						return;
-					}
+					const existingToolNames = new Set((activeAgent.state.tools || []).map((tool: AgentTool) => tool.name));
+					activeAgent.state.tools = [
+						...(activeAgent.state.tools || []),
+						...retryTools.filter((tool) => !existingToolNames.has(tool.name)),
+					];
+					resetAssistantDraftText(activeRequest);
+					blankSupersededAssistantDraft(requestId);
+					await publishState({ status: "Retrying with needed browser tool..." });
+					queueBlankReplyRetry(activeAgent, buildMissingToolRetryPrompt(activeRequest, missingTool.toolName), (retryError) => {
+						void finalizeRequest(session, requestId, retryError);
+					}, activeRequest.abortController?.signal);
+					return;
 				}
 				if (!finalError && !activeRequest.aborted && activeRequest.learningResearchPlan?.requiresWorkspaceResearch && !activeRequest.learningFinalAnswerRetry) {
 					await publishState({ status: "Evaluating the supporting material..." });
@@ -20215,7 +20245,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 						}
 					}
 				}
-				if (!finalError && !activeRequest.aborted && activeRequest.source !== "live-responses" && !activeRequest.learningResearchPlan?.requiresWorkspaceResearch && shouldRequireLearningWorkspaceEvidence(activeRequest)) {
+				if (!finalError && !activeRequest.aborted && learningAnswerLacksWorkspaceEvidence(activeRequest)) {
 					const retryCount = Number(activeRequest.learningWorkspaceEvidenceRetryCount || 0);
 					if (activeAgent && retryCount < 2 && !toolsAreOff) {
 						activeRequest.learningWorkspaceEvidenceRetryCount = retryCount + 1;
@@ -20229,66 +20259,17 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					}
 					assistantText = buildLearningWorkspaceEvidenceFallbackReply(activeRequest);
 				}
-				if (!finalError && !activeRequest.aborted && !toolsAreOff && shouldRequireCitedSourceRetry(activeRequest) && activeAgent) {
-					activeRequest.citedSourceRetry = true;
+				const sendBack = !finalError && !toolsAreOff && activeAgent ? ANSWER_SEND_BACK_RULES.find((rule) => rule.applies(activeRequest, assistantText)) : null;
+				if (sendBack) {
+					activeRequest[sendBack.retry] = true;
 					resetAssistantDraftText(activeRequest);
 					blankSupersededAssistantDraft(requestId);
-					await publishState({ status: "Opening the cited source..." });
-					queueBlankReplyRetry(activeAgent, buildCitedSourceRetryPrompt(activeRequest, assistantText), (retryError) => {
+					await publishState({ status: sendBack.status });
+					queueBlankReplyRetry(activeAgent, sendBack.buildPrompt(activeRequest, assistantText), (retryError) => {
 						void finalizeRequest(session, requestId, retryError);
 					}, activeRequest.abortController?.signal);
 					return;
 				}
-				if (!finalError && !activeRequest.aborted && !toolsAreOff && shouldRequireIndependentSourceRetry(activeRequest) && activeAgent) {
-					activeRequest.independentSourceRetry = true;
-					resetAssistantDraftText(activeRequest);
-					blankSupersededAssistantDraft(requestId);
-					await publishState({ status: "Checking another source..." });
-					queueBlankReplyRetry(activeAgent, buildIndependentSourceRetryPrompt(activeRequest, assistantText), (retryError) => {
-						void finalizeRequest(session, requestId, retryError);
-					}, activeRequest.abortController?.signal);
-					return;
-				}
-				if (!finalError && !activeRequest.aborted && !toolsAreOff && shouldRequireMoreDepthRetry(activeRequest) && activeAgent) {
-					activeRequest.moreDepthRetry = true;
-					resetAssistantDraftText(activeRequest);
-					blankSupersededAssistantDraft(requestId);
-					await publishState({ status: "Looking for more..." });
-					queueBlankReplyRetry(activeAgent, buildMoreDepthRetryPrompt(activeRequest, assistantText), (retryError) => {
-						void finalizeRequest(session, requestId, retryError);
-					}, activeRequest.abortController?.signal);
-					return;
-				}
-				if (!finalError && !activeRequest.aborted && !toolsAreOff && shouldRequireDocumentDepthRetry(activeRequest) && activeAgent) {
-					activeRequest.documentDepthRetry = true;
-					resetAssistantDraftText(activeRequest);
-					blankSupersededAssistantDraft(requestId);
-					await publishState({ status: "Reading further into the document..." });
-					queueBlankReplyRetry(activeAgent, buildDocumentDepthRetryPrompt(activeRequest, assistantText), (retryError) => {
-						void finalizeRequest(session, requestId, retryError);
-					}, activeRequest.abortController?.signal);
-					return;
-				}
-				if (!finalError && !activeRequest.aborted && !toolsAreOff && shouldRequirePageSourceMarkerRetry(activeRequest, assistantText) && activeAgent) {
-					activeRequest.pageSourceMarkerRetry = true;
-					resetAssistantDraftText(activeRequest);
-					blankSupersededAssistantDraft(requestId);
-					await publishState({ status: "Adding source marks..." });
-					queueBlankReplyRetry(activeAgent, buildPageSourceMarkerRetryPrompt(activeRequest, assistantText), (retryError) => {
-						void finalizeRequest(session, requestId, retryError);
-					}, activeRequest.abortController?.signal);
-					return;
-				}
-				if (!finalError && !activeRequest.aborted && !toolsAreOff && shouldRequirePdfAnchorRetry(activeRequest) && activeAgent) {
-					activeRequest.pdfAnchorRetry = true;
-					resetAssistantDraftText(activeRequest);
-					blankSupersededAssistantDraft(requestId);
-				await publishState({ status: "Adding PDF source marks..." });
-				queueBlankReplyRetry(activeAgent, buildPdfAnchorRetryPrompt(activeRequest, assistantText), (retryError) => {
-					void finalizeRequest(session, requestId, retryError);
-				}, activeRequest.abortController?.signal);
-				return;
-			}
 			if (!finalError && !activeRequest.aborted && !assistantText && hasCompletedUserToolTrace(activeRequest)) {
 				if (!activeRequest.blankReplyRetry && activeAgent) {
 					activeRequest.blankReplyRetry = true;
@@ -20473,7 +20454,12 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				void publishState({ status: "Thinking..." });
 				break;
 			case "message_start":
-				if ((event as any).message?.role === "assistant") startAssistantDraftMessage(activeRequest);
+				if ((event as any).message?.role === "assistant") {
+					startAssistantDraftMessage(activeRequest);
+					// Decided once for the whole message, so that words the reader
+					// has seen are not hidden again while it is written.
+					activeRequest.draftHidden = shouldBufferAssistantDraftUntilSettled(activeRequest);
+				}
 				break;
 			case "message_end":
 				// Reported before any of the message's tools run.
@@ -20484,7 +20470,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				if (assistantEvent?.type === "text_start") {
 					ensureAssistantDraftTextBlock(activeRequest, assistantEvent.contentIndex);
 				} else if (assistantEvent?.type === "text_delta") {
-					const draftText = appendAssistantDraftTextDelta(activeRequest, assistantEvent);
+					appendAssistantDraftTextDelta(activeRequest, assistantEvent);
 					if (activeRequest.suppressAssistantDraftUntilResearchComplete) {
 						// Research-required Learning turns keep provisional prose private.
 						// Tool progress remains visible, but the user sees one answer only after
@@ -20496,16 +20482,14 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 						});
 						break;
 					}
-					if (shouldBufferAssistantDraftUntilSettled(activeRequest)) {
-						// Gate-eligible turns hold provisional prose so the answer
-						// renders once, when settled; tool progress stays visible
-						// through the status line.
+					if (activeRequest.draftHidden) {
+						// Tool progress stays visible through the status line.
 						void publishState({ status: "Writing answer..." });
 						break;
 					}
 					// pending stays true while a retry's replacement
 					// answer actually starts streaming.
-					updateAssistantDraft(requestId, draftText, { pending: true });
+					updateAssistantDraft(requestId, shownAssistantDraftText(activeRequest), { pending: true });
 					void publishState({ status: "Responding..." });
 				} else if (assistantEvent?.type === "thinking_delta" && !activeRequest.reply.trim()) {
 					void publishState({ status: "Thinking..." });
