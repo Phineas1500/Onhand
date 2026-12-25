@@ -85,7 +85,12 @@ interface RuntimeHost {
 	// its next poll. "now" marks the changes a reader waits for: a question was
 	// taken, its answer is complete, the next question can be asked.
 	onSidebarStateChanged?: (change: { now: boolean }) => void;
+	// Called every STAY_AWAKE_MS while the runtime works on an answer, in a browser
+	// that would otherwise stop the background under it.
+	stayAwake?: () => void;
 }
+
+const STAY_AWAKE_MS = 20_000;
 
 interface RuntimeSession {
 	id: string;
@@ -17082,6 +17087,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	let activeAgent: Agent | null = null;
 	let activeDevelopmentAgentObserver: DevelopmentAgentObserver | null = null;
 	let activeRequest: any | null = null;
+	let stayAwakeTimer: ReturnType<typeof setInterval> | undefined;
 	let submissionInProgress = false;
 	let sessionTransitionInProgress = false;
 
@@ -20463,6 +20469,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		const followUpSettings = activeRequest.settings as RuntimeSettings;
 		const suggestFollowUp = !persistenceError && shouldSuggestFollowUp(reply, activeRequest, finalError);
 		activeRequest = null;
+		clearInterval(stayAwakeTimer);
 		if (suggestFollowUp) void suggestFollowUpForTurn(session.id, turn, followUpSettings);
 	}
 
@@ -23597,6 +23604,10 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 				}
 				const followsEarlierTurn = (Array.isArray(session.turns) ? session.turns : []).some((turn) => !turn.pending && !turn.error && turn.id !== requestId);
 				beginRequest(session, requestSettings, requestId, displayPrompt);
+				// Not for a voice call's own answers (liveResponses): the open panel
+				// works on those, and one that closes can leave its answer unfinished,
+				// which must not keep the background awake for good.
+				if (host.stayAwake) stayAwakeTimer = setInterval(host.stayAwake, STAY_AWAKE_MS);
 				activeRequest = {
 					id: requestId,
 					followsEarlierTurn,
