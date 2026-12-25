@@ -81,6 +81,10 @@ interface RuntimeHost {
 	// requests, for the higher daily limit an account gives; "" when it is
 	// not signed in (background.js, connector.js: usageHeader).
 	getFreeTierAccountHeader?: () => Promise<string>;
+	// What a side panel shows has changed, so an open one can ask for it before
+	// its next poll. "now" marks the changes a reader waits for: a question was
+	// taken, its answer is complete, the next question can be asked.
+	onSidebarStateChanged?: (change: { now: boolean }) => void;
 }
 
 interface RuntimeSession {
@@ -11441,6 +11445,8 @@ function shouldCaptureVisualRegionForPdfSelectionFallback(prompt: unknown, detai
 	if (!details || !promptReferencesVisiblePdfSelectionOrPage(prompt) || !browserContextLooksLikePdf(details)) return false;
 	const selectionText = getSelectionText(details.selection);
 	if (pdfSelectionReaderShouldUseOnhandViewer(details.selection)) return false;
+	// Onhand's own viewer knows when nothing is selected in it. A picture would not show more.
+	if (!selectionText && details.selection?.viewer === "onhand-pdf-viewer") return false;
 	if (promptAsksAboutPdfPagePosition(prompt)) {
 		return !getSelectionPageNumber(details.selection);
 	}
@@ -17119,6 +17125,10 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	let sidebarHistoryInputs: unknown[] | null = null;
 	let persistedStateRevision = 0;
 	let assistantDraftRevision = 0;
+	// Set once the panels were told of a change, until one asks for the state: so
+	// words that arrive faster than a panel draws them, and an answer that no panel
+	// is open for, do not send a message each.
+	let sidebarToldOfChange = false;
 	let dueReviewRevision = 0;
 	const DUE_REVIEW_CACHE_TTL_MS = 60_000;
 	let dueReviewCache: { key: string; expiresAt: number; promise: Promise<DueReview[]> } | null = null;
@@ -17133,7 +17143,15 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	let submissionInProgress = false;
 	let sessionTransitionInProgress = false;
 
+	// The panel lets the reader go on as soon as the answer is complete, while the
+	// request still takes its review snapshot and is saved (finalizeRequest). What
+	// must not run beside that waits here until it is done.
+	async function endOfAnsweredRequest() {
+		while (activeRequest?.answered) await new Promise((resolve) => setTimeout(resolve, 10));
+	}
+
 	async function runSessionTransition<T>(run: () => Promise<T>): Promise<T> {
+		await endOfAnsweredRequest();
 		if (activeRequest || activeAgent || submissionInProgress || sessionTransitionInProgress) {
 			throw new Error("Wait for the current Onhand operation to finish before changing sessions.");
 		}
@@ -18173,6 +18191,12 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		return uiState;
 	}
 
+	function tellSidebarOfChange(now = false) {
+		if (sidebarToldOfChange && !now) return;
+		sidebarToldOfChange = true;
+		host.onSidebarStateChanged?.({ now });
+	}
+
 	async function publishState(partial: Record<string, unknown> = {}) {
 		const state = await ensureUiState();
 		uiState = {
@@ -18180,6 +18204,10 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			...partial,
 			updatedAt: Date.now(),
 		};
+		// The same status is published again for every piece of an answer.
+		if (Object.keys(partial).some((key) => key !== "status" || partial.status !== state.status)) {
+			tellSidebarOfChange("activeRequestId" in partial && partial.activeRequestId !== state.activeRequestId);
+		}
 		return uiState;
 	}
 
@@ -18268,6 +18296,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			};
 		}
 		if (input.operation === "begin") {
+			await endOfAnsweredRequest();
 			if (activeRequest || activeAgent || submissionInProgress || sessionTransitionInProgress) throw new Error("Onhand is already responding.");
 			if (!/^[0-9a-f-]{36}$/i.test(String(input.requestId || ""))) throw new Error("Invalid voice request ID.");
 			const prompt = String(input.prompt || "Voice request").slice(0, 20000);
@@ -19479,6 +19508,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		Object.assign(message, extra);
 		assistantDraftRevision += 1;
 		uiState.updatedAt = Date.now();
+		tellSidebarOfChange(extra.pending === false);
 	}
 
 	function blankSupersededAssistantDraft(requestId: string) {
@@ -19502,6 +19532,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			uiState.activities.push(activity);
 		}
 		uiState.updatedAt = Date.now();
+		tellSidebarOfChange();
 	}
 
 	function toolTraceKey(toolCallId: string, toolName: string) {
@@ -20074,6 +20105,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			status: "Starting Onhand...",
 			activeRequestId: requestId,
 		};
+		tellSidebarOfChange(true);
 	}
 
 	async function finalizeRequest(
@@ -20333,6 +20365,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		// the reply hostage. Both still run before the turn record is built, so
 		// the recorded pageActions stay accurate.
 		updateAssistantDraft(requestId, reply, { pending: false, error: Boolean(finalError) });
+		activeRequest.answered = true;
+		await publishState({ answeredRequestId: requestId });
 		const uncitedMarkRemovals =
 			!finalError && !activeRequest.aborted ? collectUncitedTurnMarkRemovals(activeRequest, reply) : [];
 		if (uncitedMarkRemovals.length) {
@@ -23216,6 +23250,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		},
 
 		async getSidebarState(params: { knownHistoryRevision?: string; activeUrl?: string; now?: number } = {}) {
+			sidebarToldOfChange = false;
 			await notePanelSeen(typeof params.now === "number" ? params.now : Date.now());
 			const state = await getPublicState(params);
 			const inputs = [state.currentSession?.sessionId, state.turns, state.messages, persistedStateRevision, assistantDraftRevision];
@@ -23569,8 +23604,15 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			session.learnerState = setLearnerStateMode(session.learnerState, store.settings.learningMode ? "learning" : "answer");
 			store.sessions[session.id] = session;
 			await saveStore(store, { sessions: [session] });
-			uiState = createEmptyState(session, store.settings);
-			uiState.messages = buildConversationMessages(session.messages);
+			const nextState = createEmptyState(session, store.settings);
+			if (activeRequest?.answered) {
+				// The answer on screen, and the steps it is recorded with, are only
+				// in the UI state until its request ends.
+				await publishState({ learnerState: nextState.learnerState, preferences: nextState.preferences });
+			} else {
+				uiState = nextState;
+				uiState.messages = buildConversationMessages(session.messages);
+			}
 			if (!wasDiagnosticsEnabled && store.settings.diagnosticsEnabled) {
 				void trackExtensionEvent("diagnostics_enabled", { result: "ok" }).catch(() => {});
 			}
@@ -23581,6 +23623,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		},
 
 		async signIn(request: any = {}) {
+			await endOfAnsweredRequest();
 			if (activeRequest) throw new Error("Wait for the current Onhand reply to finish before changing sign-in.");
 			const providerId = String(request.providerId || "").trim();
 			const provider = getBrowserOAuthProvider(providerId);
@@ -23630,6 +23673,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		},
 
 		async removeApiKey(providerId: string) {
+			await endOfAnsweredRequest();
 			if (activeRequest) throw new Error("Wait for the current Onhand reply to finish before changing API keys.");
 			const store = await loadStore();
 			const targetProviderId = normalizeProviderForAuthMode(String(providerId || store.settings.aiProvider || OPENAI_API_PROVIDER).trim(), "api-key", true);
@@ -23648,6 +23692,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		},
 
 		async signOut(providerId?: string) {
+			await endOfAnsweredRequest();
 			if (activeRequest) throw new Error("Wait for the current Onhand reply to finish before changing sign-in.");
 			const store = await loadStore();
 			const targetProviderId = String(providerId || store.settings.aiProvider || "").trim();
@@ -23699,6 +23744,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		},
 
 		async getSessionReplay(sessionId?: string) {
+			await endOfAnsweredRequest();
 			const store = await loadStore();
 			const targetSessionId = String(sessionId || store.currentSessionId || "").trim();
 			const session = await readWholeSession(store, targetSessionId);
@@ -23723,6 +23769,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		},
 
 		async exportSessionNotes(sessionId?: string) {
+			await endOfAnsweredRequest();
 			const store = await loadStore();
 			const targetSessionId = String(sessionId || store.currentSessionId || "").trim();
 			const session = await readWholeSession(store, targetSessionId);
@@ -23970,6 +24017,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		},
 
 		async submitPrompt(request: any) {
+			await endOfAnsweredRequest();
 			if (activeRequest || activeAgent || submissionInProgress || sessionTransitionInProgress) throw new Error("Onhand is already responding. Please wait for the current reply to finish.");
 			submissionInProgress = true;
 			try {

@@ -95654,6 +95654,7 @@ function shouldCaptureVisualRegionForPdfSelectionFallback(prompt, details) {
   if (!details || !promptReferencesVisiblePdfSelectionOrPage(prompt) || !browserContextLooksLikePdf(details)) return false;
   const selectionText = getSelectionText(details.selection);
   if (pdfSelectionReaderShouldUseOnhandViewer(details.selection)) return false;
+  if (!selectionText && details.selection?.viewer === "onhand-pdf-viewer") return false;
   if (promptAsksAboutPdfPagePosition(prompt)) {
     return !getSelectionPageNumber(details.selection);
   }
@@ -100140,6 +100141,7 @@ function createOnhandBrowserRuntime(host) {
   let sidebarHistoryInputs = null;
   let persistedStateRevision = 0;
   let assistantDraftRevision = 0;
+  let sidebarToldOfChange = false;
   let dueReviewRevision = 0;
   const DUE_REVIEW_CACHE_TTL_MS = 6e4;
   let dueReviewCache = null;
@@ -100152,7 +100154,11 @@ function createOnhandBrowserRuntime(host) {
   let activeRequest = null;
   let submissionInProgress = false;
   let sessionTransitionInProgress = false;
+  async function endOfAnsweredRequest() {
+    while (activeRequest?.answered) await new Promise((resolve) => setTimeout(resolve, 10));
+  }
   async function runSessionTransition(run) {
+    await endOfAnsweredRequest();
     if (activeRequest || activeAgent || submissionInProgress || sessionTransitionInProgress) {
       throw new Error("Wait for the current Onhand operation to finish before changing sessions.");
     }
@@ -100982,6 +100988,11 @@ function createOnhandBrowserRuntime(host) {
     uiState.messages = buildConversationMessages(session.messages);
     return uiState;
   }
+  function tellSidebarOfChange(now = false) {
+    if (sidebarToldOfChange && !now) return;
+    sidebarToldOfChange = true;
+    host.onSidebarStateChanged?.({ now });
+  }
   async function publishState(partial = {}) {
     const state2 = await ensureUiState();
     uiState = {
@@ -100989,6 +101000,9 @@ function createOnhandBrowserRuntime(host) {
       ...partial,
       updatedAt: Date.now()
     };
+    if (Object.keys(partial).some((key) => key !== "status" || partial.status !== state2.status)) {
+      tellSidebarOfChange("activeRequestId" in partial && partial.activeRequestId !== state2.activeRequestId);
+    }
     return uiState;
   }
   function enrichLearningEventSource(session, event) {
@@ -101089,6 +101103,7 @@ function createOnhandBrowserRuntime(host) {
       };
     }
     if (input.operation === "begin") {
+      await endOfAnsweredRequest();
       if (activeRequest || activeAgent || submissionInProgress || sessionTransitionInProgress) throw new Error("Onhand is already responding.");
       if (!/^[0-9a-f-]{36}$/i.test(String(input.requestId || ""))) throw new Error("Invalid voice request ID.");
       const prompt = String(input.prompt || "Voice request").slice(0, 2e4);
@@ -102146,6 +102161,7 @@ function createOnhandBrowserRuntime(host) {
     Object.assign(message, extra);
     assistantDraftRevision += 1;
     uiState.updatedAt = Date.now();
+    tellSidebarOfChange(extra.pending === false);
   }
   function blankSupersededAssistantDraft(requestId) {
     const message = uiState?.messages?.find((entry) => entry.id === `assistant:${requestId}`);
@@ -102163,6 +102179,7 @@ function createOnhandBrowserRuntime(host) {
       uiState.activities.push(activity);
     }
     uiState.updatedAt = Date.now();
+    tellSidebarOfChange();
   }
   function toolTraceKey(toolCallId, toolName2) {
     return `${toolCallId || toolName2 || "tool"}:${toolName2 || "tool"}`;
@@ -102617,6 +102634,7 @@ ${notice}` : text;
       status: "Starting Onhand...",
       activeRequestId: requestId
     };
+    tellSidebarOfChange(true);
   }
   async function finalizeRequest(session, requestId, error2 = null, messagesOverride = null) {
     if (!activeRequest || activeRequest.id !== requestId) return;
@@ -102837,6 +102855,8 @@ ${notice}` : text;
     }
     const reply = buildFinalAssistantReply(assistantText, finalError, activeRequest);
     updateAssistantDraft(requestId, reply, { pending: false, error: Boolean(finalError) });
+    activeRequest.answered = true;
+    await publishState({ answeredRequestId: requestId });
     const uncitedMarkRemovals = !finalError && !activeRequest.aborted ? collectUncitedTurnMarkRemovals(activeRequest, reply) : [];
     if (uncitedMarkRemovals.length) {
       const removedIds = new Set(uncitedMarkRemovals.flatMap((entry) => entry.annotationIds));
@@ -105261,6 +105281,7 @@ ${requestHeldText(request2, tab)}`);
       return await addFreeTierUsage();
     },
     async getSidebarState(params = {}) {
+      sidebarToldOfChange = false;
       await notePanelSeen(typeof params.now === "number" ? params.now : Date.now());
       const state2 = await getPublicState(params);
       const inputs = [state2.currentSession?.sessionId, state2.turns, state2.messages, persistedStateRevision, assistantDraftRevision];
@@ -105572,8 +105593,13 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
       session.learnerState = setLearnerStateMode(session.learnerState, store2.settings.learningMode ? "learning" : "answer");
       store2.sessions[session.id] = session;
       await saveStore(store2, { sessions: [session] });
-      uiState = createEmptyState(session, store2.settings);
-      uiState.messages = buildConversationMessages(session.messages);
+      const nextState = createEmptyState(session, store2.settings);
+      if (activeRequest?.answered) {
+        await publishState({ learnerState: nextState.learnerState, preferences: nextState.preferences });
+      } else {
+        uiState = nextState;
+        uiState.messages = buildConversationMessages(session.messages);
+      }
       if (!wasDiagnosticsEnabled && store2.settings.diagnosticsEnabled) {
         void trackExtensionEvent("diagnostics_enabled", { result: "ok" }).catch(() => {
         });
@@ -105585,6 +105611,7 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
       return await getPublicSettings();
     },
     async signIn(request2 = {}) {
+      await endOfAnsweredRequest();
       if (activeRequest) throw new Error("Wait for the current Onhand reply to finish before changing sign-in.");
       const providerId = String(request2.providerId || "").trim();
       const provider2 = getBrowserOAuthProvider(providerId);
@@ -105632,6 +105659,7 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
       return validateProviderApiKey(providerId, apiKey);
     },
     async removeApiKey(providerId) {
+      await endOfAnsweredRequest();
       if (activeRequest) throw new Error("Wait for the current Onhand reply to finish before changing API keys.");
       const store2 = await loadStore();
       const targetProviderId = normalizeProviderForAuthMode(String(providerId || store2.settings.aiProvider || OPENAI_API_PROVIDER).trim(), "api-key", true);
@@ -105649,6 +105677,7 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
       return await getPublicSettings();
     },
     async signOut(providerId) {
+      await endOfAnsweredRequest();
       if (activeRequest) throw new Error("Wait for the current Onhand reply to finish before changing sign-in.");
       const store2 = await loadStore();
       const targetProviderId = String(providerId || store2.settings.aiProvider || "").trim();
@@ -105696,6 +105725,7 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
       };
     },
     async getSessionReplay(sessionId) {
+      await endOfAnsweredRequest();
       const store2 = await loadStore();
       const targetSessionId = String(sessionId || store2.currentSessionId || "").trim();
       const session = await readWholeSession(store2, targetSessionId);
@@ -105719,6 +105749,7 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
       };
     },
     async exportSessionNotes(sessionId) {
+      await endOfAnsweredRequest();
       const store2 = await loadStore();
       const targetSessionId = String(sessionId || store2.currentSessionId || "").trim();
       const session = await readWholeSession(store2, targetSessionId);
@@ -105931,6 +105962,7 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
       });
     },
     async submitPrompt(request2) {
+      await endOfAnsweredRequest();
       if (activeRequest || activeAgent || submissionInProgress || sessionTransitionInProgress) throw new Error("Onhand is already responding. Please wait for the current reply to finish.");
       submissionInProgress = true;
       try {
