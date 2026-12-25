@@ -4686,12 +4686,11 @@ const EARLIER_PAGE_CHECK_MARK_LIMIT = 40;
 const STILL_SHOWN_ITEMS_PER_QUESTION = 60;
 // How a restore waits for text that a page loads late (lookForLateText): it looks
 // "every" so many milliseconds, "quiet" times without new text, "more" times once
-// some has come. "steady" and "opened" are for a page opened a moment ago
-// (YOUNG_PAGE_MS), before it is scrolled and when nothing at all was found;
-// "place" is for each place of a scroll, up to LATE_TEXT_LOOKS_PER_PAGE. Looks are
-// counted, not timed: a slow computer gets as many as a fast one.
+// some has come. "place" is for each place of a scroll, up to
+// LATE_TEXT_LOOKS_PER_PAGE, and before the scroll on a page opened a moment ago
+// (YOUNG_PAGE_MS); "opened" is for such a page when nothing at all was found. Looks
+// are counted, not timed: a slow computer gets as many as a fast one.
 const LATE_TEXT = {
-	steady: { every: 500, quiet: 3, more: 3 },
 	opened: { every: 500, quiet: 16, more: 16 },
 	place: { every: 150, quiet: 10, more: 2 },
 };
@@ -21736,7 +21735,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				// Held at the last look too, and could not be marked: it may only have
 				// been waiting to be shown. One wording is enough to tell.
 				if (!firstLook && !tries.length && here.length) tries.push(here[0]);
-				entry.held = new Set([...here, ...entry.around.filter((text) => held.get(text))]);
+				entry.held = new Set([...entry.wordings, ...entry.around].filter((text) => held.get(text)));
 				entry.pairsHeld = pairsHeld;
 				since = Date.now();
 				const skip = (wording: string) => frameOnly.has(wording) && waitedForFrames + Date.now() - since >= SILENT_FRAME_LIMIT_MS;
@@ -21824,7 +21823,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			// that this restore opened may also lead on to another page. Any other
 			// tab that shows another page by now is left alone.
 			const young = justOpened || page.age < YOUNG_PAGE_MS;
-			const first = young ? await lookForLateText(tabId, page, LATE_TEXT.steady, lookForAll, justOpened) : null;
+			const first = young ? await lookForLateText(tabId, page, LATE_TEXT.place, lookForAll, justOpened) : null;
 			const pageNow = async () => {
 				const now = await readPageText(tabId);
 				return now && (justOpened || now.opened === page.opened) ? now : null;

@@ -172,6 +172,12 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 		assert.ok(has(shown, TEXT[6]) && shown.some((text) => edited.includes(text.replace(/\.$/, ""))), `${shown}`);
 		assert.ok(took < 180_000, `it took ${took} ms and ${tries} tries`);
 	}
+	// The same frame, and the text comes late: a part that was only in doubt
+	// before is tried when the page has it.
+	{
+		const { shown } = await restore({ rows: (y, page) => ((page.scrolled ||= y > 0) ? [{ y: 2400, html: `<p>${TEXT[0]} New words.</p>` }] : [{ y: 5, html: "<p>Loading</p>" }]), frame: "unsure", marks: [{ text: `${TEXT[0]} ${LOST}` }] });
+		assert.ok(shown.length === 1 && TEXT[0].includes(shown[0].replace(/\.$/, "")) && shown[0].length > 60, `${shown}`);
+	}
 	// Marks in a frame, and nobody can say whether they are still there. The last
 	// one is put back where it was found. The other is not called restored.
 	for (const frame of ["unsure", "silent"]) {
