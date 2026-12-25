@@ -9,6 +9,9 @@
 //
 // The fixture also mixes page sizes so grid alignment cannot accidentally test
 // only the widest page. No model calls or personal/local PDF files are needed.
+//
+// A second generated PDF has many pages of text and no pictures: a zoom may lay
+// out the text of the pages in view, not of every page.
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
@@ -155,6 +158,31 @@ function generateScannedPdf() {
 	xref += `trailer\n<< /Size 10 /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
 	chunks.push(Buffer.from(xref, "latin1"));
 	return Buffer.concat(chunks);
+}
+
+const TEXT_PAGES = 40;
+const TEXT_LINES = 40;
+const textLine = (pageNumber, line) => `Page ${pageNumber} line ${line} holds words that a zoom need not lay out again`;
+
+function generateTextPdf() {
+	const objects = ["<< /Type /Catalog /Pages 2 0 R >>", "", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"];
+	const kids = [];
+	for (let pageNumber = 1; pageNumber <= TEXT_PAGES; pageNumber += 1) {
+		const lines = Array.from({ length: TEXT_LINES }, (_, line) => `BT /F1 11 Tf 60 ${740 - line * 17} Td (${textLine(pageNumber, line + 1)}) Tj ET`).join("\n");
+		objects.push(`<< /Length ${lines.length} >>\nstream\n${lines}\nendstream`);
+		objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${objects.length} 0 R >>`);
+		kids.push(`${objects.length} 0 R`);
+	}
+	objects[1] = `<< /Type /Pages /Kids [${kids.join(" ")}] /Count ${kids.length} >>`;
+	let pdf = "%PDF-1.7\n";
+	const offsets = objects.map((body, index) => {
+		const offset = pdf.length;
+		pdf += `${index + 1} 0 obj\n${body}\nendobj\n`;
+		return offset;
+	});
+	const xref = pdf.length;
+	pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.map((offset) => `${String(offset).padStart(10, "0")} 00000 n \n`).join("")}`;
+	return Buffer.from(`${pdf}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`, "latin1");
 }
 
 function connect(url) {
@@ -477,6 +505,90 @@ async function assertAnnotationsDuringSharpening(viewer) {
 	console.log("Real PDF annotation edits during sharpening: PASS");
 }
 
+// How many elements were restyled, and how many boxes laid out, while an action
+// ran: the browser's own counts, which do not depend on how busy the machine is.
+async function countLayoutWork(viewer, action) {
+	const byProcess = new Map();
+	let finish;
+	const finished = new Promise((resolve) => { finish = resolve; });
+	const listen = (raw) => {
+		const { method, params } = JSON.parse(raw);
+		if (method === "Tracing.tracingComplete") finish();
+		if (method !== "Tracing.dataCollected") return;
+		for (const { pid, name, args } of params.value) {
+			if (name !== "Layout" && name !== "UpdateLayoutTree") continue;
+			const counts = byProcess.get(pid) || { restyled: 0, laidOut: 0 };
+			counts.restyled += Number(args?.elementCount) || 0;
+			counts.laidOut += Number(args?.beginData?.dirtyObjects) || 0;
+			byProcess.set(pid, counts);
+		}
+	};
+	viewer.cdp.ws.on("message", listen);
+	try {
+		await viewer.cdp.send("Tracing.start", { transferMode: "ReportEvents", traceConfig: { includedCategories: ["devtools.timeline"], excludedCategories: ["*"] } });
+		await action();
+		await viewer.cdp.send("Tracing.end");
+		await finished;
+	} finally {
+		viewer.cdp.ws.off("message", listen);
+	}
+	return [...byProcess.values()].sort((left, right) => right.laidOut - left.laidOut)[0] || { restyled: 0, laidOut: 0 };
+}
+
+// A zoom used to lay out the text of every page again, which held a 900-page
+// PDF still for two seconds.
+async function assertZoomLaysOutNearPages(viewer) {
+	const farPage = TEXT_PAGES - 5;
+	const runs = TEXT_PAGES * TEXT_LINES;
+	await waitForViewerCondition(viewer,
+		`document.querySelector('#onhand-pdf-status')?.textContent === 'Ready' && document.querySelectorAll('.textLayer[data-onhand-pdf-text-ready="true"]').length === ${TEXT_PAGES}`,
+		"every page of the text PDF should have its text");
+	assert.equal(await viewer.evaluate(`document.querySelectorAll('.textLayer span').length`), runs, "the text PDF should have one run of text for each line");
+	// Where a line sits, as shares of its page: the page's picture is stretched by
+	// the zoom, so its text has to keep the same place.
+	const readLine = async (pageNumber) => JSON.parse(await viewer.evaluate(`(() => {
+		const page = document.querySelector('.page[data-page-number="${pageNumber}"]');
+		const span = [...page.querySelectorAll('.textLayer span')].at(-1);
+		const [outer, inner] = [page, span].map((element) => element.getBoundingClientRect());
+		return JSON.stringify({ pageWidth: outer.width, right: (inner.right - outer.left) / outer.width, bottom: (inner.bottom - outer.top) / outer.height });
+	})()`));
+	const zoomIn = async () => {
+		const { pageWidth } = await readLine(1);
+		await viewer.evaluate(`document.querySelector('#onhand-pdf-zoom-in').click()`);
+		await waitForViewerCondition(viewer,
+			`document.querySelector('.page').getBoundingClientRect().width > ${pageWidth} && document.querySelector('#viewer').style.transform === 'none' && document.querySelector('#onhand-pdf-status').textContent === 'Ready'`,
+			"the zoom should settle");
+	};
+	const before = [await readLine(1), await readLine(farPage)];
+	const work = await countLayoutWork(viewer, zoomIn);
+	await zoomIn();
+	const after = [await readLine(1), await readLine(farPage)];
+	log("text zoom", { runs, work, before, after });
+	assert.ok(work.laidOut > 0 && work.restyled > 0, "the trace should have seen the zoom");
+	assert.ok(work.laidOut < runs / 2 && work.restyled < runs / 2, `a zoom should not lay out the text of every page: ${work.laidOut} boxes laid out and ${work.restyled} elements restyled, for ${runs} runs of text`);
+	for (const [index, name] of ["the page in view", "a page far away"].entries()) {
+		for (const edge of ["right", "bottom"]) {
+			const moved = Math.abs(after[index][edge] - before[index][edge]) * after[index].pageWidth;
+			assert.ok(moved < 2, `${name}: the zoom should keep the text on its picture (${edge} edge moved ${moved.toFixed(2)}px)`);
+		}
+	}
+
+	// A mark on the page far away is measured on text laid out at this zoom.
+	const quote = textLine(farPage, 7);
+	const mark = await pdfToolkit(viewer, "highlightText", [quote, { pdfAnchor: { pageNumber: farPage } }]);
+	const placed = JSON.parse(await viewer.evaluate(`(() => {
+		const page = document.querySelector('.page[data-page-number="${farPage}"]');
+		const span = [...page.querySelectorAll('.textLayer span')].find((element) => element.textContent === ${JSON.stringify(quote)});
+		const [text, box] = [span, document.querySelector('[data-onhand-annotation-id="${mark.annotationId}"]')].map((element) => element.getBoundingClientRect());
+		return JSON.stringify({ off: ['left', 'top', 'right', 'bottom'].map((edge) => Math.abs(text[edge] - box[edge])), inView: box.top > 0 && box.bottom < innerHeight,
+			fontSize: Number.parseFloat(getComputedStyle(span).fontSize), pageWidth: page.getBoundingClientRect().width });
+	})()`));
+	assert.ok(Math.max(...placed.off) < 1, `a mark after a zoom should cover its words (off by ${placed.off.map((value) => value.toFixed(2)).join(", ")}px)`);
+	assert.ok(placed.inView, "and the viewer should go to it");
+	assert.ok(Math.abs(placed.fontSize / placed.pageWidth - 11 / 612) < 0.0005, `the text under a mark should be laid out at the current zoom (font size ${placed.fontSize}px on a page ${placed.pageWidth}px wide)`);
+	console.log(`Real PDF zoom over ${TEXT_PAGES} pages of text: PASS (${work.laidOut} boxes laid out, ${work.restyled} elements restyled, for ${runs} runs of text)`);
+}
+
 async function main() {
 	if (!findBrowser()) {
 		console.log("Real PDF zoom regressions: SKIP (no Chromium/Helium binary found; set ONHAND_TEST_BROWSER)");
@@ -484,23 +596,25 @@ async function main() {
 	}
 	const fixture = generateScannedPdf();
 	assert.ok(fixture.length > 250_000, "scan fixture should contain a substantial raster image");
+	const fixtures = { "/scanned-mixed-pages.pdf": fixture, "/many-text-pages.pdf": generateTextPdf() };
 	const fixtureServer = http.createServer((request, response) => {
-		if ((request.url || "").startsWith("/scanned-mixed-pages.pdf")) {
-			response.writeHead(200, { "Content-Type": "application/pdf", "Content-Length": fixture.length, "Cache-Control": "no-store" });
-			response.end(fixture);
+		const body = fixtures[new URL(request.url || "/", "http://localhost").pathname];
+		if (body) {
+			response.writeHead(200, { "Content-Type": "application/pdf", "Content-Length": body.length, "Cache-Control": "no-store" });
+			response.end(body);
 			return;
 		}
 		response.writeHead(404);
 		response.end();
 	});
 	await new Promise((resolve) => fixtureServer.listen(0, "127.0.0.1", resolve));
-	const fixtureUrl = `http://127.0.0.1:${fixtureServer.address().port}/scanned-mixed-pages.pdf`;
+	const fixtureOrigin = `http://127.0.0.1:${fixtureServer.address().port}`;
 	const profile = await mkdtemp(join(tmpdir(), "onhand-pdf-zoom-"));
 	const port = await pickAvailablePort();
 	const browser = launchBrowser(profile, port);
 	let viewer = null;
 	try {
-		viewer = await openViewer(port, fixtureUrl);
+		viewer = await openViewer(port, `${fixtureOrigin}/scanned-mixed-pages.pdf`);
 		const ready = await waitForViewer(viewer);
 		log("viewer ready", ready);
 		await assertAnnotationsDuringSharpening(viewer);
@@ -512,6 +626,9 @@ async function main() {
 		// landed half a scrollbar off. Force a classic scrollbar so this runs everywhere.
 		await viewer.evaluate(`(() => { const style = document.createElement('style'); style.textContent = '::-webkit-scrollbar { width: 15px; background: #ccc; } ::-webkit-scrollbar-thumb { background: #888; }'; document.head.appendChild(style); document.documentElement.style.overflowY = 'scroll'; return document.documentElement.clientWidth < innerWidth; })()`);
 		const scrollbarCentered = await assertCenteredZoom(viewer, 1);
+		viewer.cdp.close();
+		viewer = await openViewer(port, `${fixtureOrigin}/many-text-pages.pdf`);
+		await assertZoomLaysOutNearPages(viewer);
 		console.log("Real PDF zoom regressions: PASS");
 		console.log(`Fixture: full-page raster image, mixed page sizes, ${Math.round(fixture.length / 1024)} KiB`);
 		console.log(

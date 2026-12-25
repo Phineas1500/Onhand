@@ -206,7 +206,7 @@ async function assertUnrenderedPagesKeepTextWithoutBeingWalked() {
 			};
 		} },
 	};
-	const viewer = loadFunctions(["normalizeText", "getPdfPages", "getPageNumber", "isPendingPage", "textFromPdfTextItems", "waitForToolkitIdle", "renderPageTextOnly", "fillPendingPageText"], dependencies);
+	const viewer = loadFunctions(["normalizeText", "getPdfPages", "getPageNumber", "isPendingPage", "textFromPdfTextItems", "waitForToolkitIdle", "createTextLayer", "renderPageTextOnly", "fillPendingPageText"], dependencies);
 	// Page 2 is rendering in full: its render builds the text itself.
 	pageRenderPromises.set(2, Promise.resolve());
 	await viewer.fillPendingPageText(1);
@@ -581,6 +581,7 @@ async function assertCitationAndHighlightSearchSurvivePageFailures() {
 	assert.deepEqual(failedPageNumbers, [2]);
 	let textLayerVerdict = async () => ({ likelyScanned: false });
 	const highlightViewer = loadFunctions(["pdfHighlightText", "findNearPdfTextMatch"], {
+		layOutPageText() {},
 		...dependencies, ...viewer, normalizePdfRegionRect: () => null, pdfAnchorPageNumber: () => null,
 		visibleEnough: () => false, window: { innerHeight: 600 },
 		describePdfTextLayer: () => textLayerVerdict(), PDF_SCAN_MISS_NOTE: constant("PDF_SCAN_MISS_NOTE"),
@@ -1110,6 +1111,29 @@ function assertPdfPagesSlideForOneNoteColumn() {
 	} finally { dom.window.close(); }
 }
 
+// A new --scale-factor lays a page's text out again, so a zoom must not hand one
+// to every page: a 900-page PDF stood still for two seconds. How much the browser
+// really lays out is counted in run-real-pdf-zoom-regressions.mjs.
+function assertZoomStretchesTextLayers() {
+	const { document } = new JSDOM('<main id="viewer"><section class="page" style="width: 600px; height: 800px"></section><section class="page" style="width: 600px; height: 800px"></section><section class="page" style="width: 600px; height: 800px"></section></main>').window;
+	const viewer = document.querySelector("#viewer");
+	const pages = [...viewer.children];
+	const zoom = loadFunctions(["hasTransientZoom", "centeredTransientZoomAnchor", "commitTransientZoom", "createTextLayer", "scaleTextLayerForZoom", "layOutPageText"], {
+		document, viewer, window: { scrollX: 0, scrollY: 0 }, currentScale: 1.5, committedScale: 1, transientZoomAnchor: null, transientZoomGeometry: null, transientZoomCentersHorizontally: false, transientZoomScroll: null,
+		getPdfPages: () => pages, scaleAnnotationLayerForZoom() {}, restoreZoomAnchor() {},
+	});
+	// The second page's text was laid out two zooms ago; the third has none yet.
+	pages[0].append(zoom.createTextLayer(1));
+	pages[1].append(zoom.createTextLayer(0.75));
+	const state = () => pages.slice(0, 2).map((page) => [page.firstElementChild.style.getPropertyValue("--scale-factor"), page.firstElementChild.style.transform]);
+	zoom.commitTransientZoom();
+	assert.deepEqual(pages.map((page) => page.style.width), ["900px", "900px", "900px"], "every page takes the new size");
+	assert.deepEqual(state(), [["1", "scale(1.5)"], ["0.75", "scale(2)"]], "a page's text keeps the scale it was laid out at and is stretched over its page");
+	assert.equal(viewer.style.getPropertyValue("--scale-factor"), "", "no scale is set for all pages at once");
+	for (const page of pages) zoom.layOutPageText(page);
+	assert.deepEqual(state(), [["1.5", "scale(1)"], ["1.5", "scale(1)"]], "a page about to be read or marked is laid out at the current scale");
+}
+
 // A window resize refits through a zoom preview. A citation jump during the
 // preview must survive the commit instead of snapping back to where the
 // preview began (the "citation 2 reaches its PDF note" CI flake).
@@ -1258,6 +1282,7 @@ function assertSelectionStaysNearThePointerInBlankSpace() {
 }
 
 assertZoomCommitKeepsScrollFromPreview();
+assertZoomStretchesTextLayers();
 assertSelectionStaysNearThePointerInBlankSpace();
 assertNarrowPdfNotesFoldToTabs();
 assertPdfPagesSlideForOneNoteColumn();

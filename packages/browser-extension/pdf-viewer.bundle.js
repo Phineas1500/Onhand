@@ -25399,9 +25399,9 @@ function commitTransientZoom() {
       if (width > 0) pageElement.style.width = `${width}px`;
       if (height > 0) pageElement.style.height = `${height}px`;
       scaleAnnotationLayerForZoom(pageElement, currentScale);
+      scaleTextLayerForZoom(pageElement, currentScale);
     }
     committedScale = currentScale;
-    viewer.style.setProperty("--scale-factor", String(committedScale));
   }
   viewer.style.transform = "none";
   viewer.style.transformOrigin = "0 0";
@@ -25833,6 +25833,26 @@ function scaleAnnotationLayerForZoom(page, nextScale) {
   const ratio = nextScale / Math.max(1e-3, coordinateScale);
   layer.style.transform = Math.abs(ratio - 1) < 1e-3 ? "none" : `scale(${ratio})`;
 }
+function createTextLayer(scale) {
+  const textLayer = document.createElement("div");
+  textLayer.className = "textLayer";
+  textLayer.setAttribute("data-onhand-pdf-text-layer", "true");
+  textLayer.style.setProperty("--scale-factor", String(scale));
+  textLayer.style.transform = "scale(1)";
+  return textLayer;
+}
+function scaleTextLayerForZoom(page, nextScale) {
+  const textLayer = page.querySelector(".textLayer");
+  if (!textLayer) return;
+  const layoutScale = Number(textLayer.style.getPropertyValue("--scale-factor")) || nextScale;
+  textLayer.style.transform = `scale(${nextScale / layoutScale})`;
+}
+function layOutPageText(page) {
+  const textLayer = page.querySelector(".textLayer");
+  if (!textLayer || textLayer.style.getPropertyValue("--scale-factor") === String(committedScale)) return;
+  textLayer.style.setProperty("--scale-factor", String(committedScale));
+  textLayer.style.transform = "scale(1)";
+}
 var textMeasureCanvas = null;
 function getTextMeasureContext() {
   if (!textMeasureCanvas) textMeasureCanvas = document.createElement("canvas");
@@ -26173,6 +26193,7 @@ async function pdfHighlightText(query, options = {}) {
     if (!textLayer2) return null;
     const match = nearMatch || findMappedTextRange(textLayer2, rawQuery, occurrence, options.pdfAnchor?.textQuote);
     if (!match) return null;
+    layOutPageText(page);
     const rects = rangeRectsForPage(match.range, page);
     if (!rects.length) return null;
     const union = unionRects(rects);
@@ -28333,9 +28354,7 @@ async function renderPageContent(pageElement, pageNumber, sequence) {
   const needsTextLayer = textLayer?.getAttribute("data-onhand-pdf-text-ready") !== "true";
   if (needsTextLayer) {
     textLayer?.remove();
-    textLayer = document.createElement("div");
-    textLayer.className = "textLayer";
-    textLayer.setAttribute("data-onhand-pdf-text-layer", "true");
+    textLayer = createTextLayer(renderScale);
     pageElement.append(textLayer);
   }
   await page.render({
@@ -28595,9 +28614,7 @@ async function renderPageTextOnly(pageElement, pageNumber, sequence) {
   if (sequence !== renderSequence) return;
   if (!pageTextContentCache.has(pageNumber)) pageTextContentCache.set(pageNumber, textFromPdfTextItems(content.items));
   if (hasText()) return;
-  const textLayer = document.createElement("div");
-  textLayer.className = "textLayer";
-  textLayer.setAttribute("data-onhand-pdf-text-layer", "true");
+  const textLayer = createTextLayer(committedScale);
   pageElement.append(textLayer);
   await new __webpack_exports__TextLayer({ textContentSource: content, container: textLayer, viewport: page.getViewport({ scale: committedScale }) }).render();
   if (sequence !== renderSequence || !textLayer.isConnected) return;
@@ -28703,7 +28720,9 @@ function pagesNearViewport() {
   return (visible.length ? visible : ordered).slice(0, 2);
 }
 async function renderSharpPagesNearViewport(sequence = renderSequence, expectedZoomRevision = zoomRevision) {
-  for (const pageElement of pagesNearViewport()) {
+  const nearPages = pagesNearViewport();
+  for (const pageElement of nearPages) layOutPageText(pageElement);
+  for (const pageElement of nearPages) {
     if (sequence !== renderSequence || expectedZoomRevision !== zoomRevision) return;
     const pageNumber = getPageNumber(pageElement);
     if (!pageNumber) continue;
@@ -28789,7 +28808,6 @@ async function loadPdf() {
   setCurrentPageNumber(initialPageNumber);
   currentScale = await computeFitScale(initialPageNumber);
   committedScale = currentScale;
-  viewer.style.setProperty("--scale-factor", String(committedScale));
   updateZoomControls();
   lastFitRenderWidth = viewer.clientWidth;
   await renderDocument();

@@ -474,9 +474,9 @@ function commitTransientZoom() {
 			if (width > 0) pageElement.style.width = `${width}px`;
 			if (height > 0) pageElement.style.height = `${height}px`;
 			scaleAnnotationLayerForZoom(pageElement, currentScale);
+			scaleTextLayerForZoom(pageElement, currentScale);
 		}
 		committedScale = currentScale;
-		viewer.style.setProperty("--scale-factor", String(committedScale));
 	}
 	viewer.style.transform = "none";
 	viewer.style.transformOrigin = "0 0";
@@ -1013,6 +1013,34 @@ function scaleAnnotationLayerForZoom(page: HTMLElement, nextScale: number) {
 	layer.style.transform = Math.abs(ratio - 1) < 0.001 ? "none" : `scale(${ratio})`;
 }
 
+// PDF.js gives every run of text a font size worked out from --scale-factor, so
+// a new value lays the whole page's text out again. Done to every page, a zoom
+// held a 900-page PDF still for two seconds. So a text layer keeps the scale it
+// was laid out at and is stretched to the new one, as a page's image is, and
+// only the pages in view, or about to be measured, are laid out again.
+function createTextLayer(scale: number) {
+	const textLayer = document.createElement("div");
+	textLayer.className = "textLayer";
+	textLayer.setAttribute("data-onhand-pdf-text-layer", "true");
+	textLayer.style.setProperty("--scale-factor", String(scale));
+	textLayer.style.transform = "scale(1)";
+	return textLayer;
+}
+
+function scaleTextLayerForZoom(page: HTMLElement, nextScale: number) {
+	const textLayer = page.querySelector<HTMLElement>(".textLayer");
+	if (!textLayer) return;
+	const layoutScale = Number(textLayer.style.getPropertyValue("--scale-factor")) || nextScale;
+	textLayer.style.transform = `scale(${nextScale / layoutScale})`;
+}
+
+function layOutPageText(page: HTMLElement) {
+	const textLayer = page.querySelector<HTMLElement>(".textLayer");
+	if (!textLayer || textLayer.style.getPropertyValue("--scale-factor") === String(committedScale)) return;
+	textLayer.style.setProperty("--scale-factor", String(committedScale));
+	textLayer.style.transform = "scale(1)";
+}
+
 let textMeasureCanvas: HTMLCanvasElement | null = null;
 
 function getTextMeasureContext() {
@@ -1396,6 +1424,7 @@ async function pdfHighlightText(query: string, options: Record<string, any> = {}
 		if (!textLayer) return null;
 		const match = nearMatch || findMappedTextRange(textLayer, rawQuery, occurrence, options.pdfAnchor?.textQuote);
 		if (!match) return null;
+		layOutPageText(page);
 		const rects = rangeRectsForPage(match.range, page);
 		if (!rects.length) return null;
 		const union = unionRects(rects);
@@ -3947,9 +3976,7 @@ async function renderPageContent(pageElement: HTMLElement, pageNumber: number, s
 	const needsTextLayer = textLayer?.getAttribute("data-onhand-pdf-text-ready") !== "true";
 	if (needsTextLayer) {
 		textLayer?.remove();
-		textLayer = document.createElement("div");
-		textLayer.className = "textLayer";
-		textLayer.setAttribute("data-onhand-pdf-text-layer", "true");
+		textLayer = createTextLayer(renderScale);
 		// TextLayer needs a live container while it builds. The old canvas can
 		// stay visible, so a crisp zoom pass never blanks an already-rendered page.
 		pageElement.append(textLayer);
@@ -4293,9 +4320,7 @@ async function renderPageTextOnly(pageElement: HTMLElement, pageNumber: number, 
 	if (!pageTextContentCache.has(pageNumber)) pageTextContentCache.set(pageNumber, textFromPdfTextItems(content.items));
 	// A full render that began meanwhile builds the page's text itself.
 	if (hasText()) return;
-	const textLayer = document.createElement("div");
-	textLayer.className = "textLayer";
-	textLayer.setAttribute("data-onhand-pdf-text-layer", "true");
+	const textLayer = createTextLayer(committedScale);
 	pageElement.append(textLayer);
 	await new TextLayer({ textContentSource: content, container: textLayer, viewport: page.getViewport({ scale: committedScale }) }).render();
 	if (sequence !== renderSequence || !textLayer.isConnected) return;
@@ -4421,7 +4446,9 @@ function pagesNearViewport() {
 }
 
 async function renderSharpPagesNearViewport(sequence = renderSequence, expectedZoomRevision = zoomRevision) {
-	for (const pageElement of pagesNearViewport()) {
+	const nearPages = pagesNearViewport();
+	for (const pageElement of nearPages) layOutPageText(pageElement);
+	for (const pageElement of nearPages) {
 		if (sequence !== renderSequence || expectedZoomRevision !== zoomRevision) return;
 		const pageNumber = getPageNumber(pageElement);
 		if (!pageNumber) continue;
@@ -4525,7 +4552,6 @@ async function loadPdf() {
 	setCurrentPageNumber(initialPageNumber);
 	currentScale = await computeFitScale(initialPageNumber);
 	committedScale = currentScale;
-	viewer.style.setProperty("--scale-factor", String(committedScale));
 	updateZoomControls();
 	lastFitRenderWidth = viewer.clientWidth;
 	await renderDocument();
