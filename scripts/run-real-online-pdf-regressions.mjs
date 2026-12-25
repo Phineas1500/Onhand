@@ -4,14 +4,14 @@
 // network-dependent, so keep it out of preflight, but run it before releases
 // when PDF behavior changed.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
+import { removeTestProfile, startTestBrowser, stopTestBrowser } from "./lib/test-browser.mjs";
 
 const EXT_DIR = fileURLToPath(new URL("../packages/browser-extension", import.meta.url));
 const EXT_ID_FALLBACK = "hpjpjeehgbloadhdidmecpijppodibim";
@@ -72,13 +72,6 @@ function findBrowser() {
 	return null;
 }
 
-function extraBrowserFlags() {
-	return String(process.env.ONHAND_TEST_BROWSER_FLAGS || "")
-		.split(/\s+/)
-		.map((flag) => flag.trim())
-		.filter(Boolean);
-}
-
 const log = (...args) => {
 	if (VERBOSE) console.log(...args);
 };
@@ -107,20 +100,18 @@ function pickAvailablePort() {
 function launchBrowser(profile, port) {
 	const browser = findBrowser();
 	if (!browser) throw new Error("No Chromium-based browser found. Set ONHAND_TEST_BROWSER.");
-	return spawn(
+	return startTestBrowser(
 		browser,
+		profile,
 		[
-			`--user-data-dir=${profile}`,
 			`--load-extension=${EXT_DIR}`,
 			`--disable-extensions-except=${EXT_DIR}`,
 			`--remote-debugging-port=${port}`,
 			"--no-first-run",
 			"--no-default-browser-check",
 			"--window-size=1280,1100",
-			...extraBrowserFlags(),
 			"about:blank",
 		],
-		{ stdio: "ignore", detached: false },
 	);
 }
 
@@ -430,10 +421,8 @@ async function run() {
 		for (const testCase of PDF_CASES) await runPdfCase(ctx, testCase);
 		return "passed";
 	} finally {
-		try {
-			child.kill("SIGKILL");
-		} catch {}
-		await rm(profile, { recursive: true, force: true }).catch(() => {});
+		await stopTestBrowser(child);
+		await removeTestProfile(profile);
 	}
 }
 

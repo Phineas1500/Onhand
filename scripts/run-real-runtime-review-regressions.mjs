@@ -1,10 +1,11 @@
 // Browser-native IndexedDB and runtime lifecycle regressions. Uses a disposable
 // extension profile and its bundled smoke model; no provider calls or personal data.
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { findBrowser, pickAvailablePort, launchBrowser, openContext } from "./run-real-browser-anchoring.mjs";
+import { removeTestProfile, stopTestBrowser } from "./lib/test-browser.mjs";
 
 async function runBrowserCases() {
 	const { createOnhandBrowserRuntime, __browserRuntimeTest: test } = await import(chrome.runtime.getURL("onhand-runtime.bundle.js"));
@@ -204,7 +205,6 @@ if (!findBrowser()) throw new Error("No Chromium browser found. Set ONHAND_TEST_
 const profile = await mkdtemp(join(tmpdir(), "onhand-runtime-review-"));
 let child, ctx;
 const timeout = setTimeout(() => {
-	child?.kill("SIGKILL");
 	console.error("Real-browser runtime review: FAIL (timeout)");
 	process.exit(1);
 }, 120000);
@@ -217,10 +217,6 @@ try {
 } finally {
 	clearTimeout(timeout);
 	ctx?.cdp.ws.close();
-	if (child && child.exitCode === null && child.signalCode === null) {
-		const exited = new Promise((r) => child.once("exit", r));
-		child.kill("SIGKILL");
-		await exited;
-	}
-	await rm(profile, { recursive: true, force: true });
+	await stopTestBrowser(child);
+	await removeTestProfile(profile);
 }

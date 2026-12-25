@@ -25,13 +25,13 @@
 import WebSocket from "ws";
 import http from "node:http";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { removeTestProfile, startTestBrowser, stopTestBrowser } from "./lib/test-browser.mjs";
 
 const EXT_DIR = fileURLToPath(new URL("../packages/browser-extension", import.meta.url));
 const CDP_PORT_OVERRIDE = process.env.ONHAND_TEST_CDP_PORT ? Number(process.env.ONHAND_TEST_CDP_PORT) : null;
@@ -49,13 +49,6 @@ const BROWSER_CANDIDATES = [
 function findBrowser() {
 	for (const candidate of BROWSER_CANDIDATES) if (existsSync(candidate)) return candidate;
 	return null;
-}
-
-function extraBrowserFlags() {
-	return String(process.env.ONHAND_TEST_BROWSER_FLAGS || "")
-		.split(/\s+/)
-		.map((flag) => flag.trim())
-		.filter(Boolean);
 }
 
 const stage = (label) => VERBOSE && console.log(`  [stage] ${label}`);
@@ -149,20 +142,18 @@ async function waitForCdp(port, timeoutMs = 20000) {
 }
 
 function launchBrowser(profile, port) {
-	return spawn(
+	return startTestBrowser(
 		findBrowser(),
+		profile,
 		[
-			`--user-data-dir=${profile}`,
 			`--load-extension=${EXT_DIR}`,
 			`--disable-extensions-except=${EXT_DIR}`,
 			`--remote-debugging-port=${port}`,
 			"--no-first-run",
 			"--no-default-browser-check",
 			"--window-size=1200,1000",
-			...extraBrowserFlags(),
 			"about:blank",
 		],
-		{ stdio: "ignore", detached: false },
 	);
 }
 
@@ -409,9 +400,7 @@ async function runAnchoringGroup(pdfUrl, profile, port) {
 		assert.deepEqual(chips, marks.map((mark, i) => [`[${i + 1}]`, `note:${mark.annotationId}`]), "live sidebar must keep repeated passages independently clickable");
 		console.log("Real-browser repeated citations and missing-note recovery: PASS");
 	} finally {
-		try {
-			child.kill("SIGKILL");
-		} catch {}
+		await stopTestBrowser(child);
 	}
 }
 
@@ -484,11 +473,8 @@ async function runRestoreCycleGroup(pdfUrl, profile, port) {
 		const seeded = await ctx.driverEval(seedExpression(pdfUrl));
 		assert.equal(seeded, "seeded", "session + artifact should seed into IndexedDB");
 	} finally {
-		try {
-			child.kill("SIGKILL");
-		} catch {}
+		await stopTestBrowser(child);
 	}
-	await delay(1500); // let the profile lock release before relaunch
 
 	// Phase 2: fresh service worker reads the seed from disk; restore it.
 	stage("restore phase 2: relaunch + restore");
@@ -516,9 +502,7 @@ async function runRestoreCycleGroup(pdfUrl, profile, port) {
 		assert.ok(gamma, "the restored highlight should match the seeded passage");
 		assert.ok(compact(gamma.prefix).includes("shows"), "restore should re-anchor on occurrence 3 via context, not the stored occurrence 1");
 	} finally {
-		try {
-			child.kill("SIGKILL");
-		} catch {}
+		await stopTestBrowser(child);
 	}
 }
 
@@ -598,11 +582,7 @@ async function runNativePdfClipboardGroup(pdfUrl, profile, port) {
 	} finally {
 		if (ctx) await ctx.sendMessage({ target: "offscreen", type: "offscreen:clipboard-write", text: clipboardFixture }).catch(() => {});
 		ctx?.cdp.ws.close();
-		if (child.exitCode === null && child.signalCode === null) {
-			const exited = new Promise((resolve) => child.once("exit", resolve));
-			child.kill("SIGKILL");
-			await exited;
-		}
+		await stopTestBrowser(child);
 	}
 }
 
@@ -640,8 +620,8 @@ async function run() {
 		return "passed";
 	} finally {
 		server.close();
-		await rm(anchoringProfile, { recursive: true, force: true }).catch(() => {});
-		await rm(restoreProfile, { recursive: true, force: true }).catch(() => {});
+		await removeTestProfile(anchoringProfile);
+		await removeTestProfile(restoreProfile);
 	}
 }
 
