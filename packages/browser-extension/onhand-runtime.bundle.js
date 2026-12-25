@@ -92082,6 +92082,11 @@ function joinAssistantTextBlocks(blocks = []) {
 function startAssistantDraftMessage(request2) {
   if (!request2 || typeof request2 !== "object") return;
   const blocks = Array.isArray(request2.replyBlocks) ? request2.replyBlocks : [];
+  if (request2.draftHidden) {
+    for (const block of blocks) {
+      if (block.contentIndex >= normalizeAssistantTextBlockIndex(request2.replyMessageBase)) block.shownText = sanitizeAssistantVisibleReply(block.text, request2);
+    }
+  }
   request2.replyMessageBase = blocks.length ? Math.max(...blocks.map((block) => normalizeAssistantTextBlockIndex(block?.contentIndex))) + 1 : 0;
 }
 function ensureAssistantDraftTextBlock(request2, contentIndex) {
@@ -92101,6 +92106,9 @@ function appendAssistantDraftTextDelta(request2, event) {
   block.text += String(event?.delta || "");
   request2.reply = joinAssistantTextBlocks(request2.replyBlocks);
   return request2.reply;
+}
+function shownAssistantDraftText(request2) {
+  return joinAssistantTextBlocks((Array.isArray(request2?.replyBlocks) ? request2.replyBlocks : []).map((block) => ({ ...block, text: block.shownText ?? block.text })));
 }
 function resetAssistantDraftText(request2) {
   if (!request2 || typeof request2 !== "object") return "";
@@ -92267,6 +92275,9 @@ function shouldRequireLearningWorkspaceEvidence(request2) {
   if (!pageContextLooksLikeProblemOnlyMaterial(request2) && !(Array.isArray(request2.attachments) && request2.attachments.length)) return false;
   if (!learningWorkspaceCandidateTabs(request2).length) return false;
   return !hasCompletedNonActiveWorkspaceRead(request2);
+}
+function learningAnswerLacksWorkspaceEvidence(request2) {
+  return request2?.source !== "live-responses" && !request2?.learningResearchPlan?.requiresWorkspaceResearch && shouldRequireLearningWorkspaceEvidence(request2);
 }
 function buildLearningWorkspaceEvidenceRetryPrompt(request2, assistantText) {
   const candidates = learningWorkspaceCandidateTabs(request2).slice(0, 6).map((tab) => `- tabId ${tab.id}: ${tab.title || "(untitled)"}${tab.url ? ` - ${tab.url}` : ""}`).join("\n");
@@ -92663,31 +92674,16 @@ function buildContentFilterFallbackReply(request2) {
   const notes = (request2.toolTraces || []).filter((trace) => trace?.state === "complete" && trace?.toolName === "browser_show_note").length;
   return `I marked ${ids.length} passage${ids.length === 1 ? "" : "s"} on the page${notes ? ` with ${notes} note${notes === 1 ? "" : "s"}` : ""}; they carry the answer. The model provider's content filter stopped the written summary, so it isn't shown here. ${ids.map((id) => `[[cite:${id}]]`).join("")}`;
 }
-function mayRequireOutsideSourceRetry(request2) {
-  if (!request2) return false;
-  if (promptAsksToCheckTruth(request2.displayPrompt)) return true;
-  return Boolean(request2.followsEarlierTurn) && !request2.learningMode && promptAsksForMoreDepth(request2.displayPrompt);
-}
-function shouldBufferAssistantDraftUntilSettled(request2) {
-  if (!request2) return false;
-  if (typeof request2.finalizeGateEligible !== "boolean") {
-    request2.finalizeGateEligible = isFinalizeGateEligibleRequest(request2);
-  }
-  if (request2.finalizeGateEligible) return true;
-  if (typeof request2.outsideSourceGateEligible !== "boolean") {
-    request2.outsideSourceGateEligible = mayRequireOutsideSourceRetry(request2);
-  }
-  if (request2.outsideSourceGateEligible) return true;
-  return hasCompletedToolTrace(request2, "browser_pdf_read_pages") && !promptForbidsPageChanges(request2.displayPrompt);
-}
 function draftListItemCount(text) {
   const withoutCode = String(text || "").replace(/```[\s\S]*?(?:```|$)/g, "");
   return withoutCode.split("\n").filter((line) => /^ {0,3}(?:\d{1,2}[.)]|[-*•])\s+\S/.test(line)).length;
 }
+var STRUCTURED_LIST_MARK_CAP = 6;
 function structuredListMarkFloor(request2, draftText) {
   if (!promptAsksForStructuredPageSourceMarker(request2?.displayPrompt)) return 0;
+  if (draftText === null) return STRUCTURED_LIST_MARK_CAP;
   const items = draftListItemCount(draftText);
-  return items >= 3 ? Math.min(6, Math.ceil(items / 2)) : 0;
+  return items >= 3 ? Math.min(STRUCTURED_LIST_MARK_CAP, Math.ceil(items / 2)) : 0;
 }
 function shouldRequirePageSourceMarkerRetry(request2, draftText = "") {
   if (!request2 || request2.aborted || request2.pageSourceMarkerRetry || request2.pdfAnchorRetry) return false;
@@ -92905,6 +92901,18 @@ ${truncateStructuredText(assistantText, 3e3)}` : "",
     pdfTraceText ? `Completed PDF context:
 ${pdfTraceText}` : ""
   ].filter(Boolean).join("\n\n");
+}
+var ANSWER_SEND_BACK_RULES = [
+  { retry: "citedSourceRetry", applies: shouldRequireCitedSourceRetry, status: "Opening the cited source...", buildPrompt: buildCitedSourceRetryPrompt },
+  { retry: "independentSourceRetry", applies: shouldRequireIndependentSourceRetry, status: "Checking another source...", buildPrompt: buildIndependentSourceRetryPrompt },
+  { retry: "moreDepthRetry", applies: shouldRequireMoreDepthRetry, status: "Looking for more...", buildPrompt: buildMoreDepthRetryPrompt },
+  { retry: "documentDepthRetry", applies: shouldRequireDocumentDepthRetry, status: "Reading further into the document...", buildPrompt: buildDocumentDepthRetryPrompt },
+  { retry: "pageSourceMarkerRetry", applies: shouldRequirePageSourceMarkerRetry, status: "Adding source marks...", buildPrompt: buildPageSourceMarkerRetryPrompt },
+  { retry: "pdfAnchorRetry", applies: shouldRequirePdfAnchorRetry, status: "Adding PDF source marks...", buildPrompt: buildPdfAnchorRetryPrompt }
+];
+function shouldBufferAssistantDraftUntilSettled(request2) {
+  if (!request2) return false;
+  return learningAnswerLacksWorkspaceEvidence(request2) || Boolean(missingToolToRetry(request2)) || ANSWER_SEND_BACK_RULES.some((rule) => rule.applies(request2, null));
 }
 function visibleReplyWordCount(value) {
   const words = String(value || "").trim().match(/\S+/g);
@@ -93600,6 +93608,14 @@ function missingToolRetryToolNamesForPrompt(toolName2, prompt, options = {}) {
     return textHasAny(text, /\b(artifact|capture state|save state|restore|session replay|saved page|list artifacts?)\b/) || explicitlyRequested ? ARTIFACT_TOOL_NAMES : [];
   }
   return [];
+}
+function missingToolToRetry(request2) {
+  if (!request2 || request2.aborted || request2.missingToolRetry) return null;
+  const trace = findMissingKnownBrowserToolTrace(request2);
+  if (!trace) return null;
+  const toolName2 = String(trace.toolName || "");
+  const toolNames = missingToolRetryToolNamesForPrompt(toolName2, String(request2.prompt || request2.displayPrompt || ""), request2.toolSelectionOptions || {});
+  return toolNames.length ? { toolName: toolName2, toolNames } : null;
 }
 function buildMissingToolRetryPrompt(request2, toolName2) {
   return [
@@ -98382,7 +98398,9 @@ var __browserRuntimeTest = {
   extractTrailingCheckQuestion,
   normalizeReviewConceptKey,
   withFallbackOpenCheck,
+  startAssistantDraftMessageForTest: startAssistantDraftMessage,
   appendAssistantDraftTextDeltaForTest: appendAssistantDraftTextDelta,
+  shownAssistantDraftTextForTest: shownAssistantDraftText,
   joinAssistantTextBlocksForTest: joinAssistantTextBlocks,
   resetAssistantDraftTextForTest: resetAssistantDraftText,
   applyNavigateNewTabDefaultForTest: applyNavigateNewTabDefault,
@@ -98404,6 +98422,7 @@ var __browserRuntimeTest = {
   shouldRequirePageSourceMarkerRetryForTest: shouldRequirePageSourceMarkerRetry,
   assessManagedAnswerGroundingForTest: assessManagedAnswerGrounding,
   shouldBufferAssistantDraftUntilSettledForTest: shouldBufferAssistantDraftUntilSettled,
+  answerSendBackRulesForTest: ANSWER_SEND_BACK_RULES,
   attachTurnAnchorToLearningCheckEventForTest: attachTurnAnchorToLearningCheckEvent,
   buildPageSourceMarkerRetryPromptForTest: buildPageSourceMarkerRetryPrompt,
   shouldRequirePdfAnchorRetryForTest: shouldRequirePdfAnchorRetry,
@@ -100267,7 +100286,7 @@ function createOnhandBrowserRuntime(host) {
             linkedPageNavigation: promptAsksForLinkedPageNavigation(normalizePageSourcePromptText(prompt))
           },
           gateEligible: isFinalizeGateEligibleRequest(request2),
-          bufferedUntilSettled: shouldBufferAssistantDraftUntilSettled(request2)
+          bufferedUntilSettled: Boolean(request2.draftHidden)
         },
         toolCalls: traces.map((trace) => ({
           tool: trace.toolName,
@@ -102654,41 +102673,32 @@ ${notice}` : text;
         finalError = null;
       }
     }
-    const missingToolTrace = !finalError && !activeRequest.aborted && !activeRequest.missingToolRetry && !toolsAreOff ? findMissingKnownBrowserToolTrace(activeRequest) : null;
-    if (missingToolTrace && activeAgent) {
-      const missingToolName = String(missingToolTrace.toolName || "");
-      const promptText = String(activeRequest.prompt || activeRequest.displayPrompt || "");
-      const forcedToolNames = missingToolRetryToolNamesForPrompt(
-        missingToolName,
-        promptText,
-        activeRequest.toolSelectionOptions || {}
+    const missingTool = !finalError && !toolsAreOff ? missingToolToRetry(activeRequest) : null;
+    if (missingTool && activeAgent) {
+      activeRequest.missingToolRetry = true;
+      const retryTools = selectRuntimeToolsForRequest(
+        session,
+        String(activeRequest.prompt || activeRequest.displayPrompt || ""),
+        Array.isArray(activeRequest.attachments) ? activeRequest.attachments : [],
+        Boolean(activeRequest.learningMode),
+        session.learnerState,
+        {
+          ...activeRequest.toolSelectionOptions || {},
+          forceToolNames: missingTool.toolNames
+        }
       );
-      if (forcedToolNames.length) {
-        activeRequest.missingToolRetry = true;
-        const retryTools = selectRuntimeToolsForRequest(
-          session,
-          promptText,
-          Array.isArray(activeRequest.attachments) ? activeRequest.attachments : [],
-          Boolean(activeRequest.learningMode),
-          session.learnerState,
-          {
-            ...activeRequest.toolSelectionOptions || {},
-            forceToolNames: forcedToolNames
-          }
-        );
-        const existingToolNames = new Set((activeAgent.state.tools || []).map((tool) => tool.name));
-        activeAgent.state.tools = [
-          ...activeAgent.state.tools || [],
-          ...retryTools.filter((tool) => !existingToolNames.has(tool.name))
-        ];
-        resetAssistantDraftText(activeRequest);
-        blankSupersededAssistantDraft(requestId);
-        await publishState({ status: "Retrying with needed browser tool..." });
-        queueBlankReplyRetry(activeAgent, buildMissingToolRetryPrompt(activeRequest, missingToolName), (retryError) => {
-          void finalizeRequest(session, requestId, retryError);
-        }, activeRequest.abortController?.signal);
-        return;
-      }
+      const existingToolNames = new Set((activeAgent.state.tools || []).map((tool) => tool.name));
+      activeAgent.state.tools = [
+        ...activeAgent.state.tools || [],
+        ...retryTools.filter((tool) => !existingToolNames.has(tool.name))
+      ];
+      resetAssistantDraftText(activeRequest);
+      blankSupersededAssistantDraft(requestId);
+      await publishState({ status: "Retrying with needed browser tool..." });
+      queueBlankReplyRetry(activeAgent, buildMissingToolRetryPrompt(activeRequest, missingTool.toolName), (retryError) => {
+        void finalizeRequest(session, requestId, retryError);
+      }, activeRequest.abortController?.signal);
+      return;
     }
     if (!finalError && !activeRequest.aborted && activeRequest.learningResearchPlan?.requiresWorkspaceResearch && !activeRequest.learningFinalAnswerRetry) {
       await publishState({ status: "Evaluating the supporting material..." });
@@ -102735,7 +102745,7 @@ ${notice}` : text;
         }
       }
     }
-    if (!finalError && !activeRequest.aborted && activeRequest.source !== "live-responses" && !activeRequest.learningResearchPlan?.requiresWorkspaceResearch && shouldRequireLearningWorkspaceEvidence(activeRequest)) {
+    if (!finalError && !activeRequest.aborted && learningAnswerLacksWorkspaceEvidence(activeRequest)) {
       const retryCount = Number(activeRequest.learningWorkspaceEvidenceRetryCount || 0);
       if (activeAgent && retryCount < 2 && !toolsAreOff) {
         activeRequest.learningWorkspaceEvidenceRetryCount = retryCount + 1;
@@ -102749,62 +102759,13 @@ ${notice}` : text;
       }
       assistantText = buildLearningWorkspaceEvidenceFallbackReply(activeRequest);
     }
-    if (!finalError && !activeRequest.aborted && !toolsAreOff && shouldRequireCitedSourceRetry(activeRequest) && activeAgent) {
-      activeRequest.citedSourceRetry = true;
+    const sendBack = !finalError && !toolsAreOff && activeAgent ? ANSWER_SEND_BACK_RULES.find((rule) => rule.applies(activeRequest, assistantText)) : null;
+    if (sendBack) {
+      activeRequest[sendBack.retry] = true;
       resetAssistantDraftText(activeRequest);
       blankSupersededAssistantDraft(requestId);
-      await publishState({ status: "Opening the cited source..." });
-      queueBlankReplyRetry(activeAgent, buildCitedSourceRetryPrompt(activeRequest, assistantText), (retryError) => {
-        void finalizeRequest(session, requestId, retryError);
-      }, activeRequest.abortController?.signal);
-      return;
-    }
-    if (!finalError && !activeRequest.aborted && !toolsAreOff && shouldRequireIndependentSourceRetry(activeRequest) && activeAgent) {
-      activeRequest.independentSourceRetry = true;
-      resetAssistantDraftText(activeRequest);
-      blankSupersededAssistantDraft(requestId);
-      await publishState({ status: "Checking another source..." });
-      queueBlankReplyRetry(activeAgent, buildIndependentSourceRetryPrompt(activeRequest, assistantText), (retryError) => {
-        void finalizeRequest(session, requestId, retryError);
-      }, activeRequest.abortController?.signal);
-      return;
-    }
-    if (!finalError && !activeRequest.aborted && !toolsAreOff && shouldRequireMoreDepthRetry(activeRequest) && activeAgent) {
-      activeRequest.moreDepthRetry = true;
-      resetAssistantDraftText(activeRequest);
-      blankSupersededAssistantDraft(requestId);
-      await publishState({ status: "Looking for more..." });
-      queueBlankReplyRetry(activeAgent, buildMoreDepthRetryPrompt(activeRequest, assistantText), (retryError) => {
-        void finalizeRequest(session, requestId, retryError);
-      }, activeRequest.abortController?.signal);
-      return;
-    }
-    if (!finalError && !activeRequest.aborted && !toolsAreOff && shouldRequireDocumentDepthRetry(activeRequest) && activeAgent) {
-      activeRequest.documentDepthRetry = true;
-      resetAssistantDraftText(activeRequest);
-      blankSupersededAssistantDraft(requestId);
-      await publishState({ status: "Reading further into the document..." });
-      queueBlankReplyRetry(activeAgent, buildDocumentDepthRetryPrompt(activeRequest, assistantText), (retryError) => {
-        void finalizeRequest(session, requestId, retryError);
-      }, activeRequest.abortController?.signal);
-      return;
-    }
-    if (!finalError && !activeRequest.aborted && !toolsAreOff && shouldRequirePageSourceMarkerRetry(activeRequest, assistantText) && activeAgent) {
-      activeRequest.pageSourceMarkerRetry = true;
-      resetAssistantDraftText(activeRequest);
-      blankSupersededAssistantDraft(requestId);
-      await publishState({ status: "Adding source marks..." });
-      queueBlankReplyRetry(activeAgent, buildPageSourceMarkerRetryPrompt(activeRequest, assistantText), (retryError) => {
-        void finalizeRequest(session, requestId, retryError);
-      }, activeRequest.abortController?.signal);
-      return;
-    }
-    if (!finalError && !activeRequest.aborted && !toolsAreOff && shouldRequirePdfAnchorRetry(activeRequest) && activeAgent) {
-      activeRequest.pdfAnchorRetry = true;
-      resetAssistantDraftText(activeRequest);
-      blankSupersededAssistantDraft(requestId);
-      await publishState({ status: "Adding PDF source marks..." });
-      queueBlankReplyRetry(activeAgent, buildPdfAnchorRetryPrompt(activeRequest, assistantText), (retryError) => {
+      await publishState({ status: sendBack.status });
+      queueBlankReplyRetry(activeAgent, sendBack.buildPrompt(activeRequest, assistantText), (retryError) => {
         void finalizeRequest(session, requestId, retryError);
       }, activeRequest.abortController?.signal);
       return;
@@ -102978,7 +102939,10 @@ ${notice}` : text;
         void publishState({ status: "Thinking..." });
         break;
       case "message_start":
-        if (event.message?.role === "assistant") startAssistantDraftMessage(activeRequest);
+        if (event.message?.role === "assistant") {
+          startAssistantDraftMessage(activeRequest);
+          activeRequest.draftHidden = shouldBufferAssistantDraftUntilSettled(activeRequest);
+        }
         break;
       case "message_end":
         if (event.message?.role === "assistant") activeRequest.roundToolCalls = assistantRoundToolCalls(event.message);
@@ -102988,18 +102952,18 @@ ${notice}` : text;
         if (assistantEvent?.type === "text_start") {
           ensureAssistantDraftTextBlock(activeRequest, assistantEvent.contentIndex);
         } else if (assistantEvent?.type === "text_delta") {
-          const draftText = appendAssistantDraftTextDelta(activeRequest, assistantEvent);
+          appendAssistantDraftTextDelta(activeRequest, assistantEvent);
           if (activeRequest.suppressAssistantDraftUntilResearchComplete) {
             void publishState({
               status: hasCompletedNonActiveWorkspaceRead(activeRequest) ? "Evaluating the supporting material..." : "Checking relevant notes and sources..."
             });
             break;
           }
-          if (shouldBufferAssistantDraftUntilSettled(activeRequest)) {
+          if (activeRequest.draftHidden) {
             void publishState({ status: "Writing answer..." });
             break;
           }
-          updateAssistantDraft(requestId, draftText, { pending: true });
+          updateAssistantDraft(requestId, shownAssistantDraftText(activeRequest), { pending: true });
           void publishState({ status: "Responding..." });
         } else if (assistantEvent?.type === "thinking_delta" && !activeRequest.reply.trim()) {
           void publishState({ status: "Thinking..." });
