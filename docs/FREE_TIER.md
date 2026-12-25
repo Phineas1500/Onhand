@@ -51,6 +51,8 @@ key's OpenAI project and draws from its applicable API credits.
   - **The extension's fallback:** after a 415, or the 400 "Request body must
     be JSON." of a Worker from before packed bodies, it sends the same request
     again plain, once, and packs nothing more until its own worker restarts.
+    Until one packed body has been answered, a call that gets no reply at all
+    has its next try sent plain, in case something on the way drops them.
   - **Order:** deploy the Worker first, then release the extension. The other
     way round still answers, with one wasted upload each time the extension's
     worker starts.

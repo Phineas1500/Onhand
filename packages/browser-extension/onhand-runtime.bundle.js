@@ -90262,7 +90262,7 @@ async function buildFreeTierModel() {
   };
 }
 var FREE_TIER_PACK_MIN_CHARS = 2e3;
-var freeTierReadsPacked = true;
+var freeTierPacking = "untried";
 async function refusedPackedBody(response) {
   if (response.status === 415) return true;
   if (response.status !== 400) return false;
@@ -90271,14 +90271,23 @@ async function refusedPackedBody(response) {
 }
 async function fetchFreeTierPacked(input, init2 = {}, send = fetch) {
   const json2 = init2.body;
-  if (!freeTierReadsPacked || typeof json2 !== "string" || json2.length < FREE_TIER_PACK_MIN_CHARS) return await send(input, init2);
+  if (freeTierPacking === "no" || typeof json2 !== "string" || json2.length < FREE_TIER_PACK_MIN_CHARS) return await send(input, init2);
+  if (freeTierPacking === "doubtful") {
+    freeTierPacking = "untried";
+    const response2 = await send(input, init2);
+    freeTierPacking = "no";
+    return response2;
+  }
   const packed = await new Response(new Blob([json2]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer();
   const headers = new Headers(init2.headers);
   headers.set("Content-Encoding", "gzip");
-  const response = await send(input, { ...init2, headers, body: packed });
-  if (!await refusedPackedBody(response)) return response;
-  freeTierReadsPacked = false;
-  return await send(input, init2);
+  const response = await send(input, { ...init2, headers, body: packed }).catch((error2) => {
+    if (freeTierPacking === "untried" && !init2.signal?.aborted) freeTierPacking = "doubtful";
+    throw error2;
+  });
+  const refused = await refusedPackedBody(response);
+  freeTierPacking = refused ? "no" : "yes";
+  return refused ? await send(input, init2) : response;
 }
 async function readReviewSnoozes() {
   const stored = await chrome.storage.local.get({ [REVIEW_SNOOZE_STORAGE_KEY]: {} });

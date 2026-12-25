@@ -67,7 +67,7 @@ export async function runFreeUploadRegressions({ installChromeStorageStub, creat
 		assert.deepEqual(encodings(), ["gzip"], "a dropped connection is not taken for a server that cannot unpack");
 		serve(reply);
 		assert.deepEqual(await call(test, free, conversation(100_000)), { text: "Done." });
-		assert.deepEqual([requests.length, requests[0].encoding, requests[0].text], [1, "gzip", packedText], "asked again, the body is whole");
+		assert.deepEqual([requests.length, requests[0].encoding, requests[0].text], [1, "gzip", packedText], "asked again, the body is whole, and packed: one has been answered");
 
 		// Stop: before the request is out nothing is sent, and one that is out ends there.
 		const stopped = new AbortController();
@@ -99,6 +99,27 @@ export async function runFreeUploadRegressions({ installChromeStorageStub, creat
 			assert.match((await call(other, free, conversation(100_000))).error, /must be JSON/);
 			assert.equal(requests.length, 1, "a plain body refused is refused");
 		}
+
+		// No reply at all to a packed body: something on the way may drop those.
+		// Until one has been answered, the next try goes plain, and an answer to
+		// that settles it. A connection that drops both is packed for again.
+		const { __browserRuntimeTest: filtered } = await load("drops-packed");
+		const dropped = () => { throw new TypeError("Failed to fetch"); };
+		const long = () => call(filtered, free, conversation(100_000));
+		serve(dropped);
+		for (let round = 0; round < 4; round += 1) assert.equal((await long()).stopReason, "error");
+		assert.deepEqual(encodings(), ["gzip", null, "gzip", null], "a dead connection settles nothing, and each call is one request");
+		const given = new AbortController();
+		serve((_request, init) => new Promise((_, reject) => {
+			init.signal.addEventListener("abort", () => reject(init.signal.reason));
+			given.abort();
+		}));
+		await call(filtered, free, conversation(100_000), { signal: given.signal });
+		serve((request) => (request.encoding ? dropped() : reply()));
+		assert.equal((await long()).stopReason, "error");
+		assert.deepEqual(encodings(), ["gzip"], "a call that was stopped says nothing about packing");
+		assert.deepEqual([await long(), await long()], [{ text: "Done." }, { text: "Done." }]);
+		assert.deepEqual(encodings(), ["gzip", null, null], "plain from then on");
 
 		// Decisions, and a whole turn on a server from before packed bodies.
 		const { __browserRuntimeTest: classifier, createOnhandBrowserRuntime } = await load("older-server-turn");

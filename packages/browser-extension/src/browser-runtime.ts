@@ -3535,9 +3535,11 @@ async function buildFreeTierModel() {
 // gzipped, about a quarter of its size. A body this short fits in a packet or
 // two either way and goes as it is.
 const FREE_TIER_PACK_MIN_CHARS = 2_000;
-// False once the server has turned a packed body down, until the extension's
-// worker next starts.
-let freeTierReadsPacked = true;
+// Whether packed bodies get through, until the extension's worker next starts.
+// "no" once the server has turned one down, or when none had been answered yet,
+// one got no reply at all ("doubtful") and the plain request after it did:
+// something on the way may drop them.
+let freeTierPacking: "untried" | "yes" | "doubtful" | "no" = "untried";
 
 // Whether the server could not read a packed body: one from before packed
 // bodies takes it for broken JSON, a newer one says 415. Either way it refused
@@ -3551,14 +3553,23 @@ async function refusedPackedBody(response: Response) {
 
 async function fetchFreeTierPacked(input: RequestInfo | URL, init: RequestInit = {}, send: typeof fetch = fetch): Promise<Response> {
 	const json = init.body;
-	if (!freeTierReadsPacked || typeof json !== "string" || json.length < FREE_TIER_PACK_MIN_CHARS) return await send(input, init);
+	if (freeTierPacking === "no" || typeof json !== "string" || json.length < FREE_TIER_PACK_MIN_CHARS) return await send(input, init);
+	if (freeTierPacking === "doubtful") {
+		freeTierPacking = "untried";
+		const response = await send(input, init);
+		freeTierPacking = "no";
+		return response;
+	}
 	const packed = await new Response(new Blob([json]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer();
 	const headers = new Headers(init.headers);
 	headers.set("Content-Encoding", "gzip");
-	const response = await send(input, { ...init, headers, body: packed });
-	if (!(await refusedPackedBody(response))) return response;
-	freeTierReadsPacked = false;
-	return await send(input, init);
+	const response = await send(input, { ...init, headers, body: packed }).catch((error) => {
+		if (freeTierPacking === "untried" && !init.signal?.aborted) freeTierPacking = "doubtful";
+		throw error;
+	});
+	const refused = await refusedPackedBody(response);
+	freeTierPacking = refused ? "no" : "yes";
+	return refused ? await send(input, init) : response;
 }
 
 async function readReviewSnoozes(): Promise<Record<string, string>> {
