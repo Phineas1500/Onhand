@@ -1037,7 +1037,6 @@ function layOutPageText(page: HTMLElement) {
 	const textLayer = page.querySelector<HTMLElement>(".textLayer");
 	if (!textLayer || textLayer.style.getPropertyValue("--scale-factor") === String(committedScale)) return;
 	textLayer.style.setProperty("--scale-factor", String(committedScale));
-	// Not scale(1): under any transform, a point just outside a word is not on it.
 	textLayer.style.transform = "";
 }
 
