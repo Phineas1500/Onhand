@@ -1354,8 +1354,8 @@ async function assertReviewViewRendersSavedSnapshot() {
 	dom.window.close();
 }
 
-async function restoreAndReadResult(restoredPages) {
-	const dom = await renderSidebar(createState(), [], {
+async function restoreAndReadResult(restoredPages, state = createState()) {
+	const dom = await renderSidebar(state, [], {
 		restoreSessionResponse: () => ({ ok: true, restoredCount: restoredPages.length, restoredPages }),
 	});
 	const host = dom.window.document.querySelector("#onhand-extension-sidebar-host");
@@ -1394,6 +1394,19 @@ async function assertRestoreResultShowsReanchoredCounts() {
 	]);
 	assert.match(restoreResult.textContent, /1 page \/ 4 highlights \(1 re-anchored\) \/ 2 notes/, "re-anchored highlights should be counted in the summary");
 	assert.equal(restoreResult.querySelectorAll(".onhand-restore-page").length, 0, "re-anchoring alone should stay quiet like any clean restore");
+	dom.window.close();
+}
+
+async function assertRestoreResultGoesWhenAMissingHighlightIsFound() {
+	const state = createState();
+	const { dom, restoreResult } = await restoreAndReadResult(
+		[{ source: "browser-replay", title: "Late page", url: "https://example.test/late", restoredAnnotations: 1, restoredNotes: 0, failedCount: 1, failures: ["No visible text matched: a late passage"] }],
+		state,
+	);
+	assert.match(restoreResult.textContent, /1 failure/);
+	state.lateHighlightAt = Date.now() + 1;
+	await new Promise((resolve) => dom.window.setTimeout(resolve, 1300));
+	assert.equal(restoreResult.hidden, true, "a failure that is no longer true is not shown");
 	dom.window.close();
 }
 
@@ -3039,6 +3052,7 @@ await assertReviewViewRendersSavedSnapshot();
 await assertRestoreResultMergesPagesAndStaysQuietOnSuccess();
 await assertRestoreResultShowsReanchoredCounts();
 await assertRestoreResultShowsSnapshotFallback();
+await assertRestoreResultGoesWhenAMissingHighlightIsFound();
 await assertSnapshotViewerRendersSavedHtml();
 await assertRestoreResultShowsDetailOnFailure();
 await assertReviewArtifactStripKeepsScrollPositionAcrossRenders();

@@ -99929,12 +99929,14 @@ function createOnhandBrowserRuntime(host) {
   async function endOfAnsweredRequest() {
     while (activeRequest?.answered) await new Promise((resolve) => setTimeout(resolve, 10));
   }
+  let sessionTransitions = 0;
   async function runSessionTransition(run) {
     await endOfAnsweredRequest();
     if (activeRequest || activeAgent || submissionInProgress || sessionTransitionInProgress) {
       throw new Error("Wait for the current Onhand operation to finish before changing sessions.");
     }
     sessionTransitionInProgress = true;
+    sessionTransitions += 1;
     try {
       return await run();
     } finally {
@@ -101215,8 +101217,11 @@ function createOnhandBrowserRuntime(host) {
     }
     session.messages = createStoredConversationMessages(session.turns);
   };
-  function keepMarksOnTab(sessionId, tab, annotationIds) {
-    const checks = (Array.isArray(host.keepMarksChecksMs) ? host.keepMarksChecksMs : []).filter((value) => Number.isFinite(value) && value >= 0);
+  function keepMarksOnTab(sessionId, tab, annotationIds, late) {
+    let checks = (Array.isArray(host.keepMarksChecksMs) ? host.keepMarksChecksMs : []).filter((value) => Number.isFinite(value) && value >= 0);
+    if (late && checks.length) checks = Array.from({ length: 60 }, (_unused, index) => (index + 1) * REPLAY_LATE_TEXT_EVERY_MS);
+    const transitions = sessionTransitions;
+    const lookAgain = new Map(late?.lost);
     const watched = new Set(annotationIds.map((id) => compactActionText(id)).filter(Boolean));
     const tabId = tab?.id;
     const startUrl = compactActionText(tab?.url);
@@ -101227,6 +101232,12 @@ function createOnhandBrowserRuntime(host) {
         await new Promise((resolve) => setTimeout(resolve, Math.max(0, at - waited)));
         waited = at;
         if (activeRequest || !watched.size) return;
+        if (late) {
+          if (transitions !== sessionTransitions) return;
+          const textChanged = await pageTextChanged(tabId, late.seen);
+          if (at > checks[0] && !textChanged && !late.seen.unsure) continue;
+          late.seen.unsure = false;
+        }
         const store2 = await loadStore();
         await ensureSessionLoaded(store2, sessionId);
         const session = store2.sessions[sessionId];
@@ -101255,7 +101266,10 @@ function createOnhandBrowserRuntime(host) {
           if (!present) {
             let remade;
             try {
-              remade = await host.runCommand("highlight_text", {
+              const scanPage = Boolean(lookAgain.get(annotationId)) && lookAgain.get(annotationId) !== late?.seen.mark;
+              if (scanPage) lookAgain.set(annotationId, "");
+              if (late && !late.lost.get(annotationId)) watched.delete(annotationId);
+              remade = late ? await highlightTextWithReplayCandidates(tabId, text, { ...late, scrollIntoView: false, anchor: highlight.anchor, scanPage, stayWhereFound: true }) : await host.runCommand("highlight_text", {
                 tabId,
                 text,
                 clearExisting: false,
@@ -101294,7 +101308,13 @@ function createOnhandBrowserRuntime(host) {
         store2.sessions[session.id] = session;
         await saveStore(store2, { sessions: [session] });
         if (store2.currentSessionId === session.id && !activeRequest) {
-          await publishState({ currentSession: buildSessionState(session), turns: session.turns || [], messages: buildConversationMessages(session.messages), pageActions: session.pageActions || [] });
+          await publishState({
+            currentSession: buildSessionState(session),
+            turns: session.turns || [],
+            messages: buildConversationMessages(session.messages),
+            pageActions: session.pageActions || [],
+            ...late ? { status: "Found another highlight on its page.", lateHighlightAt: Date.now() } : {}
+          });
         }
       }
     };
@@ -103082,7 +103102,7 @@ ${notice}` : text;
       ...targetedParams || {},
       reuseExisting: targetedParams?.reuseExisting !== false,
       // The answer quotes a page it has read. A mark being put back may
-      // come before its text does, and is looked for on every route.
+      // come before its text does: see REPLAY_TRY_SEARCHES.
       searchOnce: true,
       // The model does not choose whether a source highlight moves the
       // page (its scrollIntoView:false is not honored): the page going to
@@ -103361,6 +103381,7 @@ ${notice}` : text;
   }
   async function restoreArtifact(params = {}) {
     const readerSince = Number(params.readerSince) || Date.now();
+    const pages = params.pages;
     const artifact = await getBrowserArtifact(params.artifactId);
     if (!artifact) throw new Error(`Could not find Onhand artifact: ${params.artifactId || "(blank)"}`);
     const state2 = await host.snapshotState();
@@ -103411,7 +103432,9 @@ ${notice}` : text;
     let restoredNotes = 0;
     const restoredTargets = [];
     const annotationResults = [];
-    const markSavedPassage = savedPassageMarker(tabId, annotations, { readerSince });
+    const seen = pages && pageTextSeen(pages, tabId);
+    const lateText = { since: Date.now(), marks: Math.min(3, annotations.length) };
+    const markSavedPassage = savedPassageMarker(tabId, annotations, { readerSince, seen, stayWhereFound: true, lateText });
     for (const annotation of annotations) {
       const text = String(annotation?.matchedText || "").trim();
       if (!text) continue;
@@ -103802,10 +103825,44 @@ ${notice}` : text;
     }
     return unique;
   }
+  const REPLAY_TRY_SEARCHES = IS_FIREFOX_RUNTIME ? 1.5 : 5;
+  const REPLAY_TRY_MAX_MS = 80;
+  const REPLAY_TEXT_STAYS_MS = 1500;
+  const REPLAY_LATE_TEXT_EVERY_MS = 500;
+  const REPLAY_LATE_PLACE_MS = 780;
+  function pageTextSeen(pages, tabId) {
+    let seen = pages.get(tabId);
+    if (!seen) pages.set(tabId, seen = { mark: "", whole: false, marked: false, places: 0, stayed: 0, scrolls: 0, still: false, unsure: false, missed: /* @__PURE__ */ new Set(), looked: /* @__PURE__ */ new Set() });
+    return seen;
+  }
+  async function pageTextChanged(tabId, seen) {
+    const now = await host.runCommand("page_text_mark", { tabId }).catch(() => null);
+    seen.whole = now?.whole === true;
+    seen.marked = Boolean(now?.marks);
+    const changed = !now?.mark || now.mark !== seen.mark;
+    if (changed) Object.assign(seen, { stayed: 0, scrolls: 0, still: false });
+    if (changed || !seen.whole) {
+      seen.missed.clear();
+      seen.looked.clear();
+    }
+    seen.mark = now?.mark || "";
+    return changed;
+  }
+  async function moreTextCame(tabId, seen, until = 0) {
+    while (seen.mark && !seen.marked && Date.now() < until) {
+      await new Promise((resolve) => setTimeout(resolve, REPLAY_LATE_TEXT_EVERY_MS));
+      if (await pageTextChanged(tabId, seen) || seen.unsure) return true;
+    }
+    return false;
+  }
   async function tryReplayHighlightCandidates(tabId, candidates, options = {}) {
+    const seen = options.seen;
     let lastError = null;
     for (const candidate of candidates) {
       if (replayScanDeadlinePassed(options)) break;
+      const wording = JSON.stringify([candidate, options.anchor || null]);
+      if (!options.paced && seen?.missed.has(wording)) continue;
+      const startedAt = Date.now();
       try {
         const result = await host.runCommand("highlight_text", {
           tabId,
@@ -103815,12 +103872,18 @@ ${notice}` : text;
           exactOnly: true,
           allowApproximate: false,
           reuseExisting: true,
+          ...seen ? { searchOnce: true } : {},
           ...options.anchor ? { anchor: options.anchor } : {},
           ...options.pageMove ? { pageMove: options.pageMove } : {}
         });
         return { result, lastError: null };
       } catch (error2) {
         lastError = error2;
+        if (!seen) continue;
+        if (error2?.message === `No visible text matched: ${candidate}`) seen.missed.add(wording);
+        else seen.unsure = true;
+        const tookMs = Date.now() - startedAt;
+        if (options.paced) await new Promise((resolve) => setTimeout(resolve, Math.max(0, Math.min(REPLAY_TRY_SEARCHES * tookMs, REPLAY_TRY_MAX_MS) - tookMs)));
       }
     }
     return { result: null, lastError };
@@ -104016,6 +104079,8 @@ ${notice}` : text;
     return deadline > 0 && Date.now() >= deadline;
   }
   async function scanPageForReplayHighlight(tabId, candidates, options = {}) {
+    const seen = options.seen;
+    if (seen?.looked.has(options.fallbackText)) return { result: null, lastError: null };
     let metrics;
     try {
       metrics = await readReplayScrollMetrics(tabId);
@@ -104023,7 +104088,7 @@ ${notice}` : text;
       return { result: null, lastError: error2 };
     }
     const positions = replayScrollScanPositions(metrics);
-    const places = options.keepPlace && positions.length ? await readScrollPlaces(tabId) : null;
+    const places = (options.keepPlace || seen) && positions.length ? await readScrollPlaces(tabId) : null;
     const found = async (attempt) => {
       if (places && !options.stayWhereFound && attempt.result?.annotation?.pageMoved === false) await restoreScrollPlaces(tabId, places);
       return attempt;
@@ -104045,8 +104110,10 @@ ${notice}` : text;
     };
     let lastError = null;
     let readerHere = false;
+    if (seen) Object.assign(seen, { places: positions.length, still: positions.length > 0, unsure: false });
     for (const y of positions) {
       if (replayScanDeadlinePassed(options)) break;
+      const placeAt = Date.now();
       readerHere ||= Boolean(options.readerSince) && await readerUsedPage(tabId, options.readerSince);
       try {
         if (!readerHere) await host.runCommand("run_js", {
@@ -104057,17 +104124,24 @@ ${notice}` : text;
         lastError = error2;
         continue;
       }
+      if (seen) await pageTextChanged(tabId, seen);
       if (!await holdsSomeHere()) continue;
-      const attempt = await tryReplayHighlightCandidates(tabId, candidates, options);
+      const paced = seen && (seen.stayed < REPLAY_TEXT_STAYS_MS || seen.scrolls < 3);
+      const attempt = await tryReplayHighlightCandidates(tabId, candidates, { ...options, paced });
       if (attempt.result) return await found(attempt);
       lastError = attempt.lastError || lastError;
       if (options.fallbackText) {
-        const visibleAttempt = await tryVisibleReplayTextCandidates(tabId, options.fallbackText, options);
+        const visibleAttempt = await tryVisibleReplayTextCandidates(tabId, options.fallbackText, { ...options, paced });
         if (visibleAttempt.result) return await found(visibleAttempt);
         lastError = visibleAttempt.lastError || lastError;
       }
+      if (seen) {
+        seen.stayed += Date.now() - placeAt;
+        if (y !== positions[0]) seen.scrolls += 1;
+      }
     }
-    if (places) await restoreScrollPlaces(tabId, places);
+    if (seen?.still && seen.whole && !seen.unsure && !readerHere) seen.looked.add(options.fallbackText);
+    if (places && (seen ? seen.still && !await readerUsedPage(tabId, options.readerSince) : true)) await restoreScrollPlaces(tabId, places);
     return { result: null, lastError };
   }
   async function highlightTextWithReplayCandidates(tabId, text, options = {}) {
@@ -104095,6 +104169,7 @@ ${notice}` : text;
       if (options.keepNumbers && !keepsNumbersOf(text, candidate)) continue;
       if (!candidates.includes(candidate)) candidates.push(candidate);
     }
+    if (options.seen) await pageTextChanged(tabId, options.seen);
     if (!options.skipInitialAttempt) {
       const initialAttempt = await tryReplayHighlightCandidates(tabId, candidates, options);
       if (initialAttempt.result) return initialAttempt.result;
@@ -104107,7 +104182,10 @@ ${notice}` : text;
         if (visibleAttempt.result) return visibleAttempt.result;
         lastError = preferredHighlightMissError(lastError, visibleAttempt.lastError);
       }
-      const scannedAttempt = await scanPageForReplayHighlight(tabId, candidates, { ...options, fallbackText: options.wholeOnly ? "" : text });
+      const scan = () => scanPageForReplayHighlight(tabId, candidates, { ...options, fallbackText: options.wholeOnly ? "" : text });
+      let scannedAttempt = await scan();
+      const until = options.lateText ? options.lateText.since + options.lateText.marks * options.seen?.places * REPLAY_LATE_PLACE_MS : 0;
+      while (!scannedAttempt.result && options.seen?.still && await moreTextCame(tabId, options.seen, until)) scannedAttempt = await scan();
       if (scannedAttempt.result) return scannedAttempt.result;
       lastError = preferredHighlightMissError(lastError, scannedAttempt.lastError);
       const missingSourceError = await replayMissingSourceError(tabId, text);
@@ -104129,7 +104207,7 @@ ${notice}` : text;
         const text = texts[index];
         const { matchedText, kind, pdfAnchor, anchor } = annotations[index] || {};
         if (!text || pdfAnchor || kind === "block" || texts.some((other, at) => at !== index && other && (other.includes(text) || text.includes(other)))) continue;
-        const made = await highlightTextWithReplayCandidates(tabId, matchedText, { scrollIntoView: false, anchor, wholeOnly: true }).catch(() => null);
+        const made = await highlightTextWithReplayCandidates(tabId, matchedText, { scrollIntoView: false, anchor, wholeOnly: true, seen: options.seen }).catch(() => null);
         const mark = made?.annotation;
         if (!mark?.annotationId || mark.reusedExisting) continue;
         if (mark.kind === "inline") early.set(annotations[index], String(mark.annotationId));
@@ -104146,6 +104224,8 @@ ${notice}` : text;
           anchor: annotation.anchor,
           scanPage: true,
           ...options,
+          // A PDF's text comes page by page as it is scrolled: looked for as before.
+          ...annotation.pdfAnchor ? { seen: void 0 } : {},
           beforeLook: () => markThoseInPlace(annotation)
         });
         id = String(highlighted?.annotation?.annotationId || "");
@@ -104389,6 +104469,7 @@ ${notice}` : text;
     const replayAnnotations = Array.isArray(params.annotations) && params.annotations.length ? params.annotations : buildReplayAnnotationsFromPageActions(collectSessionPageActions(session));
     if (!replayAnnotations.length) throw new Error("This session has no saved pages or highlights to restore yet.");
     const readerSince = Number(params.readerSince) || Date.now();
+    const pages = params.pages;
     const state2 = await host.snapshotState();
     const tabs = flattenTabs(state2);
     const activeTab = pickActiveTab(state2);
@@ -104447,10 +104528,15 @@ ${notice}` : text;
       let recoveredAnnotations = 0;
       let restoredNotes = 0;
       const restoredIds = [];
-      const markSavedPassage = savedPassageMarker(tabId, annotations, { readerSince });
+      const lost = /* @__PURE__ */ new Map();
+      const seen = pageTextSeen(pages, tabId);
+      const markSavedPassage = savedPassageMarker(tabId, annotations, { readerSince, seen, stayWhereFound: true });
       for (const annotation of annotations) {
         try {
-          const highlighted = await markSavedPassage(annotation);
+          const highlighted = await markSavedPassage(annotation).catch((error2) => {
+            if (!annotation.pdfAnchor) lost.set(compactActionText(annotation.annotationId), seen.still ? seen.mark : "");
+            throw error2;
+          });
           restoredAnnotations += 1;
           if (String(highlighted?.annotation?.fallback || "") === "context") recoveredAnnotations += 1;
           const annotationId = highlighted?.annotation?.annotationId;
@@ -104472,6 +104558,7 @@ ${notice}` : text;
         }
       }
       if (openedNow) keepMarksOnTab(session.id, tab, restoredIds);
+      keepMarksOnTab(session.id, tab, [...lost.keys()], { seen, readerSince, lost });
       restored.push({
         source: "browser-replay",
         tab,
@@ -105362,9 +105449,10 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
         const restored = [];
         const artifactIdsToRestore = await latestArtifactIdsByTarget(artifactIds);
         const readerSince = Date.now();
+        const pages = /* @__PURE__ */ new Map();
         for (const artifactId of artifactIdsToRestore) {
           try {
-            const result = await restoreArtifact({ artifactId, openIfNeeded: true, clearExisting: true, readerSince });
+            const result = await restoreArtifact({ artifactId, openIfNeeded: true, clearExisting: true, readerSince, pages });
             rebindSessionTargetsFromArtifactRestore(session, result, replayableAnnotations);
             restored.push(result);
           } catch (error2) {
@@ -105402,6 +105490,7 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
               openIfNeeded: true,
               clearExisting: !artifactIds.length,
               readerSince,
+              pages,
               ...explicitAnnotations?.length ? { annotations: explicitAnnotations } : {}
             })
           );

@@ -9179,7 +9179,7 @@ async function assertArtifactRestoreScrollsBeforeHighlightForVirtualizedPage() {
 // a command in the page's stead. A quote inside a
 // mark is taken for marked, and a mark made later may be around an earlier one,
 // so the latest is asked first.
-async function restoreOntoPage({ quotes, more = [], holds, mark = () => ({}), scrolled = () => {}, answer = () => undefined, copy = true }) {
+async function restoreOntoPage({ quotes, more = [], copyMore = more, height = 5600, holds, mark = () => ({}), scrolled = () => {}, answer = () => undefined, copy = true, keepMarksChecksMs, during = async () => {} }) {
 	installChromeStorageStub();
 	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
 	const url = "https://example.test/saved-page";
@@ -9199,7 +9199,9 @@ async function restoreOntoPage({ quotes, more = [], holds, mark = () => ({}), sc
 				return { candidates: [] };
 			}
 			if (/replay-source-presence/.test(expression)) return { present: false };
-			if (/maxY/.test(expression)) return { scrollX: 0, scrollY: 600, innerHeight: 800, scrollHeight: 5600, maxY: 4800 };
+			if (/"scroll-places-restore"/.test(expression)) page.went.push("back");
+			if (/"scroll-places"/.test(expression)) return { x: 0, y: 600, places: [] };
+			if (/maxY/.test(expression)) return { scrollX: 0, scrollY: 600, innerHeight: 800, scrollHeight: height, maxY: height - 800 };
 			return true;
 		},
 	});
@@ -9214,11 +9216,12 @@ async function restoreOntoPage({ quotes, more = [], holds, mark = () => ({}), sc
 		page.tries.push({ ...args, early: !page.looseSearches && !page.places });
 		const standing = [...page.marks].reverse().find(([, text]) => text.includes(args.text));
 		if (standing) return { tab, annotation: { annotationId: standing[0], kind: "inline", matchedText: standing[1], reusedExisting: true } };
-		if (!holds(args.text, page)) throw new Error(`No visible text matched: ${args.text}`);
+		if (!holds(args.text, page, args)) throw new Error(`No visible text matched: ${args.text}`);
 		const annotation = { annotationId: `made-${(page.made += 1)}`, kind: "inline", matchedText: args.text, ...mark(args.text, page) };
 		page.marks.set(annotation.annotationId, annotation.matchedText);
 		return { tab, annotation };
 	};
+	host.keepMarksChecksMs = keepMarksChecksMs;
 	const runtime = createOnhandBrowserRuntime(host);
 	await runtime.updateSettings({ aiProvider: "onhand-smoke", aiModel: "onhand-smoke-1", aiApiKey: "test", authMode: "api-key" });
 	const store = getStoredStore();
@@ -9236,11 +9239,14 @@ async function restoreOntoPage({ quotes, more = [], holds, mark = () => ({}), sc
 				sessionId: session.id,
 				label: "saved page",
 				tab,
-				page: { title: tab.title, url, scrollX: 0, scrollY: 600, annotations: quotes.map((quote, index) => ({ annotationId: `saved-${index}`, kind: "inline", matchedText: quote, note: { text: `Note ${index}` }, ...more[index] })) },
+				page: { title: tab.title, url, scrollX: 0, scrollY: 600, annotations: quotes.map((quote, index) => ({ annotationId: `saved-${index}`, kind: "inline", matchedText: quote, note: { text: `Note ${index}` }, ...copyMore[index] })) },
 			},
 		},
 	});
+	page.restoredAt = Date.now();
 	const { restoredPages } = await runtime.restoreSession();
+	page.restoredIn = Date.now() - page.restoredAt;
+	await during({ runtime, page });
 	return { restoredPages, page };
 }
 
@@ -9335,6 +9341,139 @@ async function assertRestoreLeavesThePageToItsReader() {
 	const brought = await restore({ readerAfter: 3, holds: (_text, page) => page.triesBeforeReader !== undefined && page.tries.length > page.triesBeforeReader + 20 });
 	assert.equal(brought.restoredPages[0].restoredAnnotations, 1, "text that the reader's own scrolling brings is marked");
 	assert.equal(brought.page.went.length, 4);
+}
+
+const textMark = (mark, whole = true) => ({ mark: String(mark), whole });
+
+// A page whose text stays as it is while it is scrolled through is scrolled
+// through once, and goes back to its place.
+async function assertRestoreScrollsAStillPageOnce() {
+	const restore = (whole) =>
+		restoreOntoPage({
+			quotes: [HERONS, SWALLOWS],
+			holds: (text, page) => {
+				page.swallowsAt ??= SWALLOWS.startsWith(text) ? page.went.length : undefined;
+				return SWALLOWS.startsWith(text);
+			},
+			answer: (name) => (name === "page_text_mark" ? textMark("same", whole) : undefined),
+		});
+	const { restoredPages, page } = await restore(true);
+	assert.equal(restoredPages[0].restoredAnnotations, 1);
+	assert.equal(restoredPages[0].failedCount, 2, "both looks report the passage that is gone");
+	assert.equal(page.swallowsAt, 1, "the mark that is on the page stands before the page is looked through for the other");
+	assert.equal(page.went.filter((place) => place === 4800).length, 1, `the page is scrolled through once: ${page.went}`);
+	assert.deepEqual(page.went.slice(-2), ["back", 600], "and ends at its place");
+	assert.ok(page.tries.length < 120, `a wording is not tried again on the same text (${page.tries.length} tries)`);
+	const unseen = await restore(false);
+	assert.equal(unseen.page.went.filter((place) => place === 4800).length, 2, "text in a frame that cannot be read may have changed: both looks, as before");
+	const pdf = await restoreOntoPage({
+		quotes: [HERONS],
+		more: [{ pdfAnchor: { pageNumber: 2, textQuote: { exact: HERONS } } }],
+		holds: () => false,
+		answer: (name) => (name === "page_text_mark" ? textMark("same") : undefined),
+	});
+	assert.equal(pdf.page.went.filter((place) => place === 4800).length, 2, "nor is all of a PDF's text there at once");
+	assert.equal(pdf.page.tries.some((attempt) => attempt.searchOnce), false);
+	// Only the conversation knows the text around the passage, not the copy.
+	const byContext = await restoreOntoPage({
+		quotes: [HERONS],
+		copyMore: [],
+		more: [{ anchor: { exact: HERONS, prefix: "At dusk ", suffix: " Then the mist comes." } }],
+		holds: (_text, _page, args) => Boolean(args.anchor),
+		answer: (name) => (name === "page_text_mark" ? textMark("same") : undefined),
+	});
+	assert.equal(byContext.restoredPages[0].restoredAnnotations, 1, "a passage missed without its context is tried again with it");
+}
+
+// A list can draw its rows a moment after the scroll that asks for them. Each
+// place of such a page gets the time that the tries used to take.
+async function assertRestoreGivesLateRowsTime() {
+	const restore = async (place, tryTakes) => {
+		const at = [];
+		const rowsOf = (page) => {
+			if (at.length < page.went.length) at.push(Date.now());
+			const drawn = page.went.findLastIndex((_place, index) => (at[index + 1] || Date.now()) - at[index] >= 300);
+			return page.went[drawn];
+		};
+		return await restoreOntoPage({
+			quotes: [HERONS],
+			holds: (_text, page) => rowsOf(page) === place,
+			answer: async (name, _args, page) => {
+				if (name === "highlight_text") await new Promise((resolve) => setTimeout(resolve, tryTakes));
+				return name === "page_text_mark" ? textMark(rowsOf(page)) : undefined;
+			},
+		});
+	};
+	const { restoredPages, page } = await restore(1200, 0);
+	assert.equal(restoredPages[0].restoredAnnotations, 1, "a row that comes 300 ms after the scroll is marked");
+	assert.equal(page.went.at(-2), 1200);
+	// A slow computer spends long at the first place, where nothing was scrolled.
+	const slow = await restore(0, 90);
+	assert.equal(slow.restoredPages[0].restoredAnnotations, 1);
+	assert.equal(slow.page.went.includes(4800), false, "a slow computer waits for the rows as well");
+}
+
+// Text that comes after a restore has ended is still marked, without a scroll,
+// and the panel hears of it. Another session ends the wait.
+async function assertRestoreMarksTextThatComesLater() {
+	const restore = (during, height) => {
+		let mark = "early";
+		return restoreOntoPage({
+			quotes: [HERONS],
+			height,
+			copy: false,
+			keepMarksChecksMs: [1500, 4000, 8000],
+			holds: () => mark === "late",
+			answer: (name, _args, page) => {
+				if (name === "capture_state") return { tab: replaySmokeTab({ id: 36, title: "Saved page", url: "https://example.test/saved-page" }), page: { annotations: [] } };
+				if (name !== "page_text_mark") return undefined;
+				page.asked = (page.asked || 0) + 1;
+				return textMark(mark);
+			},
+			during: (context) => during({ ...context, bringText: (text = "late") => (mark = text) }),
+		});
+	};
+	await restore(async ({ runtime, page, bringText }) => {
+		const places = page.went.length;
+		await new Promise((resolve) => setTimeout(resolve, 1200));
+		const tries = page.tries.length;
+		bringText();
+		await new Promise((resolve) => setTimeout(resolve, 700));
+		assert.equal(page.tries.length, tries + 1, "it is looked for when the text changes");
+		assert.equal(page.went.length, places, "and the page stays where it is");
+		const { state } = await runtime.getSidebarState();
+		assert.ok(state.lateHighlightAt >= page.restoredAt + page.restoredIn, "the panel hears that a missing highlight was found");
+		assert.notEqual(state.pageActions.find((action) => action.type === "annotation").annotationId, "saved-0", "and its link leads to the new mark");
+	});
+	await restore(async ({ runtime, page, bringText }) => {
+		await runtime.startNewSession();
+		const [asked, tries] = [page.asked, page.tries.length];
+		bringText();
+		await new Promise((resolve) => setTimeout(resolve, 1200));
+		assert.ok(page.asked <= asked + 1 && page.tries.length === tries, "a page is left alone once another session is opened");
+	});
+	// Text that changes again and again, without the passage: one more look.
+	await restore(async ({ page, bringText }) => {
+		for (const [text, waitMs] of [["one advert", 2500], ["another advert", 300], ["a third advert", 300]]) {
+			const [tries, scrolls] = [page.tries.length, page.went.length];
+			bringText(text);
+			while (page.tries.length === tries) await new Promise((resolve) => setTimeout(resolve, 100));
+			await new Promise((resolve) => setTimeout(resolve, waitMs));
+			assert.equal(page.went.length > scrolls, text === "one advert", "the page is scrolled through again the first time its text changes, and not after that");
+		}
+		assert.equal(page.went.at(-1), "back", "and goes back to its place");
+	}, 1500);
+	// None of a page's marks is there yet: it is waited for before the saved
+	// copy is opened in its place.
+	const { restoredPages, page } = await restoreOntoPage({
+		quotes: [HERONS],
+		holds: (_text, page) => Date.now() - page.restoredAt > 4500,
+		answer: (name, _args, page) => (name === "page_text_mark" ? textMark(Date.now() - page.restoredAt > 4500) : undefined),
+	});
+	assert.deepEqual([restoredPages[0].restoredAnnotations, restoredPages[0].snapshotFallback], [1, null], "text that comes while the page is waited for is marked");
+	assert.equal(page.went.filter((place) => place === 4800).length, 1);
+	const short = await restoreOntoPage({ quotes: [HERONS], height: 1500, holds: () => false, answer: (name) => (name === "page_text_mark" ? textMark("sign in") : undefined) });
+	assert.ok(short.restoredPages[0].failedCount && short.page.restoredIn < 7 * 780 + 2500, `but a short page not as long as a long one (${short.page.restoredIn} ms)`);
 }
 
 async function assertArtifactRestoreUsesSavedScrollContainerForVirtualizedPage() {
@@ -9719,7 +9858,7 @@ async function assertArtifactRestoreUsesStrictReusableMatchingForShortMath() {
 	assert.equal(highlightCalls.at(-1)?.args.exactOnly, true);
 	assert.equal(highlightCalls.at(-1)?.args.allowApproximate, false);
 	assert.equal(highlightCalls.at(-1)?.args.reuseExisting, true);
-	assert.equal(highlightCalls.at(-1)?.args.searchOnce, undefined, "a mark being put back is looked for on every route");
+	assert.equal(highlightCalls.at(-1)?.args.searchOnce, true, "a restore does not search on every route: it waits instead");
 	assert.equal(restoreCalls.some((call) => call.name === "show_note" && call.args.annotationId === "replay-highlight"), true);
 }
 
@@ -15901,6 +16040,9 @@ async function main() {
 	await assertArtifactRestoreScrollsBeforeHighlightForVirtualizedPage();
 	await assertRestoreMarksWhatIsOnThePageFirst();
 	await assertRestoreLeavesThePageToItsReader();
+	await assertRestoreScrollsAStillPageOnce();
+	await assertRestoreGivesLateRowsTime();
+	await assertRestoreMarksTextThatComesLater();
 	await assertArtifactRestoreUsesSavedScrollContainerForVirtualizedPage();
 	await assertArtifactRestoreUsesVisibleFallbackForSplitChatText();
 	await assertArtifactRestoreReportsAbsentLiveSourceText();
