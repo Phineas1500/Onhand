@@ -12880,6 +12880,16 @@ function withoutInjectedScriptStack(error) {
 	return new Error(message);
 }
 
+// Asks the page's own document, once. On a page that is still loading, the
+// other routes of runPageToolkitMethod wait for frames that have not come.
+async function askPageOnce(tab, methodName, ...args) {
+	return await withOperationTimeout(
+		executePageToolkitMethodViaScripting(tab.id, methodName, args, await getPageToolkitOptions(tab)),
+		pageToolkitExecutionTimeoutMs(methodName),
+		`Page toolkit scripting timed out: ${methodName}`,
+	);
+}
+
 async function runPageToolkitMethod(tabId, methodName, ...args) {
 	const tab = await chrome.tabs.get(tabId);
 	if (isChromeWebStoreUrl(tab?.url)) {
@@ -13387,8 +13397,11 @@ const FIREFOX_ERROR_PAGE_WAIT_MS = 1000;
 function watchMainFrameCommits() {
 	const committed = new Set();
 	const failed = new Map();
+	const waiting = new Map();
 	const onCommitted = (details) => {
-		if (details?.frameId === 0 && typeof details.tabId === "number") committed.add(details.tabId);
+		if (details?.frameId !== 0 || typeof details.tabId !== "number") return;
+		committed.add(details.tabId);
+		waiting.get(details.tabId)?.();
 	};
 	const onErrorOccurred = (details) => {
 		// One after the commit is a page that was cut off while it loaded.
@@ -13400,6 +13413,7 @@ function watchMainFrameCommits() {
 	errorEvent?.addListener?.(onErrorOccurred);
 	return {
 		committed: (tabId) => committed.has(tabId),
+		firstCommit: (tabId) => (committed.has(tabId) ? Promise.resolve() : new Promise((resolve) => waiting.set(tabId, resolve))),
 		failed: (tabId) => failed.has(tabId),
 		errorPageDue: (tabId) => failed.has(tabId) && !committed.has(tabId) && Date.now() - failed.get(tabId) < FIREFOX_ERROR_PAGE_WAIT_MS,
 		stop: () => {
@@ -13724,6 +13738,71 @@ async function mountOnhandPdfViewerForBackgroundPdf(navigation, blocked) {
 	}
 }
 
+// Runs in a page that was just opened, once its HTML has come. Says whether marks
+// can go on these passages while the rest of the page loads; null when there is
+// nothing to wait for. It answers at once: Chrome does not let a page finish
+// loading while a script's promise is open.
+//
+// A mark is an element around the page's own words. A framework that takes over
+// HTML made on the server (React, Vue) would find it there, and may throw the
+// HTML away and draw it all again. So the page's scripts have come first, and
+// have left the page nothing to do. Raw TeX is still to be typeset.
+function lookForPassagesInPage(passages) {
+	if (document.contentType !== "text/html" || document.readyState === "complete") return null;
+	const startedAt = performance.now();
+	const plain = (text) => text.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}\p{M}]+/gu, "");
+	const scriptsHaveCome = () => {
+		const come = new Set(performance.getEntriesByType("resource").map((entry) => entry.name));
+		const scripts = [...document.scripts].filter((script) => /^https?:/.test(script.src) && !script.hasAttribute("nomodule") && /^(?:|module|(?:text|application)\/(?:java|ecma)script)$/i.test(script.type));
+		const modules = [...document.querySelectorAll('link[rel="modulepreload"]')];
+		return scripts.every((script) => come.has(script.src)) && modules.every((link) => come.has(link.href));
+	};
+	const holdsPassages = () => {
+		const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+		let text = "";
+		while (walker.nextNode()) {
+			const { data, parentElement } = walker.currentNode;
+			if (parentElement?.closest("script, style, noscript, textarea")) continue;
+			if (/\$\$|\\\(|\\\[|\\begin\b/.test(data) && !parentElement?.closest("pre, code")) return false;
+			text += data;
+		}
+		text = plain(text);
+		return passages.every((passage) => text.includes(plain(passage)));
+	};
+	// Kept from look to look. "idle": the page has had nothing to do since the
+	// look that found the passages.
+	const page = (globalThis.__onhandPassagesLook ??= { holds: false, idle: false });
+	if (!scriptsHaveCome()) page.holds = false;
+	else if (!page.holds && holdsPassages()) {
+		page.holds = true;
+		page.idle = false;
+		requestIdleCallback(() => (page.idle = true));
+	}
+	return { holds: page.holds, ready: page.holds && page.idle, tookMs: performance.now() - startedAt };
+}
+
+// Resolves with the tab when its page is ready for marks on these passages, or
+// as "loaded" does, whichever is first. The browser holds the first look back
+// until the HTML has come (see pageArrived).
+async function waitForTabReadyForMarks(tabId, tabLoaded, commits, passages) {
+	let over = false;
+	const loaded = tabLoaded.finally(() => {
+		over = true;
+	});
+	const lookUntilReady = async () => {
+		await commits.firstCommit(tabId);
+		while (!over) {
+			const results = await chrome.scripting.executeScript({ target: { tabId }, func: lookForPassagesInPage, args: [passages] });
+			const look = results?.[0]?.result;
+			if (!look) break;
+			if (look.ready) return await chrome.tabs.get(tabId);
+			await new Promise((resolve) => setTimeout(resolve, look.holds ? 30 : Math.max(100, 10 * look.tookMs)));
+		}
+		return await loaded;
+	};
+	return await Promise.race([loaded, lookUntilReady().catch(() => loaded)]);
+}
+
 async function navigateBrowser(args = {}) {
 	if (typeof args.url !== "string" || !args.url.trim()) {
 		throw new Error("navigate requires a non-empty 'url'");
@@ -13763,7 +13842,11 @@ async function navigateBrowser(args = {}) {
 			});
 			// Firefox shows a new tab as a loaded empty page before it sets off.
 			const newTabWait = tabNavigationWait({ url: "about:blank" }, args.url, commits);
-			finalTab = await (waitForLoad ? waitForTabComplete(createdTab.id, timeoutMs, newTabWait) : chrome.tabs.get(createdTab.id)).catch((error) => {
+			const arrival = () => {
+				const loaded = waitForTabComplete(createdTab.id, timeoutMs, newTabWait);
+				return args.passages?.length ? waitForTabReadyForMarks(createdTab.id, loaded, commits, args.passages) : loaded;
+			};
+			finalTab = await (waitForLoad ? arrival() : chrome.tabs.get(createdTab.id)).catch((error) => {
 				// A tab opened for an address the browser saves closes itself.
 				if (!isMissingTabError(error)) throw error;
 				return null;
@@ -17202,6 +17285,10 @@ async function handleCommandInner(name, args = {}) {
 				tab: simplifyTab(focusedTab),
 			};
 		}
+		case "wait_for_tab_load": {
+			const tab = await resolveTargetTab(args);
+			return { tab: simplifyTab(await waitForTabComplete(tab.id, clampNumber(args.timeoutMs, 15000, { min: 1, max: 120000 }))) };
+		}
 			case "close_scaffolding_tabs": {
 				const requested = (Array.isArray(args.tabIds) ? args.tabIds : [])
 					.map((id) => Number(id))
@@ -17421,7 +17508,7 @@ async function handleCommandInner(name, args = {}) {
 				}
 				// A PDF still in the browser's own viewer (opened before Onhand
 				// touched it) gets Onhand's viewer, as PDF reads already do.
-				const place = () => runPdfViewerToolkitMethod(tab, "highlightText", args.text, {
+				const place = () => (args.pageOnly === true ? askPageOnce : runPdfViewerToolkitMethod)(tab, "highlightText", args.text, {
 					occurrence: args.occurrence,
 					clearExisting: args.clearExisting,
 					scrollIntoView: args.scrollIntoView,
@@ -17433,7 +17520,7 @@ async function handleCommandInner(name, args = {}) {
 					...pageMoveForTab(args.pageMove, tab),
 				});
 				const annotation = await place().catch(async (error) => {
-					if (!/No visible text matched/i.test(String(error?.message || error)) || !(await waitForRestOfPage(tab.id, args.exactOnly))) throw error;
+					if (!/No visible text matched/i.test(String(error?.message || error)) || args.pageOnly === true || !(await waitForRestOfPage(tab.id, args.exactOnly))) throw error;
 					return await place();
 				});
 				return {

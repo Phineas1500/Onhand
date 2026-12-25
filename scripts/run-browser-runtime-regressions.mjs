@@ -15620,6 +15620,380 @@ async function assertMarksDroppedByAPageAreMadeAgain() {
 	assert.equal(host.calls.slice(before).filter((call) => call.name === "highlight_text").length, 0, `a conversation whose page was taken over does not put its marks back (${otherId})`);
 }
 
+// A browser whose pages load when the test says so. `pages`: by address, what
+// the page says before it has loaded (`early`) and after (`text`), whether its
+// scripts draw it again at the end (`redraws`), where a script sends the tab
+// (`movesTo`), and where a passage's mark stands then (`top`).
+function createLoadingPagesHost(pages, options = {}) {
+	const log = [];
+	const tabs = new Map();
+	const host = createReplayHost({ tabs: [replaySmokeTab({ id: 1, windowId: 3 })], capturePage: () => ({}) });
+	const run = host.runCommand.bind(host);
+	const snapshot = host.snapshotState.bind(host);
+	let nextTabId = 70;
+	let nextMarkId = 1;
+	const load = (url) => {
+		const state = [...tabs.values()].find((entry) => entry.address === url);
+		if (!state || state.loaded) return;
+		const page = pages[url];
+		state.loaded = true;
+		if (page.redraws || page.movesTo) state.marks.clear();
+		if (page.movesTo) state.tab.url = page.movesTo;
+		state.tab.title = page.title || `Title of ${url}`;
+		state.tab.status = "complete";
+		log.push(`loaded ${url}`);
+		for (const go of state.waiting.splice(0)) go();
+	};
+	const loaded = (state) => (state.loaded ? Promise.resolve() : new Promise((resolve) => state.waiting.push(resolve)));
+	host.runCommand = async (name, args = {}) => {
+		const state = tabs.get(args.tabId);
+		if (name === "navigate") {
+			host.calls.push({ name, args });
+			const page = pages[args.url];
+			const opened = { address: args.url, tab: { id: nextTabId++, windowId: 3, active: true, title: "", url: args.url, status: "loading" }, marks: new Map(), waiting: [], loaded: false };
+			tabs.set(opened.tab.id, opened);
+			log.push(`opened ${args.url}`);
+			if (page.loadsAfterMs !== undefined) setTimeout(load, page.loadsAfterMs, args.url);
+			const early = args.passages?.length && args.passages.every((passage) => (page.early || []).some((text) => text.includes(passage)));
+			if (!early && page.outOfTime === undefined) await loaded(opened);
+			return { tab: { ...opened.tab } };
+		}
+		if (!state) return await run(name, args);
+		host.calls.push({ name, args });
+		if (state.closed) throw new Error(`No tab with id: ${args.tabId}.`);
+		const page = pages[state.address];
+		if (name === "wait_for_tab_load") {
+			// The wait's time runs out before the page has loaded.
+			if (page.outOfTime > (state.waits?.length || 0)) {
+				(state.waits ||= []).push(args.timeoutMs);
+				options.passTime(args.timeoutMs);
+				return { tab: { ...state.tab } };
+			}
+			await loaded(state);
+			if (state.closed) throw new Error(`No tab with id: ${args.tabId}.`);
+		}
+		if (name === "highlight_text") {
+			log.push(`marked ${state.address}`);
+			const holding = (state.loaded ? page.text : page.early) || [];
+			if (page.movesTo && state.loaded) throw new Error(`No visible text matched: ${args.text}`);
+			if (!holding.some((text) => text.includes(args.text))) throw new Error(`No visible text matched: ${args.text}`);
+			const reused = [...state.marks.values()].find((mark) => mark.matchedText === args.text);
+			const annotationId = reused?.annotationId || `live-${nextMarkId++}`;
+			const annotation = { annotationId, matchedText: args.text, ...(state.loaded ? {} : page.earlyResult) };
+			state.marks.set(annotationId, { annotationId, matchedText: args.text, note: reused?.note || null });
+			return { tab: { ...state.tab }, annotation };
+		}
+		if (name === "show_note") {
+			const mark = state.marks.get(args.annotationId);
+			if (!mark) throw new Error(`No annotation found with id: ${args.annotationId}`);
+			mark.note = { text: args.note };
+			return { tab: { ...state.tab }, note: { annotationId: args.annotationId, note: args.note } };
+		}
+		if (name === "scroll_to_annotation" && !state.marks.has(args.annotationId)) throw new Error(`No annotation found with id: ${args.annotationId}`);
+		if (name === "clear_annotations") state.marks.clear();
+		if (name === "remove_annotations") for (const id of args.annotationIds) state.marks.delete(id);
+		if (name === "capture_state") {
+			const marks = [...state.marks.values()].map((mark) => ({ ...mark, rect: { top: page.top ?? 300, bottom: (page.top ?? 300) + 20 } }));
+			return { tab: { ...state.tab }, page: { url: state.tab.url, title: state.tab.title, viewport: { width: 1200, height: 800 }, annotations: marks } };
+		}
+		if (name === "run_js") return { tab: { ...state.tab }, result: options.runJsResult ?? true };
+		if (name === "check_still_shown") return { tab: { ...state.tab }, known: true, items: [], pageMove: page.readerIsThere ? { pageMoved: false, pageHeld: "reader" } : { pageMoved: true } };
+		return { tab: { ...state.tab }, annotation: { annotationId: args.annotationId } };
+	};
+	host.snapshotState = async (args) => {
+		const state = await snapshot(args);
+		state.windows[0]?.tabs.push(...[...tabs.values()].filter((entry) => !entry.closed).map((entry) => ({ ...entry.tab })));
+		return state;
+	};
+	return {
+		host,
+		log,
+		load,
+		close: (url) => {
+			const state = [...tabs.values()].find((entry) => entry.address === url);
+			state.closed = true;
+			for (const go of state.waiting.splice(0)) go();
+		},
+		marksOn: (url) => [...([...tabs.values()].find((entry) => entry.address === url)?.marks.values() || [])].map((mark) => [mark.matchedText, mark.note?.text || ""]),
+	};
+}
+
+function seedMarkedSession(pages, { artifacts = [] } = {}) {
+	installChromeStorageStub();
+	globalThis.chrome.storage.session = {
+		data: {},
+		async get(defaults) {
+			return { ...defaults, ...this.data };
+		},
+		async set(values) {
+			Object.assign(this.data, values);
+		},
+	};
+	const stamp = new Date().toISOString();
+	const pageActions = [];
+	for (const [url, marks] of Object.entries(pages)) {
+		for (const { text, note, anchor, pdfAnchor } of marks) {
+			const id = `old-${pageActions.length}`;
+			pageActions.push({ key: `highlight:${id}`, type: "annotation", tabId: 900, windowId: 3, title: "", url, annotationId: id, label: "Highlighted text", detail: text, citationText: text, ...(anchor ? { anchor } : {}), ...(pdfAnchor ? { pdfAnchor } : {}) });
+			if (note) pageActions.push({ key: `note:${id}`, type: "note", tabId: 900, windowId: 3, title: "", url, annotationId: id, label: "Added note", detail: note, citationText: note });
+		}
+	}
+	const session = { id: "marked", name: "Marked", createdAt: stamp, updatedAt: stamp, messages: [], turns: [{ id: "turn-1", userPrompt: "Where?", reply: "There.", status: "complete", createdAt: stamp, pageActions, toolTraces: [] }], pageActions, artifactIds: artifacts.map((artifact) => artifact.id), learnerState: null };
+	Object.assign(globalThis.chrome.storage.local.data, storedStoreEntries({ currentSessionId: session.id, sessions: { [session.id]: session } }));
+	if (artifacts.length) globalThis.chrome.storage.local.data.onhandBrowserArtifacts = Object.fromEntries(artifacts.map((artifact) => [artifact.id, artifact]));
+	return { session, savedIds: () => getStoredStore().sessions.marked.pageActions.map((action) => action.annotationId) };
+}
+
+// A page counts as loaded when its last picture, advert and frame has come.
+// Its marks used to wait for that, up to 15 s, and "Restore pages" waited for
+// each page in turn. They go on as soon as the page holds the passages; the
+// loaded page is looked at once, and searched as before for whatever is missing.
+async function assertMarksLandBeforeThePageHasLoaded() {
+	const bees = "https://garden.example.org/bees";
+	const nectar = "Bees find nectar by the colour and the scent of a flower.";
+	const wax = "Worker bees make wax from glands on their abdomen.";
+	const names = (calls) => calls.map((call) => call.name);
+	const usual = (calls) => calls.filter((call) => call.name === "highlight_text" && !call.args.pageOnly);
+	const early = (calls) => calls.filter((call) => call.args.pageOnly);
+	const settle = async (browser, count) => await waitForCondition(() => early(browser.host.calls).length >= count, "the early marks");
+
+	// A citation whose page was closed: marked, and scrolled to, before the load ends.
+	{
+		const { savedIds } = seedMarkedSession({ [bees]: [{ text: nectar }] });
+		const browser = createLoadingPagesHost({ [bees]: { early: [nectar], text: [nectar] } });
+		const runtime = await configureSmokeRuntime(browser.host);
+		const following = runtime.activateAction("highlight:old-0", { sessionPath: "marked" });
+		await settle(browser, 1);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		assert.deepEqual(browser.marksOn(bees), [[nectar, ""]], "the mark is on the page while its pictures load");
+		const [mark] = early(browser.host.calls);
+		assert.deepEqual([mark.args.scrollIntoView, mark.args.exactOnly, mark.args.allowApproximate, mark.args.clearExisting], [true, true, false, false]);
+		assert.deepEqual(savedIds(), ["old-0"], "nothing is saved until the page has loaded");
+		browser.load(bees);
+		await following;
+		assert.equal(usual(browser.host.calls).length, 0, "a mark that is still there is not looked for again");
+		assert.equal(names(browser.host.calls).filter((name) => name === "capture_state").length, 1);
+		assert.ok(!browser.host.calls.some((call) => call.name === "scroll_to_annotation" && /^live-/.test(call.args.annotationId)), "a mark in view is not scrolled to twice");
+		const [saved] = getStoredStore().sessions.marked.pageActions;
+		assert.deepEqual([saved.annotationId, saved.title], ["live-1", `Title of ${bees}`]);
+	}
+
+	// Pictures without a size pushed the mark out of the window: it is scrolled
+	// to again, unless the reader has moved the page or followed another link.
+	for (const another of [false, true]) {
+		seedMarkedSession({ [bees]: [{ text: nectar }, { text: wax }] });
+		const browser = createLoadingPagesHost({ [bees]: { early: [nectar, wax], text: [nectar, wax], top: 4000 } });
+		const runtime = await configureSmokeRuntime(browser.host);
+		const openedAt = Date.now();
+		const following = runtime.activateAction("highlight:old-0", { sessionPath: "marked" });
+		await settle(browser, 1);
+		if (another) await runtime.activateAction("highlight:old-1", { sessionPath: "marked" });
+		browser.load(bees);
+		await following;
+		const again = browser.host.calls.filter((call) => call.name === "scroll_to_annotation" && call.args.pageMove);
+		assert.equal(again.length, another ? 0 : 1);
+		if (!another) assert.ok(again[0].args.annotationId === "live-1" && again[0].args.pageMove.turn && again[0].args.pageMove.since >= openedAt && again[0].args.pageMove.since <= Date.now());
+	}
+
+	// A note's link: the note is there early too, and is not drawn twice.
+	{
+		seedMarkedSession({ [bees]: [{ text: nectar, note: "How they find it." }] });
+		const browser = createLoadingPagesHost({ [bees]: { early: [nectar], text: [nectar], loadsAfterMs: 30 } });
+		const runtime = await configureSmokeRuntime(browser.host);
+		await runtime.activateAction("note:old-0", { sessionPath: "marked" });
+		assert.deepEqual(browser.marksOn(bees), [[nectar, "How they find it."]]);
+		assert.equal(names(browser.host.calls).filter((name) => name === "show_note").length, 1);
+		assert.ok(browser.log.indexOf(`marked ${bees}`) < browser.log.indexOf(`loaded ${bees}`));
+	}
+
+	// "Restore pages": the next page opens as soon as this one has its marks. A
+	// page that has no passage yet is waited for, as before.
+	const urls = Array.from({ length: 5 }, (_, index) => `https://garden.example.org/page-${index}`);
+	const passage = (index) => `Passage number ${index} is about the garden in spring.`;
+	{
+		const { savedIds } = seedMarkedSession(Object.fromEntries(urls.map((url, index) => [url, [{ text: passage(index), note: `Note ${index}` }]])));
+		const browser = createLoadingPagesHost(Object.fromEntries(urls.map((url, index) => [url, { early: index === 2 ? [] : [passage(index)], text: [passage(index)], loadsAfterMs: index === 2 ? 20 : 120 }])));
+		const runtime = await configureSmokeRuntime(browser.host);
+		const restored = await runtime.restoreSession("marked");
+		const at = (entry) => browser.log.indexOf(entry);
+		assert.ok(at(`opened ${urls[2]}`) < at(`loaded ${urls[0]}`), "a page that has its marks is not waited for");
+		assert.ok(at(`loaded ${urls[2]}`) < at(`opened ${urls[3]}`), "a page without them is");
+		assert.ok(at(`opened ${urls[4]}`) < at(`loaded ${urls[3]}`));
+		for (const [index, url] of urls.entries()) assert.deepEqual(browser.marksOn(url), [[passage(index), `Note ${index}`]]);
+		assert.deepEqual(restored.restoredPages.map((page) => [page.url, page.restoredAnnotations, page.restoredNotes, page.failures]), urls.map((url) => [url, 1, 1, []]), "the pages are reported in their order");
+		assert.deepEqual(names(browser.host.calls).filter((name) => name === "clear_annotations").length, 1, "only the page marked after its load is cleared first");
+		// Such a tab is in the background by then, where timers are slowed down.
+		assert.equal(usual(browser.host.calls).length, 1, "a page that has its marks is not searched again");
+		assert.deepEqual(new Set(savedIds()).size, 5);
+		assert.ok(savedIds().every((id) => /^live-/.test(id)));
+	}
+
+	// A page that drew itself again is searched when no other page is being
+	// opened: two such pages one after the other, and the last page ends in front.
+	{
+		const three = urls.slice(0, 3);
+		seedMarkedSession(Object.fromEntries(three.map((url, index) => [url, [{ text: passage(index) }]])));
+		const browser = createLoadingPagesHost(Object.fromEntries(three.map((url, index) => [url, { early: [passage(index)], text: [passage(index)], redraws: index < 2, loadsAfterMs: index === 2 ? 60 : 0 }])));
+		const runtime = await configureSmokeRuntime(browser.host);
+		await runtime.restoreSession("marked");
+		const { calls } = browser.host;
+		const again = usual(calls).map((call) => [calls.indexOf(call), call.args.tabId]);
+		const lastOpened = calls.findLastIndex((call) => call.name === "navigate");
+		assert.deepEqual(again.slice(0, 2).map(([, tabId]) => tabId).sort(), [70, 71]);
+		assert.ok(again.slice(0, 2).every(([at]) => at > lastOpened));
+		assert.deepEqual(calls.filter((call) => call.name === "activate_tab").map((call) => call.args.tabId).slice(-1), [72]);
+		for (const [index, url] of three.entries()) assert.deepEqual(browser.marksOn(url), [[passage(index), ""]]);
+	}
+
+	// On a slow line the pages that load side by side use up each other's time. So
+	// a page's 15 s begin when the others have loaded, and all together have no
+	// more time than one after another.
+	for (const [what, outOfTime, sideBySide, found, seconds] of [
+		["it needs more time than it has alone", 2, true, 1, [30, 30.5]],
+		["it never loads, nor do the others while it waits", Infinity, true, 0, [44, 45]],
+		["it never loads, but the others have", Infinity, false, 0, [14, 15]],
+	]) {
+		const three = urls.slice(0, 3);
+		seedMarkedSession(Object.fromEntries(three.map((url, index) => [url, [{ text: passage(index) }]])));
+		const now = Date.now;
+		let passed = 0;
+		Date.now = () => now() + passed;
+		try {
+			const waits = [];
+			const pages = Object.fromEntries(three.map((url, index) => [url, index < 2 ? { early: sideBySide ? [passage(index)] : undefined, text: [passage(index)], loadsAfterMs: 200 } : { text: [passage(index)], outOfTime, loadsAfterMs: found ? 20 : undefined }]));
+			const browser = createLoadingPagesHost(pages, { passTime: (ms) => { waits.push(ms); passed += ms; } });
+			const runtime = await configureSmokeRuntime(browser.host);
+			const restored = await runtime.restoreSession("marked");
+			const waited = waits.reduce((sum, ms) => sum + ms, 0) / 1000;
+			assert.ok(waited >= seconds[0] && waited <= seconds[1], `${what}: waited ${waited} s`);
+			assert.deepEqual(restored.restoredPages.map((page) => page.restoredAnnotations), [1, 1, found], what);
+		} finally {
+			Date.now = now;
+		}
+	}
+
+	// Whatever goes wrong early, the loaded page gets exactly what it got before.
+	const other = { textQuote: { exact: nectar, prefix: "In spring", suffix: "They" } };
+	const plainCalls = (calls) => calls.filter((call) => !["snapshot_state", "navigate", "wait_for_tab_load", "remove_annotations"].includes(call.name) && !call.args.pageOnly).map((call) => [call.name, call.args]);
+	for (const [what, page] of [
+		["the page draws itself again", { early: [nectar, wax], redraws: true }],
+		["a script sends the tab to another page", { early: [nectar, wax], movesTo: "https://garden.example.org/sign-in" }],
+		["only words around the passage were found", { early: [nectar, wax], earlyResult: { fallback: "context" } }],
+		["the words stand in another place", { early: [nectar, wax], earlyResult: { anchor: { textQuote: { exact: nectar, prefix: "In autumn", suffix: "They" } } } }],
+		["both passages are in one mark", { early: [nectar, wax], earlyResult: { annotationId: "live-1" } }],
+		["the page only has one passage so far", { early: [nectar] }],
+	]) {
+		const marks = { [bees]: [{ text: nectar, note: "How they find it.", anchor: other }, { text: wax }] };
+		const runs = [];
+		for (const early of [page.early, undefined]) {
+			seedMarkedSession(marks);
+			const browser = createLoadingPagesHost({ [bees]: { ...page, early, text: [nectar, wax], loadsAfterMs: 30 } });
+			const runtime = await configureSmokeRuntime(browser.host);
+			const restored = await runtime.restoreSession("marked");
+			const from = browser.host.calls.findIndex((call) => call.name === "remove_annotations");
+			runs.push({ calls: plainCalls(browser.host.calls.slice(from + 1)).filter(([name]) => name !== "capture_state"), marks: browser.marksOn(bees), pages: restored.restoredPages.map(({ restoredAnnotations, restoredNotes, failures }) => ({ restoredAnnotations, restoredNotes, failures })) });
+		}
+		const ids = (value) => JSON.parse(JSON.stringify(value).replace(/live-\d+/g, "live").replace(/"since":\d+/g, '"since":0'));
+		const usualCalls = ids(runs[1]);
+		// The last tab is brought to the front again after a page was redone.
+		const calls = ids(runs[0]);
+		if (calls.calls.at(-1)?.[0] === "activate_tab") calls.calls.pop();
+		assert.deepEqual(calls, usualCalls, `${what}: the loaded page is searched as before`);
+	}
+
+	// A tab the reader closes while it loads does not stop the others.
+	{
+		seedMarkedSession(Object.fromEntries(urls.slice(0, 2).map((url, index) => [url, [{ text: passage(index) }]])));
+		const browser = createLoadingPagesHost(Object.fromEntries(urls.slice(0, 2).map((url, index) => [url, { early: [passage(index)], text: [passage(index)] }])));
+		const runtime = await configureSmokeRuntime(browser.host);
+		const restoring = runtime.restoreSession("marked");
+		await settle(browser, 2);
+		browser.close(urls[0]);
+		browser.load(urls[1]);
+		const restored = await restoring;
+		assert.deepEqual(restored.restoredPages.map((page) => page.restoredAnnotations).sort(), [0, 1]);
+	}
+
+	// Pages whose passages are not in their HTML are opened as before.
+	const pdfAnchor = { surface: "pdf", pageNumber: 2, matchedText: nectar };
+	for (const [url, mark] of [
+		["https://garden.example.org/bees.pdf", { text: nectar }],
+		["https://garden.example.org/read?file=bees.pdf", { text: nectar }],
+		["https://docs.google.com/document/d/abc/edit", { text: nectar }],
+		[bees, { text: nectar, pdfAnchor }],
+		[bees, { text: "Bees" }],
+	]) {
+		seedMarkedSession({ [url]: [mark] });
+		const browser = createLoadingPagesHost({ [url]: { early: [nectar], text: [nectar], loadsAfterMs: 0 } });
+		const runtime = await configureSmokeRuntime(browser.host);
+		await runtime.restoreSession("marked");
+		const [opened] = browser.host.calls.filter((call) => call.name === "navigate");
+		assert.deepEqual(opened.args, { url, newTab: true, waitForLoad: true }, `${url} is waited for`);
+		assert.equal(early(browser.host.calls).length, 0);
+	}
+
+	// A page saved with its answer: the marks come early. Its scroll place is put
+	// back with them, and once more when the page has its full height, unless the
+	// reader has begun to use the page.
+	{
+		const stamp = new Date().toISOString();
+		const artifacts = urls.slice(0, 3).map((url, index) => ({ id: `artifact_${index}`, createdAt: stamp, tab: { id: 900, windowId: 3, title: "", url }, page: { title: "", url, scrollX: 0, scrollY: 1200, annotations: [{ annotationId: `old-${index}`, kind: "inline", matchedText: passage(index), note: { text: `Note ${index}`, label: "Onhand" } }] } }));
+		const { savedIds } = seedMarkedSession(Object.fromEntries(urls.slice(0, 3).map((url, index) => [url, [{ text: passage(index) }]])), { artifacts });
+		const browser = createLoadingPagesHost(Object.fromEntries(urls.slice(0, 3).map((url, index) => [url, { early: [passage(index)], text: [passage(index)], loadsAfterMs: 80, readerIsThere: index === 1 }])));
+		const runtime = await configureSmokeRuntime(browser.host);
+		const restored = await runtime.restoreSession("marked");
+		const at = (entry) => browser.log.indexOf(entry);
+		assert.ok(at(`opened ${urls[2]}`) < at(`loaded ${urls[0]}`), "saved pages load side by side");
+		for (const [index, url] of urls.slice(0, 3).entries()) assert.deepEqual(browser.marksOn(url), [[passage(index), `Note ${index}`]]);
+		assert.deepEqual(restored.restoredPages.map((page) => [page.restoredAnnotations, page.restoredNotes, page.failures]), [[1, 1, []], [1, 1, []], [1, 1, []]]);
+		for (const tabId of [70, 71, 72]) {
+			const calls = names(browser.host.calls.filter((call) => call.args?.tabId === tabId));
+			assert.deepEqual(calls, ["highlight_text", "show_note", "run_js", "wait_for_tab_load", "capture_state", "check_still_shown", ...(tabId === 71 ? [] : ["run_js"])]);
+		}
+		assert.ok(browser.host.calls.filter((call) => call.name === "run_js").every((call) => !/requestAnimationFrame\(/.test(call.args.expression)), "nothing waits for a tab in the background to be painted");
+		assert.deepEqual(savedIds().filter((id) => !/^live-/.test(id)), [], "the saved marks point to those on the pages");
+	}
+
+	// Two saved states of one page, under two addresses: the later one is put on
+	// the tab after the earlier one is done with it, as before.
+	{
+		const stamp = new Date().toISOString();
+		const www = bees.replace("garden", "www.garden");
+		const artifacts = [[bees, nectar], [www, wax]].map(([url, text], index) => ({ id: `artifact_${index}`, createdAt: stamp, tab: { id: 900, windowId: 3, title: "", url }, page: { title: "", url, scrollX: 0, scrollY: 0, annotations: [{ annotationId: `old-${index}`, kind: "inline", matchedText: text }] } }));
+		seedMarkedSession({ [bees]: [{ text: nectar }, { text: wax }] }, { artifacts });
+		const page = { early: [nectar, wax], text: [nectar, wax], loadsAfterMs: 40 };
+		const browser = createLoadingPagesHost({ [bees]: page, [www]: page });
+		const runtime = await configureSmokeRuntime(browser.host);
+		await runtime.restoreSession("marked");
+		assert.equal(browser.log.filter((entry) => entry.startsWith("opened")).length, 1, "the page is opened once");
+		assert.deepEqual(browser.marksOn(bees), [[wax, ""]], "and ends with the marks saved last");
+	}
+
+	// A chat app's link, and "Restore pages" on its conversation.
+	{
+		seedMarkedSession({});
+		const pages = { [bees]: { early: [nectar, wax], text: [nectar, wax], loadsAfterMs: 60 }, [urls[0]]: { early: [passage(0)], text: [passage(0)], loadsAfterMs: 60 } };
+		for (const restore of [false, true]) {
+			const browser = createLoadingPagesHost(pages);
+			const runtime = await configureSmokeRuntime(browser.host);
+			const saved = (url, quote, note) => ({ saved: { url, quote, ...(note ? { note } : {}) } });
+			const kept = await runtime.recordConnectorMarks({ client: "Claude", question: `How do bees find nectar${restore ? " and make wax" : ""}?`, marks: [saved(bees, nectar, "How they find it."), ...(restore ? [saved(bees, wax), saved(urls[0], passage(0))] : [])] });
+			if (restore) await runtime.restoreSession(kept.sessionId);
+			else await runtime.activateAction(kept.actionKeys[0], { sessionPath: kept.sessionId });
+			assert.ok(browser.log.indexOf(`marked ${bees}`) < browser.log.indexOf(`loaded ${bees}`));
+			if (restore) assert.ok(browser.log.indexOf(`opened ${urls[0]}`) < browser.log.indexOf(`loaded ${bees}`));
+			assert.deepEqual(browser.marksOn(bees), [[nectar, "How they find it."], ...(restore ? [[wax, ""]] : [])]);
+			assert.equal(usual(browser.host.calls).length, 0);
+			assert.deepEqual(early(browser.host.calls).filter((call) => call.name === "highlight_text").map((call) => call.args.scrollIntoView), restore ? [true, false, true] : [true], "each page is scrolled to its first passage");
+			assert.equal(names(browser.host.calls).filter((name) => name === "clear_annotations").length, 0, "the marks just made are not taken for another conversation's");
+			assert.deepEqual(browser.host.calls.filter((call) => call.name === "show_note").map((call) => call.args.framed), [true]);
+			const actions = getStoredStore().sessions[kept.sessionId].turns[0].pageActions;
+			assert.ok(actions.every((action) => !action.unopened && !action.missed && /^live-/.test(action.annotationId)));
+		}
+	}
+	console.log("Marks before a page has loaded passed");
+}
+
 async function assertConnectorMarksAcrossTabsShareATurn() {
 	installChromeStorageStub();
 	const host = createReplayHost();
@@ -16145,6 +16519,7 @@ async function main() {
 	await assertConnectorSavesHighlightsForPagesNotOpen();
 	await assertRestorePagesOpensSavedConnectorPages();
 	await assertMarksDroppedByAPageAreMadeAgain();
+	await assertMarksLandBeforeThePageHasLoaded();
 	await assertLocalFileCitationActivationReusesOpenFileTab();
 	await assertReplayActionActivationRepairsStaleAnnotationWithExactSource();
 	await assertRepeatedCitationRecoveryPreservesAnswerIds();

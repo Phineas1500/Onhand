@@ -101212,6 +101212,7 @@ function createOnhandBrowserRuntime(host) {
   }
   let connectorRecordQueue = Promise.resolve();
   let sessionListRevision = Date.now();
+  let linksFollowed = 0;
   const SAVED_CONNECTOR_MARK_PREFIX = "saved-";
   const savedPageSite = (url) => {
     try {
@@ -101392,16 +101393,30 @@ function createOnhandBrowserRuntime(host) {
     };
     void run().catch((error2) => host.log?.("keeping marks on a tab failed", error2));
   }
-  async function resolveSavedHighlightTab(highlight) {
+  const savedHighlightQuote = (highlight) => String(highlight.savedQuote || highlight.citationText || highlight.detail || "").trim();
+  const savedHighlightNote = (note) => {
+    const text = note ? compactActionText(note.citationText || note.detail) : "";
+    return note && text ? { note: text, label: storedOnPageNoteTitle(note.noteLabel) || ON_PAGE_NOTE_DEFAULT_LABEL, framed: true } : void 0;
+  };
+  const savedPageMarks = (session, highlights) => {
+    const notes = sessionActionCopies(session).filter((action) => action.type === "note");
+    return highlights.map((highlight) => {
+      const key = compactActionText(highlight.annotationId);
+      return { key, text: savedHighlightQuote(highlight), note: savedHighlightNote(notes.find((note) => compactActionText(note.annotationId) === key)) };
+    });
+  };
+  async function resolveSavedHighlightTab(session, highlight, scroll) {
     let tab = findSavedHighlightTab(flattenTabs(await host.snapshotState()), highlight);
-    if (!tab) tab = await openRestoredSourceTab(savedHighlightAddress(highlight));
-    if (typeof tab?.id !== "number" || !isRestorablePageTab(tab)) return null;
+    let made = null;
+    if (!tab) ({ tab, made } = await openPageForMarks(savedHighlightAddress(highlight), savedPageMarks(session, [highlight]), { scroll }));
+    if (typeof tab?.id !== "number" || !isRestorablePageTab(tab)) return { tab: null, made: null };
+    if (made) return { tab, made };
     try {
       const activated = await host.runCommand("activate_tab", { tabId: tab.id });
-      return activated?.tab || tab;
+      return { tab: activated?.tab || tab, made };
     } catch (error2) {
       host.log?.("saved page tab activation failed", error2);
-      return tab;
+      return { tab, made };
     }
   }
   async function placeSavedHighlightsOnTab(session, highlights, tab, options = {}) {
@@ -101411,14 +101426,14 @@ function createOnhandBrowserRuntime(host) {
       const savedId = compactActionText(highlight.annotationId);
       if (savedId && !waiting.has(savedId)) waiting.set(savedId, highlight);
     }
-    const found = /* @__PURE__ */ new Map();
+    const found = new Map(options.made || []);
     let liveTab = tab;
     let firstFoundAt = -1;
     for (let attempt = 0; attempt < SAVED_MARK_PLACE_ATTEMPTS && found.size < waiting.size && (firstFoundAt < 0 || attempt <= firstFoundAt + 1); attempt += 1) {
       if (attempt) await new Promise((resolve) => setTimeout(resolve, SAVED_MARK_RETRY_MS));
       for (const [savedId, highlight] of waiting) {
         if (found.has(savedId)) continue;
-        const quote = String(highlight.savedQuote || highlight.citationText || highlight.detail || "").trim();
+        const quote = savedHighlightQuote(highlight);
         try {
           const result = await host.runCommand("highlight_text", {
             tabId,
@@ -101474,17 +101489,14 @@ function createOnhandBrowserRuntime(host) {
         if (result.annotation.anchor) candidate.anchor = result.annotation.anchor;
       }
       placed.push(highlight);
-      const note = mine.find((candidate) => candidate.type === "note");
-      const noteText = note ? compactActionText(note.citationText || note.detail) : "";
-      if (!note || !noteText) continue;
+      const note = savedHighlightNote(mine.find((candidate) => candidate.type === "note"));
+      if (!note) continue;
       try {
-        const shown = await host.runCommand("show_note", {
+        const shown = options.made ? null : await host.runCommand("show_note", {
           tabId,
           annotationId,
-          note: noteText,
-          label: storedOnPageNoteTitle(note.noteLabel) || ON_PAGE_NOTE_DEFAULT_LABEL,
-          scrollIntoView: options.scrollTo === "first" ? placed.length === 1 : true,
-          framed: true
+          ...note,
+          scrollIntoView: options.scrollTo === "first" ? placed.length === 1 : true
         });
         notes += 1;
         const pdfAnchor = shown?.note?.pdfAnchor;
@@ -101506,9 +101518,9 @@ function createOnhandBrowserRuntime(host) {
     return { placed, missed, notes, tab: liveTab };
   }
   async function placeSavedConnectorMark(input) {
-    const { store: store2, session, isCurrentSession, action, highlight, tab } = input;
+    const { store: store2, session, isCurrentSession, action, highlight, tab, made } = input;
     if (typeof tab?.id !== "number") throw new Error("That page could not be opened.");
-    await placeSavedHighlightsOnTab(session, [highlight], tab, { scrollTo: "each" });
+    await placeSavedHighlightsOnTab(session, [highlight], tab, { scrollTo: "each", made });
     store2.sessions[session.id] = session;
     await saveStore(store2, { sessions: [session] });
     sessionListRevision += 1;
@@ -101526,47 +101538,46 @@ function createOnhandBrowserRuntime(host) {
       const key = relaxedRestorableUrlMatchKey(address) || address;
       pages.set(key, [...pages.get(key) || [], highlight]);
     }
-    const restored = [];
     let opened = 0;
-    for (const highlights of pages.values()) {
+    const restored = await restoreInTurn([...pages.values()], async (highlights, turn, index) => {
       const first = highlights[0];
       const address = savedHighlightAddress(first);
       const describe = (tab2) => ({
-        id: `session_replay_${session.id}_saved_${restored.length}`.replace(/[^a-zA-Z0-9_-]+/g, "_").slice(0, 160),
+        id: `session_replay_${session.id}_saved_${index}`.replace(/[^a-zA-Z0-9_-]+/g, "_").slice(0, 160),
         sessionId: session.id,
         tab: tab2,
         page: { title: tab2?.title || compactActionText(first.title) || savedPageTitle(address), url: tab2?.url || address, annotations: [] }
       });
       const failures = [];
       let tab = findSavedHighlightTab(flattenTabs(await host.snapshotState()), first);
-      if (!tab) {
+      let made = null;
+      if (tab) await turn.reuses(tab.id);
+      else {
         if (opened >= SAVED_PAGES_PER_RESTORE) {
-          restored.push({ source: "browser-replay", tab: null, artifact: describe(null), artifactId: "", restoredAnnotations: 0, restoredNotes: 0, failures: ["Not opened: this restore had already opened its limit of pages. Follow a highlight's link to open it."] });
-          continue;
+          return { source: "browser-replay", tab: null, artifact: describe(null), artifactId: "", restoredAnnotations: 0, restoredNotes: 0, failures: ["Not opened: this restore had already opened its limit of pages. Follow a highlight's link to open it."] };
         }
         opened += 1;
         try {
-          tab = await openRestoredSourceTab(address);
+          ({ tab, made } = await openPageForMarks(address, savedPageMarks(session, highlights), { scroll: () => true, turn }));
         } catch (error2) {
           failures.push(error2?.message || String(error2));
         }
       }
       if (typeof tab?.id !== "number" || !isRestorablePageTab(tab)) {
-        restored.push({ source: "browser-replay", tab: null, artifact: describe(null), artifactId: "", restoredAnnotations: 0, restoredNotes: 0, failures: failures.length ? failures : ["The page could not be opened."] });
-        continue;
+        return { source: "browser-replay", tab: null, artifact: describe(null), artifactId: "", restoredAnnotations: 0, restoredNotes: 0, failures: failures.length ? failures : ["The page could not be opened."] };
       }
       try {
-        const activated = await host.runCommand("activate_tab", { tabId: tab.id });
+        const activated = made ? null : await host.runCommand("activate_tab", { tabId: tab.id });
         tab = activated?.tab || tab;
       } catch (error2) {
         host.log?.("saved page tab activation failed", error2);
       }
-      await showConnectorChatOnTab(tab.id, connectorLayerKey(session));
-      const result = await placeSavedHighlightsOnTab(session, highlights, tab, { scrollTo: "first" });
+      if (!made) await showConnectorChatOnTab(tab.id, connectorLayerKey(session));
+      const result = await placeSavedHighlightsOnTab(session, highlights, tab, { scrollTo: "first", made });
       for (const highlight of result.missed) {
-        failures.push(`Not found on the page: \u201C${truncate2(String(highlight.savedQuote || highlight.citationText || highlight.detail || "").trim(), 90)}\u201D`);
+        failures.push(`Not found on the page: \u201C${truncate2(savedHighlightQuote(highlight), 90)}\u201D`);
       }
-      restored.push({
+      return {
         source: "browser-replay",
         tab: result.tab || tab,
         artifact: describe(result.tab || tab),
@@ -101574,8 +101585,8 @@ function createOnhandBrowserRuntime(host) {
         restoredAnnotations: result.placed.length,
         restoredNotes: result.notes,
         failures
-      });
-    }
+      };
+    });
     sessionListRevision += 1;
     return restored;
   }
@@ -103464,6 +103475,48 @@ ${notice}` : text;
       return null;
     }
   }
+  function savedPageStateMarks(artifact) {
+    const annotations = Array.isArray(artifact.page?.annotations) ? artifact.page.annotations : [];
+    return annotations.map((annotation, index) => {
+      const noteText = String(annotation?.note?.text || "").trim();
+      return {
+        key: String(index),
+        text: String(annotation?.matchedText || "").trim(),
+        anchor: annotation?.anchor,
+        pdfAnchor: annotation?.pdfAnchor,
+        ...noteText ? { note: { note: noteText, label: annotation.note.label || "Onhand" } } : {}
+      };
+    }).filter((mark) => mark.text);
+  }
+  async function scrollToSavedPlace(tabId, artifact) {
+    const { scrollX, scrollY, scrollContainer } = artifact.page || {};
+    if (typeof scrollY !== "number" && typeof scrollX !== "number" && !scrollContainer) return;
+    await restoreReplayScrollPosition(tabId, scrollX, scrollY, scrollContainer, false, false).catch((error2) => {
+      host.log?.("artifact scroll restore failed", error2);
+    });
+  }
+  function earlyArtifactResult(artifact, tab, marks, made) {
+    const savedId = (mark) => String(artifact.page.annotations[Number(mark.key)]?.annotationId || "");
+    return {
+      tab,
+      artifact,
+      artifactId: artifact.id,
+      restoredAnnotations: marks.length,
+      recoveredAnnotations: 0,
+      restoredNotes: marks.filter((mark) => mark.note).length,
+      restoredTargets: marks.map((mark) => ({
+        annotationId: savedId(mark),
+        matchedText: mark.text,
+        noteText: mark.note?.note || "",
+        title: artifact.page?.title || artifact.tab?.title || tab?.title || "",
+        url: artifact.page?.url || artifact.tab?.url || tab?.url || "",
+        pdfAnchor: null,
+        restoredAnnotation: made.get(mark.key)?.annotation || null
+      })),
+      annotationResults: marks.map((mark) => ({ annotationId: savedId(mark), matchedText: truncate2(mark.text, 200), status: "restored" })),
+      failures: []
+    };
+  }
   async function restoreArtifact(params = {}) {
     const artifact = await getBrowserArtifact(params.artifactId);
     if (!artifact) throw new Error(`Could not find Onhand artifact: ${params.artifactId || "(blank)"}`);
@@ -103477,7 +103530,15 @@ ${notice}` : text;
         throw new Error(`No matching tab is open for artifact ${artifact.id}.`);
       }
       try {
-        tab = await openRestoredSourceTab(openUrl || url);
+        const marks = savedPageStateMarks(artifact);
+        const scrollBack = async (tabId2) => await scrollToSavedPlace(tabId2, artifact);
+        const opened = await openPageForMarks(openUrl || url, marks, { turn: params.turn, marked: scrollBack });
+        tab = opened.tab;
+        if (opened.made) {
+          const reader = await host.runCommand("check_still_shown", { tabId: tab.id, items: [{ key: marks[0].key, pieces: [marks[0].text] }], pageMove: { turn: artifact.id, since: 0 } }).catch(() => null);
+          if (reader?.pageMove?.pageMoved !== false) await scrollBack(tab.id);
+          return earlyArtifactResult(artifact, tab, marks, opened.made);
+        }
       } catch (error2) {
         const snapshot = await openArtifactSnapshotFallback(artifact, "navigation-failed", {
           failures: [error2?.message || String(error2)]
@@ -103486,6 +103547,7 @@ ${notice}` : text;
         throw error2;
       }
     } else {
+      await params.turn?.reuses(tab.id);
       const activated = await host.runCommand("activate_tab", { tabId: tab.id });
       tab = activated?.tab || tab;
     }
@@ -103738,7 +103800,7 @@ ${notice}` : text;
 			};
 		`;
   }
-  function replayScrollPositionExpression(scrollX, scrollY, scrollContainer) {
+  function replayScrollPositionExpression(scrollX, scrollY, scrollContainer, settle = true) {
     const x = Number.isFinite(Number(scrollContainer?.scrollLeft)) ? Math.max(0, Math.floor(Number(scrollContainer.scrollLeft))) : Number.isFinite(Number(scrollX)) ? Math.max(0, Math.floor(Number(scrollX))) : 0;
     const y = Number.isFinite(Number(scrollContainer?.scrollTop)) ? Math.max(0, Math.floor(Number(scrollContainer.scrollTop))) : Number.isFinite(Number(scrollY)) ? Math.max(0, Math.floor(Number(scrollY))) : 0;
     return `(() => new Promise((resolve) => {
@@ -103772,10 +103834,10 @@ ${notice}` : text;
 				});
 			};
 			fallbackTimer = setTimeout(finish, 250);
-			requestAnimationFrame(() => setTimeout(finish, 120));
+			${settle ? "requestAnimationFrame(() => setTimeout(finish, 120));" : "finish();"}
 		}))()`;
   }
-  async function restoreReplayScrollPosition(tabId, scrollX, scrollY, scrollContainer, pdfScroll = false) {
+  async function restoreReplayScrollPosition(tabId, scrollX, scrollY, scrollContainer, pdfScroll = false, settle = true) {
     if (!Number.isFinite(Number(scrollX)) && !Number.isFinite(Number(scrollY)) && !scrollContainer) return null;
     if (pdfScroll) {
       return await host.runCommand("pdf_restore_scroll", {
@@ -103786,7 +103848,7 @@ ${notice}` : text;
     }
     return await host.runCommand("run_js", {
       tabId,
-      expression: replayScrollPositionExpression(scrollX, scrollY, scrollContainer)
+      expression: replayScrollPositionExpression(scrollX, scrollY, scrollContainer, settle)
     });
   }
   async function readReplayScrollMetrics(tabId) {
@@ -104414,26 +104476,162 @@ ${notice}` : text;
       );
       return reopened?.tab || reopened;
     }
-    const navigated = await host.runCommand("navigate", { url: target, newTab: true, waitForLoad: true, ...background });
+    const navigated = await host.runCommand("navigate", { url: target, newTab: true, waitForLoad: true, ...background, ...options.passages ? { passages: options.passages } : {} });
     return navigated?.tab || navigated;
+  }
+  const PAGE_LOAD_WAIT_MS = 15e3;
+  async function openPageForMarks(url, marks, options = {}) {
+    const openedAt = Date.now();
+    const passages = marks.map((mark) => stripReplayCitationMarkers(mark.text));
+    const plainPage = /^https?:/i.test(url) && !artifactLooksLikePdfViewer({ page: { url } }) && !isGoogleDocsDocumentUrlForContext(url);
+    const canBeEarly = plainPage && marks.length > 0 && marks.every((mark, index) => !mark.pdfAnchor && compactForStillShown(passages[index]).length >= STILL_SHOWN_WHOLE_MIN_CHARS);
+    const tab = await openRestoredSourceTab(url, canBeEarly ? { passages } : {});
+    const waitForLoad = async (opened) => {
+      while (opened?.status === "loading") {
+        const timeoutMs = (options.turn ? options.turn.timeIsUp(openedAt) : openedAt + PAGE_LOAD_WAIT_MS) - Date.now();
+        if (timeoutMs <= 0) break;
+        opened = (await host.runCommand("wait_for_tab_load", { tabId: opened.id, timeoutMs }))?.tab || opened;
+      }
+      options.turn?.hasLoaded();
+      return opened;
+    };
+    if (!canBeEarly || tab?.status !== "loading" || Date.now() - openedAt >= PAGE_LOAD_WAIT_MS || !isRestorablePageTab(tab)) return { tab: await waitForLoad(tab), made: null };
+    const tabId = tab.id;
+    const made = /* @__PURE__ */ new Map();
+    const idOf = (mark) => made.get(mark.key)?.annotation?.annotationId;
+    let kept = false;
+    try {
+      for (const [index, mark] of marks.entries()) {
+        const scrollIntoView = Boolean(options.scroll) && index === 0;
+        made.set(
+          mark.key,
+          await host.runCommand("highlight_text", {
+            tabId,
+            text: passages[index],
+            clearExisting: false,
+            scrollIntoView,
+            exactOnly: true,
+            allowApproximate: false,
+            reuseExisting: true,
+            pageOnly: true,
+            ...mark.anchor ? { anchor: mark.anchor } : {}
+          })
+        );
+        const { annotation } = made.get(mark.key);
+        const shared = marks.slice(0, index).some((earlier) => idOf(earlier) === annotation.annotationId);
+        if (!annotation.annotationId || shared || annotation.fallback === "context" || !replayLocationsCompatible(mark, annotation)) throw new Error("The saved passage is not there yet.");
+        if (mark.note) await host.runCommand("show_note", { tabId, annotationId: annotation.annotationId, ...mark.note, scrollIntoView });
+      }
+      kept = true;
+    } catch {
+    }
+    if (kept) await options.marked?.(tabId);
+    if (kept) options.turn?.hasMarks(tabId);
+    const takeOff = async () => {
+      const annotationIds = marks.map(idOf).filter(Boolean);
+      if (annotationIds.length) await host.runCommand("remove_annotations", { tabId, annotationIds }).catch(() => {
+      });
+    };
+    if (!kept) await takeOff();
+    let loadedTab;
+    try {
+      loadedTab = await waitForLoad(tab);
+    } catch {
+      return { tab: null, made: null };
+    }
+    if (!kept) return { tab: loadedTab, made: null };
+    const page = (await host.runCommand("capture_state", { tabId }).catch(() => null))?.page;
+    const onPage = new Map((page?.annotations || []).map((entry) => [entry.annotationId, entry]));
+    if (!marks.every((mark) => onPage.has(idOf(mark)) && (!mark.note || onPage.get(idOf(mark)).note))) {
+      await options.turn?.again();
+      await takeOff();
+      return { tab: loadedTab, made: null };
+    }
+    const annotationId = idOf(marks[0]);
+    const rect = onPage.get(annotationId).rect;
+    if (options.scroll?.() && rect && (rect.bottom <= 0 || rect.top >= page.viewport?.height)) {
+      await host.runCommand("scroll_to_annotation", { tabId, annotationId, pageMove: { turn: annotationId, since: openedAt } }).catch(() => {
+      });
+    }
+    return { tab: loadedTab, made };
+  }
+  async function restoreInTurn(pages, restorePage) {
+    const restoring = [];
+    const startedAt = Date.now();
+    const loads = /* @__PURE__ */ new Map();
+    const markedTabs2 = /* @__PURE__ */ new Map();
+    let allOpened = () => {
+    };
+    const opened = new Promise((resolve) => {
+      allOpened = resolve;
+    });
+    let lastAgain = opened;
+    for (const [index, page] of pages.entries()) {
+      await new Promise((next) => {
+        const turn = {
+          hasMarks: (tabId) => {
+            markedTabs2.set(tabId, index);
+            next();
+          },
+          // Pages that load side by side slow each other down. So a page's 15 s
+          // begin when no other one loads beside it, and end at the latest when
+          // they would have if these pages had loaded one after another.
+          timeIsUp: (openedAt) => {
+            const others = [...loads].filter(([other]) => other !== index).map(([, loadedAt]) => loadedAt ?? Date.now());
+            return Math.min(Math.max(openedAt, ...others) + PAGE_LOAD_WAIT_MS, startedAt + loads.size * PAGE_LOAD_WAIT_MS);
+          },
+          hasLoaded: () => {
+            loads.set(index, loads.get(index) ?? Date.now());
+          },
+          again: () => {
+            const before = lastAgain;
+            lastAgain = restoring[index].catch(() => {
+            });
+            return before;
+          },
+          // Two addresses can lead to one tab: its first page is finished first.
+          reuses: async (tabId) => {
+            const first = markedTabs2.get(tabId);
+            if (first === void 0) return;
+            allOpened();
+            await restoring[first].catch(() => {
+            });
+          }
+        };
+        loads.set(index, null);
+        const finished = () => {
+          turn.hasLoaded();
+          next();
+        };
+        restoring[index] = restorePage(page, turn, index);
+        restoring[index].then(finished, finished);
+      });
+    }
+    allOpened();
+    const restored = await Promise.all(restoring);
+    const lastTabId = restored[restored.length - 1]?.tab?.id;
+    if (lastAgain !== opened && typeof lastTabId === "number") await host.runCommand("activate_tab", { tabId: lastTabId }).catch(() => {
+    });
+    return restored;
   }
   async function resolveActionTab(action, params = {}) {
     const state2 = await host.snapshotState();
     const tabs = flattenTabs(state2);
     let tab = findActionTab(tabs, action);
+    let made = null;
     const url = String(action.url || "").trim();
     if (!tab && url && params.openIfNeeded !== false) {
-      tab = await openRestoredSourceTab(url);
+      ({ tab, made } = await openPageForMarks(url, params.mark ? [params.mark] : [], { scroll: params.scroll }));
     }
-    if (!tab) return null;
     const tabId = tab?.id;
-    if (typeof tabId !== "number" || !isRestorablePageTab(tab)) return null;
+    if (typeof tabId !== "number" || !isRestorablePageTab(tab)) return { tab: null, made: null };
+    if (made) return { tab, made };
     try {
       const activated = await host.runCommand("activate_tab", { tabId });
-      return activated?.tab || tab;
+      return { tab: activated?.tab || tab, made };
     } catch (error2) {
       host.log?.("action tab activation failed", error2);
-      return tab;
+      return { tab, made };
     }
   }
   async function restoreSessionPageActions(session, params = {}) {
@@ -104449,16 +104647,23 @@ ${notice}` : text;
       group.push(annotation);
       grouped.set(key, group);
     }
-    const restored = [];
-    for (const [targetKey, annotations] of grouped) {
+    return await restoreInTurn([...grouped], async ([targetKey, annotations], turn) => {
       const first = annotations[0];
       const failures = [];
       let tab = findReplayTab(tabs, first);
+      let made = null;
       const hasExplicitTarget = typeof first.tabId === "number" || Boolean(first.url || first.title);
       let openedNow = false;
       if (!tab && first.url && params.openIfNeeded !== false) {
         try {
-          tab = await openRestoredSourceTab(first.url);
+          const marks = annotations.map((annotation) => ({
+            key: annotation.key,
+            text: annotation.matchedText,
+            anchor: annotation.anchor,
+            pdfAnchor: annotation.pdfAnchor,
+            ...annotation.noteText ? { note: { note: annotation.noteText, label: annotation.noteLabel || "Onhand", ...annotation.noteFramed ? { framed: true } : {} } } : {}
+          }));
+          ({ tab, made } = await openPageForMarks(first.url, marks, { turn }));
           openedNow = Boolean(tab);
         } catch (error2) {
           failures.push(error2?.message || String(error2));
@@ -104467,7 +104672,7 @@ ${notice}` : text;
       if (!tab && !hasExplicitTarget && isRestorablePageTab(activeTab)) tab = activeTab;
       const tabId = tab?.id;
       if (typeof tabId !== "number" || !isRestorablePageTab(tab)) {
-        restored.push({
+        return {
           source: "browser-replay",
           tab: null,
           artifact: buildReplayArtifact(session, targetKey, null, annotations),
@@ -104475,8 +104680,23 @@ ${notice}` : text;
           restoredAnnotations: 0,
           restoredNotes: 0,
           failures: failures.length ? failures : [`No matching browser tab is open for replay target ${targetKey}.`]
-        });
-        continue;
+        };
+      }
+      if (made) {
+        const annotationOf = (annotation) => made?.get(annotation.key)?.annotation;
+        for (const annotation of annotations) updateSessionReplayActionTargets(session, annotation, tab, annotationOf(annotation));
+        if (params.clearExisting !== false) await noteConnectorTabChat(tabId, session.connector ? connectorLayerKey(session) : "");
+        keepMarksOnTab(session.id, tab, annotations.map((annotation) => String(annotationOf(annotation).annotationId)));
+        return {
+          source: "browser-replay",
+          tab,
+          artifact: buildReplayArtifact(session, targetKey, tab, annotations),
+          artifactId: "",
+          restoredAnnotations: annotations.length,
+          recoveredAnnotations: 0,
+          restoredNotes: annotations.filter((annotation) => annotation.noteText).length,
+          failures
+        };
       }
       try {
         const activated = await host.runCommand("activate_tab", { tabId });
@@ -104526,7 +104746,7 @@ ${notice}` : text;
         }
       }
       if (openedNow) keepMarksOnTab(session.id, tab, restoredIds);
-      restored.push({
+      return {
         source: "browser-replay",
         tab,
         artifact: buildReplayArtifact(session, targetKey, tab, annotations),
@@ -104535,9 +104755,8 @@ ${notice}` : text;
         recoveredAnnotations,
         restoredNotes,
         failures
-      });
-    }
-    return restored;
+      };
+    });
   }
   async function goneHighlightMissFor(session, effectiveParams, lastError) {
     const quote = compactActionText(effectiveParams?.text);
@@ -105413,25 +105632,24 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
         const artifactIds = Array.isArray(session.artifactIds) ? session.artifactIds : [];
         const pageActions = collectSessionPageActions(session);
         const replayableAnnotations = buildReplayAnnotationsFromPageActions(pageActions);
-        const restored = [];
         const artifactIdsToRestore = await latestArtifactIdsByTarget(artifactIds);
-        for (const artifactId of artifactIdsToRestore) {
+        const restored = await restoreInTurn(artifactIdsToRestore, async (artifactId, turn) => {
           try {
-            const result = await restoreArtifact({ artifactId, openIfNeeded: true, clearExisting: true });
+            const result = await restoreArtifact({ artifactId, openIfNeeded: true, clearExisting: true, turn });
             rebindSessionTargetsFromArtifactRestore(session, result, replayableAnnotations);
-            restored.push(result);
+            return result;
           } catch (error2) {
             const artifact = await getBrowserArtifact(artifactId);
-            restored.push({
+            return {
               tab: null,
               artifact,
               artifactId,
               restoredAnnotations: 0,
               restoredNotes: 0,
               failures: [error2?.message || String(error2)]
-            });
+            };
           }
-        }
+        });
         const snapshotResults = restored.filter((result) => result?.snapshotFallback && result?.artifact);
         const annotationCoveredBySnapshot = (annotation) => snapshotResults.some((result) => {
           if (replayTargetKey(annotation) === artifactRestoreTargetKey(result.artifact, result.artifactId)) return true;
@@ -105919,11 +106137,20 @@ Mark and answer from this text. Call browser_extract_content again only to conti
       const actionPdfAnchor = action.pdfAnchor || pairedHighlight?.pdfAnchor || null;
       const savedHighlight = action.type === "note" ? pairedHighlight : action;
       const savedWaiting = Boolean(session.connector && actionBelongsToSession && savedHighlight && isSavedHighlightWaiting(savedHighlight));
-      const tab = savedWaiting ? await resolveSavedHighlightTab(savedHighlight) : await resolveActionTab(action);
+      const linkedNote = action.type === "note" ? savedHighlightNote(action) : void 0;
+      const mark = !actionPdfAnchor && !action.artifactId && (action.annotationId || action.type === "note" && pairedHighlight?.annotationId) ? {
+        key: action.key,
+        text: activationSourceText(action, allActions),
+        anchor: (action.type === "note" ? pairedHighlight : action)?.anchor,
+        ...linkedNote ? { note: { ...linkedNote, framed: action.framed === true } } : {}
+      } : null;
+      const followed = ++linksFollowed;
+      const isLastFollowed = () => followed === linksFollowed;
+      const { tab, made } = savedWaiting ? await resolveSavedHighlightTab(session, savedHighlight, isLastFollowed) : await resolveActionTab(action, { mark, scroll: isLastFollowed });
       const tabId = typeof tab?.id === "number" ? tab.id : void 0;
-      if (session.connector && actionBelongsToSession && typeof tabId === "number") await showConnectorChatOnTab(tabId, connectorLayerKey(session));
+      if (session.connector && actionBelongsToSession && typeof tabId === "number") await (made ? noteConnectorTabChat : showConnectorChatOnTab)(tabId, connectorLayerKey(session));
       if (savedWaiting) {
-        return await placeSavedConnectorMark({ store: store2, session, isCurrentSession, action, highlight: savedHighlight, tab });
+        return await placeSavedConnectorMark({ store: store2, session, isCurrentSession, action, highlight: savedHighlight, tab, made });
       }
       let changed = false;
       const targetAnnotationId = action.type === "note" && pairedHighlight?.annotationId ? compactActionText(pairedHighlight.annotationId) : compactActionText(action.annotationId);
@@ -106029,7 +106256,7 @@ Mark and answer from this text. Call browser_extract_content again only to conti
         } catch (error2) {
           const citationText = activationSourceText(action, allActions);
           if (!citationText) throw error2;
-          const highlighted = await highlightExactReplaySource(tabId, citationText, { scrollIntoView: true, pdfAnchor: actionPdfAnchor });
+          const highlighted = made?.get(action.key) || await highlightExactReplaySource(tabId, citationText, { scrollIntoView: true, pdfAnchor: actionPdfAnchor });
           const annotationId = highlighted?.annotation?.annotationId;
           if (!annotationId) throw error2;
           const replayTarget = {
@@ -106050,7 +106277,7 @@ Mark and answer from this text. Call browser_extract_content again only to conti
           if (action.type === "note") {
             const noteText = compactActionText(action.citationText || action.detail);
             if (noteText) {
-              await host.runCommand("show_note", {
+              if (!made) await host.runCommand("show_note", {
                 tabId,
                 annotationId,
                 note: noteText,
