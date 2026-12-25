@@ -10717,16 +10717,19 @@ const createPageToolkit = (options = {}) => {
 				const shown = collectHighlightTextNodes(document.body || document.documentElement).map((node) => node.nodeValue).join(" ");
 				markableText = { ascii: compactHighlightSearchText(shown), wide: wideCompactHighlightSearchText(shown) };
 			}
-			const ascii = compactHighlightSearchText(text);
-			const wide = wideCompactHighlightSearchText(text);
-			return (ascii.length >= (isMathLikeHighlightQuery(text) ? 3 : 12) && markableText.ascii.includes(ascii)) || (wide !== "" && markableText.wide.includes(wide));
+			// A list's letter or number at the start may be missing, as in highlightText.
+			return [text, text.replace(/^\s*(?:[-*•]\s+)?(?:\([\p{L}\p{N}]{1,2}\)|[\p{L}\p{N}]{1,2}[.)])\s+/u, "")].some((query) => {
+				const ascii = compactHighlightSearchText(query);
+				const wide = wideCompactHighlightSearchText(query);
+				return (ascii.length >= (isMathLikeHighlightQuery(query) ? 3 : 12) && markableText.ascii.includes(ascii)) || (wide !== "" && markableText.wide.includes(wide));
+			});
 		};
 		const pageMove = checkOptions?.pageMove?.turn ? decidePageMove({ pageMove: checkOptions.pageMove }) : null;
 		return {
 			url: location.href,
 			items: (Array.isArray(items) ? items : []).slice(0, STILL_SHOWN_ITEM_LIMIT).map((item) => {
 				const annotationId = String(item?.annotationId || "").trim();
-				const pieces = (Array.isArray(item?.pieces) ? item.pieces : []).map((text) => ({ text, compact: compactForPresence(text) })).filter((piece) => piece.compact).slice(0, STILL_SHOWN_PIECE_LIMIT);
+				const pieces = (Array.isArray(item?.pieces) ? item.pieces : []).map((text) => ({ text: String(text ?? ""), compact: compactForPresence(text) })).filter((piece) => piece.compact).slice(0, STILL_SHOWN_PIECE_LIMIT);
 				return {
 					key: String(item?.key ?? ""),
 					marked: Boolean(annotationId && findAnnotationElementOrNull(annotationId)),

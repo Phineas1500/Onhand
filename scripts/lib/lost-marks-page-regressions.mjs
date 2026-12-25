@@ -148,6 +148,7 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 		"a footnote marker": ['Glaciers hold much fresh water,<sup><a href="#n12">[12]</a></sup> and feed large rivers.', "Glaciers hold much fresh water, and feed large rivers.", "and feed large rivers"],
 		"hidden text": ['Glaciers hold much fresh water, <span style="display:none">a tip</span>and feed large rivers.', "Glaciers hold much fresh water, and feed large rivers.", "and feed large rivers"],
 		"a formula": ['The orbital period <span class="katex"><span class="katex-mathml"><math><semantics><mi>T</mi><annotation encoding="application/x-tex">\\tau_{max}</annotation></semantics></math></span><span class="katex-html">T</span></span> grows with the cube of the distance.', "The orbital period T grows with the cube of the distance.", "the cube of the distance"],
+		"an option's letter, which the page draws itself": ["Which gas is it? <span>carbon dioxide gas.</span>", "Mark the right one. b) carbon dioxide gas.", "carbon dioxide gas"],
 		"accents": ["The cafe near the Zurich quay opened early in the resume season.", "The café near the Zürich quay opened early in the résumé season.", "in the resume season"],
 	};
 	for (const [name, [html, text, end]] of Object.entries(cases)) {
@@ -183,6 +184,19 @@ export async function runLostMarksPageRegressions({ installChromeStorageStub }) 
 		assert.equal(result.restoredAnnotations, 2);
 		assert.equal(shown.length, 2);
 		assert.ok(has(notes, "On the edited one.") && has(notes, "On the whole one."), `both notes: ${notes}`);
+	}
+
+	// A block with a formula can hold only one mark. A second one shares it when it
+	// has no note. With a note it is reported as missing: the first keeps its note.
+	{
+		const html = `<p>${TEXT[0]} The period <span class="katex"><span class="katex-html">T</span></span> grows with the cube of the distance. New words.</p>`;
+		const marks = [{ text: "The period T grows with the cube of the distance.", note: "The first." }, { text: "T grows with the cube of the distance. The old ending spoke of comets." }];
+		const shared = await restore({ rows: () => [{ y: 0, html }], marks });
+		assert.equal(shared.result.restoredAnnotations, 2);
+		assert.ok(has(shared.notes, "The first."));
+		const own = await restore({ rows: () => [{ y: 0, html }], marks: [marks[0], { ...marks[1], note: "The second." }] });
+		assert.equal(own.result.failedCount, 1);
+		assert.ok(has(own.notes, "The first."));
 	}
 
 	console.log("Restoring marks on lists, late text and edited passages passed");

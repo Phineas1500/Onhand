@@ -104093,7 +104093,9 @@ ${notice}` : text;
       const first = await attempt(optionsFor(mark));
       const id = first.result?.annotation?.annotationId;
       const taken = id && [...placedIds].some(([other, otherId]) => otherId === id && other.matchedText !== mark.matchedText);
-      return taken ? await attempt({ ...optionsFor(mark), reuseExisting: false }) : first;
+      if (!taken) return first;
+      const own = await attempt({ ...optionsFor(mark), reuseExisting: false });
+      return own.result || mark.noteText || mark.note?.text ? own : first;
     };
     let readerMoved = false;
     const look = async (entries, firstLook = false) => {

@@ -21626,7 +21626,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	// each mark whose words the page had lost. Now the page is asked which
 	// wordings it holds, only those are tried, and the page is scrolled through
 	// once for all the marks still missing.
-	async function placeSavedMarks<T extends { matchedText: string; pdfAnchor?: any; anchor?: any }>(
+	async function placeSavedMarks<T extends { matchedText: string; pdfAnchor?: any; anchor?: any; noteText?: any; note?: any }>(
 		tabId: number,
 		marks: T[],
 		justOpened: boolean,
@@ -21660,12 +21660,15 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		};
 		// A part of a passage can stand inside another mark that was just put back.
 		// It gets a mark of its own there: with the other's, its note would take the
-		// place of the other's note.
+		// place of the other's note. Where the page allows only one mark (a block with
+		// a formula), it shares that one if it has no note.
 		const tryFor = async (mark: T, attempt: (options: any) => Promise<{ result: any; lastError: any }>) => {
 			const first = await attempt(optionsFor(mark));
 			const id = first.result?.annotation?.annotationId;
 			const taken = id && [...placedIds].some(([other, otherId]) => otherId === id && other.matchedText !== mark.matchedText);
-			return taken ? await attempt({ ...optionsFor(mark), reuseExisting: false }) : first;
+			if (!taken) return first;
+			const own = await attempt({ ...optionsFor(mark), reuseExisting: false });
+			return own.result || mark.noteText || mark.note?.text ? own : first;
 		};
 		// The reader has used the page since: it is theirs, and is not scrolled.
 		let readerMoved = false;
