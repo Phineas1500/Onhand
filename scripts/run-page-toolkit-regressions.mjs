@@ -4870,11 +4870,12 @@ async function assertChangedPageSaysWhatItStillHolds() {
 
 	// Whether a passage could be marked is asked again and again while a page
 	// loads. The page's text is measured only for one whose letters are all there.
-	document.querySelector("main").innerHTML = "<h2>Questão 2</h2><p>Um gás ideal ocupa dois litros a uma pressão de três atmosferas.</p>";
+	document.querySelector("main").innerHTML = "<h2>Questão 2</h2><p>Um gás ideal ocupa dois litros a uma pressão de três atmosferas.</p><p>ΟΛΟΣ Ο ΚΟΣΜΟΣ ΤΗΣ ΠΟΛΗΣ</p><p>Fim.</p>";
 	for (const [text, found, measured] of [
 		["Segundo a lei de Boyle, o produto da pressão pelo volume permanece constante.", 0, false],
 		["Um gás ideal ocupa dois litros a uma pressão de nove atmosferas.", 0, false],
 		["Um gas ideal ocupa dois litros a uma pressao de tres atmosferas.", 1, true],
+		["ολος ο κοσμος της πολης", 1, true],
 	]) {
 		const { counts, result } = await countPageWork(dom, async () => toolkit.checkStillShown([{ key: "passage", markable: true, pieces: [text] }]));
 		assert.equal(result.items[0].found, found, text);
