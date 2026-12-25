@@ -97469,9 +97469,18 @@ function splitReadablePhraseCandidates(value) {
 function looseHighlightMatchText(value) {
   return normalizeEntityText(value).replace(/\b([a-z])\1{1,}\b/g, "$1").replace(/\s+/g, " ").trim();
 }
-function significantWordOverlap(left, right) {
-  const leftWords = new Set(entityWords(left));
-  const rightWords = new Set(entityWords(right));
+var readablePhrasesByRequest = /* @__PURE__ */ new WeakMap();
+function readableBlockPhrases(request2, block) {
+  let known = readablePhrasesByRequest.get(request2);
+  if (!known) readablePhrasesByRequest.set(request2, known = /* @__PURE__ */ new Map());
+  let phrases = known.get(block);
+  if (!phrases) {
+    const candidates = splitReadablePhraseCandidates(block).map((text) => ({ text, loose: looseHighlightMatchText(text), words: new Set(entityWords(text)) }));
+    known.set(block, phrases = { loose: looseHighlightMatchText(block), candidates });
+  }
+  return phrases;
+}
+function significantWordOverlap(leftWords, rightWords) {
   if (!leftWords.size || !rightWords.size) return 0;
   let matches = 0;
   for (const word of leftWords) if (rightWords.has(word)) matches += 1;
@@ -97532,21 +97541,24 @@ function findRecentReadableExactPhrase(request2, proposed) {
   const proposedLoose = looseHighlightMatchText(proposedText);
   if (!proposedLoose || proposedLoose.length < 16) return "";
   for (const block of blocks) {
-    for (const candidate of splitReadablePhraseCandidates(block)) {
-      if (looksLikeExpandedMathExtractionCandidate(candidate, proposedText)) continue;
-      if (looseHighlightMatchText(candidate) === proposedLoose) return candidate !== proposedText ? candidate : "";
+    for (const { text: candidate, loose: candidateLoose } of readableBlockPhrases(request2, block).candidates) {
+      if (candidateLoose !== proposedLoose || looksLikeExpandedMathExtractionCandidate(candidate, proposedText)) continue;
+      return candidate !== proposedText ? candidate : "";
     }
   }
-  const readLoose = blocks.map(looseHighlightMatchText).join(" ");
+  const reads = blocks.map((block) => readableBlockPhrases(request2, block));
+  const readLoose = reads.map((read) => read.loose).join(" ");
   const timesRead = (loose) => readLoose.split(loose).length - 1;
   const heldAsQuoted = readLoose.includes(proposedLoose);
   const hasFormula = FORMULA_NOISE_PATTERN.test(proposedText);
   const mayBeCut = hasFormula || !blocks.join(" ").toLowerCase().includes(proposedText.replace(/\s+/g, " ").toLowerCase());
   let nearest = { text: "", loose: "", score: 0, tied: false };
-  for (const block of blocks) {
-    for (const candidate of splitReadablePhraseCandidates(block)) {
-      const candidateLoose = looseHighlightMatchText(candidate);
+  const proposedWords = new Set(entityWords(proposedText));
+  for (const read of reads) {
+    for (const { text: candidate, loose: candidateLoose, words } of read.candidates) {
       if (!candidateLoose) continue;
+      const near = significantWordOverlap(proposedWords, words) >= 0.82;
+      if (!near && !candidateLoose.includes(proposedLoose) && !proposedLoose.includes(candidateLoose)) continue;
       if (looksLikeExpandedMathExtractionCandidate(candidate, proposedText)) continue;
       if (candidateLoose === proposedLoose) {
         if (candidate !== proposedText) return candidate;
@@ -97560,10 +97572,10 @@ function findRecentReadableExactPhrase(request2, proposed) {
         if (heldAsQuoted ? mayBeCut && timesRead(candidateLoose) <= timesRead(proposedLoose) : hasFormula || keepsNumbersOf(proposedText, candidate)) return candidate;
         continue;
       }
-      if (heldAsQuoted || !keepsNumbersOf(proposedText, candidate)) continue;
+      if (heldAsQuoted || !near || !keepsNumbersOf(proposedText, candidate)) continue;
       if (looksLikeCompleteSentence(proposedText) && entityWords(candidate).length > entityWords(proposedText).length + 3) continue;
       const ordered = orderedSignificantWordOverlap(proposedText, candidate);
-      if (significantWordOverlap(proposedText, candidate) < 0.82 || ordered < 0.82) continue;
+      if (ordered < 0.82) continue;
       const score = ordered + orderedSignificantWordOverlap(candidate, proposedText);
       if (score > nearest.score) nearest = { text: candidate, loose: candidateLoose, score, tied: false };
       else if (score === nearest.score && candidateLoose !== nearest.loose) nearest.tied = true;
@@ -98202,6 +98214,7 @@ var __browserRuntimeTest = {
   looksLikeWeakCompactTeachingHighlightTextForTest: looksLikeWeakCompactTeachingHighlightText,
   looksLikeCompleteSentenceForTest: looksLikeCompleteSentence,
   splitReadablePhraseCandidatesForTest: splitReadablePhraseCandidates,
+  redactEmailAddressesForTest: (text) => text.replace(EMAIL_ADDRESSES_PATTERN, redactedEmailAddresses),
   getSelectionText,
   getSelectionPageNumber,
   inferPdfPageNumberFromBrowserContextDetails,
@@ -99833,6 +99846,10 @@ async function withAbortSignal(signal, run) {
     signal.removeEventListener("abort", onAbort);
   }
 }
+var EMAIL_ADDRESSES_PATTERN = /\b(?<!\w[.%+-]*)(?:[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b)+/gi;
+function redactedEmailAddresses(addresses) {
+  return "[redacted_email]".repeat(addresses.split("@").length - 1);
+}
 function createOnhandBrowserRuntime(host) {
   freeTierAccountHeaderSource = typeof host.getFreeTierAccountHeader === "function" ? host.getFreeTierAccountHeader : null;
   let storePromise = null;
@@ -100219,7 +100236,7 @@ function createOnhandBrowserRuntime(host) {
   function redactDiagnosticText(value, maxLength = 1200) {
     let text = String(value || "").replace(/\r\n?/g, "\n").replace(/[ \t\f\v]+/g, " ").replace(/\n[ \t]+/g, "\n").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
     if (!text) return "";
-    text = text.replace(/(Source not found on this page:)\s*[\s\S]+/gi, "$1 [redacted text]").replace(/(Saved source text is not currently loaded in this page:)\s*[\s\S]+/gi, "$1 [redacted text]").replace(/(No (?:visible|readable) (?:PDF )?text matched:)\s*[\s\S]+/gi, "$1 [redacted text]").replace(/(so it cannot be highlighted:)\s*[\s\S]+/gi, "$1 [redacted text]").replace(/(No visible interactive element matched text:)\s*[\s\S]+/gi, "$1 [redacted text]").replace(/(No editable field matched label:)\s*[\s\S]+/gi, "$1 [redacted label]").replace(/(No element matches selector:|no longer exists for selector:)\s*[\s\S]+/gi, "$1 [redacted selector]").replace(/(Element matched)\s+[\s\S]+?\s+(but is not visible|but is not text-editable)/gi, "$1 [redacted selector] $2").replace(/\b(?:sk|sk-or|sk-ant|AIza)[A-Za-z0-9._-]{12,}\b/g, "[redacted_key]").replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, "[redacted_email]").replace(/https?:\/\/[^\s)'"<>]+/gi, "[redacted_url]").replace(/chrome-extension:\/\/[a-z]{32}/gi, "chrome-extension://[extension]").replace(/moz-extension:\/\/[0-9a-f-]{36}/gi, "moz-extension://[extension]").replace(/file:\/\/[^\s)'"<>]+/gi, "[redacted_file_url]").replace(/\/Users\/[^/\s)'"<>]+/g, "/Users/[redacted_user]").replace(/([?&](?:key|token|secret|api_key|access_token|refresh_token)=)[^&\s)'"<>]+/gi, "$1[redacted]");
+    text = text.replace(/(Source not found on this page:)\s*[\s\S]+/gi, "$1 [redacted text]").replace(/(Saved source text is not currently loaded in this page:)\s*[\s\S]+/gi, "$1 [redacted text]").replace(/(No (?:visible|readable) (?:PDF )?text matched:)\s*[\s\S]+/gi, "$1 [redacted text]").replace(/(so it cannot be highlighted:)\s*[\s\S]+/gi, "$1 [redacted text]").replace(/(No visible interactive element matched text:)\s*[\s\S]+/gi, "$1 [redacted text]").replace(/(No editable field matched label:)\s*[\s\S]+/gi, "$1 [redacted label]").replace(/(No element matches selector:|no longer exists for selector:)\s*[\s\S]+/gi, "$1 [redacted selector]").replace(/(Element matched)\s+[\s\S]+?\s+(but is not visible|but is not text-editable)/gi, "$1 [redacted selector] $2").replace(/\b(?:sk|sk-or|sk-ant|AIza)[A-Za-z0-9._-]{12,}\b/g, "[redacted_key]").replace(EMAIL_ADDRESSES_PATTERN, redactedEmailAddresses).replace(/https?:\/\/[^\s)'"<>]+/gi, "[redacted_url]").replace(/chrome-extension:\/\/[a-z]{32}/gi, "chrome-extension://[extension]").replace(/moz-extension:\/\/[0-9a-f-]{36}/gi, "moz-extension://[extension]").replace(/file:\/\/[^\s)'"<>]+/gi, "[redacted_file_url]").replace(/\/Users\/[^/\s)'"<>]+/g, "/Users/[redacted_user]").replace(/([?&](?:key|token|secret|api_key|access_token|refresh_token)=)[^&\s)'"<>]+/gi, "$1[redacted]");
     if (text.length <= maxLength) return text;
     return `${text.slice(0, Math.max(0, maxLength - 3)).trimEnd()}...`;
   }
@@ -100241,7 +100258,7 @@ function createOnhandBrowserRuntime(host) {
   function redactTraceText(value, maxLength = 3e3) {
     let text = String(value || "").replace(/\r\n?/g, "\n").replace(/[ \t\f\v]+/g, " ").replace(/\n[ \t]+/g, "\n").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
     if (!text) return "";
-    text = text.replace(/\b(?:sk|sk-or|sk-ant|AIza)[A-Za-z0-9._-]{12,}\b/g, "[redacted_key]").replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, "[redacted_email]").replace(/([?&](?:key|token|secret|api_key|access_token|refresh_token)=)[^&\s)'"<>]+/gi, "$1[redacted]").replace(/chrome-extension:\/\/[a-z]{32}/gi, "chrome-extension://[extension]").replace(/moz-extension:\/\/[0-9a-f-]{36}/gi, "moz-extension://[extension]").replace(/file:\/\/[^\s)'"<>]+/gi, "[redacted_file_url]").replace(/\/Users\/[^/\s)'"<>]+/g, "/Users/[redacted_user]");
+    text = text.replace(/\b(?:sk|sk-or|sk-ant|AIza)[A-Za-z0-9._-]{12,}\b/g, "[redacted_key]").replace(EMAIL_ADDRESSES_PATTERN, redactedEmailAddresses).replace(/([?&](?:key|token|secret|api_key|access_token|refresh_token)=)[^&\s)'"<>]+/gi, "$1[redacted]").replace(/chrome-extension:\/\/[a-z]{32}/gi, "chrome-extension://[extension]").replace(/moz-extension:\/\/[0-9a-f-]{36}/gi, "moz-extension://[extension]").replace(/file:\/\/[^\s)'"<>]+/gi, "[redacted_file_url]").replace(/\/Users\/[^/\s)'"<>]+/g, "/Users/[redacted_user]");
     if (text.length <= maxLength) return text;
     return `${text.slice(0, Math.max(0, maxLength - 3)).trimEnd()}...`;
   }
