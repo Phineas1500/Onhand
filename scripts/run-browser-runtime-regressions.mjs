@@ -11474,6 +11474,10 @@ async function assertSavedCopyIsOfAMarkedPage() {
 	assert.equal(elsewhere.inFront, 12, "the reader stays where they are");
 	assert.equal(elsewhere.saving.some((call) => call.tabId === 12), false, "the other tab is not even read");
 
+	const pdfBehind = await ask((browser) => { browser.front(12); browser.tab(11).url = "https://example.test/paper.pdf"; });
+	assert.deepEqual([pdfBehind.copies.length, pdfBehind.html, pdfBehind.picture], [1, null, null], "a PDF behind another tab keeps its marks, not the viewer's empty HTML");
+	assert.equal(pdfBehind.copies[0].page.annotations.length, 1);
+
 	const closed = await ask((browser) => browser.close(11));
 	assert.deepEqual([closed.copies.length, closed.saving.length], [0, 0], "the marked tab was closed: there is no copy");
 

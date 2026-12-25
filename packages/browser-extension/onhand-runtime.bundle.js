@@ -103476,6 +103476,7 @@ ${notice}` : text;
         outerHTML,
         screenshotDataUrl
       };
+      if (marks && !screenshotDataUrl && artifactLooksLikePdfViewer(artifact)) artifact.outerHTML = null;
       await putBrowserArtifact(artifact);
       if (activeRequest) {
         activeRequest.artifactIds = Array.from(/* @__PURE__ */ new Set([...activeRequest.artifactIds || [], artifact.id]));

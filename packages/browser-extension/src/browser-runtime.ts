@@ -21068,6 +21068,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				outerHTML,
 				screenshotDataUrl,
 			};
+			// A PDF viewer's HTML holds no page of the PDF: alone, Review would show it as a PDF that never loads.
+			if (marks && !screenshotDataUrl && artifactLooksLikePdfViewer(artifact)) artifact.outerHTML = null;
 			await putBrowserArtifact(artifact);
 			if (activeRequest) {
 				activeRequest.artifactIds = Array.from(new Set([...(activeRequest.artifactIds || []), artifact.id]));
