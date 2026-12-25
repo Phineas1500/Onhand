@@ -12429,17 +12429,20 @@ async function assertPassageSelectedInTheBrowsersViewerReachesTheModel() {
 	const none = { surface: "pdf", viewer: "onhand-pdf-viewer", source: "onhand-pdf-viewer", hasSelection: false, text: "" };
 	const originalFetch = globalThis.fetch;
 	const handedOver = { ok: true, text: PASSAGE, pdfAnchor: { surface: "pdf", pageNumber: 3 } };
-	const run = async ({ prompts, inViewer = none, handoff = handedOver, onOpen = () => {} }) => {
+	const run = async ({ prompts, inViewer = none, handoff = handedOver, onOpen = () => {}, pagesInView = [3], captured = [] }) => {
 		installChromeStorageStub();
 		const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
 		const tabs = [paper()];
-		const host = createReplayHost({ tabs, visibleText: "A page of the paper.", pdfViewerTabId: 11, pdfViewerSelectionHandoff: handoff });
+		const host = createReplayHost({ tabs, visibleText: "A page of the paper.", pdfViewerTabId: 11, pdfViewerInitialPageNumber: pagesInView.at(-1), pdfViewerSelectionHandoff: handoff });
 		const runCommand = host.runCommand.bind(host);
 		let open = false;
 		host.runCommand = async (name, args) => {
 			const result = await runCommand(name, args);
 			if (name === "open_pdf_in_onhand_viewer") { open = true; onOpen(host); }
+			if (name === "pdf_capture_page_image") captured.push(args.pageNumber);
+			if (name === "get_visible_text" && open) result.visible.blocks = pagesInView.map((pageNumber) => ({ pageNumber, text: "A page of the paper." }));
 			if (name !== "get_selection") return result;
+			if (open && !inViewer) throw new Error("Timed out while preparing page context: get_selection");
 			return { selection: open ? inViewer : native };
 		};
 		const runtime = createOnhandBrowserRuntime(host);
@@ -12469,6 +12472,7 @@ async function assertPassageSelectedInTheBrowsersViewerReachesTheModel() {
 		assert.deepEqual(await run({ prompts: [prompt] }), [PASSAGE], `the model is told what was selected: ${prompt}`);
 	}
 	assert.deepEqual(await run({ prompts: ["What does this mean?"], handoff: { ok: false, reason: "no-selection" } }), [PASSAGE], "the passage could not be handed over to the viewer");
+	assert.deepEqual(await run({ prompts: ["What does this mean?"], inViewer: null }), [PASSAGE], "the viewer is too busy to say what is selected");
 	// The viewer says what is selected for the later questions.
 	assert.deepEqual(await run({ prompts: ["What does this mean?", "What does this mean?", "Explain the selected text."] }), [PASSAGE, "", ""], "a later question, nothing selected in Onhand's viewer");
 	const other = { ...none, hasSelection: true, text: "endurance" };
@@ -12481,6 +12485,13 @@ async function assertPassageSelectedInTheBrowsersViewerReachesTheModel() {
 		[""],
 		"the reader has gone to another tab meanwhile",
 	);
+	// The viewer still reports the passage on page 3 after the reader has read on.
+	const kept = { ...none, hasSelection: true, text: PASSAGE, pageNumber: 3, pdfAnchor: { surface: "pdf", pageNumber: 3 } };
+	for (const [pagesInView, page] of [[[10, 11], 11], [[3, 4], 3]]) {
+		const captured = [];
+		await run({ prompts: ["What does this mean?", "What does this figure show?"], inViewer: kept, pagesInView, captured });
+		assert.deepEqual(captured, [page], `the picture is of a page the reader sees: ${pagesInView}`);
+	}
 	console.log("PDF selection: a passage selected in the browser's own viewer reaches the model");
 }
 

@@ -95415,12 +95415,15 @@ async function renderBrowserContextDetails(host, options = {}) {
       const isGoogleDocsDocument = isGoogleDocsDocumentUrlForContext(activeTab.url);
       try {
         selection = await runBrowserContextCommand(host, "get_selection", { tabId: activeTab.id });
-        const earlier = options.earlier;
-        if (selection?.selection?.viewer === "onhand-pdf-viewer" && !getSelectionText(selection.selection) && getSelectionText(earlier?.selection) && earlier?.activeTab?.id === activeTab.id) {
-          selection = { ...selection, selection: { ...earlier.selection, viewer: "onhand-pdf-viewer" } };
-        }
       } catch (error2) {
         warning = error2?.message || String(error2);
+      }
+      const earlier = options.earlier;
+      if (getSelectionText(earlier?.selection) && earlier?.activeTab?.id === activeTab.id) {
+        if (!selection) selection = { selection: earlier.selection };
+        else if (selection.selection?.viewer === "onhand-pdf-viewer" && !getSelectionText(selection.selection)) {
+          selection = { ...selection, selection: { ...earlier.selection, viewer: "onhand-pdf-viewer" } };
+        }
       }
       if (!isGoogleDocsDocument) {
         try {
@@ -102488,7 +102491,11 @@ ${notice}` : text;
   async function runPdfVisualCapturePreflight(prompt, details, targetWindowId, pdfHandoff, requestHost = host) {
     if (!activeRequest || !promptAsksAboutVisualRegion(prompt)) return null;
     if (!browserContextLooksLikePdf(details) && !pdfHandoff) return null;
-    const pageLocation = inferPdfVisualPageNumberFromBrowserContextDetails(details) || inferPdfVisualPageNumberFromPdfHandoffResult(pdfHandoff);
+    const located = inferPdfVisualPageNumberFromBrowserContextDetails(details);
+    const viewerPage = inferPdfVisualPageNumberFromPdfHandoffResult(pdfHandoff);
+    const pagesInView = (Array.isArray(details?.visible?.blocks) ? details.visible.blocks : []).map((block) => Number(block?.pageNumber || 0)).filter(Boolean);
+    const passageOutOfView = located?.source === "selection" && pagesInView.length > 0 && !pagesInView.includes(located.pageNumber);
+    const pageLocation = passageOutOfView ? viewerPage || located : located || viewerPage;
     if (!pageLocation?.pageNumber) return null;
     const commandName = "pdf_capture_page_image";
     const toolName2 = "browser_pdf_capture_page_image";
