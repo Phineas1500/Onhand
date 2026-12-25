@@ -1,8 +1,10 @@
+import { inRealTime } from "./lib/skip-idle-time.mjs"; // first, so everything after it uses the test clock
 import { runRuntimeReviewRegressions } from "./lib/onhand-review-regressions.mjs";
 import { runSidebarPollRegressions } from "./lib/onhand-sidebar-poll-regressions.mjs";
 import { runVoiceTranscriptRegressions } from "./lib/voice-transcript-regressions.mjs";
 import { runSessionPageActionRestoreRegressions } from "./lib/session-page-action-restore-regressions.mjs";
 import { runPdfViewerTabRegressions } from "./lib/pdf-viewer-tab-regressions.mjs";
+import { runSkipIdleTimeRegressions } from "./lib/skip-idle-time-regressions.mjs";
 import { runTabWakeRegressions } from "./lib/tab-wake-regressions.mjs";
 import { runWelcomeOpenRegressions } from "./lib/welcome-open-regressions.mjs";
 import { runFeatureUsageRegressions } from "./lib/feature-usage-regressions.mjs";
@@ -13402,13 +13404,13 @@ async function assertFixtureResponses() {
 		assert.ok(Date.now() - deadlineStartedAt < 2000, "the corpus-wide deadline should abort active fetches promptly");
 
 		const parsingDeadlineStartedAt = Date.now();
-		const parsingDeadlineCorpus = await searchPdfCorpus({
+		const parsingDeadlineCorpus = await inRealTime(() => searchPdfCorpus({
 			sources: [{ title: "Many-page PDF", url: new URL("/fixtures/many-pages.pdf", fixture.url).href }],
 			evidenceSlots: [],
 			fetchTimeoutMs: 1000,
 			overallTimeoutMs: 100,
 			concurrency: 1,
-		});
+		}));
 		assert.equal(parsingDeadlineCorpus.deadlineExceeded, true);
 		assert.equal(parsingDeadlineCorpus.readableSourceCount, 0);
 		assert.match(parsingDeadlineCorpus.failures[0]?.error || "", /corpus search deadline exceeded/);
@@ -15529,6 +15531,7 @@ async function main() {
 	await assertManagedLiveRevisions();
 	await assertLiveTranscriptPersistence();
 	await runPdfViewerTabRegressions();
+	await runSkipIdleTimeRegressions();
 	await runTabWakeRegressions();
 	await runWelcomeOpenRegressions();
 	await runFeatureUsageRegressions({ installChromeStorageStub, createReplayHost });
@@ -15680,13 +15683,7 @@ async function main() {
 	console.log("Browser runtime regressions: PASS");
 }
 
-main()
-	.then(() => {
-		// Fixtures leave timers of up to a minute running (a site that never
-		// answers), which kept the process open long after the last test.
-		process.exit(process.exitCode || 0);
-	})
-	.catch((error) => {
-		console.error(error?.stack || error?.message || String(error));
-		process.exit(1);
-	});
+main().catch((error) => {
+	console.error(error?.stack || error?.message || String(error));
+	process.exitCode = 1;
+});

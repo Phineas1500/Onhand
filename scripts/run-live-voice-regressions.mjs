@@ -1,6 +1,7 @@
+import './lib/skip-idle-time.mjs'; // first, so everything after it uses the test clock
 import assert from 'node:assert/strict';
-import { setTimeout as delay } from 'node:timers/promises';
 import '../packages/browser-extension/live-voice.js';
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const api = globalThis.OnhandLiveVoice;
 let count = 0;
 function harness({ submit, route, execute, commandState, decisionWaitMs } = {}) {

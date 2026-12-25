@@ -1,3 +1,4 @@
+import "./lib/skip-idle-time.mjs"; // first, so everything after it uses the test clock
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { JSDOM } from "jsdom";
@@ -279,6 +280,14 @@ async function verifySupportPage() {
 	);
 }
 
+async function verifyEventNamesDocumented() {
+	const readme = await readFile(join(WEBSITE_DIR, "README.md"), "utf8");
+
+	for (const eventName of Object.values(EXPECTED_EVENTS)) {
+		assert(readme.includes(eventName), `README should document ${eventName}`);
+	}
+}
+
 async function verifyAnalyticsScriptTags() {
 	for (const fileName of WEBSITE_PAGES) {
 		const html = await readFile(join(WEBSITE_DIR, fileName), "utf8");
@@ -308,6 +317,7 @@ async function verifyAnalyticsScriptTags() {
 
 async function main() {
 	await verifyAnalyticsScriptTags();
+	await verifyEventNamesDocumented();
 	await verifyIndexPage();
 	await verifyPhonePages();
 	await verifyBrowserStores();
@@ -317,12 +327,7 @@ async function main() {
 	console.log(`events: ${Object.values(EXPECTED_EVENTS).join(", ")}`);
 }
 
-main()
-	.then(() => {
-		// The pages' own timers keep their JSDOM windows, and so the process, open.
-		process.exit(process.exitCode || 0);
-	})
-	.catch((error) => {
-		console.error(error.message);
-		process.exit(1);
-	});
+main().catch((error) => {
+	console.error(error.message);
+	process.exit(1);
+});

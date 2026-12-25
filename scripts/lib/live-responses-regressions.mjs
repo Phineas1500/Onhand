@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { setTimeout as delay } from 'node:timers/promises';
 import '../../packages/browser-extension/live-responses.js';
 import '../../packages/browser-extension/live-interruptions.js';
 import { uploadLiveImage, uploadLiveText } from '../../packages/browser-extension/live-responses-files.js';
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export async function runManagedLiveRegressions() {
 	let count = 0;
