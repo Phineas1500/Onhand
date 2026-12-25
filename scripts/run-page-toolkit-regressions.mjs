@@ -321,7 +321,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 		const seen = { files: [], evaluated: 0 };
 		const page = {};
 		const toolkit = () => ({ getVisibleText: async () => ({ text: "On screen" }), clickByText: async (text) => ({ clicked: text }) });
-		const run = new Function("chrome", "executeScriptInTab", "createPageToolkit", "IS_FIREFOX", `${gestureMethods}\n${scriptingDeclarations.join("\n")}\nreturn executePageToolkitMethodViaScripting;`)(
+		const run = new Function("chrome", "executeScriptInTab", "createPageToolkit", "IS_FIREFOX", "injectionTiming", `${gestureMethods}\n${scriptingDeclarations.join("\n")}\nreturn executePageToolkitMethodViaScripting;`)(
 			{
 				scripting: {
 					executeScript: async ({ files }) => {
@@ -348,6 +348,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 			},
 			toolkit,
 			firefox,
+			async () => ({}),
 		);
 		return { run, seen };
 	};
@@ -388,7 +389,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 		};
 		executeInExtensionWorld.world = EXTENSION_WORLD;
 		const api = new Function(
-			"chrome", "evaluateExpressionViaScripting", "executeScriptInTabMainWorld", "executeScriptInTab", "withOperationTimeout", "withDebugger", "SCRIPT_EXECUTION_TIMEOUT_MS", "PAGE_FUNCTIONS_FILE",
+			"chrome", "evaluateExpressionViaScripting", "executeScriptInTabMainWorld", "executeScriptInTab", "withOperationTimeout", "withDebugger", "SCRIPT_EXECUTION_TIMEOUT_MS", "PAGE_FUNCTIONS_FILE", "injectionTiming",
 			`${evaluateDeclarations.join("\n")}\nreturn { evaluateInTab, pageFunctionCall };`,
 		)(
 			{ debugger: hasDebugger ? {} : undefined, scripting: { executeScript: async ({ files }) => void seen.files.push(...files) } },
@@ -407,6 +408,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 			},
 			15000,
 			pageFunctionsFile,
+			async () => ({}),
 		);
 		return { ...api, seen };
 	};
@@ -7157,8 +7159,191 @@ async function assertViewerWaitsForASlowSite() {
 	assert.match(background, /const ONHAND_PDF_VIEWER_FETCHING_FROM_SITE_ATTRIBUTE = "data-onhand-pdf-fetching-from-site";/, "one name on both sides");
 }
 
+// The browser holds a script back until the page has fired DOMContentLoaded.
+// A page whose HTML is still arriving has not, and one whose connection broke
+// off never will: every command on it waited out its own limit, one after
+// another, and the model was first asked after 37 s.
+async function assertPagesStillArrivingCanBeRead() {
+	const background = await readSourceFile("packages/browser-extension/background.js");
+	const constant = (name) => {
+		const value = new RegExp(`^const ${name} = (\\d+);`, "m").exec(background)?.[1];
+		assert.ok(value, `${name} is a number of milliseconds`);
+		return Number(value);
+	};
+	const patienceMs = constant("PAGE_ARRIVAL_PATIENCE_MS");
+	const restWaitMs = constant("PAGE_REST_WAIT_MS");
+	const names = ["PAGE_ARRIVAL_PATIENCE_MS", "PAGE_ARRIVAL_POLL_MS", "PAGE_REST_WAIT_MS", "PAGE_TOOLKIT_ANNOTATION_TIMEOUT_MS", "TAB_COMMAND_TIMEOUT_MS"];
+	const declarations = await Promise.all(
+		["delay", "readArrivalInPage", "pageArrival", "pageArrived", "injectionTiming", "findInjectionTiming", "waitForRestOfPage", "executeScriptInTab", "executeScriptInTabMainWorld", "executeScriptInFramesWithFallback", "injectPageToolkitFactoryFile", "ensurePageToolkitFactoryFileInFrames"].map(loadBackgroundFunction),
+	);
+	const sentence = "Tide pools are small bodies of seawater left behind on rocky shores when the tide goes out. ";
+	const article = `<p>${sentence.repeat(4)}</p>`;
+	// A tab whose page began to arrive `age` ms ago and fires DOMContentLoaded
+	// at `finishesAt` ms of its age (null: never).
+	const makeTab = ({ body = article, age = 0, finishesAt = null, readyState = "loading", status = "loading", refused = false, hidesTimes = false } = {}) => {
+		const { window } = new JSDOM(`<body>${body}</body>`);
+		const document = window.document;
+		const startedAt = performance.now() - age;
+		const tab = { status };
+		const page = { arrived: false, left: false, readyState, waiting: [], document };
+		Object.defineProperty(document, "readyState", { get: () => page.readyState });
+		const pageClock = {
+			now: () => performance.now() - startedAt + 300,
+			get timing() {
+				return hidesTimes ? { navigationStart: 0, responseStart: 0, domContentLoadedEventStart: 0 } : { navigationStart: 5000, responseStart: 5300, domContentLoadedEventStart: page.arrived ? 5400 : 0 };
+			},
+		};
+		page.finish = () => {
+			page.arrived = true;
+			page.readyState = "complete";
+			tab.status = "complete";
+			for (const go of page.waiting.splice(0)) go();
+		};
+		// Chrome ends a script it held back with no result when the tab moves on.
+		page.leave = () => {
+			page.left = true;
+			page.finish();
+		};
+		if (finishesAt !== null) setTimeout(page.finish, finishesAt - age);
+		const seen = { probes: 0, scripts: [], held: 0 };
+		const listeners = [];
+		const chrome = {
+			tabs: { get: async () => ({ id: 7, ...tab }), onUpdated: { addListener: (listener) => listeners.push(listener) } },
+			scripting: {
+				executeScript: async (injection) => {
+					if (refused) throw new Error("Cannot access contents of url");
+					const probe = injection.func?.name === "readArrivalInPage";
+					if (probe) seen.probes += 1;
+					else if (injection.func?.name !== "func") seen.scripts.push(injection.injectImmediately === true ? "at once" : "held back");
+					if (!injection.injectImmediately && !page.arrived) {
+						seen.held += 1;
+						// An error in the end: a test left waiting for good would pass unseen.
+						await new Promise((resolve, reject) => {
+							page.waiting.push(resolve);
+							setTimeout(reject, 60000, new Error("the script was held back"));
+						});
+						if (page.left) return [{ frameId: 0, result: null }];
+					}
+					return [{ frameId: 0, result: injection.func ? await injection.func(...(injection.args || [])) : null }];
+				},
+			},
+		};
+		const api = new Function(
+			"chrome", "performance", "document", "NodeFilter", "isRestrictedScriptingError", "getInjectableFrameIds",
+			`${names.map((name) => `const ${name} = ${constant(name)};`).join("\n")}\nconst arrivedTabs = new Set();\nconst injectionTimings = new Map();\n${declarations.join("\n")}\nreturn { arrivedTabs, injectionTiming, waitForRestOfPage, readArrivalInPage, executeScriptInTab, executeScriptInTabMainWorld, executeScriptInFramesWithFallback, injectPageToolkitFactoryFile, ensurePageToolkitFactoryFileInFrames };`,
+		)(chrome, pageClock, document, window.NodeFilter, () => false, async () => [0]);
+		return { ...api, page, tab, seen };
+	};
+	const took = async (run) => {
+		const startedAt = performance.now();
+		const value = await run();
+		return { value, ms: Math.round(performance.now() - startedAt) };
+	};
+	const read = (document) => document.body.textContent.trim().length;
+	const sixCommands = async (tab) => {
+		for (let command = 0; command < 6; command += 1) {
+			assert.equal(await tab.injectPageToolkitFactoryFile(7), true);
+			assert.ok((await tab.executeScriptInTab(7, () => read(tab.page.document))) > 200);
+		}
+		await tab.executeScriptInTabMainWorld(7, () => true);
+		await tab.ensurePageToolkitFactoryFileInFrames(7);
+		await tab.executeScriptInFramesWithFallback(7, "ISOLATED", () => true, []);
+	};
+
+	// HTML that never ends, a connection that broke off in the middle of it
+	// (the tab then reads "complete"), a deferred script no server answers, and a
+	// page that is being left half way.
+	for (const shape of [{ age: 5000 }, { age: 5000, status: "complete" }, { age: 5000, readyState: "interactive" }, { age: 5000, readyState: "complete" }]) {
+		const tab = makeTab(shape);
+		const { ms } = await took(() => sixCommands(tab));
+		assert.deepEqual([ms, tab.seen.held], [0, 0], `nothing waits for the page to finish: ${JSON.stringify(shape)}`);
+		assert.deepEqual(new Set(tab.seen.scripts), new Set(["at once"]));
+	}
+
+	// An ordinary page: every script goes in as it always did, and the page is asked once.
+	const ordinary = makeTab({ age: 40 });
+	ordinary.page.finish();
+	await sixCommands(ordinary);
+	assert.deepEqual([ordinary.seen.probes, new Set(ordinary.seen.scripts)], [1, new Set(["held back"])], "one question for the page's whole life");
+	const quick = makeTab({ age: 40, finishesAt: patienceMs - 100 });
+	const quickRead = await took(() => quick.executeScriptInTab(7, () => quick.page.readyState));
+	assert.deepEqual([quickRead.value, quickRead.ms], ["complete", patienceMs - 140], "a page asked about while it arrives is read when it has arrived, and no later");
+	assert.deepEqual(quick.seen.scripts, ["held back"]);
+
+	// Past the wait it is read as it stands; the wait is the page's, not each command's.
+	const slow = makeTab({ age: 0 });
+	assert.equal((await took(() => slow.executeScriptInTab(7, () => true))).ms, patienceMs);
+	assert.equal((await took(() => slow.executeScriptInTab(7, () => true))).ms, 0);
+
+	// Nothing to read yet: as before.
+	const menuOnly = makeTab({ body: `<nav>Home About</nav><script>${"x".repeat(900)}</script>`, age: 5000, finishesAt: 9000 });
+	const late = await took(() => menuOnly.executeScriptInTab(7, () => menuOnly.page.readyState));
+	assert.deepEqual([late.value, late.ms, menuOnly.seen.scripts], ["complete", 4000, ["held back"]], "a page that shows no text yet is waited for");
+	const empty = makeTab({ body: "", age: 5000 });
+	assert.deepEqual((await took(() => empty.injectionTiming(7))).value, {}, "a page that never shows any is not asked for ever");
+	const askedOnce = empty.seen.probes;
+	await Promise.all([empty.injectionTiming(7), empty.injectionTiming(7), empty.injectionTiming(7)]);
+	assert.equal(empty.seen.probes, 2 * askedOnce, "and commands that wait together ask together");
+	const refused = makeTab({ refused: true });
+	await assert.rejects(refused.executeScriptInTab(7, () => true), /Cannot access contents of url/, "a page closed to Onhand says so itself");
+	assert.equal(refused.arrivedTabs.size, 0);
+	assert.equal(makeTab({ hidesTimes: true, readyState: "interactive" }).readArrivalInPage(), null, "a browser that hides a page's times gets scripts as before");
+
+	// A quote may be in the part that has not come: it is looked for once more.
+	const twoHalves = makeTab({ age: 5000, finishesAt: 6500 });
+	assert.deepEqual(await took(() => twoHalves.waitForRestOfPage(7)), { value: true, ms: 1500 });
+	assert.deepEqual(await took(() => twoHalves.waitForRestOfPage(7)), { value: false, ms: 0 }, "an ordinary miss is not waited over");
+	const endless = makeTab({ age: 5000 });
+	assert.deepEqual(await took(() => endless.waitForRestOfPage(7)), { value: true, ms: restWaitMs });
+	const left = makeTab({ age: 5000 });
+	setTimeout(left.page.leave, 700);
+	assert.deepEqual(await took(() => left.waitForRestOfPage(7)), { value: false, ms: 700 }, "a quote of the page the reader left is not looked for in the next one");
+	let misses = 0;
+	while (await endless.waitForRestOfPage(7)) misses += 1;
+	assert.ok(misses <= 1, "misses one after another do not each wait");
+	assert.deepEqual(await took(() => makeTab({ age: 3000, finishesAt: 12000 }).waitForRestOfPage(7, true)), { value: true, ms: 9000 }, "an earlier mark is still put back when the page has come");
+	assert.deepEqual(await took(() => makeTab({ age: 5000, status: "complete" }).waitForRestOfPage(7)), { value: false, ms: 0 }, "nothing more comes over a broken connection");
+	assert.match(background, /await place\(\)\.catch\(async \(error\) => \{\s*if \(!\/No visible text matched\/i[^\n]*!\(await waitForRestOfPage\(tab\.id, args\.exactOnly\)\)\) throw error;\s*return await place\(\);/);
+
+	// What such a page lacks may only be late, so nothing is called gone there.
+	assert.match(background, /if \(await pageArrival\(tab\.id\)\) return unknown;[^;]*const top = await runPageToolkitMethod\(tab\.id, "checkStillShown"/);
+
+	// Every script for a page is timed this way. The rest: the question to the
+	// page itself, the wait for it, the check that a page answers at all, and a
+	// notice that can wait.
+	const untimed = background.split("chrome.scripting.executeScript(").slice(1).map((rest) => rest.slice(0, 160)).filter((rest) => !/^\{\s*\.\.\.(?:\(await injectionTiming\(tabId\)\)|timing),/.test(rest));
+	assert.deepEqual(untimed.map((rest) => /func: (\w+|\(\) => true)/.exec(rest)?.[1]), ["readArrivalInPage", "() => true", "() => true", "showOnhandPageNotice"]);
+	assert.match(background, /if \(changeInfo\?\.status === "loading"\) arrivedTabs\.delete\(tabId\);/, "the next page in the tab is asked again");
+}
+
+// A read of such a page says so, for the model (unfinishedPageNote in the runtime).
+async function assertReadsOfAnUnfinishedPageSaySo() {
+	const factoryExpression = await loadPageToolkitFactory();
+	const extractDeclaration = await loadBackgroundFunction("extractReadableContentInPage");
+	const passage = "Warm water holds less oxygen, so limpets and anemones slow down to save energy.";
+	const readBoth = async (readyState, timing) => {
+		const { window } = new JSDOM(`<main><h1>Tide pools</h1><p>${passage}</p></main>`, { url: "https://example.test/pools", pretendToBeVisual: true, runScripts: "outside-only" });
+		installLayoutShims(window);
+		Object.defineProperty(window.document, "readyState", { value: readyState });
+		Object.defineProperty(window.performance, "timing", { value: timing });
+		const visible = window.eval(`(${factoryExpression})`)({ theme: "light" }).getVisibleText();
+		const content = await window.eval(`(${extractDeclaration})`)({});
+		assert.ok(visible.text.includes(passage) && content.text.includes(passage));
+		return [visible.unfinished, content.unfinished];
+	};
+	const arriving = { responseStart: 100, domContentLoadedEventStart: 0 };
+	assert.deepEqual(await readBoth("loading", arriving), [true, true]);
+	assert.deepEqual(await readBoth("interactive", arriving), [true, true], "a deferred script is still waited for");
+	assert.deepEqual(await readBoth("interactive", { responseStart: 100, domContentLoadedEventStart: 200 }), [undefined, undefined], "only its pictures are missing");
+	assert.deepEqual(await readBoth("loading", { responseStart: 100, domContentLoadedEventStart: 200 }), [undefined, undefined], "a finished page that writes itself anew");
+	assert.deepEqual(await readBoth("complete", arriving), [true, true], "stopped half way");
+	assert.deepEqual(await readBoth("complete", undefined), [undefined, undefined]);
+}
+
 async function main() {
 	await assertPdfViewerHandoffHelpers();
+	await assertPagesStillArrivingCanBeRead();
+	await assertReadsOfAnUnfinishedPageSaySo();
 	await assertViewerWaitsForASlowSite();
 	await assertFrozenTabIsWokenBeforeItsCommand();
 	await assertWebPageAtPdfAddressIsRecognised();

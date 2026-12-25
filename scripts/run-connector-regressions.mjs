@@ -418,6 +418,18 @@ await test("read: a web page comes back with its title, address, a not-instructi
 	assert.match(second.text, /start=24 /);
 });
 
+await test("read: a page read before it had finished loading says so", async () => {
+	const read = async (unfinished) => {
+		const browser = fakeBrowser({
+			tabs: [tab(1, "https://example.com/a", { active: true, title: "Bees" })],
+			commands: { extract_content: async () => ({ content: { markdown: "Bees dance.", ...(unfinished ? { unfinished } : {}) } }) },
+		});
+		return (await connector.runTool("read_open_page", {}, browser.deps)).text;
+	};
+	assert.match(await read(true), /Bees dance\.\n\nThis page had not finished loading when it was read, so text may be missing from it\./);
+	assert.match(await read(false), /Bees dance\.$/);
+});
+
 await test("read: a part ends on a whole passage, and the next part starts with the one that did not fit", async () => {
 	const tabs = [tab(1, "https://example.com/long", { active: true, title: "Interview" })];
 	// The page: five passages. The reader fills a part, cuts the passage it stopped in and marks it with "…".
