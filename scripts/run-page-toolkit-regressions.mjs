@@ -1741,7 +1741,6 @@ async function assertPdfViewerHandoffHelpers() {
 
 async function assertPdfViewerShowNoteKeepsExpandedLayoutOrder() {
 	const source = await readFile(join(PROJECT_ROOT, "packages/browser-extension/src/pdf-viewer.ts"), "utf8");
-	const htmlSource = await readFile(join(PROJECT_ROOT, "packages/browser-extension/pdf-viewer.html"), "utf8");
 	const start = source.indexOf("async function pdfShowNote");
 	const end = source.indexOf("\nasync function pdfScrollToAnnotation", start);
 	assert.notEqual(start, -1, "pdfShowNote declaration not found");
@@ -1788,8 +1787,6 @@ async function assertPdfViewerShowNoteKeepsExpandedLayoutOrder() {
 	assert.match(source, /function textSegmentRectsForPage/, "PDF viewer highlights should compute text-span segment rects for partial PDF text matches");
 	assert.match(source, /function rangeRectsForPage[\s\S]*textSegmentRectsForPage/, "PDF viewer highlights should prefer text-span segment rects before browser range rects");
 	assert.match(source, /pointerEvents:\s*"none"/, "PDF viewer highlight containers should not intercept text selection or clicks");
-	assert.match(htmlSource, /--scale-factor:\s*1/, "PDF viewer text layer should define a default PDF.js scale factor");
-	assert.match(source, /viewer\.style\.setProperty\("--scale-factor",\s*String\(committedScale\)\)/, "PDF viewer should set the PDF.js scale factor on the viewer to match the committed canvas scale");
 	assert.match(source, /options\.reuseExisting === true/, "PDF viewer highlight replay should honor reuseExisting");
 	assert.match(source, /for \(const page of pages\)/, "PDF search should inspect every PDF page instead of stopping at the returned-snippet limit");
 	assert.doesNotMatch(source, /if \(matches\.length >= maxMatches\) break;/, "PDF search must not stop document coverage when its snippet limit is reached");
@@ -1808,7 +1805,6 @@ async function assertPdfViewerShowNoteKeepsExpandedLayoutOrder() {
 	assert.match(source, /function restorePdfViewSnapshot/, "PDF viewer should restore page position and annotations after re-rendering");
 	assert.match(source, /window\.addEventListener\("resize",\s*scheduleResizeRender/, "PDF viewer should handle resize without resetting the document");
 	assert.match(source, /anchor = captureZoomAnchor\(\)/, "PDF viewer zoom re-renders should anchor the current view before rescaling");
-	assert.match(source, /commitTransientZoom\(\);\s*refreshPdfAnnotationLayers\(\);/, "PDF zoom should refresh the existing annotation geometry before asynchronous sharpening");
 	assert.match(source, /function describePdfTextLayer/, "the viewer must diagnose missing text layers instead of reporting bare no-match results");
 	assert.match(source, /likelyScanned: extractableChars >= 40 \? false : failedPageNumbers\.length \? null : true/, "scan detection should distinguish near-zero text from failed extraction");
 	assert.match(source, /function pdfHighlightRegion/, "scanned pages need region marks (behavior doc §3.13)");

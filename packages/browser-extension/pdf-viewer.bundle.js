@@ -25399,9 +25399,9 @@ function commitTransientZoom() {
       if (width > 0) pageElement.style.width = `${width}px`;
       if (height > 0) pageElement.style.height = `${height}px`;
       scaleAnnotationLayerForZoom(pageElement, currentScale);
+      scaleTextLayerForZoom(pageElement, currentScale);
     }
     committedScale = currentScale;
-    viewer.style.setProperty("--scale-factor", String(committedScale));
   }
   viewer.style.transform = "none";
   viewer.style.transformOrigin = "0 0";
@@ -25833,6 +25833,25 @@ function scaleAnnotationLayerForZoom(page, nextScale) {
   const ratio = nextScale / Math.max(1e-3, coordinateScale);
   layer.style.transform = Math.abs(ratio - 1) < 1e-3 ? "none" : `scale(${ratio})`;
 }
+function createTextLayer(scale) {
+  const textLayer = document.createElement("div");
+  textLayer.className = "textLayer";
+  textLayer.setAttribute("data-onhand-pdf-text-layer", "true");
+  textLayer.style.setProperty("--scale-factor", String(scale));
+  return textLayer;
+}
+function scaleTextLayerForZoom(page, nextScale) {
+  const textLayer = page.querySelector(".textLayer");
+  if (!textLayer) return;
+  const layoutScale = Number(textLayer.style.getPropertyValue("--scale-factor")) || nextScale;
+  textLayer.style.transform = layoutScale === nextScale ? "" : `scale(${nextScale / layoutScale})`;
+}
+function layOutPageText(page) {
+  const textLayer = page.querySelector(".textLayer");
+  if (!textLayer || textLayer.style.getPropertyValue("--scale-factor") === String(committedScale)) return;
+  textLayer.style.setProperty("--scale-factor", String(committedScale));
+  textLayer.style.transform = "";
+}
 var textMeasureCanvas = null;
 function getTextMeasureContext() {
   if (!textMeasureCanvas) textMeasureCanvas = document.createElement("canvas");
@@ -26173,6 +26192,7 @@ async function pdfHighlightText(query, options = {}) {
     if (!textLayer2) return null;
     const match = nearMatch || findMappedTextRange(textLayer2, rawQuery, occurrence, options.pdfAnchor?.textQuote);
     if (!match) return null;
+    layOutPageText(page);
     const rects = rangeRectsForPage(match.range, page);
     if (!rects.length) return null;
     const union = unionRects(rects);
@@ -28333,9 +28353,7 @@ async function renderPageContent(pageElement, pageNumber, sequence) {
   const needsTextLayer = textLayer?.getAttribute("data-onhand-pdf-text-ready") !== "true";
   if (needsTextLayer) {
     textLayer?.remove();
-    textLayer = document.createElement("div");
-    textLayer.className = "textLayer";
-    textLayer.setAttribute("data-onhand-pdf-text-layer", "true");
+    textLayer = createTextLayer(renderScale);
     pageElement.append(textLayer);
   }
   await page.render({
@@ -28595,9 +28613,7 @@ async function renderPageTextOnly(pageElement, pageNumber, sequence) {
   if (sequence !== renderSequence) return;
   if (!pageTextContentCache.has(pageNumber)) pageTextContentCache.set(pageNumber, textFromPdfTextItems(content.items));
   if (hasText()) return;
-  const textLayer = document.createElement("div");
-  textLayer.className = "textLayer";
-  textLayer.setAttribute("data-onhand-pdf-text-layer", "true");
+  const textLayer = createTextLayer(committedScale);
   pageElement.append(textLayer);
   await new __webpack_exports__TextLayer({ textContentSource: content, container: textLayer, viewport: page.getViewport({ scale: committedScale }) }).render();
   if (sequence !== renderSequence || !textLayer.isConnected) return;
@@ -28692,7 +28708,7 @@ function pagesOrderedFromViewport() {
     (left, right) => Math.abs((getPageNumber(left) || 0) - currentNumber) - Math.abs((getPageNumber(right) || 0) - currentNumber)
   );
 }
-function pagesNearViewport() {
+function pagesNearViewport(most = 2) {
   const ordered = pagesOrderedFromViewport();
   const toolbar = document.querySelector(".onhand-pdf-toolbar");
   const toolbarBottom = toolbar?.getBoundingClientRect().bottom || 0;
@@ -28700,10 +28716,15 @@ function pagesNearViewport() {
     const rect = pageElement.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0 && rect.bottom > toolbarBottom && rect.top < window.innerHeight;
   });
-  return (visible.length ? visible : ordered).slice(0, 2);
+  return visible.length ? visible.slice(0, most) : ordered.slice(0, 2);
+}
+function layOutTextInView() {
+  if (selectionDrag) return;
+  for (const pageElement of pagesNearViewport(Infinity)) layOutPageText(pageElement);
 }
 async function renderSharpPagesNearViewport(sequence = renderSequence, expectedZoomRevision = zoomRevision) {
-  for (const pageElement of pagesNearViewport()) {
+  const nearPages = pagesNearViewport();
+  for (const pageElement of nearPages) {
     if (sequence !== renderSequence || expectedZoomRevision !== zoomRevision) return;
     const pageNumber = getPageNumber(pageElement);
     if (!pageNumber) continue;
@@ -28721,6 +28742,7 @@ function settleZoomRender(sequence, expectedZoomRevision) {
     if (sequence !== renderSequence || expectedZoomRevision !== zoomRevision) return;
     commitTransientZoom();
     refreshPdfAnnotationLayers();
+    layOutTextInView();
     if (backgroundFillRunning(sequence)) {
       setStatus(`Rendered ${Number(pdfDocument?.numPages || 0) - countPendingPages()}/${pdfDocument?.numPages || 0}`);
       return;
@@ -28742,6 +28764,7 @@ function scheduleViewportRender() {
     viewportRenderTimer = null;
     const expectedZoomRevision = zoomRevision;
     if (sequence !== renderSequence || hasTransientZoom()) return;
+    layOutTextInView();
     await renderSharpPagesNearViewport(sequence, expectedZoomRevision);
   }, VIEWPORT_RENDER_DELAY_MS);
 }
@@ -28789,7 +28812,6 @@ async function loadPdf() {
   setCurrentPageNumber(initialPageNumber);
   currentScale = await computeFitScale(initialPageNumber);
   committedScale = currentScale;
-  viewer.style.setProperty("--scale-factor", String(committedScale));
   updateZoomControls();
   lastFitRenderWidth = viewer.clientWidth;
   await renderDocument();
@@ -29026,6 +29048,7 @@ function endSelectionDrag() {
   selectionDrag = null;
   document.body.classList.remove("onhand-pdf-selecting");
   for (const box of document.querySelectorAll(".onhand-pdf-selection-backdrop")) box.remove();
+  scheduleViewportRender();
 }
 viewer.addEventListener(
   "mousedown",
