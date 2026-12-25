@@ -330,12 +330,32 @@ async function linkedPdfPages(source: PdfCorpusSource, search: CorpusSearch): Pr
 	}
 }
 
+// Storage sites (Amazon, Google, CloudFront) sign a link anew for every redirect.
+const SIGNATURE_PARAMETER = /^[?&](x-(amz|goog)-(algorithm|credential|date|expires|security-token|signature|signedheaders)|awsaccesskeyid|googleaccessid|key-pair-id|expires|signature)=/i;
+
 // What tells one version of a file from the next, or nothing if the server
-// does not say. Such a file is read every time. An ETag belongs to one address, so
-// where a redirect led counts too, without the signature that is new each time.
+// does not say enough. Such a file is read every time. An ETag belongs to one
+// address, so where a redirect led counts too, except for its signature.
 function fileVersion({ headers, url }: Response) {
 	const [etag, modified, length] = ["etag", "last-modified", "content-length"].map((name) => headers.get(name) || "");
-	return etag || modified ? `${url.replace(/\?.*$/, "")} ${etag} ${modified} ${length}` : "";
+	const address = url.replace(/[?&][^&]*/g, (parameter) => SIGNATURE_PARAMETER.test(parameter) ? "" : parameter);
+	return etag || (modified && length) ? `${address} ${etag} ${modified} ${length}` : "";
+}
+
+// Lets the download of a file whose text is kept come to its end, but no later
+// than it would have ended if the search had read it. Stopping it would close the
+// connection, which the next file can use, and leave a part of the file in the
+// browser's cache, which some sites complete with the end of a newer version.
+async function finishDownload(response: Response, controller: AbortController, maxPdfBytes: number, endsAt: number) {
+	const timer = setTimeout(() => controller.abort(), endsAt - Date.now());
+	let byteLength = 0;
+	await response.body?.pipeTo(new WritableStream<Uint8Array>({
+		write(chunk) {
+			byteLength += chunk.byteLength;
+			if (byteLength > maxPdfBytes) throw pdfSizeLimitError();
+		},
+	})).catch(() => {});
+	clearTimeout(timer);
 }
 
 // A connection closed early can leave a file that PDF.js still opens in part.
@@ -373,6 +393,7 @@ async function readPdfPages(source: PdfCorpusSource, fetchTimeoutMs: number, max
 		if (corpusSignal.aborted) throw new Error("PDF corpus search deadline exceeded");
 	};
 	corpusSignal.addEventListener("abort", abortForCorpusDeadline, { once: true });
+	const fetchEndsAt = Date.now() + fetchTimeoutMs;
 	const timeoutId = setTimeout(
 		() => {
 			timeoutTriggered = true;
@@ -386,9 +407,8 @@ async function readPdfPages(source: PdfCorpusSource, fetchTimeoutMs: number, max
 		const version = fileVersion(response);
 		const kept = key && keptTexts.get(key);
 		if (version && kept && kept.version === version) {
-			// The browser may keep the part that has arrived. When the file is read
-			// again it asks for the rest, or for all of it if the version changed.
-			controller.abort();
+			const searchEndsAt = Math.max(...Array.from(read.searches, (search) => search.deadlineAt));
+			void finishDownload(response, controller, maxPdfBytes, Math.min(fetchEndsAt, searchEndsAt));
 			return keptPages(kept);
 		}
 		const data = await readResponseBytes(response, controller, maxPdfBytes);

@@ -33,8 +33,9 @@ function pdfWith(...pages) {
 }
 
 // Another question about the page reads its linked PDFs only when they changed
-// or their text is not in memory any more. A file counts when it is read: one
-// request for each is made every time, as the browser's cache may answer it.
+// or their text is not in memory any more. A file counts when its bytes are
+// gathered to be read: each is asked for every time, and its download ends by
+// itself, thrown away when the text is known.
 export async function runLinkedPdfRegressions() {
 	const originalFetch = globalThis.fetch;
 	const requests = [];
@@ -42,13 +43,20 @@ export async function runLinkedPdfRegressions() {
 	const versions = new Map();
 	globalThis.fetch = async (address, { signal } = {}) => {
 		const url = address.replace(/#.*$/, "");
-		const request = { url, signal, read: false };
+		const request = { url, signal, read: false, thrownAway: "" };
 		requests.push(request);
 		const response = await files.get(url)(request);
 		const { redirectedTo = url, ...headers } = versions.get(url);
 		for (const [name, value] of Object.entries(headers)) response.headers.set(name, value);
 		const { body } = response;
-		return Object.defineProperties(response, { url: { value: redirectedTo }, body: { get() { request.read = true; return body; } } });
+		const getReader = () => { request.read = true; return ReadableStream.prototype.getReader.call(body); };
+		const pipeTo = (sink) => {
+			request.thrownAway = "started";
+			const piped = ReadableStream.prototype.pipeTo.call(body, sink);
+			piped.then(() => { request.thrownAway = "to the end"; }, () => { request.thrownAway = "stopped"; });
+			return piped;
+		};
+		return Object.defineProperties(response, { url: { value: redirectedTo }, body: { value: Object.assign(body, { getReader, pipeTo }) } });
 	};
 	const serve = (name, answer, version = { etag: `"${versions.size}-${requests.length}"` }) => {
 		const url = `https://course.test/${name}.pdf`;
@@ -84,7 +92,8 @@ export async function runLinkedPdfRegressions() {
 		const again = await requestsDuring(() => search(lectures, "pruning technique"));
 		assert.equal(again.count, 0, "a second search of the same linked PDFs reads none of them");
 		assert.equal(requests.length, 10);
-		assert.ok(requests.slice(5).every((request) => request.signal.aborted), "and stops their downloads");
+		await wait(0);
+		assert.ok(requests.slice(5).every((request) => request.thrownAway === "to the end" && !request.signal.aborted), "and lets their downloads end");
 		assert.deepEqual(again.result, first.result, "and answers the same");
 		const other = await requestsDuring(() => search([{ title: "Week 3", url: `${lectures[2].url}#page=2` }], "momentum technique"));
 		assert.equal(other.count, 0, "another question, link text and place in the file still use the kept text");
@@ -102,15 +111,24 @@ export async function runLinkedPdfRegressions() {
 		assert.equal(replaced.count, 1, "only the file that was replaced is read again");
 		assert.deepEqual(pagesFound(replaced.result), ["pruning#1"]);
 		const day = "Mon, 05 Jan 2026 10:00:00 GMT";
-		const versionsOfOne = [[{ "last-modified": day }, 1], [{ "last-modified": day }, 0], [{ "last-modified": day, "content-length": "900" }, 1], [{ "last-modified": "Tue, 06 Jan 2026 10:00:00 GMT", "content-length": "900" }, 1], [{}, 1], [{}, 1], [{ "content-length": "900" }, 1], [{ "content-length": "900" }, 1]];
+		const [dated, longer] = ["900", "901"].map((length) => ({ "last-modified": day, "content-length": length }));
+		const later = { ...longer, "last-modified": "Tue, 06 Jan 2026 10:00:00 GMT" };
+		const versionsOfOne = [[dated, 1], [dated, 0], [longer, 1], [later, 1], [{ ...later, etag: "1" }, 1], [{ etag: "1" }, 1], [{ etag: "1" }, 0], [{ "last-modified": day }, 1], [{ "last-modified": day }, 1], [{}, 1], [{}, 1], [{ "content-length": "900" }, 1], [{ "content-length": "900" }, 1]];
 		for (const [version, count] of versionsOfOne) {
 			const source = serve("dated", pdfWith("Dated lecture"), version);
 			assert.equal((await requestsDuring(() => search([source], "dated lecture"))).count, count, JSON.stringify(version));
 		}
-		// Another file can have the same ETag. Storage sites sign each redirect anew.
-		for (const [redirectedTo, count] of [["https://files.test/1.pdf?signature=a", 1], ["https://files.test/1.pdf?signature=b", 0], ["https://files.test/2.pdf?signature=c", 1]]) {
-			const source = serve("moved", pdfWith("Moved lecture"), { redirectedTo, etag: '"1"' });
-			assert.equal((await requestsDuring(() => search([source], "moved lecture"))).count, count, redirectedTo);
+		// Another file can have the same ETag, also at the same path. Storage sites
+		// sign each redirect anew.
+		const redirects = [
+			["1.pdf", 1], ["2.pdf", 1], ["2.pdf?document=1", 1], ["2.pdf?document=2", 1], ["2.pdf?document=2&page=3", 1], ["2.pdf?document=2&page=3", 0],
+			["2.pdf?document=2&Expires=1&Signature=a&Key-Pair-Id=k", 1], ["2.pdf?document=2&Expires=2&Signature=b&Key-Pair-Id=l", 0], ["2.pdf?document=3&Expires=2&Signature=b&Key-Pair-Id=l", 1],
+			["2.pdf?X-Amz-Date=1&X-Amz-Expires=300&X-Amz-Signature=a&versionId=1", 1], ["2.pdf?X-Amz-Date=2&X-Amz-Expires=299&X-Amz-Signature=b&versionId=1", 0], ["2.pdf?X-Amz-Date=2&X-Amz-Expires=299&X-Amz-Signature=b&versionId=2", 1],
+			["2.pdf?X-Goog-Signature=a", 1], ["2.pdf?X-Goog-Signature=b", 0], ["2.pdf?token=a", 1], ["2.pdf?token=b", 1],
+		];
+		for (const [address, count] of redirects) {
+			const source = serve("moved", pdfWith("Moved lecture"), { redirectedTo: `https://files.test/${address}`, etag: '"1"' });
+			assert.equal((await requestsDuring(() => search([source], "moved lecture"))).count, count, address);
 		}
 		// Text goes ten minutes after the download, used in between or not.
 		await wait(9 * 60 * 1000);
@@ -122,7 +140,7 @@ export async function runLinkedPdfRegressions() {
 		// A file that could not be read is asked for again, not remembered as empty.
 		const good = pdfWith("Entropy measures surprise");
 		const failures = {
-			refused: () => new Response("Not now", { status: 503 }),
+			refused: () => new Response(good, { status: 503 }),
 			offline: () => { throw new TypeError("Failed to fetch"); },
 			stalled: held(good).answer,
 			cutoff: () => new Response(new ReadableStream({ start(stream) { stream.enqueue(new Uint8Array(good.subarray(0, 200))); stream.error(new TypeError("network error")); } })),
@@ -137,9 +155,10 @@ export async function runLinkedPdfRegressions() {
 			assert.deepEqual(pagesFound(await search([source], "entropy surprise")), [`${name}#1`], `${name}: the next search reads the file`);
 		}
 		// A connection closed early without an error can leave a file that opens
-		// in part: one saved for the web has a trailer near its start as well.
-		const whole = Buffer.from(pdfWith("Entropy measures surprise", "Closing words on perplexity").toString("latin1").replace("\n", "\ntrailer\n<< /Root 1 0 R >>\n"), "latin1");
-		const partly = serve("partly", whole.subarray(0, whole.indexOf("8 0 obj")), { etag: "one" });
+		// in part: one saved for the web has a trailer and an end near its start too.
+		const lateWords = pdfWith("Entropy measures surprise", "Closing words on perplexity", ...Array(20).fill("")).toString("latin1");
+		const whole = Buffer.from(lateWords.replace("\n", "\ntrailer\n<< /Root 1 0 R >>\nstartxref\n0\n%%EOF\n"), "latin1");
+		const partly = serve("partly", whole.subarray(0, whole.indexOf("28 0 obj")), { etag: "one" });
 		const part = await search([partly], "closing perplexity");
 		assert.deepEqual([part.readableSourceCount, pagesFound(part)], [1, []], "the cut file opens without its last page's text");
 		serve("partly", whole, { etag: "one" });
@@ -150,13 +169,31 @@ export async function runLinkedPdfRegressions() {
 		const scanAgain = await requestsDuring(() => search([scan], "entropy"));
 		assert.equal(scanAgain.count, 0);
 		assert.equal(scanAgain.result.readableSourceCount, 1);
-		// Searches at once ask for it together. Stopping the download fails none of
-		// them, also when the one that started it has run out of time.
+		// Searches at once ask for it together, and each gets the kept text, also
+		// when the one that asked has run out of time.
 		serve("scan", async () => { await wait(2000); return new Response(pdfWith("", "")); }, versions.get(scan.url));
 		const asking = requests.length;
 		const together = await requestsDuring(() => Promise.all([1000, 5000, 5000].map((overallTimeoutMs) => search([scan], "entropy", { overallTimeoutMs }))));
 		assert.deepEqual(together.result.map((result) => result.readableSourceCount), [0, 1, 1]);
 		assert.deepEqual([together.count, requests.length - asking], [0, 1]);
+
+		// The rest of a download that is thrown away keeps nobody waiting. It ends
+		// when a search that reads it would have ended: at that search's deadline, at
+		// the time limit of one download or at the size limit.
+		const endless = serve("scan", held(good).answer, versions.get(scan.url));
+		for (const [options, end] of [[{ overallTimeoutMs: 5000 }, 5000], [{ overallTimeoutMs: 9000, fetchTimeoutMs: 3000 }, 3000]]) {
+			const asked = Date.now();
+			assert.equal((await search([endless], "entropy", options)).readableSourceCount, 1);
+			assert.ok(Date.now() - asked < 100, "the answer does not wait for the download");
+			await wait(end - 200);
+			assert.equal(requests.at(-1).thrownAway, "started");
+			await wait(400);
+			assert.deepEqual([requests.at(-1).thrownAway, requests.at(-1).signal.aborted], ["stopped", true]);
+		}
+		serve("scan", () => new Response(new Uint8Array(6000)), versions.get(scan.url));
+		await search([endless], "entropy", { maxPdfBytes: 5000 });
+		await wait(100);
+		assert.equal(requests.at(-1).thrownAway, "stopped");
 
 		// Two searches at once share a download, and each keeps its own deadline.
 		const shared = held(good);
@@ -174,8 +211,10 @@ export async function runLinkedPdfRegressions() {
 		assert.equal(both.count, 1);
 		assert.deepEqual(pagesFound(both.result), ["shared#1"]);
 		const abandoned = serve("abandoned", held(good).answer);
+		const before = requests.length;
 		await Promise.all([1000, 2000].map((overallTimeoutMs) => search([abandoned], "entropy", { overallTimeoutMs })));
 		assert.equal(requests.at(-1).signal.aborted, true, "the download stops when nobody waits for it");
+		assert.equal(requests.length - before, 1, "and nobody without time left starts another");
 		// The one that joined does not lose its file to the other's failed download.
 		const flaky = serve("flaky", held(good).answer);
 		const starting = search([flaky], "entropy surprise", { fetchTimeoutMs: 1000 });
@@ -187,20 +226,22 @@ export async function runLinkedPdfRegressions() {
 		assert.deepEqual(pagesFound(await joining), ["flaky#1"]);
 		// Parsing leaves no room for timers, so a deadline is looked at between pages.
 		// Every look at the clock takes 50 ms here: a fast parse would end in time.
-		const long = serve("long", pdfWith(...Array.from({ length: 100 }, () => "")));
-		await inRealTime(async () => {
-			let looks = 0;
-			Date.now = () => now() + 50 * looks++;
-			try {
-				const short = search([long], "entropy", { overallTimeoutMs: 5000 });
-				const patient = search([long], "entropy", { overallTimeoutMs: 120000 });
-				assert.equal((await short).deadlineExceeded, true);
-				assert.equal((await patient).readableSourceCount, 1);
-				assert.ok(looks > 200 && looks * 50 < 100000, `${looks} looks`);
-			} finally {
-				Date.now = now;
-			}
-		});
+		for (const deadlines of [[5000, 120000], [120000, 5000]]) {
+			const long = serve("long", pdfWith(...Array.from({ length: 100 }, () => "")));
+			await inRealTime(async () => {
+				let looks = 0;
+				Date.now = () => now() + 50 * looks++;
+				try {
+					const results = await Promise.all(deadlines.map((overallTimeoutMs) => search([long], "entropy", { overallTimeoutMs })));
+					const [short, patient] = deadlines[0] === 5000 ? results : results.reverse();
+					assert.equal(short.deadlineExceeded, true, `deadlines ${deadlines}`);
+					assert.equal(patient.readableSourceCount, 1);
+					assert.ok(looks > 200 && looks * 50 < 100000, `${looks} looks`);
+				} finally {
+					Date.now = now;
+				}
+			});
+		}
 
 		// Nothing read in a private window stays, and deleting a session drops the rest.
 		const secret = serve("secret", good);

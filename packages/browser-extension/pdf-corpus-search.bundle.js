@@ -85021,9 +85021,23 @@ async function linkedPdfPages(source, search) {
     return await linkedPdfPages(source, search);
   }
 }
+var SIGNATURE_PARAMETER = /^[?&](x-(amz|goog)-(algorithm|credential|date|expires|security-token|signature|signedheaders)|awsaccesskeyid|googleaccessid|key-pair-id|expires|signature)=/i;
 function fileVersion({ headers, url }) {
   const [etag, modified, length] = ["etag", "last-modified", "content-length"].map((name) => headers.get(name) || "");
-  return etag || modified ? `${url.replace(/\?.*$/, "")} ${etag} ${modified} ${length}` : "";
+  const address = url.replace(/[?&][^&]*/g, (parameter) => SIGNATURE_PARAMETER.test(parameter) ? "" : parameter);
+  return etag || modified && length ? `${address} ${etag} ${modified} ${length}` : "";
+}
+async function finishDownload(response, controller, maxPdfBytes, endsAt) {
+  const timer = setTimeout(() => controller.abort(), endsAt - Date.now());
+  let byteLength = 0;
+  await response.body?.pipeTo(new WritableStream({
+    write(chunk) {
+      byteLength += chunk.byteLength;
+      if (byteLength > maxPdfBytes) throw pdfSizeLimitError();
+    }
+  })).catch(() => {
+  });
+  clearTimeout(timer);
 }
 function hasPdfEnd(data) {
   return new TextDecoder("latin1").decode(data.subarray(-1024)).includes("%%EOF");
@@ -85054,6 +85068,7 @@ async function readPdfPages(source, fetchTimeoutMs, maxPdfBytes, read, key) {
     if (corpusSignal.aborted) throw new Error("PDF corpus search deadline exceeded");
   };
   corpusSignal.addEventListener("abort", abortForCorpusDeadline, { once: true });
+  const fetchEndsAt = Date.now() + fetchTimeoutMs;
   const timeoutId = setTimeout(
     () => {
       timeoutTriggered = true;
@@ -85067,7 +85082,8 @@ async function readPdfPages(source, fetchTimeoutMs, maxPdfBytes, read, key) {
     const version2 = fileVersion(response);
     const kept = key && keptTexts.get(key);
     if (version2 && kept && kept.version === version2) {
-      controller.abort();
+      const searchEndsAt = Math.max(...Array.from(read.searches, (search) => search.deadlineAt));
+      void finishDownload(response, controller, maxPdfBytes, Math.min(fetchEndsAt, searchEndsAt));
       return keptPages(kept);
     }
     const data = await readResponseBytes(response, controller, maxPdfBytes);
