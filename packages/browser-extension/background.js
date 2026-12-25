@@ -114,6 +114,11 @@ function getOnhandBrowserRuntime() {
 			// Signed in to an Onhand account, this browser gets Onhand Free's
 			// higher daily limit: its requests carry a signature, never its key.
 			getFreeTierAccountHeader: async () => globalThis.OnhandConnector.usageHeader(await connectorAccount()),
+			// Says only that something changed. An open side panel asks for its
+			// state then (sidebar.js: noteStateChange); with none open, no one hears it.
+			onSidebarStateChanged: ({ now }) => {
+				chrome.runtime.sendMessage({ type: "sidebar:state-changed", now }).catch(() => {});
+			},
 		});
 	}
 	return onhandBrowserRuntime;
@@ -1539,6 +1544,16 @@ function registerOnhandPdfViewerPort(port, sourceUrl) {
 		onhandPdfViewerPortRecords.set(onhandPdfViewerPortKey(tabId, normalizedSourceUrl), record);
 	}
 	return record;
+}
+
+// Whether Onhand's own viewer shows this tab's PDF and has its port open.
+function isOnhandPdfViewerConnected(tab) {
+	try {
+		return onhandPdfViewerPortRecords.has(onhandPdfViewerPortKey(tab.id, resolvePdfSourceUrlForViewer({}, tab)));
+	} catch {
+		// The tab's address names no PDF.
+		return false;
+	}
 }
 
 function createBridgeToken() {
@@ -6986,7 +7001,8 @@ const createPageToolkit = (options = {}) => {
 		if (body instanceof HTMLElement) body.hidden = isCollapsed;
 		if (label instanceof HTMLElement) label.hidden = isCollapsed;
 		if (toggle instanceof HTMLButtonElement) {
-			toggle.textContent = isCollapsed ? "+" : "x";
+			const toggleText = isCollapsed ? "+" : "x";
+			if (toggle.textContent !== toggleText) toggle.textContent = toggleText;
 			toggle.setAttribute("aria-label", isCollapsed ? "Expand note" : "Collapse note");
 			toggle.setAttribute("title", isCollapsed ? "Expand note" : "Collapse note");
 			toggle.setAttribute("aria-expanded", isCollapsed ? "false" : "true");
@@ -7083,7 +7099,7 @@ const createPageToolkit = (options = {}) => {
 		element.removeAttribute("tabindex");
 		element.removeAttribute("title");
 		element.removeAttribute("data-onhand-note-trigger-bound");
-		element.setAttribute("aria-hidden", "true");
+		if (element.getAttribute("aria-hidden") !== "true") element.setAttribute("aria-hidden", "true");
 		setPdfOverlayStyle(element, "pointer-events", "none");
 		setPdfOverlayStyle(element, "cursor", "default");
 		setPdfOverlayStyle(element, "user-select", "none");
@@ -7317,42 +7333,36 @@ const createPageToolkit = (options = {}) => {
 		return true;
 	};
 
-	const removePdfHighlightSegments = (annotationId) => {
-		const rawAnnotationId = String(annotationId || "").trim();
-		if (!rawAnnotationId) return 0;
-		let removed = 0;
-		for (const segment of Array.from(document.querySelectorAll(`[data-onhand-pdf-segment-for="${attrEscape(rawAnnotationId)}"]`))) {
-			segment.remove();
-			removed += 1;
-		}
-		return removed;
-	};
-
+	// Moves the boxes a mark already has and adds or removes only the ones that
+	// differ: the page is watched for added and removed elements, so making the
+	// boxes again on every sync called for the next sync, without end.
 	const syncPdfHighlightSegments = (annotationId, pdfAnchor, primaryRectIndex = 0, options = {}) => {
 		const rawAnnotationId = String(annotationId || "").trim();
 		if (!rawAnnotationId || !pdfAnchor) return 0;
-		removePdfHighlightSegments(rawAnnotationId);
+		const unused = Array.from(document.querySelectorAll(`[data-onhand-pdf-segment-for="${attrEscape(rawAnnotationId)}"]`));
 		const rectEntries = getSanitizedPdfAnchorRectEntries(pdfAnchor, null, options);
-		let created = 0;
+		let placed = 0;
 		for (const { index, rect } of rectEntries) {
 			if (index === primaryRectIndex) continue;
 			const page = findPdfPageByNumber(rect.pageNumber);
 			if (!(page instanceof HTMLElement)) continue;
 			const overlayLayer = ensurePdfOverlayLayer(page);
 			if (!overlayLayer) continue;
-			const segment = document.createElement("div");
-			segment.setAttribute("data-onhand-pdf-segment-kind", "highlight");
-			segment.setAttribute("data-onhand-pdf-segment-for", rawAnnotationId);
-			segment.setAttribute("data-onhand-pdf-segment-index", String(index));
-			segment.setAttribute("data-onhand-matched-text", normalizeText(pdfAnchor.matchedText || pdfAnchor.textQuote?.exact || ""));
-			segment.setAttribute("aria-hidden", "true");
-			applyAnnotationThemeToElement(segment);
-			makePdfHighlightOverlayPassive(segment);
-			if (!positionPdfVisualRect(segment, page, rect)) continue;
-			overlayLayer.appendChild(segment);
-			created += 1;
+			const existingAt = unused.findIndex((candidate) => candidate.getAttribute("data-onhand-pdf-segment-index") === String(index));
+			const segment = existingAt >= 0 ? unused.splice(existingAt, 1)[0] : document.createElement("div");
+			if (existingAt < 0) {
+				segment.setAttribute("data-onhand-pdf-segment-kind", "highlight");
+				segment.setAttribute("data-onhand-pdf-segment-for", rawAnnotationId);
+				segment.setAttribute("data-onhand-pdf-segment-index", String(index));
+				segment.setAttribute("data-onhand-matched-text", normalizeText(pdfAnchor.matchedText || pdfAnchor.textQuote?.exact || ""));
+				applyAnnotationThemeToElement(segment);
+			}
+			positionPdfVisualRect(segment, page, rect);
+			if (segment.parentElement !== overlayLayer) overlayLayer.appendChild(segment);
+			placed += 1;
 		}
-		return created;
+		for (const segment of unused) segment.remove();
+		return placed;
 	};
 
 	const toPdfPageRect = (rect, page, pageRect) => {
@@ -7485,6 +7495,7 @@ const createPageToolkit = (options = {}) => {
 		setPdfOverlayStyle(note, "z-index", "21");
 		if (wasCollapsed) setPdfNoteCollapsed(note, true);
 		else attachPdfNoteInteractions(note, annotationElement);
+		observePdfOverlaySize(note);
 		return true;
 	};
 
@@ -7556,29 +7567,52 @@ const createPageToolkit = (options = {}) => {
 			: window.setTimeout(runSync, 0);
 	};
 
-	const observePdfOverlayPage = (page) => {
-		if (!(page instanceof HTMLElement) || typeof window.ResizeObserver !== "function") return;
+	// A page, whose marks are placed by its size, or a note, whose place depends
+	// on its own height (a collapsed note, a font that arrives late).
+	const observePdfOverlaySize = (element) => {
+		if (!(element instanceof HTMLElement) || typeof window.ResizeObserver !== "function") return;
 		if (!window.__onhandPdfOverlayObservedPages) {
 			window.__onhandPdfOverlayObservedPages = new WeakSet();
 		}
-		if (window.__onhandPdfOverlayObservedPages.has(page)) return;
+		if (window.__onhandPdfOverlayObservedPages.has(element)) return;
 		if (!window.__onhandPdfOverlayResizeObserver) {
 			window.__onhandPdfOverlayResizeObserver = new window.ResizeObserver(schedulePdfOverlayPositionSync);
 			window.addEventListener("resize", schedulePdfOverlayPositionSync, { passive: true });
 		}
-		window.__onhandPdfOverlayObservedPages.add(page);
-		window.__onhandPdfOverlayResizeObserver.observe(page);
+		window.__onhandPdfOverlayObservedPages.add(element);
+		window.__onhandPdfOverlayResizeObserver.observe(element);
+	};
+
+	const PDF_OVERLAY_TEXT_LAYER_SELECTOR = ".textLayer, .gsr-text-ctn, [data-onhand-pdf-text-layer]";
+	const PDF_OVERLAY_SYNC_SELECTOR = [PDF_PAGE_CLOSEST_SELECTOR, PDF_OVERLAY_TEXT_LAYER_SELECTOR, ONHAND_ANNOTATION_DOM_SELECTOR].join(", ");
+
+	// Only a change to the PDF's pages, to their text or to Onhand's own marks
+	// (a viewer that draws a page again removes them with the rest) can ask for
+	// a mark to be placed again. A site may change the rest of its page all the
+	// time. The attributes watched are a page's number, which a viewer changes to
+	// use its page elements for other pages, and "hidden", by which PDF.js takes
+	// the text away while it draws.
+	const canMovePdfOverlay = (record) => {
+		if (record.target.closest?.(PDF_OVERLAY_TEXT_LAYER_SELECTOR)) return true;
+		if (record.type === "attributes") return record.attributeName !== "hidden";
+		return [...record.addedNodes, ...record.removedNodes].some(
+			(node) => node instanceof Element && (node.matches(PDF_OVERLAY_SYNC_SELECTOR) || node.querySelector(PDF_OVERLAY_SYNC_SELECTOR)),
+		);
 	};
 
 	const ensurePdfOverlayMutationObserver = () => {
 		if (window.__onhandPdfOverlayMutationObserver || typeof window.MutationObserver !== "function") return;
 		const root = document.body || document.documentElement;
 		if (!root) return;
-		window.__onhandPdfOverlayMutationObserver = new window.MutationObserver(() => {
-			if (!getPdfAnnotationRegistry().size) return;
-			schedulePdfOverlayPositionSync();
+		window.__onhandPdfOverlayMutationObserver = new window.MutationObserver((records) => {
+			if (!getPdfAnnotationRegistry().size || window.__onhandPdfOverlaySyncScheduled) return;
+			if (records.some(canMovePdfOverlay)) schedulePdfOverlayPositionSync();
 		});
-		window.__onhandPdfOverlayMutationObserver.observe(root, { childList: true, subtree: true });
+		window.__onhandPdfOverlayMutationObserver.observe(root, {
+			childList: true,
+			subtree: true,
+			attributeFilter: ["data-page-number", "data-pn", "data-page", "data-page-index", "hidden"],
+		});
 	};
 
 	const getRangeClientRects = (range, fallbackRect) => {
@@ -7676,7 +7710,7 @@ const createPageToolkit = (options = {}) => {
 		if (!(page instanceof HTMLElement)) return null;
 		let layer = page.querySelector(":scope > [data-onhand-pdf-overlay-layer]");
 		if (layer instanceof HTMLElement) {
-			observePdfOverlayPage(page);
+			observePdfOverlaySize(page);
 			return layer;
 		}
 		const style = window.getComputedStyle(page);
@@ -7688,7 +7722,7 @@ const createPageToolkit = (options = {}) => {
 		layer.style.pointerEvents = "none";
 		layer.style.zIndex = "20";
 		page.appendChild(layer);
-		observePdfOverlayPage(page);
+		observePdfOverlaySize(page);
 		return layer;
 	};
 
@@ -8559,39 +8593,91 @@ const createPageToolkit = (options = {}) => {
 		return /^[A-Z][A-Za-z0-9]{1,10}$/.test(compact);
 	};
 
+	// Raw TeX that a page still means to typeset is gone within seconds of the
+	// page's load, or of the text being added. What is left after that is text to
+	// read: a shell's "$$", the "\(" of a regular expression, a page about LaTeX.
+	const MATH_AFTER_LOAD_MS = 6000;
+	const MATH_WAIT_MS = 4500;
+	// The elements whose raw TeX was still there after a wait, with their text
+	// then: not waited for again until that text changes.
+	const waitedInVainForMath = window.__onhandWaitedInVainForMath || (window.__onhandWaitedInVainForMath = new WeakMap());
+
+	const INLINE_MARK_SELECTOR = '[data-onhand-highlight-kind="inline"]';
+
+	// The text straight in an element, whether or not a mark now holds part of it.
+	const ownText = (element) =>
+		Array.from(element.childNodes, (node) => {
+			if (node.nodeType === Node.TEXT_NODE) return node.data;
+			return node instanceof Element && node.matches(INLINE_MARK_SELECTOR) ? ownText(node) : "";
+		}).join("");
+
 	// Only text a reader can see counts: inline <script>/<style> source is full
 	// of "\(", "\[", and "$$" (regex literals, jQuery), and matching it made
 	// script-heavy pages with no math wait ~4.5s for a typesetter on every
 	// highlight (boxofficemojo.com). Math kept in <script type="math/tex"> is
-	// covered by pageHasRenderedMath instead.
-	const pageHasRawTexSource = () => {
+	// covered by pageHasRenderedMath instead. MathJax and KaTeX leave code alone.
+	// Gives each element with raw TeX in its text, and that text.
+	const rawTexByElement = () => {
 		const root = document.body;
-		if (!root) return false;
+		const elements = new Map();
+		if (!root) return elements;
 		const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
 			acceptNode(node) {
 				if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
-				return /^(?:SCRIPT|STYLE|NOSCRIPT|TEMPLATE|TEXTAREA)$/.test(node.nodeName) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
+				return /^(?:SCRIPT|STYLE|NOSCRIPT|TEMPLATE|TEXTAREA|PRE|CODE)$/.test(node.nodeName) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
 			},
 		});
 		for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-			if (/(?:\$\$|\\\(|\\\[|\\begin\{)/.test(node.nodeValue || "")) return true;
+			if (!/(?:\$\$|\\\(|\\\[|\\begin\{)/.test(node.nodeValue || "")) continue;
+			const element = node.parentElement.closest(`:not(${INLINE_MARK_SELECTOR})`);
+			if (!elements.has(element)) elements.set(element, ownText(element));
 		}
-		return false;
+		return elements;
 	};
 
 	const pageHasRenderedMath = () => Boolean(document.querySelector(`${MATH_CONTAINER_SELECTOR}, script[type^="math/tex"]`));
 
+	// Highlights run in the extension's own world, where the page's MathJax
+	// object cannot be seen. An engine also shows in the document, by its script
+	// or by its fonts (KaTeX_Main, MathJax_Main, MJXTEX).
+	const pageLoadsMathEngine = () => {
+		if (window.MathJax || document.querySelector('script[src*="mathjax" i], script[src*="katex" i]')) return true;
+		let found = false;
+		document.fonts?.forEach((face) => {
+			found ||= /katex|mathjax|mjx/i.test(face.family);
+		});
+		return found;
+	};
+
+	// The raw TeX on the page, and the time (performance.now) until which it is
+	// worth waiting for; 0 when it is not, or when there is none.
+	const rawTexToWaitFor = (now) => {
+		const load = performance.getEntriesByType?.("navigation")[0];
+		// 0 until the page has loaded.
+		const loadedAt = load?.loadEventEnd || 0;
+		const settledAt = loadedAt && loadedAt + MATH_AFTER_LOAD_MS;
+		// An app that put another article in without a load shows another address
+		// than the one it was loaded with.
+		const path = (url) => String(url).replace(/[?#].*$/s, "");
+		const mayComeLater = !loadedAt || path(load.name) !== path(location.href) || pageLoadsMathEngine();
+		if (!mayComeLater && now >= settledAt) return { rawTex: new Map(), deadline: 0 };
+		const rawTex = rawTexByElement();
+		const notYetWaitedFor = Array.from(rawTex).some(([element, text]) => waitedInVainForMath.get(element) !== text);
+		const deadline = Math.min(now + MATH_WAIT_MS, mayComeLater && notYetWaitedFor ? Infinity : settledAt);
+		return { rawTex, deadline: rawTex.size && deadline > now ? deadline : 0 };
+	};
+
 	const waitForMathTypesetting = async (rawQuery) => {
+		const startedAt = performance.now();
+		// No typesetting engine in sight. Pages that already expose rendered math
+		// (MathML, MathJax/KaTeX output) have nothing pending; only unrendered raw
+		// TeX justifies waiting for an engine to appear. Background tabs throttle
+		// timers to ~1s, so needless waiting here can burn the whole tool budget.
+		if (!window.MathJax && pageHasRenderedMath()) return;
+		const { rawTex, deadline } = rawTexToWaitFor(startedAt);
+		if (!window.MathJax && !deadline) return;
 		// Wait for MathJax's queue only for math-like queries. Prose highlights on math
 		// pages should not get stuck behind a long MathJax startup promise.
-		if (!window.MathJax) {
-			// No typesetting engine present. Pages that already expose rendered math
-			// (MathML, MathJax/KaTeX output) have nothing pending; only unrendered raw
-			// TeX justifies waiting for an engine to appear. Background tabs throttle
-			// timers to ~1s, so needless waiting here can burn the whole tool budget.
-			if (pageHasRenderedMath()) return;
-			if (!pageHasRawTexSource()) return;
-		}
 		const queryLooksMathLike = isMathLikeHighlightQuery(rawQuery);
 
 		const wait = (timeoutMs) => new Promise((resolve) => window.setTimeout(resolve, timeoutMs));
@@ -8624,18 +8710,21 @@ const createPageToolkit = (options = {}) => {
 			return queued;
 		};
 
-		const startedAt = Date.now();
-		while (!window.MathJax && pageHasRawTexSource() && Date.now() - startedAt < 2500) {
+		while (!window.MathJax && performance.now() < Math.min(startedAt + 2500, deadline) && rawTexByElement().size) {
 			await wait(100);
 		}
 		if (queryLooksMathLike) await waitForMathJaxQueue();
 		// Time-capped rather than iteration-capped: throttled background-tab timers
 		// stretch each wait to ~1s, so counting attempts could block for ~20s.
-		const renderWaitStartedAt = Date.now();
-		while (Date.now() - renderWaitStartedAt < 2000) {
+		const renderWaitUntil = Math.min(performance.now() + 2000, deadline);
+		while (performance.now() < renderWaitUntil) {
 			if (pageHasRenderedMath()) break;
-			if (!pageHasRawTexSource()) break;
+			if (!rawTexByElement().size) break;
 			await wait(100);
+		}
+		// Text that changed meanwhile has not had a wait of its own.
+		for (const [element, text] of rawTexByElement()) {
+			if (rawTex.get(element) === text) waitedInVainForMath.set(element, text);
 		}
 		await waitForLayout();
 	};
@@ -12304,21 +12393,42 @@ function shouldTryOnhandPdfViewerFrameForTab(tab, payload = null) {
 	return isLikelyPdfTabUrl(tab?.url);
 }
 
+// The longest a tab's frames get to report their contexts.
+const FRAME_CONTEXTS_TIMEOUT_MS = 150;
+
 async function withDebuggerFrameContexts(tabId, findMatchingContexts, fn) {
 	return await withDebugger(tabId, async ({ send, target }) => {
 		const contexts = [];
+		const framesWithContext = new Set();
+		let frames = [];
+		let earlierEventsArrived = false;
+		let finishWaiting;
+		const everyFrameReported = new Promise((resolve) => {
+			finishWaiting = resolve;
+		});
 		const onEvent = (source, method, params) => {
 			if (source.tabId !== target.tabId) return;
-			if (method !== "Runtime.executionContextCreated") return;
-			if (params?.context) contexts.push(params.context);
+			if (method === "Runtime.executionContextCreated" && params?.context) {
+				contexts.push(params.context);
+				framesWithContext.add(params.context.auxData?.frameId);
+			} else if (method === "Page.lifecycleEvent") {
+				earlierEventsArrived = true;
+			}
+			if (earlierEventsArrived && frames.every((frame) => framesWithContext.has(frame.id))) finishWaiting();
 		};
 		debuggerApi.onEvent.addListener(onEvent);
 		try {
 			await send("Page.enable");
 			await send("Runtime.enable");
 			const frameTree = await send("Page.getFrameTree");
-			await delay(150);
-			const frames = collectDebuggerFrameTree(frameTree?.frameTree);
+			frames = collectDebuggerFrameTree(frameTree?.frameTree);
+			// The contexts come as events, which an answer can overtake. Events
+			// keep their order, and a loaded page answers this command with some
+			// of its own: once one of those is here, so is every context the tab
+			// had when its frames were listed. The fixed wait this replaces was
+			// most of the three seconds before the first question about a PDF.
+			send("Page.setLifecycleEventsEnabled", { enabled: true }).catch(() => {});
+			await Promise.race([everyFrameReported, delay(FRAME_CONTEXTS_TIMEOUT_MS)]);
 			const frameById = new Map(frames.map((frame) => [frame.id, frame]));
 			const candidates = contexts.filter((context) => {
 				const frame = frameById.get(context?.auxData?.frameId);
@@ -13176,8 +13286,27 @@ async function runPageToolkitMethod(tabId, methodName, ...args) {
 		if (mainFrameScriptingRestricted) {
 			log("Page toolkit main-frame scripting was restricted; trying PDF viewer frame", methodName, tab?.url, scriptError?.message || String(scriptError));
 		}
+		const askOnhandPdfViewerFrame = () =>
+			withOperationTimeout(
+				executePageToolkitMethodViaOnhandPdfViewerFrame(tabId, methodName, args, toolkitOptions),
+				pageToolkitFrameTimeoutMs,
+				`Onhand PDF viewer frame toolkit timed out: ${methodName}`,
+			);
+		// A connected viewer is asked first. Looking for the Scholar reader's
+		// frame attaches the debugger twice and waits for frames to report, and
+		// doing that before every command took most of the time of a run of
+		// marks. A viewer that gives no answer (its port just closed) leaves
+		// the tab to the Scholar reader, as when none is connected.
+		let onhandFrameFallbackError = null;
+		if (shouldTryOnhandPdfViewerFrameForTab(tab) && isOnhandPdfViewerConnected(tab)) {
+			try {
+				return await askOnhandPdfViewerFrame();
+			} catch (frameError) {
+				onhandFrameFallbackError = frameError;
+			}
+		}
 		let readerFrameFallbackError = null;
-		if (shouldTryGoogleScholarReaderFrameForTab(tab)) {
+		if (shouldTryGoogleScholarReaderFrameForTab(tab) && !isOnhandPdfViewerAnswer(onhandFrameFallbackError)) {
 			try {
 				return await withOperationTimeout(
 					executePageToolkitMethodViaGoogleScholarReaderFrame(tabId, methodName, args, toolkitOptions),
@@ -13188,14 +13317,9 @@ async function runPageToolkitMethod(tabId, methodName, ...args) {
 				readerFrameFallbackError = frameError;
 			}
 		}
-		let onhandFrameFallbackError = null;
-		if (shouldTryOnhandPdfViewerFrameForTab(tab)) {
+		if (!onhandFrameFallbackError && shouldTryOnhandPdfViewerFrameForTab(tab)) {
 			try {
-				return await withOperationTimeout(
-					executePageToolkitMethodViaOnhandPdfViewerFrame(tabId, methodName, args, toolkitOptions),
-					pageToolkitFrameTimeoutMs,
-					`Onhand PDF viewer frame toolkit timed out: ${methodName}`,
-				);
+				return await askOnhandPdfViewerFrame();
 			} catch (frameError) {
 				onhandFrameFallbackError = frameError;
 			}
@@ -17835,6 +17959,11 @@ async function handleCommandInner(name, args = {}) {
 						mainFrameSelectionError: error?.message || String(error),
 					};
 					}
+					// Onhand's viewer covers the tab and has said what is selected in
+					// it. The readers below look for a selection underneath, through
+					// the debugger and the clipboard, and cost every question about
+					// an open PDF half a second.
+					if (pageSelection?.viewer === "onhand-pdf-viewer") return { tab: simplifyTab(tab), selection: pageSelection };
 					let selection = await maybeGetGoogleScholarReaderSelection(tab, pageSelection);
 					selection = await maybeGetNativeChromePdfViewerSelection(tab, selection);
 					selection = await maybeGetBrowserClipboardPdfSelection(tab, selection);
