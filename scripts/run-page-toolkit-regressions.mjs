@@ -7054,7 +7054,7 @@ async function assertViewerWaitsForASlowSite() {
 // The browser holds a script back until the page has fired DOMContentLoaded.
 // A page whose HTML is still arriving has not, and one whose connection broke
 // off never will: every command on it waited out its own limit, one after
-// another, and the model was first asked after 39 s.
+// another, and the model was first asked after 37 s.
 async function assertPagesStillArrivingCanBeRead() {
 	const background = await readSourceFile("packages/browser-extension/background.js");
 	const constant = (name) => {
@@ -7104,7 +7104,11 @@ async function assertPagesStillArrivingCanBeRead() {
 					else if (injection.func?.name !== "func") seen.scripts.push(injection.injectImmediately === true ? "at once" : "held back");
 					if (!injection.injectImmediately && !page.arrived) {
 						seen.held += 1;
-						await new Promise((resolve) => page.waiting.push(resolve));
+						// An error in the end: a test left waiting for good would pass unseen.
+						await new Promise((resolve, reject) => {
+							page.waiting.push(resolve);
+							setTimeout(reject, 60000, new Error("the script was held back"));
+						});
 					}
 					return [{ frameId: 0, result: injection.func ? await injection.func(...(injection.args || [])) : null }];
 				},

@@ -4544,7 +4544,7 @@ async function evaluateExpressionViaScripting(executeScript, tabId, expression, 
 // connection broke off in the middle of the HTML never will, though its tab
 // reads "complete". The reader sees such a page and asks about it, and every
 // command waited out its own limit, one after another: the model was first
-// asked after 39 s. Scripts go into such a page at once, when it has had
+// asked after 37 s. Scripts go into such a page at once, when it has had
 // PAGE_ARRIVAL_PATIENCE_MS to finish and has text to read. Any other page gets
 // them when it always did.
 const PAGE_ARRIVAL_PATIENCE_MS = 2000;
