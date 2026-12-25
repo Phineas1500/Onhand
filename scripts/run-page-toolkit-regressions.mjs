@@ -709,6 +709,7 @@ async function assertPdfCommandsAskTheConnectedViewerFirst() {
 			chrome: { tabs: { get: async (id) => ({ id, url: state.url, status: "complete" }) }, runtime: { getURL: (path) => `${viewerRoot}${path}` }, debugger: {} },
 			debuggerApi: { onEvent: { addListener() {}, removeListener() {} } },
 			delay: async () => {},
+			FRAME_CONTEXTS_TIMEOUT_MS: 150,
 			withDebugger: async (tabId, run) => {
 				state.attaches += 1;
 				return await run({
@@ -890,6 +891,104 @@ async function assertSelectionInTheConnectedViewerIsFinal() {
 	assert.deepEqual(browserViewer.asked, everyReader, "a PDF in another viewer is read as before");
 	assert.equal(browserViewer.result.selection.askedLast, "frames");
 	assert.deepEqual((await run(new Error("Cannot access contents of url"))).asked, everyReader);
+}
+
+// Looking into a tab's frames slept 150 ms for their contexts, which were
+// there already: eleven times, 1.7 seconds, before the first question about a
+// PDF. The wait ends when every frame has reported.
+async function assertFrameContextsAreNotWaitedForOnceReported() {
+	const declarations = await Promise.all(["collectDebuggerFrameTree", "withDebuggerFrameContexts"].map(loadBackgroundFunction));
+	const context = (id, frameId, name = "") => ["Runtime.executionContextCreated", { context: { id, name, auxData: { frameId } } }];
+	const marker = ["Page.lifecycleEvent", { frameId: "top", name: "load" }];
+	const settle = async () => {
+		for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+	};
+	// `onCommand` says which events a command sends before its answer.
+	const make = ({ frames = ["top"], onCommand = () => [], refuse = "" } = {}) => {
+		const state = { sleeps: [], commands: [], listeners: new Set(), result: null };
+		const emit = (events, tabId = 7) => {
+			for (const [method, params] of events) for (const listener of [...state.listeners]) listener({ tabId }, method, params);
+		};
+		const deps = {
+			FRAME_CONTEXTS_TIMEOUT_MS: 150,
+			debuggerApi: { onEvent: { addListener: (listener) => state.listeners.add(listener), removeListener: (listener) => state.listeners.delete(listener) } },
+			delay: (ms) => new Promise((resolve) => state.sleeps.push({ ms, end: resolve })),
+			withDebugger: async (tabId, run) =>
+				await run({
+					target: { tabId },
+					send: async (method) => {
+						state.commands.push(method);
+						emit(onCommand(method));
+						if (method === refuse) throw new Error(`'${method}' wasn't found`);
+						const [top, ...children] = frames.map((id) => ({ frame: { id, url: `https://papers.example.test/${id}` } }));
+						return method === "Page.getFrameTree" ? { frameTree: { ...top, childFrames: children } } : {};
+					},
+				}),
+		};
+		const withDebuggerFrameContexts = new Function("deps", `with (deps) {\n${declarations.join("\n")}\nreturn withDebuggerFrameContexts;\n}`)(deps);
+		const look = () => {
+			state.result = null;
+			return withDebuggerFrameContexts(7, () => true, async ({ candidates }) => {
+				state.result = candidates.map((candidate) => candidate.id);
+				return state.result;
+			});
+		};
+		return { state, emit, look };
+	};
+
+	// A loaded tab: the browser reports three contexts in the one frame, a
+	// loaded page answers the marker, and no look sleeps. Nothing here ever ends a sleep.
+	const loaded = make({
+		onCommand: (method) => (method === "Runtime.enable" ? [context(1, "top"), context(2, "top", "Onhand"), context(3, "top", "other")] : method === "Page.setLifecycleEventsEnabled" ? [marker] : []),
+	});
+	for (let look = 0; look < 15; look += 1) {
+		void loaded.look();
+		await settle();
+		assert.deepEqual(loaded.state.result, [1, 2, 3], "a tab that has reported everything is not slept on");
+	}
+	assert.equal(loaded.state.commands.length, 15 * 4, "one command more for each look");
+	assert.equal(loaded.state.listeners.size, 0);
+
+	// Answers can overtake events. Every frame having one context is not enough:
+	// the second context of a frame may still be on its way, ahead of the marker.
+	const overtaken = make({ frames: ["top", "reader"] });
+	const looking = overtaken.look();
+	await settle();
+	overtaken.emit([context(1, "top"), context(2, "reader")]);
+	await settle();
+	assert.equal(overtaken.state.result, null, "the browser has not said that these are all");
+	overtaken.emit([context(3, "reader", "Onhand"), marker]);
+	assert.deepEqual(await looking, [1, 2, 3]);
+
+	// The marker is here and a frame has no context yet: that frame is waited for.
+	const late = make({ frames: ["top", "reader"], onCommand: (method) => (method === "Page.setLifecycleEventsEnabled" ? [context(1, "top"), marker] : []) });
+	const lateLook = late.look();
+	await settle();
+	assert.equal(late.state.result, null);
+	late.emit([context(9, "reader")], 8);
+	await settle();
+	assert.equal(late.state.result, null, "another tab's frame is not this one's");
+	late.emit([context(2, "reader")]);
+	assert.deepEqual(await lateLook, [1, 2]);
+
+	// Without that certainty the old wait stands, at its old length: a frame
+	// that never reports, a page still loading (no marker), a browser that refuses the command.
+	for (const [name, tab] of [
+		["silent frame", make({ frames: ["top", "silent"], onCommand: (method) => (method === "Page.setLifecycleEventsEnabled" ? [context(1, "top"), marker] : []) })],
+		["loading page", make({ onCommand: (method) => (method === "Runtime.enable" ? [context(1, "top")] : []) })],
+		["refused command", make({ onCommand: (method) => (method === "Runtime.enable" ? [context(1, "top")] : []), refuse: "Page.setLifecycleEventsEnabled" })],
+	]) {
+		const look = tab.look();
+		await settle();
+		assert.equal(tab.state.result, null, name);
+		assert.deepEqual(tab.state.sleeps.map((sleep) => sleep.ms), [150], name);
+		tab.emit([context(2, "added")]);
+		tab.state.sleeps[0].end();
+		assert.deepEqual(await look, [1, 2], `${name}: what came during the wait counts`);
+		assert.equal(tab.state.listeners.size, 0);
+	}
+	const backgroundSource = await readSourceFile("packages/browser-extension/background.js");
+	assert.match(backgroundSource, /const FRAME_CONTEXTS_TIMEOUT_MS = 150;/);
 }
 
 async function assertProtectedPdfLoadsWhenDebuggerIsRefused() {
@@ -7559,6 +7658,7 @@ async function main() {
 	await assertCollapsedSectionLinksAreReported();
 	await assertPdfCommandsAskTheConnectedViewerFirst();
 	await assertSelectionInTheConnectedViewerIsFinal();
+	await assertFrameContextsAreNotWaitedForOnceReported();
 	await assertProtectedPdfLoadsWhenDebuggerIsRefused();
 	await assertPageStepsRunWithoutTheDebugger();
 	await assertDownloadLinksOpenInOnhandViewer();

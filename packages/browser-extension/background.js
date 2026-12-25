@@ -12314,21 +12314,42 @@ function shouldTryOnhandPdfViewerFrameForTab(tab, payload = null) {
 	return isLikelyPdfTabUrl(tab?.url);
 }
 
+// The longest a tab's frames get to report their contexts.
+const FRAME_CONTEXTS_TIMEOUT_MS = 150;
+
 async function withDebuggerFrameContexts(tabId, findMatchingContexts, fn) {
 	return await withDebugger(tabId, async ({ send, target }) => {
 		const contexts = [];
+		const framesWithContext = new Set();
+		let frames = [];
+		let earlierEventsArrived = false;
+		let finishWaiting;
+		const everyFrameReported = new Promise((resolve) => {
+			finishWaiting = resolve;
+		});
 		const onEvent = (source, method, params) => {
 			if (source.tabId !== target.tabId) return;
-			if (method !== "Runtime.executionContextCreated") return;
-			if (params?.context) contexts.push(params.context);
+			if (method === "Runtime.executionContextCreated" && params?.context) {
+				contexts.push(params.context);
+				framesWithContext.add(params.context.auxData?.frameId);
+			} else if (method === "Page.lifecycleEvent") {
+				earlierEventsArrived = true;
+			}
+			if (earlierEventsArrived && frames.every((frame) => framesWithContext.has(frame.id))) finishWaiting();
 		};
 		debuggerApi.onEvent.addListener(onEvent);
 		try {
 			await send("Page.enable");
 			await send("Runtime.enable");
 			const frameTree = await send("Page.getFrameTree");
-			await delay(150);
-			const frames = collectDebuggerFrameTree(frameTree?.frameTree);
+			frames = collectDebuggerFrameTree(frameTree?.frameTree);
+			// The contexts come as events, which an answer can overtake. Events
+			// keep their order, and a loaded page answers this command with some
+			// of its own: once one of those is here, so is every context the tab
+			// had when its frames were listed. The fixed wait this replaces was
+			// most of the three seconds before the first question about a PDF.
+			send("Page.setLifecycleEventsEnabled", { enabled: true }).catch(() => {});
+			await Promise.race([everyFrameReported, delay(FRAME_CONTEXTS_TIMEOUT_MS)]);
 			const frameById = new Map(frames.map((frame) => [frame.id, frame]));
 			const candidates = contexts.filter((context) => {
 				const frame = frameById.get(context?.auxData?.frameId);
