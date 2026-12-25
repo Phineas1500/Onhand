@@ -91305,6 +91305,25 @@ async function listBrowserArtifacts(params = {}) {
   }
   return Object.values(await readFallbackArtifacts()).filter(matches).sort((left, right) => String(right.createdAt || "").localeCompare(String(left.createdAt || ""))).slice(0, limit3);
 }
+var SAVED_PICTURE_MAX_EDGE_PX = 800;
+var SAVED_PICTURE_QUALITY = 0.75;
+async function smallSavedPicture(dataUrl) {
+  let image = null;
+  try {
+    image = await loadImageForFreeTierCompression(dataUrl);
+    const size = scaledImageDimensions(image?.width, image?.height, SAVED_PICTURE_MAX_EDGE_PX);
+    if (!size) return dataUrl;
+    for (const type of ["image/webp", "image/jpeg"]) {
+      const small = await encodeImageAsDataUrl(image, size.width, size.height, SAVED_PICTURE_QUALITY, type);
+      if (small.startsWith(`data:${type};`) && small.length < dataUrl.length) return small;
+    }
+    return dataUrl;
+  } catch {
+    return dataUrl;
+  } finally {
+    image?.close?.();
+  }
+}
 function artifactSummary(artifact) {
   return {
     artifactId: artifact.id,
@@ -94768,6 +94787,9 @@ async function loadImageForFreeTierCompression(dataUrl) {
   });
 }
 async function encodeImageAsJpegDataUrl(image, width, height, quality) {
+  return await encodeImageAsDataUrl(image, width, height, quality, "image/jpeg");
+}
+async function encodeImageAsDataUrl(image, width, height, quality, type) {
   const canvas = typeof OffscreenCanvas === "function" ? new OffscreenCanvas(width, height) : typeof document !== "undefined" ? document.createElement("canvas") : null;
   if (!canvas) return "";
   canvas.width = width;
@@ -94778,12 +94800,12 @@ async function encodeImageAsJpegDataUrl(image, width, height, quality) {
   context.fillRect(0, 0, width, height);
   context.drawImage(image, 0, 0, width, height);
   if (typeof canvas.convertToBlob === "function") {
-    const blob2 = await canvas.convertToBlob({ type: "image/jpeg", quality });
-    return await blobToDataUrl(blob2, "image/jpeg");
+    const blob2 = await canvas.convertToBlob({ type, quality });
+    return await blobToDataUrl(blob2, type);
   }
   if (typeof canvas.toBlob !== "function") return "";
-  const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", quality));
-  return blob ? await blobToDataUrl(blob, "image/jpeg") : "";
+  const blob = await new Promise((resolve) => canvas.toBlob(resolve, type, quality));
+  return blob ? await blobToDataUrl(blob, type) : "";
 }
 async function compressImageDataUrlForFreeTier(dataUrl) {
   const raw = String(dataUrl || "").trim();
@@ -103495,6 +103517,7 @@ ${notice}` : text;
         try {
           const screenshot = await host.runCommand("capture_screenshot", { ...captureParams, tabId: tab?.id || captureParams.tabId });
           screenshotDataUrl = typeof screenshot?.dataUrl === "string" ? screenshot.dataUrl : null;
+          if (screenshotDataUrl && outerHTML?.trim()) screenshotDataUrl = await smallSavedPicture(screenshotDataUrl);
         } catch (error2) {
           host.log?.("artifact screenshot capture failed", error2);
         }
