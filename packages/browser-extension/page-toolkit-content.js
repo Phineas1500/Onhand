@@ -1098,7 +1098,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 			}
 
 			/* A display formula drawn inside a mark is a block: the mark's own wash does not reach it */
-			span[data-onhand-highlight-kind="inline"] :is(mjx-container[display="true"], .MathJax_Display, .katex-display) {
+			span[data-onhand-highlight-kind="inline"] :is(.katex-display, mjx-container[display="true"], .MathJax_Display, .MathJax_SVG_Display, .MJXc-display) {
 			  background: var(--onhand-hl-bg) !important;
 			}
 
