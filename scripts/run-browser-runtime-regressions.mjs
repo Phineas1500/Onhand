@@ -26,6 +26,8 @@ import { runStaleHighlightRegressions } from "./lib/stale-highlight-regressions.
 import { runChangedPageRegressions } from "./lib/changed-page-regressions.mjs";
 import { runMissedQuoteRegressions } from "./lib/missed-quote-regressions.mjs";
 import { runMissingMarkRegressions } from "./lib/missing-mark-regressions.mjs";
+import { runLostMarksPageRegressions } from "./lib/lost-marks-page-regressions.mjs";
+import { runLostMarksRestoreRegressions } from "./lib/lost-marks-restore-regressions.mjs";
 import { runRepeatedTextWorkRegressions } from "./lib/repeated-text-work-regressions.mjs";
 import assert from "node:assert/strict";
 import { getModels } from "@earendil-works/pi-ai/compat";
@@ -4712,11 +4714,6 @@ async function assertConstitutionPromptContract() {
 		runtimeSourceForHighlightPolicy,
 		/highlightParams\.scrollIntoView = targetedParams|scrollIntoView: targetedParams\?\.scrollIntoView/,
 		"turn highlights and notes must not honor model-provided scrollIntoView:false",
-	);
-	assert.match(
-		runtimeSourceForHighlightPolicy,
-		/highlightTextWithReplayCandidates\(tabId, text, \{\s*scrollIntoView: false/,
-		"session-restore replays must stay still instead of yanking the page on load",
 	);
 	assert.doesNotMatch(
 		runtimeSourceForHighlightPolicy,
@@ -15778,6 +15775,8 @@ async function main() {
 	await runChangedPageRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion, getStoredStore });
 	await runMissedQuoteRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
 	await runMissingMarkRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
+	await runLostMarksRestoreRegressions({ installChromeStorageStub, createReplayHost });
+	await runLostMarksPageRegressions({ installChromeStorageStub });
 	await runRepeatedTextWorkRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
 	await assertPreparationCanBeStoppedWithoutLateContinuation();
 	await assertColdSubmissionAndSessionTransitionsAreExclusive();

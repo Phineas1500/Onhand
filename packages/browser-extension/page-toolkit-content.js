@@ -6066,6 +6066,10 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 	// for that answer could move this page (decidePageMove). A search that
 	// would scroll the page to find a quote asks first: where a mark may not
 	// move the page, looking for one may not either.
+	//
+	// "markable" asks for more: whether highlightText could find each piece. It
+	// reads past footnote markers, hidden text and the copies of a formula, which
+	// all stand in the page's text in the middle of a sentence.
 	const STILL_SHOWN_ITEM_LIMIT = 60;
 	const STILL_SHOWN_PIECE_LIMIT = 8;
 	const checkStillShown = (items = [], checkOptions = {}) => {
@@ -6089,16 +6093,34 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 			pageText = compactForPresence(parts.join(""));
 			return pageText;
 		};
+		let markableText = null;
+		const findAscii = createQuoteFinder(true);
+		const findWide = createQuoteFinder(false);
+		// A "Σ" is "σ" or "ς" by its place in the word.
+		const wideLettersOf = (value) => wideCompactHighlightSearchText(value).replace(/ς/g, "σ");
+		// A list's letter or number at the start may be missing, as in highlightText.
+		const couldBeMarked = (text) => [...new Set([text, text.replace(/^\s*(?:[-*•]\s+)?(?:\([\p{L}\p{N}]{1,2}\)|[\p{L}\p{N}]{1,2}[.)])\s+/u, "")])].some((query) => {
+			const ascii = compactHighlightSearchText(query);
+			const useAscii = ascii.length >= (isMathLikeHighlightQuery(query) ? 3 : 12);
+			// Which text a mark can stand in is slow to read, so first whether the
+			// letters are on the page at all.
+			if (!(useAscii ? findAscii : findWide)([query])?.size) return false;
+			if (!markableText) {
+				const shown = collectHighlightTextNodes(document.body || document.documentElement).map((node) => node.nodeValue).join(" ");
+				markableText = { ascii: compactHighlightSearchText(shown), wide: wideLettersOf(shown) };
+			}
+			return (useAscii && markableText.ascii.includes(ascii)) || markableText.wide.includes(wideLettersOf(query));
+		});
 		const pageMove = checkOptions?.pageMove?.turn ? decidePageMove({ pageMove: checkOptions.pageMove }) : null;
 		return {
 			url: location.href,
 			items: (Array.isArray(items) ? items : []).slice(0, STILL_SHOWN_ITEM_LIMIT).map((item) => {
 				const annotationId = String(item?.annotationId || "").trim();
-				const pieces = (Array.isArray(item?.pieces) ? item.pieces : []).map(compactForPresence).filter(Boolean).slice(0, STILL_SHOWN_PIECE_LIMIT);
+				const pieces = (Array.isArray(item?.pieces) ? item.pieces : []).map((text) => ({ text: String(text ?? ""), compact: compactForPresence(text) })).filter((piece) => piece.compact).slice(0, STILL_SHOWN_PIECE_LIMIT);
 				return {
 					key: String(item?.key ?? ""),
 					marked: Boolean(annotationId && findAnnotationElementOrNull(annotationId)),
-					found: pieces.filter((piece) => readPageText().includes(piece)).length,
+					found: pieces.filter((piece) => readPageText().includes(piece.compact) || (item.markable === true && couldBeMarked(piece.text))).length,
 					pieces: pieces.length,
 				};
 			}),

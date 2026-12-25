@@ -10994,6 +10994,10 @@ const createPageToolkit = (options = {}) => {
 	// for that answer could move this page (decidePageMove). A search that
 	// would scroll the page to find a quote asks first: where a mark may not
 	// move the page, looking for one may not either.
+	//
+	// "markable" asks for more: whether highlightText could find each piece. It
+	// reads past footnote markers, hidden text and the copies of a formula, which
+	// all stand in the page's text in the middle of a sentence.
 	const STILL_SHOWN_ITEM_LIMIT = 60;
 	const STILL_SHOWN_PIECE_LIMIT = 8;
 	const checkStillShown = (items = [], checkOptions = {}) => {
@@ -11017,16 +11021,34 @@ const createPageToolkit = (options = {}) => {
 			pageText = compactForPresence(parts.join(""));
 			return pageText;
 		};
+		let markableText = null;
+		const findAscii = createQuoteFinder(true);
+		const findWide = createQuoteFinder(false);
+		// A "Σ" is "σ" or "ς" by its place in the word.
+		const wideLettersOf = (value) => wideCompactHighlightSearchText(value).replace(/ς/g, "σ");
+		// A list's letter or number at the start may be missing, as in highlightText.
+		const couldBeMarked = (text) => [...new Set([text, text.replace(/^\s*(?:[-*•]\s+)?(?:\([\p{L}\p{N}]{1,2}\)|[\p{L}\p{N}]{1,2}[.)])\s+/u, "")])].some((query) => {
+			const ascii = compactHighlightSearchText(query);
+			const useAscii = ascii.length >= (isMathLikeHighlightQuery(query) ? 3 : 12);
+			// Which text a mark can stand in is slow to read, so first whether the
+			// letters are on the page at all.
+			if (!(useAscii ? findAscii : findWide)([query])?.size) return false;
+			if (!markableText) {
+				const shown = collectHighlightTextNodes(document.body || document.documentElement).map((node) => node.nodeValue).join(" ");
+				markableText = { ascii: compactHighlightSearchText(shown), wide: wideLettersOf(shown) };
+			}
+			return (useAscii && markableText.ascii.includes(ascii)) || markableText.wide.includes(wideLettersOf(query));
+		});
 		const pageMove = checkOptions?.pageMove?.turn ? decidePageMove({ pageMove: checkOptions.pageMove }) : null;
 		return {
 			url: location.href,
 			items: (Array.isArray(items) ? items : []).slice(0, STILL_SHOWN_ITEM_LIMIT).map((item) => {
 				const annotationId = String(item?.annotationId || "").trim();
-				const pieces = (Array.isArray(item?.pieces) ? item.pieces : []).map(compactForPresence).filter(Boolean).slice(0, STILL_SHOWN_PIECE_LIMIT);
+				const pieces = (Array.isArray(item?.pieces) ? item.pieces : []).map((text) => ({ text: String(text ?? ""), compact: compactForPresence(text) })).filter((piece) => piece.compact).slice(0, STILL_SHOWN_PIECE_LIMIT);
 				return {
 					key: String(item?.key ?? ""),
 					marked: Boolean(annotationId && findAnnotationElementOrNull(annotationId)),
-					found: pieces.filter((piece) => readPageText().includes(piece)).length,
+					found: pieces.filter((piece) => readPageText().includes(piece.compact) || (item.markable === true && couldBeMarked(piece.text))).length,
 					pieces: pieces.length,
 				};
 			}),
@@ -12744,21 +12766,25 @@ const STILL_SHOWN_COMMAND_TIMEOUT_MS = 2000;
 // checkStillShown in every web frame of a tab. "complete" says that each of
 // them answered: only then can a passage that none of them holds be called
 // gone. The frames are asked by script first; when no frame answers that way
-// and the browser has a debugger (Chromium), they are asked through it.
-async function checkStillShownInFrames(tabId, items, toolkitOptions) {
-	const webFrames = (await getAllFramesForTab(tabId)).filter((frame) => /^(?:https?|file):/i.test(String(frame?.url || ""))).length;
+// and the browser has a debugger (Chromium), they are asked through it. A frame
+// that failed to load (an ad blocker leaves such frames) shows the browser's own
+// error page: it holds nothing, never answers and is not waited for. The page
+// itself has its text all the same when only its loading was stopped.
+async function checkStillShownInFrames(tabId, items, toolkitOptions, timeoutMs = SCRIPT_EXECUTION_TIMEOUT_MS) {
+	const until = Date.now() + timeoutMs;
+	const webFrames = (await getAllFramesForTab(tabId)).filter((frame) => /^(?:https?|file):/i.test(String(frame?.url || "")) && (frame.errorOccurred !== true || frame.frameId === 0)).length;
 	let merged = null;
 	try {
 		merged = await withOperationTimeout(
 			executePageToolkitMethodViaScriptingFrames(tabId, "checkStillShown", [items], toolkitOptions),
-			SCRIPT_EXECUTION_TIMEOUT_MS,
+			timeoutMs,
 			"Page toolkit frame scripting timed out: checkStillShown",
 		);
 	} catch {}
-	if (!(Number(merged?.frameCount) > 0) && chrome.debugger) {
+	if (!(Number(merged?.frameCount) > 0) && chrome.debugger && until - Date.now() > 100) {
 		merged = await withOperationTimeout(
 			executePageToolkitMethodViaGenericWebFrames(tabId, "checkStillShown", [items], toolkitOptions),
-			SCRIPT_EXECUTION_TIMEOUT_MS,
+			until - Date.now(),
 			"Page toolkit debugger-frame timed out: checkStillShown",
 		);
 	}
@@ -12893,7 +12919,8 @@ async function executePageToolkitMethodViaScriptingFrames(tabId, methodName, arg
 				!visibleTextFrameAreas || payload.frameId === 0 || frameAreaIsDominant(visibleTextFrameAreas, payload.frameId),
 		);
 	if (methodName === "clearAnnotations") return aggregateClearAnnotationFrameValues(payloads.filter((payload) => payload.ok));
-	if (methodName === "checkStillShown") return mergeStillShownFrameValues(payloads.filter((payload) => payload.ok), payloads.filter((payload) => !payload.ok).length);
+	const failedToLoad = new Set(frameInfos.filter((frame) => frame.errorOccurred === true).map((frame) => frame.frameId));
+	if (methodName === "checkStillShown") return mergeStillShownFrameValues(payloads.filter((payload) => payload.ok), payloads.filter((payload) => !payload.ok && !failedToLoad.has(payload.frameId)).length);
 	const bestPayload = pickBestPageToolkitFramePayload(payloads, methodName, args);
 	if (bestPayload) {
 		return annotatePageToolkitFrameValue(bestPayload.value, bestPayload, "chrome-scripting-all-frames");
@@ -18073,6 +18100,7 @@ async function handleCommandInner(name, args = {}) {
 				annotationId: String(item?.annotationId || "").trim(),
 				pieces: (Array.isArray(item?.pieces) ? item.pieces : []).map((piece) => String(piece || "").slice(0, 400)).filter(Boolean).slice(0, 8),
 				frame: item?.frame === true,
+				...(item?.markable === true ? { markable: true } : {}),
 			}));
 			const tab = await resolveReadTargetTab(args);
 			const unknown = { tab: simplifyTab(tab), known: false, items: [] };
@@ -18080,6 +18108,7 @@ async function handleCommandInner(name, args = {}) {
 			return await withTabCommand(tab.id, () =>
 				withOperationTimeout(
 					(async () => {
+						const askedAt = Date.now();
 						// What a page still arriving lacks may only be late.
 						if (await pageArrival(tab.id)) return unknown;
 						// By the route every page tool takes. A bare scripting call
@@ -18096,7 +18125,10 @@ async function handleCommandInner(name, args = {}) {
 						const mayBeGone = (item) => !item || (item.marked !== true && Number(item.found) === 0);
 						const askFrames = items.filter((item) => item.frame && mayBeGone(answers.get(item.key)));
 						if (askFrames.length) {
-							const frames = await checkStillShownInFrames(tab.id, askFrames, await getPageToolkitOptions(tab)).catch(() => null);
+							// A frame that is still loading may not answer for a long
+							// time. What the page's own document said is then still told.
+							const left = STILL_SHOWN_COMMAND_TIMEOUT_MS - 250 - (Date.now() - askedAt);
+							const frames = await checkStillShownInFrames(tab.id, askFrames, await getPageToolkitOptions(tab), left).catch(() => null);
 							for (const item of askFrames) {
 								const own = answers.get(item.key) || { key: item.key, marked: false, found: 0, pieces: item.pieces.length };
 								const framed = frames?.complete ? frames.items.find((entry) => entry?.key === item.key) : null;
