@@ -4947,7 +4947,9 @@
 			reply,
 			activities,
 			pageActions,
-			pending: Boolean(state?.activeRequestId === currentTurnId || assistantMessage?.pending),
+			pending: Boolean((state?.activeRequestId === currentTurnId && state.answeredRequestId !== currentTurnId) || assistantMessage?.pending),
+			// Not in the saved turns yet: no buttons that look it up there.
+			unrecorded: true,
 			revising: Boolean(assistantMessage?.revising),
 			error: Boolean(assistantMessage?.error),
 			createdAt: userMessage?.createdAt || assistantMessage?.createdAt || new Date().toISOString(),
@@ -7079,7 +7081,7 @@
 		}
 
 		function renderErrorReportButton(turn) {
-			if (!turn?.error || turn?.pending) return "";
+			if (!turn?.error || turn?.pending || turn?.unrecorded) return "";
 			// An expired sign-in is fixed by signing in again, not by a bug report.
 			if (SIGN_IN_EXPIRED_PATTERN.test(String(turn?.reply || ""))) return "";
 			// The day's Onhand Free limit is not a fault to report either.
@@ -7112,8 +7114,7 @@
 			return `
 				<div class="onhand-copy-row">
 					<button class="onhand-copy-button" data-copy-turn-id="${escapeAttribute(turnId)}" type="button" aria-label="Copy Onhand response">Copy</button>
-					${renderAnswerFeedbackControl(turn, turnId)}
-					${renderWebSearchButton(turn, turnId)}
+					${turn?.unrecorded ? "" : renderAnswerFeedbackControl(turn, turnId) + renderWebSearchButton(turn, turnId)}
 				</div>
 			`;
 		}

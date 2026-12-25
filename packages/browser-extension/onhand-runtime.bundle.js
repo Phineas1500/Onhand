@@ -104971,8 +104971,13 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
       session.learnerState = setLearnerStateMode(session.learnerState, store2.settings.learningMode ? "learning" : "answer");
       store2.sessions[session.id] = session;
       await saveStore(store2, { sessions: [session] });
-      uiState = createEmptyState(session, store2.settings);
-      uiState.messages = buildConversationMessages(session.messages);
+      const nextState = createEmptyState(session, store2.settings);
+      if (activeRequest?.answered) {
+        await publishState({ learnerState: nextState.learnerState, preferences: nextState.preferences });
+      } else {
+        uiState = nextState;
+        uiState.messages = buildConversationMessages(session.messages);
+      }
       if (!wasDiagnosticsEnabled && store2.settings.diagnosticsEnabled) {
         void trackExtensionEvent("diagnostics_enabled", { result: "ok" }).catch(() => {
         });
@@ -105098,6 +105103,7 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
       };
     },
     async getSessionReplay(sessionId) {
+      await endOfAnsweredRequest();
       const store2 = await loadStore();
       const targetSessionId = String(sessionId || store2.currentSessionId || "").trim();
       await ensureSessionLoaded(store2, targetSessionId);
@@ -105122,6 +105128,7 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
       };
     },
     async exportSessionNotes(sessionId) {
+      await endOfAnsweredRequest();
       const store2 = await loadStore();
       const targetSessionId = String(sessionId || store2.currentSessionId || "").trim();
       await ensureSessionLoaded(store2, targetSessionId);

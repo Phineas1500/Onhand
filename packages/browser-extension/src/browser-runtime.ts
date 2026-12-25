@@ -22714,8 +22714,15 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			session.learnerState = setLearnerStateMode(session.learnerState, store.settings.learningMode ? "learning" : "answer");
 			store.sessions[session.id] = session;
 			await saveStore(store, { sessions: [session] });
-			uiState = createEmptyState(session, store.settings);
-			uiState.messages = buildConversationMessages(session.messages);
+			const nextState = createEmptyState(session, store.settings);
+			if (activeRequest?.answered) {
+				// The answer on screen, and the steps it is recorded with, are only
+				// in the UI state until its request ends.
+				await publishState({ learnerState: nextState.learnerState, preferences: nextState.preferences });
+			} else {
+				uiState = nextState;
+				uiState.messages = buildConversationMessages(session.messages);
+			}
 			if (!wasDiagnosticsEnabled && store.settings.diagnosticsEnabled) {
 				void trackExtensionEvent("diagnostics_enabled", { result: "ok" }).catch(() => {});
 			}
@@ -22847,6 +22854,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		},
 
 		async getSessionReplay(sessionId?: string) {
+			await endOfAnsweredRequest();
 			const store = await loadStore();
 			const targetSessionId = String(sessionId || store.currentSessionId || "").trim();
 			await ensureSessionLoaded(store, targetSessionId);
@@ -22872,6 +22880,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		},
 
 		async exportSessionNotes(sessionId?: string) {
+			await endOfAnsweredRequest();
 			const store = await loadStore();
 			const targetSessionId = String(sessionId || store.currentSessionId || "").trim();
 			await ensureSessionLoaded(store, targetSessionId);

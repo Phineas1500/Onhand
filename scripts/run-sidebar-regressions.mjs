@@ -508,6 +508,8 @@ async function assertComposerOpensWhenTheAnswerIsComplete() {
 	assert.equal(input.disabled, false);
 	assert.match(send.textContent, /Ask/);
 	assert.match(shadow.querySelector("[data-onhand-turn-id='ending'] .onhand-response").textContent, /The whole answer/, "the answer stays while it is not in the saved turns yet");
+	const answerButtons = () => [...shadow.querySelectorAll("[data-onhand-turn-id='ending'] .onhand-copy-row button")].map((button) => button.textContent.trim());
+	assert.deepEqual(answerButtons(), ["Copy"], "what looks the answer up in the saved turns comes when it is there");
 
 	// The next question may wait for that request in the background. It is shown at
 	// once, stays one question when the background has taken it, and goes when refused.
@@ -540,10 +542,39 @@ async function assertComposerOpensWhenTheAnswerIsComplete() {
 	];
 	await poll();
 	assert.deepEqual(questions(), [...earlier, "Next question"], "one question, not two, once the background has taken it");
+	assert.deepEqual(answerButtons(), ["Copy", "Not helpful", "Search the web"]);
 	answerSubmit({ ok: true, requestId: "next" });
 	await new Promise((resolve) => setTimeout(resolve, 10));
 	assert.deepEqual(questions(), [...earlier, "Next question"]);
 	assert.equal(input.value, "");
+	dom.window.close();
+}
+
+// Voice started while a complete answer's request is still ending waits for that
+// request, but the answer on screen does not turn back into one being written.
+async function assertVoiceStartKeepsTheCompleteAnswer() {
+	const state = createState();
+	Object.assign(state.preferences, { hasAiApiKey: true, realtimeVoiceEnabled: true });
+	state.activeRequestId = state.currentTurnId = state.answeredRequestId = "ending";
+	state.messages = [
+		{ id: "user:ending", text: "Continue", createdAt: "2026-12-25T12:00:00.000Z" },
+		{ id: "assistant:ending", text: "The whole answer.", pending: false, createdAt: "2026-12-25T12:00:00.000Z" },
+	];
+	const dom = await renderSidebar(state, []);
+	const shadow = dom.window.document.querySelector("#onhand-extension-sidebar-host").shadowRoot;
+	let voiceState = null;
+	dom.window.OnhandLiveVoice = {
+		createTranscriptJournal: () => ({}),
+		createCoordinator: () => ({ snapshot: () => ({}), updateState: (next) => { voiceState = next; }, dispose() {} }),
+	};
+	Object.defineProperty(dom.window.navigator, "mediaDevices", { configurable: true, value: { getUserMedia: () => new Promise(() => {}) } });
+	void getRealtimeTestHooks(dom).startLiveVoice();
+	await waitForSidebarTick(dom);
+	await dom.window.__onhandSidebarTestHooks.requestState();
+	assert.equal(voiceState?.activeRequestId, "ending", "Voice waits for the request itself");
+	const answer = shadow.querySelector("[data-onhand-turn-id='ending']");
+	assert.equal(answer.querySelector(".onhand-a").classList.contains("pending"), false);
+	assert.ok(answer.querySelector("[data-copy-turn-id]"), "it can still be copied");
 	dom.window.close();
 }
 
@@ -3100,6 +3131,7 @@ async function assertCitationTokenFoldingBridgesInflection() {
 
 await runLiveSidebarRegressions({ renderSidebar, createState });
 await assertComposerOpensWhenTheAnswerIsComplete();
+await assertVoiceStartKeepsTheCompleteAnswer();
 await runSidebarReviewRegressions({ renderSidebar, createState });
 await runSidebarIncrementalRegressions({ renderSidebar, createState });
 await runSidebarIdleRedrawRegressions({ renderSidebar, createLearningState });

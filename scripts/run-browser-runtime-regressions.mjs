@@ -11636,6 +11636,69 @@ async function assertNextQuestionWaitsForTheReviewSnapshot() {
 	assert.equal(getStoredStore().sessions[store.currentSessionId].turns.length, 3, "a new session waits until the answer is saved");
 }
 
+// What a reader can do with a complete answer whose request still takes its
+// review snapshot: it works at once, or waits until the answer is recorded.
+async function assertCompleteAnswerCanBeUsedBeforeItIsRecorded() {
+	installChromeStorageStub();
+	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+	const replay = createReplayHost();
+	let takeScreenshot;
+	const screenshot = new Promise((resolve) => { takeScreenshot = resolve; });
+	const runtime = createOnhandBrowserRuntime({
+		...replay,
+		async runCommand(name, args) {
+			if (name === "capture_screenshot") await screenshot;
+			return await replay.runCommand(name, args);
+		},
+	});
+	await runtime.updateSettings({ aiProvider: "onhand-smoke", aiModel: "onhand-smoke-1", aiApiKey: "test", authMode: "api-key" });
+	const { requestId } = await runtime.submitPrompt({ prompt: "Highlight Alpha smoke content and answer briefly.", displayPrompt: "first question", attachments: [], learningMode: false, targetWindowId: 3 });
+	await waitForCondition(async () => (await runtime.getState()).answeredRequestId === requestId, "the answer to be complete");
+	const complete = await runtime.getState();
+	assert.ok(complete.activities.length, "the answer has steps");
+
+	const mark = complete.pageActions.find((action) => action.type === "annotation");
+	const calls = replay.calls.length;
+	await runtime.activateAction(mark.key);
+	assert.ok(replay.calls.slice(calls).some((call) => call.name === "scroll_to_annotation" && call.args.annotationId === mark.annotationId), "its marks open");
+
+	await runtime.renameSession("Renamed meanwhile");
+	await runtime.updateSettings({ learningMode: true });
+	const switched = await runtime.getState();
+	assert.equal(switched.preferences.learningMode, true);
+	assert.equal(switched.learnerState.mode, "learning");
+	for (const key of ["currentTurnId", "activeRequestId", "answeredRequestId", "messages", "activities", "pageActions"]) {
+		assert.deepEqual(switched[key], complete[key], `Learning Mode leaves the answer on screen (${key})`);
+	}
+
+	let recorded = false;
+	const afterRecording = async (action) => {
+		const result = await action;
+		assert.equal(recorded, true, "it waits for the answer to be recorded");
+		return result;
+	};
+	const waiting = Promise.all([
+		afterRecording(runtime.exportSessionNotes()),
+		afterRecording(runtime.getSessionReplay()),
+		afterRecording(runtime.restoreSession()),
+	]);
+	waiting.catch(() => {});
+	await new Promise((resolve) => setTimeout(resolve, 200));
+	recorded = true;
+	takeScreenshot();
+	const [notes, review, restored] = await waiting;
+	assert.match(notes.markdown, /first question/, "the notes have the answer");
+	assert.deepEqual(review.turns.map((turn) => turn.id), [requestId], "the review view has the answer");
+	assert.ok(restored.restoredCount, "its page is restored");
+
+	const store = getStoredStore();
+	const session = store.sessions[store.currentSessionId];
+	assert.equal(session.name, "Renamed meanwhile");
+	assert.deepEqual(session.turns[0].activities.map((activity) => activity.id), complete.activities.map((activity) => activity.id), "the recorded answer keeps its steps");
+	assert.ok((await runtime.previewAnswerFeedback({ turnId: requestId })).report, "it can be reported");
+	await runtime.deleteSession(store.currentSessionId);
+}
+
 async function assertReplayActionActivationCanTargetSavedSession() {
 	installChromeStorageStub();
 	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
@@ -16149,6 +16212,7 @@ async function main() {
 	await assertSessionReplaySnapshotPayload();
 	await assertSuccessfulAnnotatedTurnAutoPersistsReviewSnapshot();
 	await assertNextQuestionWaitsForTheReviewSnapshot();
+	await assertCompleteAnswerCanBeUsedBeforeItIsRecorded();
 	await assertReplayActionActivationCanTargetSavedSession();
 	await assertConnectorMarksBecomeAHistorySession();
 	await assertConnectorMarksStayWithTheirConversation();
