@@ -4175,6 +4175,103 @@ async function assertMathWaitIgnoresScriptSource() {
 	assert.ok(Date.now() - startedAt >= 2000, "visible raw TeX keeps the typesetting wait");
 }
 
+// A page whose load ended `loadedAgo` ms ago (null: it is still loading), and
+// how long each highlight on it waits.
+async function createToolkitOnPageLoaded(loadedAgo, html) {
+	const page = await createToolkit(html);
+	const { window } = page.dom;
+	let loadEventEnd = 0;
+	window.performance.getEntriesByType = (type) => (type === "navigation" ? [{ loadEventEnd }] : []);
+	page.finishLoading = () => { loadEventEnd = window.performance.now() + 1; };
+	if (loadedAgo !== null) {
+		page.finishLoading();
+		await new Promise((resolve) => setTimeout(resolve, loadedAgo));
+	}
+	page.mark = async (query) => {
+		const startedAt = Date.now();
+		const result = await page.toolkit.highlightText(query, { scrollIntoView: false });
+		return { result, waited: Date.now() - startedAt, element: window.document.querySelector(`[data-onhand-annotation-id="${result.annotationId}"]`) };
+	};
+	return page;
+}
+
+async function assertMathWaitEndsWhenNothingIsComing() {
+	const prose = Array.from({ length: 10 }, (_, index) => `<p>Paragraph ${index} talks about harbour number ${index * 7} and its keeper.</p>`).join("") + "<p>Stop the shell's own process by its id (see kill -9).</p>";
+	const markAll = async (page) => {
+		let waited = 0;
+		for (let index = 0; index < 10; index += 1) waited += (await page.mark(`harbour number ${index * 7} and its keeper`)).waited;
+		return waited;
+	};
+	const lines = ["Print the shell's own process id with echo $$ here.", "A group is written \\(like this\\) in sed.", "Escape the bracket as \\[ in a pattern.", "The file opens with \\begin{document} at the top."];
+
+	// Every highlight on such a page used to wait 4.5 s for an engine that never came.
+	for (const line of lines) {
+		const read = await createToolkitOnPageLoaded(60000, `<main>${prose}<p>${line}</p></main>`);
+		assert.ok((await markAll(read)) < 1000, `a page loaded a minute ago has no typesetting to wait for: ${line}`);
+		assert.ok((await read.mark(line.slice(0, 20))).waited < 200, "nor has the passage with the TeX in it");
+		assert.ok((await read.mark("own process by its id (see kill -9)")).waited < 200, "nor a quote whose brackets make it look like math");
+	}
+
+	// Opened a moment ago, the page may still typeset, but not for long, however many marks there are.
+	const opened = await createToolkitOnPageLoaded(0, `<main>${prose}<p>${lines[0]}</p></main>`);
+	const waitedAfterOpening = await markAll(opened);
+	assert.ok(waitedAfterOpening >= 4000 && waitedAfterOpening < 7500, `ten marks share one wait after the load (waited ${waitedAfterOpening}ms)`);
+
+	// A page that never finishes loading, and one with an engine that leaves this text alone.
+	const stuck = await createToolkitOnPageLoaded(null, `<main>${prose}<p>${lines[0]}</p></main>`);
+	const engine = await createToolkitOnPageLoaded(60000, `<main>${prose}<p>${lines[0]}</p><script src="https://cdn.test/npm/mathjax@3/es5/tex-chtml.js"></script></main>`);
+	for (const page of [stuck, engine]) {
+		const own = await page.mark("own process id with echo $$");
+		assert.ok(own.waited >= 4000 && own.waited < 6000, `raw TeX is waited for once (waited ${own.waited}ms)`);
+		assert.ok((await markAll(page)) < 1000, "and not again, though its text now sits in the mark");
+	}
+
+	// Engines leave code alone, so TeX in it is not on its way to being typeset.
+	const code = await createToolkitOnPageLoaded(0, `<main>${prose}<p>Run <code>echo $$</code> first.</p><pre>sed 's/\\(a\\)/b/'</pre></main>`);
+	assert.ok((await markAll(code)) < 1000, "TeX in code is not waited for, even right after the load");
+}
+
+async function assertMathWaitKeepsLateTypesetting() {
+	const raw = "The posterior density is \\(p(\\theta \\mid x)\\) for every value.";
+	const typeset = 'The posterior density is <mjx-container class="MathJax"><mjx-math>p(θ∣x)</mjx-math></mjx-container> for every value.';
+	const quote = "The posterior density is p(θ∣x) for every value.";
+	const checkTypesetMark = async (page, element, label) => {
+		const { result, element: marked } = await page.mark(quote);
+		assert.equal(result.approximate, false, `${label}: the quote is found as the page shows it`);
+		await new Promise((resolve) => setTimeout(resolve, 5000));
+		assert.ok(marked?.isConnected && element().contains(marked), `${label}: and its mark is not drawn over a moment later`);
+	};
+
+	for (const after of [500, 2000, 4000]) {
+		const page = await createToolkitOnPageLoaded(0, `<main><p id="tex">${raw}</p></main>`);
+		const element = () => page.dom.window.document.getElementById("tex");
+		setTimeout(() => { element().innerHTML = typeset; }, after);
+		await checkTypesetMark(page, element, `typeset ${after}ms after the load`);
+	}
+
+	// Marked before the load has ended and waited for in vain: the load starts a new wait.
+	const slow = await createToolkitOnPageLoaded(null, `<main><p id="tex">${raw}</p><p>The harbour keeper sleeps.</p></main>`);
+	assert.ok((await slow.mark("The harbour keeper sleeps")).waited >= 4000);
+	slow.finishLoading();
+	setTimeout(() => { slow.dom.window.document.getElementById("tex").innerHTML = typeset; }, 4000);
+	await checkTypesetMark(slow, () => slow.dom.window.document.getElementById("tex"), "typeset after a slow load");
+
+	// A chat page: loaded long ago, an answer arrives with raw TeX and is typeset
+	// later. Its engine shows by its script, or only by its fonts when it is part
+	// of the page's own script.
+	const chat = (engine) => `<main><p>Earlier: print the process id with echo $$ here.</p><div id="answer"></div>${engine}</main>`;
+	const script = await createToolkitOnPageLoaded(60000, chat('<script src="/vendor/katex/katex.min.js"></script>'));
+	const fonts = await createToolkitOnPageLoaded(60000, chat(""));
+	Object.defineProperty(fonts.dom.window.document, "fonts", { value: new Set([{ family: "Inter" }, { family: '"KaTeX_Main"' }]) });
+	for (const [label, page] of [["engine script", script], ["engine fonts", fonts]]) {
+		assert.ok((await page.mark("print the process id")).waited >= 4000, `${label}: the page may still typeset`);
+		const answer = page.dom.window.document.getElementById("answer");
+		answer.innerHTML = `<p id="tex">${raw}</p>`;
+		setTimeout(() => { answer.firstElementChild.innerHTML = typeset; }, 3000);
+		await checkTypesetMark(page, () => answer.firstElementChild, `${label}: text added later`);
+	}
+}
+
 async function assertHiddenTabAnnotationCommandsSkipThrottledWaits() {
 	const { dom, toolkit } = await createToolkit(
 		`<main><p>Hidden tab throttling target sentence for the note placement path.</p></main>`,
@@ -7071,6 +7168,8 @@ async function main() {
 	await assertPdfReuseRequiresWholeQuote();
 	await assertHiddenTabAnnotationCommandsSkipThrottledWaits();
 	await assertMathWaitIgnoresScriptSource();
+	await assertMathWaitEndsWhenNothingIsComing();
+	await assertMathWaitKeepsLateTypesetting();
 	await assertVisibleRegionMatchFindsNamedFigure();
 	await assertVisibleRegionClipUsesDocumentCoordinates();
 	await assertReadableContentPagesThroughLongPages();

@@ -8441,39 +8441,76 @@ const createPageToolkit = (options = {}) => {
 		return /^[A-Z][A-Za-z0-9]{1,10}$/.test(compact);
 	};
 
+	// Raw TeX that a page still means to typeset is gone within seconds of the
+	// page's load, or of the text being added. What is left after that is text to
+	// read: a shell's "$$", the "\(" of a regular expression, a page about LaTeX.
+	const MATH_AFTER_LOAD_MS = 6000;
+	const MATH_WAIT_MS = 4500;
+	// The elements whose raw TeX was still there after a wait: not waited for again.
+	const waitedInVainForMath = window.__onhandWaitedInVainForMath || (window.__onhandWaitedInVainForMath = new WeakSet());
+
 	// Only text a reader can see counts: inline <script>/<style> source is full
 	// of "\(", "\[", and "$$" (regex literals, jQuery), and matching it made
 	// script-heavy pages with no math wait ~4.5s for a typesetter on every
 	// highlight (boxofficemojo.com). Math kept in <script type="math/tex"> is
-	// covered by pageHasRenderedMath instead.
-	const pageHasRawTexSource = () => {
+	// covered by pageHasRenderedMath instead. MathJax and KaTeX leave code alone.
+	const rawTexElements = () => {
 		const root = document.body;
-		if (!root) return false;
+		const elements = [];
+		if (!root) return elements;
 		const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
 			acceptNode(node) {
 				if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
-				return /^(?:SCRIPT|STYLE|NOSCRIPT|TEMPLATE|TEXTAREA)$/.test(node.nodeName) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
+				return /^(?:SCRIPT|STYLE|NOSCRIPT|TEMPLATE|TEXTAREA|PRE|CODE)$/.test(node.nodeName) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
 			},
 		});
 		for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-			if (/(?:\$\$|\\\(|\\\[|\\begin\{)/.test(node.nodeValue || "")) return true;
+			if (!/(?:\$\$|\\\(|\\\[|\\begin\{)/.test(node.nodeValue || "")) continue;
+			elements.push(node.parentElement.closest(':not([data-onhand-highlight-kind="inline"])'));
 		}
-		return false;
+		return elements;
 	};
 
 	const pageHasRenderedMath = () => Boolean(document.querySelector(`${MATH_CONTAINER_SELECTOR}, script[type^="math/tex"]`));
 
+	// Highlights run in the extension's own world, where the page's MathJax
+	// object cannot be seen. An engine also shows in the document, by its script
+	// or by its fonts (KaTeX_Main, MathJax_Main, MJXTEX).
+	const pageLoadsMathEngine = () => {
+		if (window.MathJax || document.querySelector('script[src*="mathjax" i], script[src*="katex" i]')) return true;
+		let found = false;
+		document.fonts?.forEach((face) => {
+			found ||= /katex|mathjax|mjx/i.test(face.family);
+		});
+		return found;
+	};
+
+	// The time (performance.now) until which raw TeX on the page is worth
+	// waiting for; 0 when it is not, or when there is none.
+	const rawTexDeadline = (now) => {
+		// 0 until the page has loaded.
+		const loadedAt = performance.getEntriesByType?.("navigation")[0]?.loadEventEnd || 0;
+		const settledAt = loadedAt && loadedAt + MATH_AFTER_LOAD_MS;
+		const mayComeLater = !loadedAt || pageLoadsMathEngine();
+		if (!mayComeLater && now >= settledAt) return 0;
+		const elements = rawTexElements();
+		if (!elements.length) return 0;
+		const notYetWaitedFor = elements.some((element) => !waitedInVainForMath.has(element));
+		const deadline = Math.min(now + MATH_WAIT_MS, mayComeLater && notYetWaitedFor ? Infinity : settledAt);
+		return deadline > now ? deadline : 0;
+	};
+
 	const waitForMathTypesetting = async (rawQuery) => {
+		const startedAt = performance.now();
+		// No typesetting engine in sight. Pages that already expose rendered math
+		// (MathML, MathJax/KaTeX output) have nothing pending; only unrendered raw
+		// TeX justifies waiting for an engine to appear. Background tabs throttle
+		// timers to ~1s, so needless waiting here can burn the whole tool budget.
+		if (!window.MathJax && pageHasRenderedMath()) return;
+		const deadline = rawTexDeadline(startedAt);
+		if (!window.MathJax && !deadline) return;
 		// Wait for MathJax's queue only for math-like queries. Prose highlights on math
 		// pages should not get stuck behind a long MathJax startup promise.
-		if (!window.MathJax) {
-			// No typesetting engine present. Pages that already expose rendered math
-			// (MathML, MathJax/KaTeX output) have nothing pending; only unrendered raw
-			// TeX justifies waiting for an engine to appear. Background tabs throttle
-			// timers to ~1s, so needless waiting here can burn the whole tool budget.
-			if (pageHasRenderedMath()) return;
-			if (!pageHasRawTexSource()) return;
-		}
 		const queryLooksMathLike = isMathLikeHighlightQuery(rawQuery);
 
 		const wait = (timeoutMs) => new Promise((resolve) => window.setTimeout(resolve, timeoutMs));
@@ -8506,19 +8543,19 @@ const createPageToolkit = (options = {}) => {
 			return queued;
 		};
 
-		const startedAt = Date.now();
-		while (!window.MathJax && pageHasRawTexSource() && Date.now() - startedAt < 2500) {
+		while (!window.MathJax && performance.now() < Math.min(startedAt + 2500, deadline) && rawTexElements().length) {
 			await wait(100);
 		}
 		if (queryLooksMathLike) await waitForMathJaxQueue();
 		// Time-capped rather than iteration-capped: throttled background-tab timers
 		// stretch each wait to ~1s, so counting attempts could block for ~20s.
-		const renderWaitStartedAt = Date.now();
-		while (Date.now() - renderWaitStartedAt < 2000) {
+		const renderWaitUntil = Math.min(performance.now() + 2000, deadline);
+		while (performance.now() < renderWaitUntil) {
 			if (pageHasRenderedMath()) break;
-			if (!pageHasRawTexSource()) break;
+			if (!rawTexElements().length) break;
 			await wait(100);
 		}
+		for (const element of rawTexElements()) waitedInVainForMath.add(element);
 		await waitForLayout();
 	};
 
