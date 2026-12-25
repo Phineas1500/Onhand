@@ -11168,6 +11168,8 @@ async function renderBrowserContextDetails(
 		includeVisualRegionImage?: boolean;
 		prompt?: string;
 		learningMode?: boolean;
+		// What an earlier read for the same question found.
+		earlier?: { activeTab?: any; selection?: any };
 	} = {},
 ) {
 	try {
@@ -11185,6 +11187,16 @@ async function renderBrowserContextDetails(
 				selection = await runBrowserContextCommand(host, "get_selection", { tabId: activeTab.id });
 			} catch (error: any) {
 				warning = error?.message || String(error);
+			}
+			// The question is still about the passage selected before, when Onhand's
+			// viewer has opened over the PDF since and nothing is selected in it, or
+			// when this read failed.
+			const earlier = options.earlier;
+			if (getSelectionText(earlier?.selection) && earlier?.activeTab?.id === activeTab.id) {
+				if (!selection) selection = { selection: earlier.selection };
+				else if (selection.selection?.viewer === "onhand-pdf-viewer" && !getSelectionText(selection.selection)) {
+					selection = { ...selection, selection: { ...earlier.selection, viewer: "onhand-pdf-viewer" } };
+				}
 			}
 			if (!isGoogleDocsDocument) {
 				try {
@@ -19917,7 +19929,13 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	async function runPdfVisualCapturePreflight(prompt: string, details: any, targetWindowId?: number, pdfHandoff?: any, requestHost: RuntimeHost = host) {
 		if (!activeRequest || !promptAsksAboutVisualRegion(prompt)) return null;
 		if (!browserContextLooksLikePdf(details) && !pdfHandoff) return null;
-		const pageLocation = inferPdfVisualPageNumberFromBrowserContextDetails(details) || inferPdfVisualPageNumberFromPdfHandoffResult(pdfHandoff);
+		const located = inferPdfVisualPageNumberFromBrowserContextDetails(details);
+		const viewerPage = inferPdfVisualPageNumberFromPdfHandoffResult(pdfHandoff);
+		// The reader may have scrolled away from the selected passage since: "this
+		// figure" is on a page they see now. Only Onhand's viewer says which those are.
+		const pagesInView = details?.visible?.pagesInView;
+		const passageOutOfView = located?.source === "selection" && Array.isArray(pagesInView) && !pagesInView.includes(located.pageNumber);
+		const pageLocation = passageOutOfView ? viewerPage : located || viewerPage;
 		if (!pageLocation?.pageNumber) return null;
 		const commandName = "pdf_capture_page_image";
 		const toolName = "browser_pdf_capture_page_image";
@@ -23787,6 +23805,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 								includeVisualRegionImage: promptAsksAboutVisualRegion(prompt),
 								prompt,
 								learningMode,
+								earlier: browserContextDetails,
 							});
 							requestContext.abortController.signal.throwIfAborted();
 							if (unknownPdfSelectionHandoffNeedsReselect(unknownSelectionHandoff, browserContextDetails)) {
@@ -23803,6 +23822,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 							includeVisualRegionImage: true,
 							prompt,
 							learningMode,
+							earlier: browserContextDetails,
 						});
 					}
 					preparationTiming.captureMs = Date.now() - preparationStartedAt;

@@ -12419,6 +12419,89 @@ async function assertPdfMarkupRequestDoesNotRequireExistingSelection() {
 	assert.doesNotMatch(state.turns.at(-1)?.reply || "", /could not transfer selected or highlighted text|highlight it once in the Onhand viewer/i);
 }
 
+// A reader selects a passage in the browser's own PDF viewer and asks about it.
+// Onhand opens its viewer over the PDF before the question goes to the model,
+// and nothing is selected there.
+async function assertPassageSelectedInTheBrowsersViewerReachesTheModel() {
+	const PASSAGE = "Flash caches wear out by being written";
+	const paper = () => replaySmokeTab({ id: 11, windowId: 3, active: true, title: "paper.pdf", url: "https://papers.example.test/paper.pdf" });
+	const native = { surface: "pdf", viewer: "browser-pdf-selection", source: "browser-selection-keyboard-copy", hasSelection: true, text: PASSAGE, pageNumber: 3 };
+	const none = { surface: "pdf", viewer: "onhand-pdf-viewer", source: "onhand-pdf-viewer", hasSelection: false, text: "" };
+	const originalFetch = globalThis.fetch;
+	const handedOver = { ok: true, text: PASSAGE, pdfAnchor: { surface: "pdf", pageNumber: 3 } };
+	const run = async ({ prompts, inViewer = none, handoff = handedOver, onOpen = () => {}, pagesInView = [3], pagesWithText = pagesInView, captured = [] }) => {
+		installChromeStorageStub();
+		const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+		const tabs = [paper()];
+		const host = createReplayHost({ tabs, visibleText: "A page of the paper.", pdfViewerTabId: 11, pdfViewerInitialPageNumber: pagesInView.at(-1), pdfViewerSelectionHandoff: handoff });
+		const runCommand = host.runCommand.bind(host);
+		let open = false;
+		host.runCommand = async (name, args) => {
+			const result = await runCommand(name, args);
+			if (name === "open_pdf_in_onhand_viewer") { open = true; onOpen(host); }
+			if (name === "pdf_capture_page_image") captured.push(args.pageNumber);
+			if (name === "get_visible_text" && open) Object.assign(result.visible, { pagesInView, blocks: pagesWithText.map((pageNumber) => ({ pageNumber, text: "A page of the paper." })) });
+			if (name !== "get_selection") return result;
+			if (open && !inViewer) throw new Error("Timed out while preparing page context: get_selection");
+			return { selection: open ? inViewer : native };
+		};
+		const runtime = createOnhandBrowserRuntime(host);
+		await runtime.updateSettings({ aiProvider: "anthropic", aiModel: "claude-opus-5-5", authMode: "api-key", aiApiKeys: { anthropic: "sk-ant-test" } });
+		const asked = [];
+		globalThis.fetch = async (url, init = {}) => {
+			const body = String(url).includes("api.anthropic.com") ? JSON.parse(String(init.body || "{}")) : {};
+			if (body.tools?.length) asked.push(JSON.stringify(body.messages.filter((message) => message.role === "user").at(-1)));
+			return new Response(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "stubbed" } }), { status: 400, headers: { "content-type": "application/json" } });
+		};
+		try {
+			const told = [];
+			for (const prompt of prompts) {
+				asked.length = 0;
+				await runtime.submitPrompt({ prompt, displayPrompt: prompt, attachments: [], learningMode: false, targetWindowId: 3 });
+				await waitForRuntimeCompletion(runtime);
+				assert.ok(asked.length, `the question reaches the model: ${prompt}`);
+				told.push(asked[0].match(/Selected text[^:]*: \\"(.*?)\\"/)?.[1] || "");
+			}
+			assert.ok(open, "Onhand's viewer was opened over the PDF");
+			return told;
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
+	};
+	for (const prompt of ["What does this mean?", "Explain the selected text.", "What does the formula in the selected text show?", "Summarize this paper for me."]) {
+		assert.deepEqual(await run({ prompts: [prompt] }), [PASSAGE], `the model is told what was selected: ${prompt}`);
+	}
+	assert.deepEqual(await run({ prompts: ["What does this mean?"], handoff: { ok: false, reason: "no-selection" } }), [PASSAGE], "the passage could not be handed over to the viewer");
+	assert.deepEqual(await run({ prompts: ["What does this mean?"], inViewer: null }), [PASSAGE], "the viewer is too busy to say what is selected");
+	// The viewer says what is selected for the later questions.
+	assert.deepEqual(await run({ prompts: ["What does this mean?", "What does this mean?", "Explain the selected text."] }), [PASSAGE, "", ""], "a later question, nothing selected in Onhand's viewer");
+	const other = { ...none, hasSelection: true, text: "endurance" };
+	assert.deepEqual(await run({ prompts: ["What does this mean?"], inViewer: other }), ["endurance"], "a newer selection in Onhand's viewer");
+	assert.deepEqual(
+		await run({
+			prompts: ["What does this mean?"],
+			onOpen: (host) => host.runCommand("navigate", { url: "https://papers.example.test/other.pdf" }),
+		}),
+		[""],
+		"the reader has gone to another tab meanwhile",
+	);
+	// The viewer still reports the passage on page 3 after the reader has read on.
+	const kept = { ...none, hasSelection: true, text: PASSAGE, pageNumber: 3, pdfAnchor: { surface: "pdf", pageNumber: 3 } };
+	for (const [prompt, pagesInView, pagesWithText, pictures] of [
+		["What does this figure show?", [10, 11], [10, 11], [11]],
+		["What does this figure show?", [11], [], [11]],
+		// Onhand's viewer is not asked for its page here.
+		["Explain the figure on the current page.", [10, 11], [10, 11], []],
+		["What does this figure show?", [3, 4], [3, 4], [3]],
+		["Explain the figure in the selected text.", [2, 3], [2], [3]],
+	]) {
+		const captured = [];
+		await run({ prompts: ["What does this mean?", prompt], inViewer: kept, pagesInView, pagesWithText, captured });
+		assert.deepEqual(captured, pictures, `the picture is of a page the reader sees: ${prompt} ${pagesInView}`);
+	}
+	console.log("PDF selection: a passage selected in the browser's own viewer reaches the model");
+}
+
 async function assertUnknownPdfSelectionOpensViewerAndAsksForReselect() {
 	installChromeStorageStub();
 	const { createOnhandBrowserRuntime, __browserRuntimeTest } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
@@ -15912,6 +15995,7 @@ async function main() {
 	await assertExactExtractContentPromptsInjectQuery();
 	await assertPdfQuestionsReadOpeningPagesDuringPreparation();
 	await assertUnknownPdfSelectionOpensViewerAndAsksForReselect();
+	await assertPassageSelectedInTheBrowsersViewerReachesTheModel();
 	await assertVisualPdfQuestionsCaptureCurrentPageImageBeforeAnswering();
 	await assertExplicitPdfHandoffRunsBeforeAgentContext();
 	await assertAutomaticPdfHandoffRunsForDirectPdfBeforeAgentContext();

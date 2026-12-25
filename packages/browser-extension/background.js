@@ -12572,6 +12572,7 @@ async function transferPdfSelectionToOnhandViewer(tabId, selection, pdfUrl = "")
 				pdfAnchor: handoffSelection.pdfAnchor,
 				scrollIntoView: true,
 				reuseExisting: true,
+				readerSelection: true,
 			},
 		]);
 		return {

@@ -282,6 +282,12 @@ for (const type of ["wheel", "touchstart", "touchmove", "keydown", "pointerdown"
 	}, { capture: true, passive: true });
 }
 
+// The passage that was selected in the browser's own viewer when this one opened
+// over it. The reader has not selected anything else since, until they click
+// here or Onhand's marks are cleared, as for a new conversation.
+let handedOverSelection: { text: string; pdfAnchor: any } | null = null;
+window.addEventListener("pointerdown", () => { handedOverSelection = null; }, true);
+
 type PageMoveDecision = { move: boolean; held: "" | "selection" | "reader" | "moved"; turn: string };
 
 function decidePageMove(options: Record<string, any>, annotationId = ""): PageMoveDecision {
@@ -2368,9 +2374,9 @@ function pdfGetVisibleText(options: Record<string, any> = {}) {
 	const maxChars = Math.max(200, Math.min(20000, Number(options.maxChars || 6000) || 6000));
 	const blocks: any[] = [];
 	let totalChars = 0;
-	for (const page of getPdfPages()) {
+	const pagesInView = getPdfPages().filter((page) => visibleEnough(page.getBoundingClientRect()));
+	for (const page of pagesInView) {
 		const rect = page.getBoundingClientRect();
-		if (!visibleEnough(rect)) continue;
 		const pageNumber = getPageNumber(page);
 		const text = pdfPageText(page);
 		if (!text) continue;
@@ -2396,6 +2402,8 @@ function pdfGetVisibleText(options: Record<string, any> = {}) {
 		title: document.title,
 		text,
 		blocks,
+		// Also the pages without text, and those the text above had no room for.
+		pagesInView: pagesInView.map(getPageNumber),
 		viewport: { width: window.innerWidth, height: window.innerHeight, scrollY: window.scrollY },
 	};
 }
@@ -2511,6 +2519,10 @@ function pdfGetSelectionInfo() {
 		scrollY: window.scrollY,
 		viewport: { width: window.innerWidth, height: window.innerHeight },
 	};
+	if (handedOverSelection && !normalizeText(String(selection || ""))) {
+		const { text, pdfAnchor } = handedOverSelection;
+		return { ...base, hasSelection: true, isCollapsed: false, text, rangeCount: 0, rect: null, container: null, pageNumber: pdfAnchorPageNumber(pdfAnchor), pdfAnchor };
+	}
 	if (!selection || selection.rangeCount === 0) {
 		return {
 			...base,
@@ -3468,8 +3480,13 @@ async function runPdfToolkitMethod(methodName: string, args: any[] = []) {
 			return await pdfJumpToPage(args[0] || {});
 		case "capturePdfPageImage":
 			return await pdfCapturePageImage(args[0] || {});
-		case "highlightText":
-			return await pdfHighlightText(String(args[0] || ""), args[1] || {});
+		case "highlightText": {
+			const handedOver = args[1]?.readerSelection === true ? { text: normalizeText(args[0]), pdfAnchor: args[1].pdfAnchor } : null;
+			if (handedOver) handedOverSelection = handedOver;
+			const annotation = await pdfHighlightText(String(args[0] || ""), args[1] || {});
+			if (handedOver && annotation?.pdfAnchor) handedOver.pdfAnchor = annotation.pdfAnchor;
+			return annotation;
+		}
 		case "showNote":
 			return await pdfShowNote(String(args[0] || ""), String(args[1] || ""), args[2] || {});
 		case "scrollToAnnotation":
@@ -3477,6 +3494,7 @@ async function runPdfToolkitMethod(methodName: string, args: any[] = []) {
 		case "captureState":
 			return pdfCaptureState();
 		case "clearAnnotations":
+			handedOverSelection = null;
 			return pdfClearAnnotations();
 		case "removeAnnotations":
 			return pdfRemoveAnnotations(args[0] || []);

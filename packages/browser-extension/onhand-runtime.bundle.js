@@ -95441,6 +95441,13 @@ async function renderBrowserContextDetails(host, options = {}) {
       } catch (error2) {
         warning = error2?.message || String(error2);
       }
+      const earlier = options.earlier;
+      if (getSelectionText(earlier?.selection) && earlier?.activeTab?.id === activeTab.id) {
+        if (!selection) selection = { selection: earlier.selection };
+        else if (selection.selection?.viewer === "onhand-pdf-viewer" && !getSelectionText(selection.selection)) {
+          selection = { ...selection, selection: { ...earlier.selection, viewer: "onhand-pdf-viewer" } };
+        }
+      }
       if (!isGoogleDocsDocument) {
         try {
           visible = await runBrowserContextCommand(host, "get_visible_text", {
@@ -102508,7 +102515,11 @@ ${notice}` : text;
   async function runPdfVisualCapturePreflight(prompt, details, targetWindowId, pdfHandoff, requestHost = host) {
     if (!activeRequest || !promptAsksAboutVisualRegion(prompt)) return null;
     if (!browserContextLooksLikePdf(details) && !pdfHandoff) return null;
-    const pageLocation = inferPdfVisualPageNumberFromBrowserContextDetails(details) || inferPdfVisualPageNumberFromPdfHandoffResult(pdfHandoff);
+    const located = inferPdfVisualPageNumberFromBrowserContextDetails(details);
+    const viewerPage = inferPdfVisualPageNumberFromPdfHandoffResult(pdfHandoff);
+    const pagesInView = details?.visible?.pagesInView;
+    const passageOutOfView = located?.source === "selection" && Array.isArray(pagesInView) && !pagesInView.includes(located.pageNumber);
+    const pageLocation = passageOutOfView ? viewerPage : located || viewerPage;
     if (!pageLocation?.pageNumber) return null;
     const commandName = "pdf_capture_page_image";
     const toolName2 = "browser_pdf_capture_page_image";
@@ -105836,7 +105847,8 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
                 targetWindowId,
                 includeVisualRegionImage: promptAsksAboutVisualRegion(prompt),
                 prompt,
-                learningMode
+                learningMode,
+                earlier: browserContextDetails
               });
               requestContext.abortController.signal.throwIfAborted();
               if (unknownPdfSelectionHandoffNeedsReselect(unknownSelectionHandoff, browserContextDetails)) {
@@ -105852,7 +105864,8 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
               targetWindowId,
               includeVisualRegionImage: true,
               prompt,
-              learningMode
+              learningMode,
+              earlier: browserContextDetails
             });
           }
           preparationTiming.captureMs = Date.now() - preparationStartedAt;
