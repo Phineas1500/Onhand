@@ -26,7 +26,7 @@ const ONHAND_ANALYTICS = {
 
 const ONHAND_STORE = {
   url: 'https://chromewebstore.google.com/detail/ogjmncmkpgdkkcibdiacmagaehjohljb',
-  approvedVersion: '0.5.5',
+  approvedVersion: '0.5.6',
   pendingVersion: null,
 };
 
