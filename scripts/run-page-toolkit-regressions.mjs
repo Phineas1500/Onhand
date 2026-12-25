@@ -4181,7 +4181,7 @@ async function createToolkitOnPageLoaded(loadedAgo, html) {
 	const page = await createToolkit(html);
 	const { window } = page.dom;
 	let loadEventEnd = 0;
-	window.performance.getEntriesByType = (type) => (type === "navigation" ? [{ loadEventEnd }] : []);
+	window.performance.getEntriesByType = (type) => (type === "navigation" ? [{ name: "https://example.test/article?from=feed", loadEventEnd }] : []);
 	page.finishLoading = () => { loadEventEnd = window.performance.now() + 1; };
 	if (loadedAgo !== null) {
 		page.finishLoading();
@@ -4207,6 +4207,7 @@ async function assertMathWaitEndsWhenNothingIsComing() {
 	// Every highlight on such a page used to wait 4.5 s for an engine that never came.
 	for (const line of lines) {
 		const read = await createToolkitOnPageLoaded(60000, `<main>${prose}<p>${line}</p></main>`);
+		read.dom.window.history.pushState({}, "", "#section-2"); // a place on the same page is no other article
 		assert.ok((await markAll(read)) < 1000, `a page loaded a minute ago has no typesetting to wait for: ${line}`);
 		assert.ok((await read.mark(line.slice(0, 20))).waited < 200, "nor has the passage with the TeX in it");
 		assert.ok((await read.mark("own process by its id (see kill -9)")).waited < 200, "nor a quote whose brackets make it look like math");
@@ -4270,6 +4271,14 @@ async function assertMathWaitKeepsLateTypesetting() {
 		setTimeout(() => { answer.firstElementChild.innerHTML = typeset; }, 3000);
 		await checkTypesetMark(page, () => answer.firstElementChild, `${label}: text added later`);
 	}
+
+	// An app whose engine leaves no trace: another article, under another address, without a load.
+	const app = await createToolkitOnPageLoaded(60000, `<main><article>The first article.</article></main>`);
+	app.dom.window.history.pushState({}, "", "/article/2");
+	const article = app.dom.window.document.querySelector("article");
+	article.innerHTML = `<p>${raw}</p>`;
+	setTimeout(() => { article.innerHTML = `<p>${typeset}</p>`; }, 1000);
+	await checkTypesetMark(app, () => article.firstElementChild, "an article put in without a load");
 }
 
 async function assertHiddenTabAnnotationCommandsSkipThrottledWaits() {

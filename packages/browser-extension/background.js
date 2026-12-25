@@ -8488,10 +8488,14 @@ const createPageToolkit = (options = {}) => {
 	// The time (performance.now) until which raw TeX on the page is worth
 	// waiting for; 0 when it is not, or when there is none.
 	const rawTexDeadline = (now) => {
+		const load = performance.getEntriesByType?.("navigation")[0];
 		// 0 until the page has loaded.
-		const loadedAt = performance.getEntriesByType?.("navigation")[0]?.loadEventEnd || 0;
+		const loadedAt = load?.loadEventEnd || 0;
 		const settledAt = loadedAt && loadedAt + MATH_AFTER_LOAD_MS;
-		const mayComeLater = !loadedAt || pageLoadsMathEngine();
+		// An app that put another article in without a load shows another address
+		// than the one it was loaded with.
+		const path = (url) => String(url).replace(/[?#].*$/s, "");
+		const mayComeLater = !loadedAt || path(load.name) !== path(location.href) || pageLoadsMathEngine();
 		if (!mayComeLater && now >= settledAt) return 0;
 		const elements = rawTexElements();
 		if (!elements.length) return 0;
