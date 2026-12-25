@@ -4540,19 +4540,20 @@ async function evaluateExpressionViaScripting(executeScript, tabId, expression, 
 
 // The browser holds an injected script back until the page has fired
 // DOMContentLoaded. A page whose HTML is still arriving has not, nor has one
-// waiting for a script of its own that no server answers, and one whose
-// connection broke off in the middle of the HTML never will, though its tab
-// reads "complete". The reader sees such a page and asks about it, and every
-// command waited out its own limit, one after another: the model was first
-// asked after 37 s. Scripts go into such a page at once, when it has had
+// waiting for a script of its own that no server answers, and one that was
+// stopped or whose connection broke off never will, though its tab reads
+// "complete". The reader sees such a page and asks about it, and every command
+// waited out its own limit, one after another: the model was first asked after
+// 37 s. Scripts go into such a page at once, when it has had
 // PAGE_ARRIVAL_PATIENCE_MS to finish and has text to read. Any other page gets
 // them when it always did.
 const PAGE_ARRIVAL_PATIENCE_MS = 2000;
-const PAGE_ARRIVAL_POLL_MS = 250;
+const PAGE_ARRIVAL_POLL_MS = 500;
 // How long a quote that is not on such a page yet is waited for.
 const PAGE_REST_WAIT_MS = 4000;
 // Tabs whose page has fired it, so that an ordinary page is asked once.
 const arrivedTabs = new Set();
+const injectionTimings = new Map();
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 	if (changeInfo?.status === "loading") arrivedTabs.delete(tabId);
@@ -4560,11 +4561,12 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 
 // Runs in the page. Null once DOMContentLoaded has fired. document.readyState
 // does not say: it is "loading" for good after a document.write() that was
-// never closed, and "interactive" while a deferred script is waited for.
+// never closed, "interactive" while a deferred script is waited for, and
+// "complete" on a page that was stopped, or is being left, half way.
 function readArrivalInPage() {
 	const { navigationStart, responseStart, domContentLoadedEventStart } = performance.timing;
 	// No response: a blank page, or a browser that hides the times.
-	if (domContentLoadedEventStart || !responseStart || document.readyState === "complete") return null;
+	if (domContentLoadedEventStart || !responseStart) return null;
 	let chars = 0;
 	const walker = document.body && document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
 	while (walker && chars < 200 && walker.nextNode()) {
@@ -4589,8 +4591,14 @@ function pageArrived(tabId) {
 	return chrome.scripting.executeScript({ target: { tabId }, func: () => true }).then((results) => results?.[0]?.result === true, () => false);
 }
 
-// What to add to a script's injection so that it runs in this tab.
-async function injectionTiming(tabId) {
+// What to add to a script's injection so that it runs in this tab. Commands that
+// wait on one page wait together.
+function injectionTiming(tabId) {
+	if (!injectionTimings.has(tabId)) injectionTimings.set(tabId, findInjectionTiming(tabId).finally(() => injectionTimings.delete(tabId)));
+	return injectionTimings.get(tabId);
+}
+
+async function findInjectionTiming(tabId) {
 	const startedAt = Date.now();
 	let arrived = null;
 	while (Date.now() - startedAt < TAB_COMMAND_TIMEOUT_MS) {
@@ -10559,7 +10567,7 @@ const createPageToolkit = (options = {}) => {
 			text: visibleText.join("\n\n"),
 			...(controls.length ? { controls } : {}),
 			// Read before the page had finished loading (see readArrivalInPage).
-			...(document.readyState !== "complete" && performance.timing?.responseStart > 0 && !performance.timing.domContentLoadedEventStart ? { unfinished: true } : {}),
+			...(performance.timing?.responseStart > 0 && !performance.timing.domContentLoadedEventStart ? { unfinished: true } : {}),
 		};
 	};
 
@@ -16170,7 +16178,7 @@ async function extractReadableContentInPage(options = {}) {
 		markdown,
 		text: markdown,
 		// Read before the page had finished loading (see readArrivalInPage).
-		...(document.readyState !== "complete" && performance.timing?.responseStart > 0 && !performance.timing.domContentLoadedEventStart ? { unfinished: true } : {}),
+		...(performance.timing?.responseStart > 0 && !performance.timing.domContentLoadedEventStart ? { unfinished: true } : {}),
 	};
 }
 

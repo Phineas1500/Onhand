@@ -5657,7 +5657,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 			text: visibleText.join("\n\n"),
 			...(controls.length ? { controls } : {}),
 			// Read before the page had finished loading (see readArrivalInPage).
-			...(document.readyState !== "complete" && performance.timing?.responseStart > 0 && !performance.timing.domContentLoadedEventStart ? { unfinished: true } : {}),
+			...(performance.timing?.responseStart > 0 && !performance.timing.domContentLoadedEventStart ? { unfinished: true } : {}),
 		};
 	};
 

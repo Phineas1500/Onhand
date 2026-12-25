@@ -953,7 +953,7 @@ globalThis.__onhandPageFunctions = {
 		markdown,
 		text: markdown,
 		// Read before the page had finished loading (see readArrivalInPage).
-		...(document.readyState !== "complete" && performance.timing?.responseStart > 0 && !performance.timing.domContentLoadedEventStart ? { unfinished: true } : {}),
+		...(performance.timing?.responseStart > 0 && !performance.timing.domContentLoadedEventStart ? { unfinished: true } : {}),
 	};
 },
 	searchTextbookReaderInPage: async function searchTextbookReaderInPage(options = {}) {

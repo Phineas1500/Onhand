@@ -7066,7 +7066,7 @@ async function assertPagesStillArrivingCanBeRead() {
 	const restWaitMs = constant("PAGE_REST_WAIT_MS");
 	const names = ["PAGE_ARRIVAL_PATIENCE_MS", "PAGE_ARRIVAL_POLL_MS", "PAGE_REST_WAIT_MS", "PAGE_TOOLKIT_ANNOTATION_TIMEOUT_MS", "TAB_COMMAND_TIMEOUT_MS"];
 	const declarations = await Promise.all(
-		["delay", "readArrivalInPage", "pageArrival", "pageArrived", "injectionTiming", "waitForRestOfPage", "executeScriptInTab", "executeScriptInTabMainWorld", "executeScriptInFramesWithFallback", "injectPageToolkitFactoryFile", "ensurePageToolkitFactoryFileInFrames"].map(loadBackgroundFunction),
+		["delay", "readArrivalInPage", "pageArrival", "pageArrived", "injectionTiming", "findInjectionTiming", "waitForRestOfPage", "executeScriptInTab", "executeScriptInTabMainWorld", "executeScriptInFramesWithFallback", "injectPageToolkitFactoryFile", "ensurePageToolkitFactoryFileInFrames"].map(loadBackgroundFunction),
 	);
 	const sentence = "Tide pools are small bodies of seawater left behind on rocky shores when the tide goes out. ";
 	const article = `<p>${sentence.repeat(4)}</p>`;
@@ -7122,7 +7122,7 @@ async function assertPagesStillArrivingCanBeRead() {
 		};
 		const api = new Function(
 			"chrome", "performance", "document", "NodeFilter", "isRestrictedScriptingError", "getInjectableFrameIds",
-			`${names.map((name) => `const ${name} = ${constant(name)};`).join("\n")}\nconst arrivedTabs = new Set();\n${declarations.join("\n")}\nreturn { arrivedTabs, injectionTiming, waitForRestOfPage, readArrivalInPage, executeScriptInTab, executeScriptInTabMainWorld, executeScriptInFramesWithFallback, injectPageToolkitFactoryFile, ensurePageToolkitFactoryFileInFrames };`,
+			`${names.map((name) => `const ${name} = ${constant(name)};`).join("\n")}\nconst arrivedTabs = new Set();\nconst injectionTimings = new Map();\n${declarations.join("\n")}\nreturn { arrivedTabs, injectionTiming, waitForRestOfPage, readArrivalInPage, executeScriptInTab, executeScriptInTabMainWorld, executeScriptInFramesWithFallback, injectPageToolkitFactoryFile, ensurePageToolkitFactoryFileInFrames };`,
 		)(chrome, pageClock, document, window.NodeFilter, () => false, async () => [0]);
 		return { ...api, page, tab, seen };
 	};
@@ -7143,8 +7143,9 @@ async function assertPagesStillArrivingCanBeRead() {
 	};
 
 	// HTML that never ends, a connection that broke off in the middle of it
-	// (the tab then reads "complete"), and a deferred script no server answers.
-	for (const shape of [{ age: 5000 }, { age: 5000, status: "complete" }, { age: 5000, readyState: "interactive" }]) {
+	// (the tab then reads "complete"), a deferred script no server answers, and a
+	// page that was stopped or is being left half way.
+	for (const shape of [{ age: 5000 }, { age: 5000, status: "complete" }, { age: 5000, readyState: "interactive" }, { age: 5000, readyState: "complete" }]) {
 		const tab = makeTab(shape);
 		const { ms } = await took(() => sixCommands(tab));
 		assert.deepEqual([ms, tab.seen.held], [0, 0], `nothing waits for the page to finish: ${JSON.stringify(shape)}`);
@@ -7172,6 +7173,9 @@ async function assertPagesStillArrivingCanBeRead() {
 	assert.deepEqual([late.value, late.ms, menuOnly.seen.scripts], ["complete", 4000, ["held back"]], "a page that shows no text yet is waited for");
 	const empty = makeTab({ body: "", age: 5000 });
 	assert.deepEqual((await took(() => empty.injectionTiming(7))).value, {}, "a page that never shows any is not asked for ever");
+	const askedOnce = empty.seen.probes;
+	await Promise.all([empty.injectionTiming(7), empty.injectionTiming(7), empty.injectionTiming(7)]);
+	assert.equal(empty.seen.probes, 2 * askedOnce, "and commands that wait together ask together");
 	const refused = makeTab({ refused: true });
 	await assert.rejects(refused.executeScriptInTab(7, () => true), /Cannot access contents of url/, "a page closed to Onhand says so itself");
 	assert.equal(refused.arrivedTabs.size, 0);
@@ -7224,7 +7228,7 @@ async function assertReadsOfAnUnfinishedPageSaySo() {
 	assert.deepEqual(await readBoth("interactive", arriving), [true, true], "a deferred script is still waited for");
 	assert.deepEqual(await readBoth("interactive", { responseStart: 100, domContentLoadedEventStart: 200 }), [undefined, undefined], "only its pictures are missing");
 	assert.deepEqual(await readBoth("loading", { responseStart: 100, domContentLoadedEventStart: 200 }), [undefined, undefined], "a finished page that writes itself anew");
-	assert.deepEqual(await readBoth("complete", arriving), [undefined, undefined]);
+	assert.deepEqual(await readBoth("complete", arriving), [true, true], "stopped half way");
 	assert.deepEqual(await readBoth("complete", undefined), [undefined, undefined]);
 }
 
