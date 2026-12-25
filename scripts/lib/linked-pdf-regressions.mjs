@@ -160,12 +160,20 @@ export async function runLinkedPdfRegressions() {
 		assert.equal((await starting).readableSourceCount, 0);
 		assert.deepEqual(pagesFound(await joining), ["flaky#1"]);
 		// Parsing leaves no room for timers, so a deadline is looked at between pages.
-		const long = serve("long", pdfWith(...Array.from({ length: 800 }, () => "")));
+		// Every look at the clock takes 50 ms here: a fast parse would end in time.
+		const long = serve("long", pdfWith(...Array.from({ length: 100 }, () => "")));
 		await inRealTime(async () => {
-			const short = search([long], "entropy", { overallTimeoutMs: 100 });
-			const patient = search([long], "entropy", { overallTimeoutMs: 60000 });
-			assert.equal((await short).deadlineExceeded, true);
-			assert.equal((await patient).readableSourceCount, 1);
+			let looks = 0;
+			Date.now = () => now() + 50 * looks++;
+			try {
+				const short = search([long], "entropy", { overallTimeoutMs: 5000 });
+				const patient = search([long], "entropy", { overallTimeoutMs: 120000 });
+				assert.equal((await short).deadlineExceeded, true);
+				assert.equal((await patient).readableSourceCount, 1);
+				assert.ok(looks > 200 && looks * 50 < 100000, `${looks} looks`);
+			} finally {
+				Date.now = now;
+			}
 		});
 
 		// Nothing read in a private window stays, and deleting a session drops the rest.
