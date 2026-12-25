@@ -13547,10 +13547,12 @@ const TAB_NAVIGATION_START_GRACE_MS = 3000;
 
 // The navigatingFrom option for a tab that was just sent to url. Only
 // Firefox needs it, and a move within the same document never loads.
-function tabNavigationWait(tab, url) {
+// With commits (watchMainFrameCommits), it also waits out the moment in which
+// Firefox has given up on an address and does not show its error page yet.
+function tabNavigationWait(tab, url, commits = null) {
 	const from = String(tab?.url || "");
 	if (!IS_FIREFOX || !from || stripUrlHash(from) === stripUrlHash(String(url || ""))) return {};
-	return { navigatingFrom: from };
+	return { navigatingFrom: from, ...(commits ? { showing: ({ id }) => !commits.errorPageDue(id) } : {}) };
 }
 
 async function waitForTabComplete(tabId, timeoutMs = 15000, options = {}) {
@@ -13637,17 +13639,39 @@ function isDownloadLinkUrl(value) {
 	return false;
 }
 
-// Which tabs' main frames commit a navigation while watched.
+// How Firefox reports a navigation that was dropped, not refused: an empty
+// reply (204), or another navigation in its place.
+const FIREFOX_NAVIGATION_DROPPED = "Error code 2152398850";
+// The error page follows the error within a few hundredths of a second, or not
+// at all (an address that another add-on blocks).
+const FIREFOX_ERROR_PAGE_WAIT_MS = 1000;
+
+// Which tabs' main frames commit a navigation while watched. In Firefox also
+// which could not open their address (no such site, no answer, a refused
+// certificate): the tab reads as loaded, still where it started, just before
+// it commits the error page. Chrome's tab goes straight to its error page.
 function watchMainFrameCommits() {
 	const committed = new Set();
+	const failed = new Map();
 	const onCommitted = (details) => {
 		if (details?.frameId === 0 && typeof details.tabId === "number") committed.add(details.tabId);
 	};
+	const onErrorOccurred = (details) => {
+		// One after the commit is a page that was cut off while it loaded.
+		if (details?.frameId === 0 && !committed.has(details.tabId) && details.error !== FIREFOX_NAVIGATION_DROPPED) failed.set(details.tabId, Date.now());
+	};
 	const event = chrome.webNavigation?.onCommitted;
+	const errorEvent = IS_FIREFOX ? chrome.webNavigation?.onErrorOccurred : null;
 	event?.addListener?.(onCommitted);
+	errorEvent?.addListener?.(onErrorOccurred);
 	return {
 		committed: (tabId) => committed.has(tabId),
-		stop: () => event?.removeListener?.(onCommitted),
+		failed: (tabId) => failed.has(tabId),
+		errorPageDue: (tabId) => failed.has(tabId) && !committed.has(tabId) && Date.now() - failed.get(tabId) < FIREFOX_ERROR_PAGE_WAIT_MS,
+		stop: () => {
+			event?.removeListener?.(onCommitted);
+			errorEvent?.removeListener?.(onErrorOccurred);
+		},
 	};
 }
 
@@ -13889,7 +13913,7 @@ function assertSafeBrowserNavigationUrl(url) {
 // (Cloudflare "Just a moment...") are real pages with telltale titles. The
 // agent must report these and move on — only the user may click through a
 // security warning.
-function classifyBlockedNavigation(tab, probeError) {
+function classifyBlockedNavigation(tab, probeError, addressFailed = false) {
 	const url = String(tab?.url || "");
 	const title = String(tab?.title || "").trim();
 	if (probeError) {
@@ -13900,7 +13924,7 @@ function classifyBlockedNavigation(tab, probeError) {
 				detail: "The page is not responding to scripts, usually because it opened a dialog such as a print prompt. Do not retry this URL; read the same source from a plain URL (for example without print parameters) or use another source.",
 			};
 		}
-		if (/chrome-error:\/\/chromewebdata|showing error page/i.test(message)) {
+		if (addressFailed || /chrome-error:\/\/chromewebdata|showing error page/i.test(message)) {
 			// A plain-HTTP address shows the same unscriptable page for a site
 			// that could not be reached as for the browser's not-secure warning,
 			// so the wording covers both. It used to name only the warning, and a
@@ -14003,7 +14027,9 @@ async function navigateBrowser(args = {}) {
 				active: args.active !== false,
 				windowId,
 			});
-			finalTab = await (waitForLoad ? waitForTabComplete(createdTab.id, timeoutMs) : chrome.tabs.get(createdTab.id)).catch((error) => {
+			// Firefox shows a new tab as a loaded empty page before it sets off.
+			const newTabWait = tabNavigationWait({ url: "about:blank" }, args.url, commits);
+			finalTab = await (waitForLoad ? waitForTabComplete(createdTab.id, timeoutMs, newTabWait) : chrome.tabs.get(createdTab.id)).catch((error) => {
 				// A tab opened for an address the browser saves closes itself.
 				if (!isMissingTabError(error)) throw error;
 				return null;
@@ -14020,6 +14046,7 @@ async function navigateBrowser(args = {}) {
 			tab: finalTab,
 			createdNewTab: true,
 			reusedExistingTab: false,
+			addressFailed: commits.failed(finalTab.id),
 		};
 	}
 
@@ -14032,7 +14059,7 @@ async function navigateBrowser(args = {}) {
 			active: args.active === true ? true : undefined,
 		});
 		finalTab = waitForLoad
-			? await waitForTabComplete(updatedTab.id, timeoutMs, tabNavigationWait(targetTab, args.url))
+			? await waitForTabComplete(updatedTab.id, timeoutMs, tabNavigationWait(targetTab, args.url, commits))
 			: await chrome.tabs.get(updatedTab.id);
 	} finally {
 		commits.stop();
@@ -14041,6 +14068,7 @@ async function navigateBrowser(args = {}) {
 		tab: finalTab,
 		createdNewTab: false,
 		reusedExistingTab: false,
+		addressFailed: commits.failed(finalTab.id),
 		// The tab is still on the page it was sent from.
 		...(waitForLoad && tabWasHandedAFile(targetTab.url, args.url, finalTab, commits.committed(finalTab.id)) ? { savedAddress: true } : {}),
 	};
@@ -14591,6 +14619,7 @@ async function openPdfInOnhandViewer(args = {}) {
 					active: args.active !== false,
 					windowId: typeof sourceTab.windowId === "number" ? sourceTab.windowId : undefined,
 				});
+				targetTabWait = tabNavigationWait({ url: "about:blank" }, pdfUrl);
 			} else if (sourceShowsAddress) {
 				targetTab = args.active === false ? sourceTab : await focusTab(sourceTab.id);
 			} else {
@@ -17517,7 +17546,7 @@ async function handleCommandInner(name, args = {}) {
 				const navigation = await navigateBrowser(args);
 				if (navigation.savedAddress) return await openSavedAddressAfterNavigation(args, navigation);
 				const probeError = await probeTabScriptable(navigation.tab?.id);
-				const blocked = classifyBlockedNavigation(navigation.tab, probeError);
+				const blocked = classifyBlockedNavigation(navigation.tab, probeError, navigation.addressFailed);
 				const onhandPdfViewer = await mountOnhandPdfViewerForBackgroundPdf(navigation, blocked);
 				return {
 					tab: simplifyTab(navigation.tab),

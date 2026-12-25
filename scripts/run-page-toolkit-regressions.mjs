@@ -1243,6 +1243,7 @@ async function assertDownloadLinksOpenInOnhandViewer() {
 		};
 		const deps = {
 			chrome,
+			IS_FIREFOX: false,
 			SAVED_ADDRESS_MESSAGE: JSON.parse(message),
 			assertSafeBrowserNavigationUrl: () => {},
 			clampNumber: (value, fallback) => (Number.isFinite(value) ? value : fallback),
