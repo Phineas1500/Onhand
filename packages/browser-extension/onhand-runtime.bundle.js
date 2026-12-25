@@ -99999,9 +99999,12 @@ function markedTabs(state2, marks, targetWindowId) {
   const rank = (tab) => tab.id === inFront ? tabIds.length : tabIds.lastIndexOf(tab.id);
   return flattenTabs(state2).filter((tab) => tabIds.includes(tab.id)).sort((a, b) => rank(b) - rank(a));
 }
-function showsMarkedPage(tab, page, marks) {
+function holdsMarks(page, marks) {
   const markIds = new Set((page?.annotations || []).map((annotation) => annotation?.annotationId));
-  return marks.some((mark) => mark.annotationId && markIds.has(mark.annotationId) || mark.url && pageAddress(mark.url) === pageAddress(tab?.url));
+  return marks.some((mark) => mark.annotationId && markIds.has(mark.annotationId));
+}
+function showsMarkedPage(tab, page, marks) {
+  return holdsMarks(page, marks) || marks.some((mark) => mark.url && pageAddress(mark.url) === pageAddress(tab?.url));
 }
 function getPublicActivities(activities = []) {
   return activities.filter((activity) => activity?.kind === "tool" && !isInternalToolName(activity.toolName || ""));
@@ -103462,7 +103465,8 @@ ${notice}` : text;
       }
       if (marks) {
         const shown = flattenTabs(await host.snapshotState()).find((entry) => entry.id === tab.id);
-        if (pageAddress(shown?.url) !== pageAddress(tab.url)) return { tab, page, persistedArtifact };
+        const samePage = shown && (pageAddress(shown.url) === pageAddress(tab.url) || holdsMarks((await host.runCommand("capture_state", captureParams))?.page, marks));
+        if (!samePage) return { tab, page, persistedArtifact };
       }
       const now = nowIso();
       const artifact = {

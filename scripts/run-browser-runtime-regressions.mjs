@@ -11403,18 +11403,21 @@ async function assertSavedCopyIsOfAMarkedPage() {
 	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
 	const ARTICLE = "https://example.test/article";
 	// Asks on the article, runs afterMark on the browser once the passage is marked, and returns the saved copies.
-	const ask = async (afterMark, { beforeSave } = {}) => {
+	// noteOn: the answer also puts a note on this tab, after the passage. Tab 14 is opened only during the answer.
+	const ask = async (afterMark, { beforeSave, noteOn, url = ARTICLE } = {}) => {
 		installChromeStorageStub();
 		const tabs = [
-			{ id: 11, windowId: 3, active: true, title: "Article", url: ARTICLE },
+			{ id: 11, windowId: 3, active: true, title: "Article", url },
 			{ id: 12, windowId: 3, active: false, title: "Private mail", url: "https://mail.example.test/#inbox" },
 			{ id: 13, windowId: 3, active: false, title: "Second source", url: "https://example.test/second" },
+			{ id: 21, windowId: 9, active: true, title: "Another window", url: "https://example.test/window" },
 		];
 		const browser = {
 			tab: (id) => tabs.find((tab) => tab.id === id),
-			front: (id) => tabs.forEach((tab) => { tab.active = tab.id === id; }),
+			front: (id) => tabs.forEach((tab) => { if (tab.windowId === browser.tab(id).windowId) tab.active = tab.id === id; }),
+			window: 3,
 			close: (id) => { tabs.splice(tabs.findIndex((tab) => tab.id === id), 1); tabs[0].active = true; },
-			marks: new Map([[11, ["replay-highlight"]]]),
+			marks: new Map([[11, ["replay-highlight"]], [noteOn, ["replay-note"]]]),
 		};
 		const target = (args) => {
 			const tab = typeof args.tabId === "number" ? browser.tab(args.tabId) : tabs.find((entry) => entry.active);
@@ -11429,8 +11432,14 @@ async function assertSavedCopyIsOfAMarkedPage() {
 				const tab = target(args);
 				if (["capture_state", "get_dom", "capture_screenshot"].includes(name)) saving.push({ name, tabId: tab.id, args });
 				if (name === "highlight_text") {
-					await afterMark(browser);
+					if (noteOn === 14) tabs.push({ id: 14, windowId: 3, active: false, title: "Opened later", url: "https://example.test/later" });
+					if (!noteOn) await afterMark(browser);
 					return { tab, annotation: { annotationId: "replay-highlight", matchedText: args.text } };
+				}
+				if (name === "show_note") {
+					const noted = { ...browser.tab(noteOn) };
+					await afterMark(browser);
+					return { tab: noted, note: { annotationId: "replay-note", note: args.note } };
 				}
 				if (name === "capture_state") {
 					return { tab, page: { title: tab.title, url: tab.url, annotations: (browser.marks.get(tab.id) || []).map((annotationId) => ({ annotationId, matchedText: "Alpha" })) } };
@@ -11448,11 +11457,11 @@ async function assertSavedCopyIsOfAMarkedPage() {
 				return { ...await host.runCommand(name, args), tab };
 			},
 			async snapshotState() {
-				return { windows: [{ id: 3, focused: true, tabs: tabs.map((tab) => ({ ...tab })) }] };
+				return { windows: [3, 9].map((id) => ({ id, focused: id === browser.window, tabs: tabs.filter((tab) => tab.windowId === id).map((tab) => ({ ...tab })) })) };
 			},
 		});
-		await runtime.updateSettings({ aiProvider: "onhand-smoke", aiModel: "onhand-smoke-1", aiApiKey: "test", authMode: "api-key" });
-		await runtime.submitPrompt({ prompt: "Highlight Alpha smoke content and answer briefly.", displayPrompt: "saved copy", attachments: [], learningMode: false, targetWindowId: 3 });
+		await runtime.updateSettings({ aiProvider: "onhand-smoke", aiModel: noteOn ? "onhand-smoke-learning-1" : "onhand-smoke-1", aiApiKey: "test", authMode: "api-key" });
+		await runtime.submitPrompt({ prompt: "Highlight Alpha smoke content and answer briefly.", displayPrompt: "saved copy", attachments: [], learningMode: Boolean(noteOn), targetWindowId: 3 });
 		saving.length = 0;
 		await waitForRuntimeCompletion(runtime);
 		const store = getStoredStore();
@@ -11461,7 +11470,7 @@ async function assertSavedCopyIsOfAMarkedPage() {
 		const copies = session.artifactIds.map((id) => kept[id]);
 		assert.equal(Object.keys(kept).length, copies.length, "nothing is stored that the session does not know");
 		assert.equal(session.turns[0].pageActions.filter((action) => action.type === "artifact").length, copies.length);
-		return { copies, saving, inFront: tabs.find((tab) => tab.active)?.id, title: copies[0]?.tab?.title, html: copies[0]?.outerHTML, picture: copies[0]?.screenshotDataUrl };
+		return { copies, saving, inFront: tabs.find((tab) => tab.active)?.id, tabId: copies[0]?.tab?.id, title: copies[0]?.tab?.title, html: copies[0]?.outerHTML, picture: copies[0]?.screenshotDataUrl };
 	};
 
 	const stays = await ask(() => {});
@@ -11487,14 +11496,41 @@ async function assertSavedCopyIsOfAMarkedPage() {
 	const otherView = await ask((browser) => { browser.tab(11).url = `${ARTICLE}#inbox/2`; browser.marks.clear(); });
 	assert.equal(otherView.copies.length, 0, "another view of an app is another page");
 
-	const leaving = await ask(() => {}, { beforeSave: (browser) => Object.assign(browser.tab(11), { title: "Next page", url: "https://example.test/next" }) });
+	const leaving = await ask(() => {}, { beforeSave: (browser) => { Object.assign(browser.tab(11), { title: "Next page", url: "https://example.test/next" }); browser.marks.clear(); } });
 	assert.equal(leaving.copies.length, 0, "a link followed while the copy is taken: there is no copy");
+
+	const closing = await ask(() => {}, { beforeSave: (browser) => browser.close(11) });
+	assert.equal(closing.copies.length, 0, "the tab closed while the copy is taken: there is no copy");
+
+	const scrolling = await ask(() => {}, { beforeSave: (browser) => { browser.tab(11).url = `${ARTICLE}/part-2?at=2`; } });
+	assert.deepEqual([scrolling.copies.length, scrolling.title, Boolean(scrolling.picture)], [1, "Article", true], "a site that changes its own address while the copy is taken still holds the marks");
 
 	const ownAddress = await ask((browser) => { browser.tab(11).url = `${ARTICLE}?part=2`; });
 	assert.equal(ownAddress.copies.length, 1, "a site that changes its own address still holds the marks");
 
 	const reloaded = await ask((browser) => { browser.tab(11).url = `${ARTICLE}#methods`; browser.marks.clear(); });
 	assert.equal(reloaded.copies.length, 1, "a page that lost its marks at the same address is still the page");
+
+	const viewer = (page) => `chrome-extension://onhand-test/pdf-viewer.html?url=${encodeURIComponent("https://example.test/paper.pdf")}&page=${page}`;
+	const otherPdfPage = await ask((browser) => { browser.tab(11).url = viewer(5); browser.marks.clear(); }, { url: viewer(1) });
+	assert.equal(otherPdfPage.copies.length, 1, "another page in view in the PDF viewer is still the same PDF");
+
+	const both = await ask(() => {}, { noteOn: 13 });
+	assert.deepEqual([both.copies.length, both.tabId, Boolean(both.picture)], [1, 11, true], "two pages were marked: one copy, of the one in front");
+
+	for (const noteOn of [13, 14]) {
+		const lastMarked = await ask((browser) => browser.front(12), { noteOn });
+		assert.deepEqual([lastMarked.copies.length, lastMarked.tabId, lastMarked.picture], [1, noteOn, null], `neither is in front: the one marked last, tab ${noteOn}`);
+	}
+
+	const lastGone = await ask((browser) => { browser.front(12); browser.tab(13).url = "https://example.test/next"; browser.marks.delete(13); }, { noteOn: 13 });
+	assert.deepEqual([lastGone.copies.length, lastGone.tabId], [1, 11], "that one shows another page by now: the other marked page");
+
+	const sameAddress = await ask((browser) => { browser.front(12); browser.tab(13).url = ARTICLE; browser.marks.delete(13); }, { noteOn: 13 });
+	assert.deepEqual([sameAddress.copies.length, sameAddress.tabId], [1, 11], "a tab counts by its own marks, not by those of another tab");
+
+	const otherWindow = await ask((browser) => { browser.window = 9; }, { noteOn: 21 });
+	assert.deepEqual([otherWindow.copies.length, otherWindow.tabId], [1, 11], "in front means in the window the question was asked in");
 }
 
 // Of several marked pages, the one in front is saved, else the one marked last.

@@ -16929,10 +16929,14 @@ function markedTabs(state: any, marks: PageAction[], targetWindowId?: number) {
 	return flattenTabs(state).filter((tab: any) => tabIds.includes(tab.id)).sort((a: any, b: any) => rank(b) - rank(a));
 }
 
+function holdsMarks(page: any, marks: PageAction[]) {
+	const markIds = new Set((page?.annotations || []).map((annotation: any) => annotation?.annotationId));
+	return marks.some((mark) => mark.annotationId && markIds.has(mark.annotationId));
+}
+
 // Its marks or its address: a site may change its own address under the marks, and a reload loses the marks.
 function showsMarkedPage(tab: any, page: any, marks: PageAction[]) {
-	const markIds = new Set((page?.annotations || []).map((annotation: any) => annotation?.annotationId));
-	return marks.some((mark) => (mark.annotationId && markIds.has(mark.annotationId)) || (mark.url && pageAddress(mark.url) === pageAddress(tab?.url)));
+	return holdsMarks(page, marks) || marks.some((mark) => mark.url && pageAddress(mark.url) === pageAddress(tab?.url));
 }
 
 function getPublicActivities(activities: UiActivity[] = []) {
@@ -21052,9 +21056,12 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				}
 			}
 			if (marks) {
-				// The reader may have followed a link in the meantime.
+				// The reader may have followed a link in the meantime. A site that only changed its own address
+				// still holds the marks.
 				const shown = flattenTabs(await host.snapshotState()).find((entry: any) => entry.id === tab.id);
-				if (pageAddress(shown?.url) !== pageAddress(tab.url)) return { tab, page, persistedArtifact };
+				const samePage = shown && (pageAddress(shown.url) === pageAddress(tab.url)
+					|| holdsMarks((await host.runCommand("capture_state", captureParams))?.page, marks));
+				if (!samePage) return { tab, page, persistedArtifact };
 			}
 			const now = nowIso();
 			const artifact: BrowserArtifact = {
