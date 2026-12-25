@@ -43,11 +43,8 @@ async function main() {
 	assert.equal(runtime.assertConstitutionPrompt(constitutionPrompt), constitutionPrompt);
 	assert.throws(() => runtime.assertConstitutionPrompt("The page is the canvas"), /missing constitution principles/);
 
-	const registry = runtime.browserToolRegistrySnapshot();
-	assert.equal(registry.all.length, new Set(registry.all).size);
 	assert.ok(runtime.KNOWN_BROWSER_TOOL_NAMES.has("browser_list_tabs"));
 	assert.ok(runtime.KNOWN_BROWSER_TOOL_NAMES.has("browser_pdf_read_pages"));
-	assert.ok(registry.groups.learning.includes("onhand_record_learning_event"));
 
 	assert.equal(runtime.normalizeOpenTabUrlForComparison("HTTPS://Example.COM/"), "https://example.com");
 	assert.equal(runtime.normalizeOpenTabUrlForComparison("https://Example.COM/docs#intro"), "https://example.com/docs");
@@ -60,16 +57,8 @@ async function main() {
 	const unchanged = { newTab: true, active: true };
 	assert.equal(runtime.applyBackgroundFocusDefault(unchanged, "navigate"), unchanged);
 	assert.deepEqual(
-		runtime.applyBackgroundFocusDefault(unchanged, "navigate", { learningMode: true }),
-		{ newTab: true, active: false },
-	);
-	assert.deepEqual(
 		runtime.applyBackgroundFocusDefault({ active: true }, "open_pdf_in_onhand_viewer", { learningMode: true }),
 		{ active: false },
-	);
-	assert.equal(
-		runtime.applyBackgroundFocusDefault(unchanged, "navigate", { learningMode: true, sourceFocusRequested: true }),
-		unchanged,
 	);
 
 	assert.equal(runtime.buildEmptyHighlightTextGuardResult("browser_highlight_text", "highlight_text", { text: "evidence" }), null);

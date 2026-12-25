@@ -77358,12 +77358,8 @@ __export(value_exports, {
 // packages/browser-extension/src/typebox-compile-shim.ts
 function Compile(schema) {
   return {
-    Code: () => "",
     Check: (value) => value_exports.Check(schema, value),
-    Errors: (value) => value_exports.Errors(schema, value),
-    Decode: (value) => value_exports.Decode(schema, value),
-    Encode: (value) => value_exports.Encode(schema, value),
-    Parse: (value) => value_exports.Parse(schema, value)
+    Errors: (value) => value_exports.Errors(schema, value)
   };
 }
 
@@ -87361,23 +87357,14 @@ function assertConstitutionPrompt(prompt) {
 var MARK_POLICY = {
   /** Advisory highlight budget for broad teach/review/summarize prompts. */
   teachBudgetPhrase: "typically three to six",
-  /** Note shape: length and character budget. */
   noteShapePhrase: "one to two sentences, under 280 characters",
-  /** What an interpretive note does. */
   noteJobPhrase: "naming its role or explaining the hard step",
-  /** Note title shape: what the short line above a note says. */
   noteTitlePhrase: "two to four words saying what this note is about, specific to its passage and in the note's language",
-  /** The per-note title rule: every note is headed by its own subject. */
   noteTitles: `Give every note a title (two to four words saying what this note is about, specific to its passage and in the note's language), so a reader can tell the notes on a page apart at a glance; a generic title such as "Note", "Key point" or "Core idea" tells them nothing. Do not repeat the title at the start of the note.`,
-  /** The per-interpretive-mark note rule (v3.0: marks carry the depth). */
   perMarkNotes: "Give each interpretive highlight a short note (one to two sentences, under 280 characters) naming its role or explaining the hard step; do not paraphrase the highlight, and skip notes on purely confirmatory marks.",
-  /** Where the depth lives (v3.0). */
   notesCarryTheDepth: "The notes carry the depth: put the explanation on the mark it belongs to, and keep the chat to the verdict and the synthesis across marks.",
-  /** Comparison mark treatment: a support highlight and note per side. */
   comparisonMarks: "For compare/contrast prompts, usually create two concise source highlights, one for each side, each with a short note on its side of the difference; add at most one direct contrast/conclusion highlight when the page states it.",
-  /** Weak-anchor ban shared by every marker surface. */
   noHeadingMarkers: "Do not use the page title, course title, reading list, or a generic heading as a source marker.",
-  /** Sidebar table policy (v3.0: the blanket ban narrowed to non-comparisons). */
   sidebarTables: "Use a small Markdown table only when the user asks for one or a genuine multi-dimension comparison reads better as a grid; otherwise use compact labeled bullets. Do not use horizontal rules like --- as section separators."
 };
 
@@ -87876,6 +87863,7 @@ function buildEmptyHighlightTextGuardResult(toolName2, commandName, params) {
 }
 
 // packages/browser-extension/src/browser-runtime.ts
+var STAY_AWAKE_MS = 2e4;
 var TOOL_TRACE_RESULT_SUMMARY_MAX_CHARS = 2e4;
 var STORAGE_KEY = "onhandBrowserRuntime";
 var ARTIFACTS_STORAGE_KEY = "onhandBrowserArtifacts";
@@ -88109,7 +88097,6 @@ var SUPPORTED_API_PROVIDERS = {
     defaultModel: OPENAI_API_MODEL,
     keyLabel: "OpenAI platform API key",
     keyPlaceholder: "sk-...",
-    keyPrefix: "sk-",
     realtime: true
   },
   [ANTHROPIC_API_PROVIDER]: {
@@ -88118,7 +88105,6 @@ var SUPPORTED_API_PROVIDERS = {
     defaultModel: ANTHROPIC_API_MODEL,
     keyLabel: "Anthropic API key",
     keyPlaceholder: "sk-ant-...",
-    keyPrefix: "sk-ant-",
     realtime: false
   },
   [GOOGLE_API_PROVIDER]: {
@@ -88127,7 +88113,6 @@ var SUPPORTED_API_PROVIDERS = {
     defaultModel: GOOGLE_API_MODEL,
     keyLabel: "Gemini API key",
     keyPlaceholder: "AIza...",
-    keyPrefix: "AIza",
     realtime: false
   },
   [OPENROUTER_API_PROVIDER]: {
@@ -88136,7 +88121,6 @@ var SUPPORTED_API_PROVIDERS = {
     defaultModel: OPENROUTER_API_MODEL,
     keyLabel: "OpenRouter API key",
     keyPlaceholder: "sk-or-...",
-    keyPrefix: "sk-or-",
     realtime: false
   },
   [ONHAND_FREE_PROVIDER]: {
@@ -88733,7 +88717,6 @@ var PREINVENTORY_PLANNED_TAB_ID_COMMANDS = /* @__PURE__ */ new Set([
 var WORKSPACE_TRUST_EXEMPT_FOCUS_COMMANDS = /* @__PURE__ */ new Set(["navigate", "activate_tab"]);
 function shouldPreserveTrustedWorkspaceTabId(commandName, tabId, request2) {
   if (typeof tabId !== "number" || !Number.isFinite(tabId)) return false;
-  if (commandName === "open_pdf_in_onhand_viewer" && sourceTabWasOpenedByRequest(request2, tabId)) return true;
   if (!WORKSPACE_TRUST_EXEMPT_FOCUS_COMMANDS.has(commandName) && workspaceTabWasOpenedByRequest(request2, tabId)) return true;
   if (!PREINVENTORY_PLANNED_TAB_ID_COMMANDS.has(commandName)) return false;
   return (Array.isArray(request2?.learningResearchPlan?.candidateTabIds) ? request2.learningResearchPlan.candidateTabIds : []).some((candidateTabId) => Number(candidateTabId) === tabId);
@@ -90269,8 +90252,10 @@ async function buildFreeTierModel() {
 }
 var FREE_TIER_PACK_MIN_CHARS = 2e3;
 var freeTierPacking = "untried";
+var freeTierPackingDoubted = false;
+var freeTierPlainTurn = "";
 async function refusedPackedBody(response) {
-  if (response.status === 415) return true;
+  if (response.status === 415 || await answeredOnTheWay(response)) return true;
   if (response.status !== 400) return false;
   const data = await response.clone().json().catch(() => null);
   return data?.error?.message === "Request body must be JSON.";
@@ -90307,13 +90292,25 @@ async function refusedFixedTexts(response) {
   const error2 = (await response.clone().json().catch(() => null))?.error;
   return error2?.code === "unknown_fixed_text" || String(error2?.message || "").startsWith("The free tier serves ");
 }
-async function fetchFreeTierPacked(input, init2 = {}, send = fetch) {
+async function answeredOnTheWay(response) {
+  if (/^text\/html\b/i.test(response.headers.get("Content-Type") || "")) return true;
+  return !response.ok && !(await response.clone().json().catch(() => null))?.error?.message;
+}
+async function fetchFreeTierPacked(input, init2 = {}, send = fetch, callSignal) {
   const json2 = init2.body;
-  if (freeTierPacking === "no" || typeof json2 !== "string" || json2.length < FREE_TIER_PACK_MIN_CHARS) return await send(input, init2);
-  if (freeTierPacking === "doubtful") {
-    freeTierPacking = "untried";
-    const response2 = await send(input, init2);
-    freeTierPacking = "no";
+  const turn = new Headers(init2.headers).get(ONHAND_FREE_TURN_ID_HEADER) || "";
+  if (freeTierPacking === "no" || typeof json2 !== "string" || json2.length < FREE_TIER_PACK_MIN_CHARS || turn && turn === freeTierPlainTurn) return await send(input, init2);
+  const cutShort = () => Boolean(init2.signal?.aborted) && callSignal?.reason !== MODEL_CALL_WENT_SILENT;
+  if (freeTierPackingDoubted) {
+    const response2 = await send(input, init2).catch((error2) => {
+      if (!cutShort()) freeTierPackingDoubted = false;
+      throw error2;
+    });
+    if (freeTierPackingDoubted && !await answeredOnTheWay(response2)) {
+      if (freeTierPacking === "yes") freeTierPlainTurn = turn;
+      freeTierPacking = freeTierPacking === "yes" ? "untried" : "no";
+    }
+    freeTierPackingDoubted = false;
     return response2;
   }
   const sendPacked = async (text) => {
@@ -90321,7 +90318,7 @@ async function fetchFreeTierPacked(input, init2 = {}, send = fetch) {
     const headers = new Headers(init2.headers);
     headers.set("Content-Encoding", "gzip");
     return await send(input, { ...init2, headers, body: packed }).catch((error2) => {
-      if (freeTierPacking === "untried" && !init2.signal?.aborted) freeTierPacking = "doubtful";
+      if (!cutShort()) freeTierPackingDoubted = true;
       throw error2;
     });
   };
@@ -90333,9 +90330,18 @@ async function fetchFreeTierPacked(input, init2 = {}, send = fetch) {
   }
   const offered = response.headers.get(FIXED_TEXTS_HEADER);
   if (offered) freeTierFixedTexts = new Set(offered.split(","));
-  const refused = await refusedPackedBody(response);
-  freeTierPacking = refused ? "no" : "yes";
-  return refused ? await send(input, init2) : response;
+  if (response.status >= 500 && await answeredOnTheWay(response)) {
+    freeTierPackingDoubted = true;
+    return response;
+  }
+  if (!await refusedPackedBody(response)) {
+    freeTierPacking = "yes";
+    freeTierPackingDoubted = false;
+    return response;
+  }
+  response = await send(input, init2);
+  if (!await answeredOnTheWay(response)) freeTierPacking = "no";
+  return response;
 }
 async function readReviewSnoozes() {
   const stored = await chrome.storage.local.get({ [REVIEW_SNOOZE_STORAGE_KEY]: {} });
@@ -90493,17 +90499,6 @@ function summarizeApiKeyProviders(settings2) {
     };
   });
 }
-function validateProviderApiKey(providerId, apiKey) {
-  const provider2 = getSupportedApiProvider(providerId);
-  if (!provider2) return { ok: false, error: `Unsupported provider: ${providerId || "(blank)"}` };
-  if (provider2.keyless) return { ok: true, providerId, providerName: provider2.name };
-  const key = String(apiKey || "").trim();
-  if (!key) return { ok: false, error: `${provider2.name} API key is missing.` };
-  if (provider2.keyPrefix && !key.startsWith(provider2.keyPrefix)) {
-    return { ok: false, error: `${provider2.name} API key should start with ${provider2.keyPrefix}.` };
-  }
-  return { ok: true, providerId, providerName: provider2.name };
-}
 function getProviderModelOptions(providerId) {
   if (providerId === ONHAND_FREE_PROVIDER) {
     return [
@@ -90518,30 +90513,23 @@ function getProviderModelOptions(providerId) {
       }
     ];
   }
-  const isApiProvider = Boolean(getSupportedApiProvider(providerId));
-  const isOAuthProvider = isBrowserOAuthProvider(providerId);
-  if (!isApiProvider && !isOAuthProvider) return [];
-  try {
-    const catalogModels = getModels(providerId);
-    const models = providerId === OPENAI_CODEX_PROVIDER ? [
-      ...OPENAI_CODEX_ADDITIONAL_MODELS,
-      ...catalogModels.filter(
-        (model2) => !RETIRED_OPENAI_CODEX_MODELS.has(model2?.id) && !OPENAI_CODEX_ADDITIONAL_MODELS.some((additional) => additional.id === model2?.id)
-      )
-    ] : catalogModels;
-    return models.filter((model2) => model2?.input?.includes?.("text")).filter((model2) => providerId !== ANTHROPIC_API_PROVIDER || !RETIRED_ANTHROPIC_API_MODELS.has(model2.id)).filter((model2) => providerId !== OPENROUTER_API_PROVIDER || /^deepseek\/deepseek-v4-(flash|pro)$/.test(model2.id)).map((model2) => ({
-      id: model2.id,
-      name: model2.name || model2.id,
-      api: model2.api,
-      input: Array.isArray(model2.input) ? model2.input : [],
-      tools: ["openai-responses", "openai-completions", "openai-codex-responses", "anthropic-messages", "google-generative-ai"].includes(model2.api),
-      structuredOutput: ["openai-responses", "openai-codex-responses", "anthropic-messages", "google-generative-ai"].includes(model2.api),
-      realtime: providerId === OPENAI_API_PROVIDER && /realtime/i.test(model2.id),
-      ...providerId === OPENAI_CODEX_PROVIDER ? { speeds: codexSpeedsForModel(model2.id) } : {}
-    })).slice(0, 80);
-  } catch {
-    return [];
-  }
+  const catalogModels = getModels(providerId);
+  const models = providerId === OPENAI_CODEX_PROVIDER ? [
+    ...OPENAI_CODEX_ADDITIONAL_MODELS,
+    ...catalogModels.filter(
+      (model2) => !RETIRED_OPENAI_CODEX_MODELS.has(model2?.id) && !OPENAI_CODEX_ADDITIONAL_MODELS.some((additional) => additional.id === model2?.id)
+    )
+  ] : catalogModels;
+  return models.filter((model2) => model2?.input?.includes?.("text")).filter((model2) => providerId !== ANTHROPIC_API_PROVIDER || !RETIRED_ANTHROPIC_API_MODELS.has(model2.id)).filter((model2) => providerId !== OPENROUTER_API_PROVIDER || /^deepseek\/deepseek-v4-(flash|pro)$/.test(model2.id)).map((model2) => ({
+    id: model2.id,
+    name: model2.name || model2.id,
+    api: model2.api,
+    input: Array.isArray(model2.input) ? model2.input : [],
+    tools: ["openai-responses", "openai-completions", "openai-codex-responses", "anthropic-messages", "google-generative-ai"].includes(model2.api),
+    structuredOutput: ["openai-responses", "openai-codex-responses", "anthropic-messages", "google-generative-ai"].includes(model2.api),
+    realtime: providerId === OPENAI_API_PROVIDER && /realtime/i.test(model2.id),
+    ...providerId === OPENAI_CODEX_PROVIDER ? { speeds: codexSpeedsForModel(model2.id) } : {}
+  })).slice(0, 80);
 }
 function normalizeOAuthCredentials(value) {
   if (!value || typeof value !== "object") return {};
@@ -91281,6 +91269,25 @@ async function listBrowserArtifacts(params = {}) {
   }
   return Object.values(await readFallbackArtifacts()).filter(matches).sort((left, right) => String(right.createdAt || "").localeCompare(String(left.createdAt || ""))).slice(0, limit3);
 }
+var SAVED_PICTURE_MAX_EDGE_PX = 800;
+var SAVED_PICTURE_QUALITY = 0.75;
+async function smallSavedPicture(dataUrl) {
+  let image = null;
+  try {
+    image = await loadImageForFreeTierCompression(dataUrl);
+    const size = scaledImageDimensions(image?.width, image?.height, SAVED_PICTURE_MAX_EDGE_PX);
+    if (!size) return dataUrl;
+    for (const type of ["image/webp", "image/jpeg"]) {
+      const small = await encodeImageAsDataUrl(image, size.width, size.height, SAVED_PICTURE_QUALITY, type);
+      if (small.startsWith(`data:${type};`) && small.length < dataUrl.length) return small;
+    }
+    return dataUrl;
+  } catch {
+    return dataUrl;
+  } finally {
+    image?.close?.();
+  }
+}
 function artifactSummary(artifact) {
   return {
     artifactId: artifact.id,
@@ -91302,12 +91309,9 @@ function artifactReplayAnnotations(artifact) {
     const note = annotation.note && typeof annotation.note === "object" ? annotation.note : null;
     return {
       annotationId: String(annotation.annotationId || `artifact-${artifact.id}-${index}`),
-      kind: String(annotation.kind || "annotation"),
       matchedText: compactActionText(annotation.matchedText || annotation.text || ""),
       noteText: note ? compactActionText(note.text || "") : "",
       noteLabel: note ? compactActionText(note.label || "Onhand") : "",
-      rect: annotation.rect || null,
-      noteRect: note?.rect || null,
       container: annotation.container || null,
       ...annotation.pdfAnchor ? { pdfAnchor: annotation.pdfAnchor } : {},
       ...annotation.anchor ? { anchor: annotation.anchor } : {}
@@ -91322,13 +91326,8 @@ function replayArtifactSummary(artifact) {
     page: {
       title: artifact.page?.title || artifact.tab?.title || "",
       url: artifact.page?.url || artifact.tab?.url || "",
-      capturedAt: artifact.page?.capturedAt || null,
-      scrollX: typeof artifact.page?.scrollX === "number" ? artifact.page.scrollX : null,
-      scrollY: typeof artifact.page?.scrollY === "number" ? artifact.page.scrollY : null,
-      viewport: artifact.page?.viewport || null,
-      annotationCount: summary.annotationCount
+      capturedAt: artifact.page?.capturedAt || null
     },
-    tab: artifact.tab || null,
     annotations: artifactReplayAnnotations(artifact)
   };
 }
@@ -91349,7 +91348,6 @@ function summarizeRestoredArtifact(result) {
     tabId: typeof tab?.id === "number" ? tab.id : null,
     title: artifact?.page?.title || artifact?.tab?.title || tab?.title || "",
     url: artifact?.page?.url || artifact?.tab?.url || tab?.url || "",
-    restoredCount: Number(result?.restoredAnnotations || 0),
     restoredAnnotations: Number(result?.restoredAnnotations || 0),
     recoveredAnnotations: Number(result?.recoveredAnnotations || 0),
     restoredNotes: Number(result?.restoredNotes || 0),
@@ -91375,7 +91373,6 @@ function coalesceRestoredPagesByTab(pages) {
       continue;
     }
     existing.restoredAnnotations = Number(existing.restoredAnnotations || 0) + Number(page.restoredAnnotations || 0);
-    existing.restoredCount = existing.restoredAnnotations;
     existing.recoveredAnnotations = Number(existing.recoveredAnnotations || 0) + Number(page.recoveredAnnotations || 0);
     existing.restoredNotes = Number(existing.restoredNotes || 0) + Number(page.restoredNotes || 0);
     existing.failures = [...existing.failures || [], ...page.failures || []];
@@ -92080,12 +92077,10 @@ function joinAssistantTextBlocks(blocks = []) {
   return texts.filter((text, index) => !texts.slice(index + 1).some((later) => squash(later).startsWith(squash(text)))).join("\n\n").trim();
 }
 function startAssistantDraftMessage(request2) {
-  if (!request2 || typeof request2 !== "object") return;
   const blocks = Array.isArray(request2.replyBlocks) ? request2.replyBlocks : [];
   request2.replyMessageBase = blocks.length ? Math.max(...blocks.map((block) => normalizeAssistantTextBlockIndex(block?.contentIndex))) + 1 : 0;
 }
 function ensureAssistantDraftTextBlock(request2, contentIndex) {
-  if (!request2 || typeof request2 !== "object") return null;
   const index = normalizeAssistantTextBlockIndex(contentIndex, Array.isArray(request2.replyBlocks) ? request2.replyBlocks.length : 0) + normalizeAssistantTextBlockIndex(request2.replyMessageBase);
   if (!Array.isArray(request2.replyBlocks)) request2.replyBlocks = [];
   let block = request2.replyBlocks.find((candidate) => candidate?.contentIndex === index);
@@ -92097,13 +92092,11 @@ function ensureAssistantDraftTextBlock(request2, contentIndex) {
 }
 function appendAssistantDraftTextDelta(request2, event) {
   const block = ensureAssistantDraftTextBlock(request2, event?.contentIndex);
-  if (!block) return "";
   block.text += String(event?.delta || "");
   request2.reply = joinAssistantTextBlocks(request2.replyBlocks);
   return request2.reply;
 }
 function resetAssistantDraftText(request2) {
-  if (!request2 || typeof request2 !== "object") return "";
   request2.reply = "";
   request2.replyBlocks = [];
   request2.replyMessageBase = 0;
@@ -92501,7 +92494,6 @@ function buildLearningWorkspaceEvidenceFallbackReply(request2) {
   ].join("\n\n");
 }
 function isFinalizeGateEligibleRequest(request2) {
-  if (!request2) return false;
   if (promptForbidsPageChanges(request2.displayPrompt)) return false;
   const markerPromptText = normalizePageSourcePromptText(request2.displayPrompt);
   return promptAsksForPageAnchors(markerPromptText) || promptAsksForTeachingPageSourceMarker(request2.displayPrompt) || promptAsksForVisualMechanism(request2.displayPrompt) || promptAsksForStructuredPageSourceMarker(request2.displayPrompt) || promptAsksForMarkupPass(request2.displayPrompt) || promptAsksForExternalBrowsing(markerPromptText) || promptAsksForLinkedPageNavigation(markerPromptText) || promptAsksForCitedSource(request2.displayPrompt);
@@ -92718,7 +92710,7 @@ function buildPageSourceMarkerRetryPrompt(request2, assistantText) {
     MARK_POLICY.noHeadingMarkers
   ].join(" ") : `Before answering, call browser_highlight_text with a short exact visible/readable explanatory span for each central concept the final answer rests on \u2014 one for a simple answer, ${MARK_POLICY.teachBudgetPhrase} for a broad teaching/review answer. ${MARK_POLICY.noHeadingMarkers} Prefer the central definition, mechanism, or conclusion over a motivation-only contrast. If the final answer mentions both motivation and mechanism, anchor the mechanism or compact the answer to the highlighted motivation.`;
   const pageTraceText = traces.filter((trace) => trace?.state === "complete" && ["browser_extract_content", "browser_get_visible_text"].includes(trace.toolName)).map((trace) => `${trace.toolName}:
-${truncateStructuredText(String(trace.resultSummary || ""), 2400)}`).filter(Boolean).join("\n\n");
+${truncateStructuredText(String(trace.resultSummary || ""), 2400)}`).join("\n\n");
   return [
     markerInstruction,
     highlightInstruction,
@@ -92871,7 +92863,7 @@ function assessManagedAnswerGrounding(request2, reply) {
 function buildPdfAnchorRetryPrompt(request2, assistantText) {
   const traces = Array.isArray(request2?.toolTraces) ? request2.toolTraces : [];
   const pdfTraceText = traces.filter((trace) => trace?.state === "complete" && ["browser_pdf_search", "browser_pdf_read_pages", "browser_pdf_jump_to_page"].includes(trace.toolName)).map((trace) => `${trace.toolName}:
-${truncateStructuredText(String(trace.resultSummary || ""), 2400)}`).filter(Boolean).join("\n\n");
+${truncateStructuredText(String(trace.resultSummary || ""), 2400)}`).join("\n\n");
   const marked = /* @__PURE__ */ new Set();
   const marks = traces.filter(isCompletedSourceHighlightTrace).map((trace) => {
     const annotationId = markerGateAnnotationId(trace);
@@ -93133,10 +93125,10 @@ var GENERIC_ENTITY_STOPWORDS = /* @__PURE__ */ new Set([
   "with"
 ]);
 function normalizeEntityText(value) {
-  return String(value || "").toLowerCase().normalize("NFKD").replace(/[̀-ͯ]/g, "").replace(/[^\p{L}\p{M}\p{N}]+/gu, " ").replace(/\s+/g, " ").trim();
+  return String(value || "").toLowerCase().normalize("NFKD").replace(/[̀-ͯ]/g, "").replace(/[^\p{L}\p{M}\p{N}]+/gu, " ").trim();
 }
 function entityWords(value) {
-  return normalizeEntityText(value).split(/\s+/).map((word) => word.trim()).filter((word) => word.length >= 3 && !GENERIC_ENTITY_STOPWORDS.has(word));
+  return normalizeEntityText(value).split(/\s+/).filter((word) => word.length >= 3 && !GENERIC_ENTITY_STOPWORDS.has(word));
 }
 function compactEntity(value) {
   return entityWords(value).join(" ");
@@ -93616,26 +93608,22 @@ function queueBlankReplyRetry(agent, prompt, onError, signal) {
     return true;
   };
   if (cancelled()) return;
-  if (typeof agent.followUp === "function" && typeof agent.waitForIdle === "function" && typeof agent.continue === "function") {
-    agent.followUp({
-      role: "user",
-      content: [{ type: "text", text: prompt }],
-      timestamp: Date.now()
-    });
-    void agent.waitForIdle().then(
-      () => {
-        if (cancelled()) return;
-        void agent.continue().catch((retryError) => {
-          onError(retryError instanceof Error ? retryError : new Error(String(retryError)));
-        });
-      },
-      (retryError) => {
+  agent.followUp({
+    role: "user",
+    content: [{ type: "text", text: prompt }],
+    timestamp: Date.now()
+  });
+  void agent.waitForIdle().then(
+    () => {
+      if (cancelled()) return;
+      void agent.continue().catch((retryError) => {
         onError(retryError instanceof Error ? retryError : new Error(String(retryError)));
-      }
-    );
-    return;
-  }
-  void agent.prompt(prompt).catch((retryError) => onError(retryError instanceof Error ? retryError : new Error(String(retryError))));
+      });
+    },
+    (retryError) => {
+      onError(retryError instanceof Error ? retryError : new Error(String(retryError)));
+    }
+  );
 }
 function buildSessionTitleFromPrompt(prompt) {
   const cleaned = String(prompt || "").replace(/\s+/g, " ").trim().replace(/^['"`]+|['"`]+$/g, "").replace(/[?.!]+$/g, "") || "New session";
@@ -93712,7 +93700,7 @@ function promptKeywordsForPriorPageContext(prompt) {
 }
 function promptReferencesPriorPageContext(prompt) {
   const text = String(prompt || "").toLowerCase();
-  return /\b(?:using|from|based on|with)\s+(?:the\s+)?(?:same|previous|prior|earlier|above)\s+(?:page|document|doc|article|paper|source|context|extract|lecture|notes?)\b/.test(text) || /\b(?:same|previous|prior|earlier|above)\s+(?:page|document|doc|article|paper|source|context|extract|lecture|notes?)\b/.test(text);
+  return /\b(?:same|previous|prior|earlier|above)\s+(?:page|document|doc|article|paper|source|context|extract|lecture|notes?)\b/.test(text);
 }
 function promptNeedsExactReadableContext(prompt) {
   return /\b(?:exact|verbatim|quote|quoted|formula|equation|symbol|notation|math|sinusoidal|sine|cosine|table|tables|row|rows|column|columns|tensor|tensors|parameter(?:[-\s]?count)?|parameters?|params?|percent|percentage|value|values)\b|%/i.test(String(prompt || ""));
@@ -93956,19 +93944,6 @@ function buildLearnerStatePromptSummary(rawState, latestPrompt = "") {
   return lines.join("\n");
 }
 var LEARNING_CORPUS_PREFLIGHT_DEADLINE_MS = 12e3;
-var LEARNING_RESEARCH_FORCE_TOOL_NAMES = [
-  "browser_list_tabs",
-  "browser_get_visible_text",
-  "browser_extract_content",
-  "browser_find_elements",
-  "browser_navigate",
-  "browser_open_pdf_in_onhand_viewer",
-  "browser_search_linked_pdf_corpus",
-  "browser_pdf_search",
-  "browser_pdf_read_pages",
-  "browser_highlight_text",
-  "browser_show_note"
-];
 function parseLearningJsonObject(text) {
   const match2 = String(text || "").match(/\{[\s\S]*\}/);
   if (!match2) return null;
@@ -94021,7 +93996,6 @@ function parseLearningResearchPlan(text, browserContextDetails) {
     queries: compactStringArray(slot?.queries, 8, 180)
   })).filter((slot) => slot.queries.length).slice(0, 8);
   return {
-    problemHelp: parsed.problemHelp === true,
     selectedTextIsTarget: parsed.selectedTextIsTarget === true,
     requiresWorkspaceResearch: parsed.requiresWorkspaceResearch === true,
     target: String(parsed.target || "").replace(/\s+/g, " ").trim().slice(0, 800),
@@ -94076,7 +94050,7 @@ function parseLearningCorpusReranker(text, plan) {
     const id = String(entry?.id || "");
     const slot = slotById.get(id);
     if (!slot) return null;
-    const matches = (Array.isArray(entry.candidateIds) ? entry.candidateIds : []).map((candidateId) => candidateById.get(String(candidateId || ""))).filter((candidate) => candidate && candidate.slotId === id).filter((candidate, index, values) => values.findIndex((value) => value.candidateId === candidate.candidateId) === index).slice(0, 3).map((candidate) => ({ ...candidate, modelSelected: true }));
+    const matches = (Array.isArray(entry.candidateIds) ? entry.candidateIds : []).map((candidateId) => candidateById.get(String(candidateId || ""))).filter((candidate) => candidate && candidate.slotId === id).filter((candidate, index, values) => values.findIndex((value) => value.candidateId === candidate.candidateId) === index).slice(0, 3);
     const requestedCoverage = String(entry?.coverage || "").toLowerCase();
     const coverage = matches.length ? requestedCoverage === "strong" ? "strong" : "partial" : "none";
     return {
@@ -94744,6 +94718,9 @@ async function loadImageForFreeTierCompression(dataUrl) {
   });
 }
 async function encodeImageAsJpegDataUrl(image, width, height, quality) {
+  return await encodeImageAsDataUrl(image, width, height, quality, "image/jpeg");
+}
+async function encodeImageAsDataUrl(image, width, height, quality, type) {
   const canvas = typeof OffscreenCanvas === "function" ? new OffscreenCanvas(width, height) : typeof document !== "undefined" ? document.createElement("canvas") : null;
   if (!canvas) return "";
   canvas.width = width;
@@ -94754,12 +94731,12 @@ async function encodeImageAsJpegDataUrl(image, width, height, quality) {
   context.fillRect(0, 0, width, height);
   context.drawImage(image, 0, 0, width, height);
   if (typeof canvas.convertToBlob === "function") {
-    const blob2 = await canvas.convertToBlob({ type: "image/jpeg", quality });
-    return await blobToDataUrl(blob2, "image/jpeg");
+    const blob2 = await canvas.convertToBlob({ type, quality });
+    return await blobToDataUrl(blob2, type);
   }
   if (typeof canvas.toBlob !== "function") return "";
-  const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", quality));
-  return blob ? await blobToDataUrl(blob, "image/jpeg") : "";
+  const blob = await new Promise((resolve) => canvas.toBlob(resolve, type, quality));
+  return blob ? await blobToDataUrl(blob, type) : "";
 }
 async function compressImageDataUrlForFreeTier(dataUrl) {
   const raw = String(dataUrl || "").trim();
@@ -95032,6 +95009,28 @@ function pickActiveTab(state2, targetWindowId) {
     if (targetWindowTab) return targetWindowTab;
   }
   return tabs.find((tab) => tab.active && tab.windowFocused) || tabs.find((tab) => tab.active) || tabs[0] || null;
+}
+function shownPageAddress(tab) {
+  const address = String(tab?.nextUrl || tab?.url || "");
+  return (onhandPdfViewerSourceUrl(address) || address).replace(/#[^/]*$/, "");
+}
+var ASKED_TAB_CLOSED_MESSAGE = "The tab you asked about was closed before Onhand had read it.";
+function hostAskedOnTab(host, tabId) {
+  return {
+    ...host,
+    runCommand: async (name, args) => {
+      if (name !== "open_pdf_in_onhand_viewer") return await host.runCommand(name, { tabId, ...args });
+      const left = flattenTabs(await host.snapshotState()).some((tab) => tab.id === tabId ? !tab.active : tab.active && tab.windowFocused);
+      const result = await host.runCommand(name, { tabId, ...args, ...left ? { active: false } : {} });
+      tabId = Number(result?.tab?.id) || tabId;
+      return result;
+    },
+    snapshotState: async (args) => {
+      const state2 = await host.snapshotState(args);
+      if (!flattenTabs(state2).some((tab) => tab.id === tabId)) throw new Error(ASKED_TAB_CLOSED_MESSAGE);
+      return { ...state2, windows: state2.windows.map((entry) => ({ ...entry, tabs: (entry.tabs || []).map((tab) => ({ ...tab, active: tab.id === tabId })) })) };
+    }
+  };
 }
 function isPrivilegedUrl(url) {
   return /^(?:chrome|edge|brave|about):\/\//i.test(String(url || ""));
@@ -95418,6 +95417,13 @@ async function renderBrowserContextDetails(host, options = {}) {
       } catch (error2) {
         warning = error2?.message || String(error2);
       }
+      const earlier = options.earlier;
+      if (getSelectionText(earlier?.selection) && earlier?.activeTab?.id === activeTab.id) {
+        if (!selection) selection = { selection: earlier.selection };
+        else if (selection.selection?.viewer === "onhand-pdf-viewer" && !getSelectionText(selection.selection)) {
+          selection = { ...selection, selection: { ...earlier.selection, viewer: "onhand-pdf-viewer" } };
+        }
+      }
       if (!isGoogleDocsDocument) {
         try {
           visible = await runBrowserContextCommand(host, "get_visible_text", {
@@ -95775,9 +95781,6 @@ function inferPdfVisualPageNumberFromPdfHandoffResult(result) {
   }
   return null;
 }
-function shouldCapturePdfPageImageForPrompt(prompt, details) {
-  return Boolean(promptAsksAboutVisualRegion(prompt) && browserContextLooksLikePdf(details));
-}
 function textLooksLikePdfReaderSurface(text) {
   const value = String(text || "");
   if (!value) return false;
@@ -95819,7 +95822,7 @@ function promptReferencesCurrentPageMaterial(text) {
   if (!text) return false;
   const modelIntent = getModelIntentClassificationForPrompt(text);
   if (modelIntent) return modelIntent.pageScoped;
-  return /\b(?:this|the|current|these|those)\s+(?:page|article|lecture|document|doc|reading|section|passage|material|source|slide|deck|paper|comments?|thread|discussion|post|conversation|dashboard|artifact)\b/.test(text) || /\b(?:on|in|from|according to)\s+(?:this|the|current|these|those)\s+(?:page|article|lecture|document|doc|reading|section|passage|material|source|slide|deck|paper|comments?|thread|discussion|post|conversation|dashboard|artifact)\b/.test(text) || /\b(?:page|article|lecture|document|doc|reading|section|passage|material|source|slide|deck|paper|comments?|thread|discussion|post|conversation|dashboard|artifact)\s+(?:says?|covers?|discuss(?:es)?|teach(?:es)?|explains?|mentions?|shows?|derives?|lists?|calls?|notes?)\b/.test(text) || /\bwhat\s+(?:this|the|current|these|those)\s+(?:page|article|lecture|document|doc|reading|section|passage|material|source|slide|deck|paper|comments?|thread|discussion|post|conversation|dashboard|artifact)\s+(?:says?|means?|shows?|covers?|teach(?:es)?|explains?)\b/.test(text) || // In the sidebar the user is looking at a page, so "<content-verb> here"
+  return /\b(?:this|the|current|these|those)\s+(?:page|article|lecture|document|doc|reading|section|passage|material|source|slide|deck|paper|comments?|thread|discussion|post|conversation|dashboard|artifact)\b/.test(text) || /\b(?:page|article|lecture|document|doc|reading|section|passage|material|source|slide|deck|paper|comments?|thread|discussion|post|conversation|dashboard|artifact)\s+(?:says?|covers?|discuss(?:es)?|teach(?:es)?|explains?|mentions?|shows?|derives?|lists?|calls?|notes?)\b/.test(text) || // In the sidebar the user is looking at a page, so "<content-verb> here"
   // refers to the open document: "...described here", "...covered here",
   // "...shown here". Without this, natural page-scoped asks that say "here"
   // instead of "on this page" fall through the regex router (classifier off)
@@ -95955,12 +95958,7 @@ function promptAsksForCrossTabComparison(prompt) {
 function promptAllowsPageSourceHighlights(prompt) {
   const text = normalizePageSourcePromptText(prompt);
   if (!text || promptForbidsPageChanges(prompt)) return false;
-  return promptAsksForPageAnchors(text) || promptAsksForTeachingPageSourceMarker(prompt) || promptAsksForStructuredPageSourceMarker(prompt) || // Grant highlight/note tools for single-page comparisons too. The model
-  // classifier separates comparison from enumerable coverage, so the
-  // structured predicate above no longer covers a classified comparison —
-  // yet promptRequiresPageSourceMarker() still demands markers for it, so
-  // without this the retry asks for tools the agent was never given.
-  promptAsksForSinglePageComparison(prompt) || promptAsksForMarkupPass(prompt) || promptAsksForCrossTabComparison(prompt) || promptAsksForExternalBrowsing(text) || promptAsksForLinkedPageNavigation(text) || // A check against another source, or a deeper one, is shown by a mark there.
+  return promptAsksForPageAnchors(text) || promptAsksForTeachingPageSourceMarker(prompt) || promptAsksForStructuredPageSourceMarker(prompt) || promptAsksForSinglePageComparison(prompt) || promptAsksForMarkupPass(prompt) || promptAsksForCrossTabComparison(prompt) || promptAsksForExternalBrowsing(text) || promptAsksForLinkedPageNavigation(text) || // A check against another source, or a deeper one, is shown by a mark there.
   promptAsksToCheckTruth(prompt) || promptAsksForMoreDepth(prompt);
 }
 function promptRequiresPageSourceMarker(prompt) {
@@ -96147,139 +96145,6 @@ function parseJsonObject(value) {
 }
 function compactInternalText(value, maxLength = 240) {
   return truncate2(String(value || "").replace(/\s+/g, " ").trim(), maxLength);
-}
-function firstSentenceLike(value, maxLength = 220) {
-  const text = compactInternalText(value, maxLength);
-  if (!text) return "";
-  const match2 = text.match(/^(.+?[.!?])(?:\s|$)/);
-  return compactInternalText(match2 ? match2[1] : text, maxLength);
-}
-function normalizePlannerAnchorCandidateText(value) {
-  return String(value || "").replace(/\r\n?/g, "\n").replace(/^\s*\[[^\]]{1,40}\]\s*/u, "").replace(/^\s*(?:[-*•]|\d+[.)])\s+/u, "").replace(/^\s{0,3}#{1,6}\s+/u, "").replace(/\s+/g, " ").trim();
-}
-function splitPlannerAnchorText(value) {
-  const text = String(value || "").replace(/\r\n?/g, "\n").replace(/[ \t\f\v]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
-  if (!text) return [];
-  const candidates = [];
-  const addCandidate = (candidate) => {
-    const normalized = normalizePlannerAnchorCandidateText(candidate);
-    if (normalized.length < 24 || normalized.length > 320) return;
-    if (/^(active tab|open tabs|visible text snapshot|readable page excerpt|warning):/i.test(normalized)) return;
-    if (!candidates.some((existing) => existing.toLowerCase() === normalized.toLowerCase())) candidates.push(normalized);
-  };
-  for (const block of text.split(/\n+/)) {
-    const normalizedBlock = normalizePlannerAnchorCandidateText(block);
-    if (!normalizedBlock) continue;
-    if (normalizedBlock.length <= 320) {
-      addCandidate(normalizedBlock);
-      continue;
-    }
-    for (const sentence of normalizedBlock.split(/(?<=[.!?])\s+/u)) addCandidate(sentence);
-  }
-  return candidates;
-}
-function questionTokenPhrases(userQuestion) {
-  const tokens = tokenizeLearnerConceptMatchText(userQuestion);
-  const phrases = /* @__PURE__ */ new Set();
-  for (let size = Math.min(5, tokens.length); size >= 2; size--) {
-    for (let index = 0; index + size <= tokens.length; index++) {
-      phrases.add(tokens.slice(index, index + size).join(" "));
-    }
-  }
-  return phrases;
-}
-function scorePlannerAnchorText(text, userQuestion, source = "page_match") {
-  const promptTokens = new Set(tokenizeLearnerConceptMatchText(userQuestion));
-  if (!promptTokens.size) return source === "selection" ? 100 : 0;
-  const normalizedText = normalizeLearnerConceptMatchText(text);
-  const tokens = tokenizeLearnerConceptMatchText(text);
-  const overlap = new Set(tokens.filter((token) => promptTokens.has(token))).size;
-  let score = overlap * 4;
-  for (const phrase of questionTokenPhrases(userQuestion)) {
-    if (normalizedText.includes(phrase)) score += Math.min(20, phrase.split(" ").length * 5);
-  }
-  if (source === "selection") score += 100;
-  if (source === "visible") score -= 1;
-  return score;
-}
-function buildPlannerAnchorCandidates(input) {
-  const candidates = [];
-  const addCandidate = (text, source) => {
-    const normalized = firstSentenceLike(normalizePlannerAnchorCandidateText(text), 260);
-    if (!normalized) return;
-    const score = scorePlannerAnchorText(normalized, input.userQuestion, source);
-    if (source !== "selection" && score < 4) return;
-    const existing = candidates.find((candidate) => candidate.text.toLowerCase() === normalized.toLowerCase());
-    if (existing) {
-      existing.score = Math.max(existing.score, score);
-      if (existing.source !== "selection" && source === "selection") existing.source = source;
-      return;
-    }
-    candidates.push({ text: normalized, source, score });
-  };
-  const selectionText = getSelectionText(input.selection);
-  if (selectionText) addCandidate(selectionText, "selection");
-  const readableText = extractReadableContentText(input.extracted);
-  for (const candidate of splitPlannerAnchorText(readableText)) addCandidate(candidate, "page_match");
-  const visibleText = formatVisibleTextForModel(input.visible, BROWSER_CONTEXT_MAX_CHARS);
-  for (const candidate of splitPlannerAnchorText(visibleText)) addCandidate(candidate, "visible");
-  if (!candidates.length && input.browserContext) {
-    for (const candidate of splitPlannerAnchorText(input.browserContext)) addCandidate(candidate, "page_match");
-  }
-  return candidates.sort((left, right) => right.score - left.score || left.text.length - right.text.length).slice(0, 5);
-}
-function choosePlannerAnchorText(rawAnchorText, fallback) {
-  const candidates = Array.isArray(fallback.anchorCandidates) ? fallback.anchorCandidates : [];
-  const bestCandidate = candidates[0];
-  if (!bestCandidate) return rawAnchorText || pickPlannerFallbackAnchor(fallback.browserContext, fallback.userQuestion) || compactInternalText(fallback.userQuestion, 180);
-  if (!rawAnchorText) return bestCandidate.text;
-  const rawAnchor = compactInternalText(rawAnchorText, 260);
-  const rawLower = rawAnchor.toLowerCase();
-  for (const candidate of candidates) {
-    const candidateLower = candidate.text.toLowerCase();
-    if (rawLower.includes(candidateLower) || candidateLower.includes(rawLower)) {
-      if (candidate.score + 4 >= bestCandidate.score) return rawAnchor;
-      break;
-    }
-  }
-  const rawScore = scorePlannerAnchorText(rawAnchor, fallback.userQuestion, "page_match");
-  if (bestCandidate.score >= 8 && rawScore + 4 < bestCandidate.score) return bestCandidate.text;
-  return rawAnchor;
-}
-function pickPlannerFallbackAnchor(browserContext, userQuestion, anchorCandidates = []) {
-  if (anchorCandidates.length) return anchorCandidates[0].text;
-  const lines = String(browserContext || "").split("\n").map((line) => line.trim()).filter((line) => line.length >= 24 && !/^[-*]?\s*(tab|url|title|visible|selection|captured|browser context)/i.test(line));
-  const promptTokens = new Set(tokenizeLearnerConceptMatchText(userQuestion));
-  const scored = lines.map((line) => {
-    const tokens = tokenizeLearnerConceptMatchText(line);
-    const overlap = tokens.filter((token) => promptTokens.has(token)).length;
-    return { line, score: overlap };
-  }).sort((left, right) => right.score - left.score);
-  return firstSentenceLike(scored[0]?.line || lines[0] || "", 220);
-}
-function normalizePlannerMove(rawValue, fallback) {
-  const raw = parseJsonObject(rawValue);
-  const rawAnchor = raw.anchor && typeof raw.anchor === "object" ? raw.anchor : {};
-  const rawAnchorText = compactInternalText(rawAnchor.text_excerpt || rawAnchor.text || raw.text_excerpt, 260);
-  const anchorText = choosePlannerAnchorText(rawAnchorText, fallback);
-  const voiceScript = compactInternalText(raw.voice_script || raw.question || raw.prompt, 220) || `Looking at the highlighted line, what do you think it is saying in your own words?`;
-  const expectedConcepts = Array.isArray(raw.expected_concepts) ? raw.expected_concepts.map((entry) => compactInternalText(entry, 80)).filter(Boolean).slice(0, 4) : [];
-  return {
-    anchor: {
-      text_excerpt: anchorText,
-      kind: compactInternalText(rawAnchor.kind || "question_anchor", 40) || "question_anchor",
-      note: compactInternalText(rawAnchor.note || raw.note || "Key evidence for this question.", 80)
-    },
-    move_type: compactInternalText(raw.move_type || "prediction_prompt", 40) || "prediction_prompt",
-    voice_script: voiceScript,
-    sidebar_markdown: compactInternalText(raw.sidebar_markdown || `**Your turn:** ${voiceScript}`, 360) || `**Your turn:** ${voiceScript}`,
-    expected_concepts: expectedConcepts.length ? expectedConcepts : ["Page concept"],
-    stuck_fallback: compactInternalText(raw.stuck_fallback || "Focus on the highlighted wording and say what relation it describes.", 180) || "Focus on the highlighted wording.",
-    misconceptions: Array.isArray(raw.misconceptions) ? raw.misconceptions.map((entry) => ({
-      wrong_idea: compactInternalText(entry?.wrong_idea, 120),
-      nudge: compactInternalText(entry?.nudge, 180)
-    })).filter((entry) => entry.wrong_idea || entry.nudge).slice(0, 3) : []
-  };
 }
 function toolResultText(result, maxChars = 5e3) {
   return truncate2(JSON.stringify(result, null, 2), maxChars);
@@ -96806,7 +96671,6 @@ ${nearby}` : "", message].filter(Boolean).join("\n");
       return `Scroll state for ${formatCompactTab(tab || scroll)}: y=${scroll.scrollY ?? "?"}/${scroll.maxScrollY ?? "?"}, progress=${progress}, atTop=${Boolean(scroll.atTop)}, atBottom=${Boolean(scroll.atBottom)}`;
     }
     case "browser_highlight_text": {
-      if (details.guardrail?.message) return String(details.guardrail.message);
       const annotationId = details.annotation?.annotationId || "(unknown annotation)";
       const matchedText = details.annotation?.matchedText || details.annotation?.text || "the requested text";
       const fallback = details.highlightRetry?.originalText ? " Original highlight text did not match as one visible span; only this smaller item is highlighted." : "";
@@ -96814,7 +96678,6 @@ ${nearby}` : "", message].filter(Boolean).join("\n");
       return `Highlighted ${JSON.stringify(truncate2(matchedText, 500))} on ${formatCompactTab(tab)}. annotationId: ${annotationId}.${fallback}${closest}`;
     }
     case "browser_show_note": {
-      if (details.guardrail?.message) return String(details.guardrail.message);
       const annotationId = details.note?.annotationId || details.annotation?.annotationId || "(unknown annotation)";
       const noteText = details.note?.note || details.note?.text || details.note?.label || "";
       return `Added note to annotationId ${annotationId}: ${truncate2(noteText, 700)}`;
@@ -96914,19 +96777,6 @@ function findReadyPdfSelectionHandoffFromTraces(traces) {
         pageNumber,
         toolName: toolName2
       };
-    }
-    const summary = String(trace.resultSummary || "");
-    const summaryMatch = summary.match(/Transferred selected text(?:\s+\(p\.\s*(\d+)\))?:\s*([\s\S]+)/i);
-    if (summaryMatch) {
-      const text = summaryMatch[2].trim();
-      if (text) {
-        const pageNumber = Number(summaryMatch[1] || 0);
-        return {
-          text,
-          pageNumber: Number.isFinite(pageNumber) && pageNumber > 0 ? pageNumber : null,
-          toolName: toolName2
-        };
-      }
     }
   }
   return null;
@@ -97538,7 +97388,6 @@ function buildSurplusTeachingHighlightGuardResult(toolName2, commandName, prompt
 function buildSurplusTeachingNoteGuardResult(toolName2, commandName, prompt, request2) {
   if (commandName !== "show_note") return null;
   if (promptExplicitlyRequestsNote(prompt)) return null;
-  if (promptAsksForMarkupPass(prompt)) return null;
   if (!promptAsksForCompactPageTeaching(prompt)) return null;
   if (countToolTracesByState(request2, "browser_show_note", ["complete"]) < TEACHING_SOURCE_NOTE_MAX) return null;
   if (shouldAllowLearningWorkspaceSourceNote(request2)) return null;
@@ -97558,7 +97407,6 @@ function buildSurplusTeachingNoteGuardResult(toolName2, commandName, prompt, req
 function buildCompactTeachingNoteFailureGuardResult(toolName2, commandName, prompt, request2) {
   if (commandName !== "show_note") return null;
   if (promptExplicitlyRequestsNote(prompt)) return null;
-  if (promptAsksForMarkupPass(prompt)) return null;
   if (!promptAsksForCompactPageTeaching(prompt)) return null;
   if (countToolTracesByState(request2, "browser_show_note", ["complete"]) > 0) return null;
   const pageNoteFailures = (Array.isArray(request2?.toolTraces) ? request2.toolTraces : []).filter((trace) => trace?.toolName === "browser_show_note" && trace?.state === "error" && !/No highlight with that text|did not land|Validation failed|requires a non-empty|Guardrail blocked/i.test(`${trace?.error || ""} ${trace?.resultSummary || ""}`)).length;
@@ -97602,9 +97450,7 @@ function buildStructuredHighlightBudgetGuardResult(toolName2, commandName, promp
 }
 function buildCompactTeachingHighlightBudgetGuardResult(toolName2, commandName, prompt, request2) {
   if (commandName !== "highlight_text") return null;
-  if (promptAsksForMarkupPass(prompt)) return null;
   if (!promptAsksForCompactPageTeaching(prompt)) return null;
-  if (promptAsksForStructuredPageSourceMarker(prompt) || promptAsksForComparison(prompt)) return null;
   const highlightCount = completedSourceHighlightTraceCount(request2) || completedSourceHighlightCount(request2);
   const errorCount = countCountableHighlightFailureTraces(request2);
   if (!(highlightCount > 0 && errorCount >= COMPACT_TEACHING_HIGHLIGHT_ERROR_LIMIT)) return null;
@@ -97641,9 +97487,6 @@ function buildStructuredNoteBudgetGuardResult(toolName2, commandName, prompt, re
       ].join(" ")
     }
   };
-}
-function buildOptionalFrameFallbackNoteGuardResult(_toolName, _commandName, _params, _prompt, _request) {
-  return null;
 }
 var READABLE_REWRITE_TRACE_TOOL_NAMES = /* @__PURE__ */ new Set([
   "browser_extract_content",
@@ -97803,10 +97646,6 @@ function findRecentReadableExactPhrase(request2, proposed) {
       const near = significantWordOverlap(proposedWords, words) >= 0.82;
       if (!near && !candidateLoose.includes(proposedLoose) && !proposedLoose.includes(candidateLoose)) continue;
       if (looksLikeExpandedMathExtractionCandidate(candidate, proposedText)) continue;
-      if (candidateLoose === proposedLoose) {
-        if (candidate !== proposedText) return candidate;
-        continue;
-      }
       if (candidateLoose.includes(proposedLoose)) {
         if (!looksLikeCompleteSentence(proposedText) && keepsNumbersOf(proposedText, candidate)) return candidate;
         continue;
@@ -98030,37 +97869,22 @@ var LOCATION_CONCEPT_STOPWORDS = /* @__PURE__ */ new Set([
   "about",
   "area",
   "block",
-  "current",
   "derive",
   "does",
   "equation",
-  "explain",
   "explains",
   "find",
-  "formula",
-  "highlight",
   "locate",
   "location",
   "over",
-  "page",
   "place",
-  "section",
   "show",
   "shows",
-  "tell",
-  "theorem",
-  "where"
+  "tell"
 ]);
 var NAMED_FORMULA_STOPWORDS = /* @__PURE__ */ new Set([
-  "current",
   "equation",
-  "formula",
-  "highlight",
-  "page",
-  "section",
-  "show",
-  "theorem",
-  "this"
+  "show"
 ]);
 function extractPromptConceptTerms(prompt, extraStopwords = /* @__PURE__ */ new Set()) {
   const seen = /* @__PURE__ */ new Set();
@@ -98217,7 +98041,6 @@ var __browserRuntimeTest = {
   isTransientProviderErrorForTest: isTransientProviderError,
   isConnectionErrorForTest: isConnectionError2,
   describeConnectionErrorForTest: describeConnectionError,
-  formatPdfSearchForModelForTest: formatPdfSearchForModel,
   highlightResultHintForTest: highlightResultHint,
   ownHighlightScrollHintForTest: ownHighlightScrollHint,
   assistantRoundToolCallsForTest: assistantRoundToolCalls,
@@ -98272,7 +98095,6 @@ var __browserRuntimeTest = {
   setDecisionsRequestAnswersForPromptForTest: setDecisionsRequestAnswersForPrompt,
   promptPageChangePolicyForTest: promptPageChangePolicy,
   promptAsksForQuizForTest: promptAsksForQuiz,
-  promptHoldsPageMarksForQuizForTest: promptHoldsPageMarksForQuiz,
   promptAsksForHintForTest: promptAsksForHint,
   promptAsksForCitedSourceForTest: promptAsksForCitedSource,
   promptAsksForExternalBrowsingForTest: promptAsksForExternalBrowsing,
@@ -98283,8 +98105,6 @@ var __browserRuntimeTest = {
   shouldRequireMoreDepthRetry,
   buildMoreDepthRetryPrompt,
   buildFruitlessSearchGuardResult,
-  buildVoiceCommandRequestForTest: buildVoiceCommandRequest,
-  readVoiceCommandChoiceForTest: readVoiceCommandChoice,
   setDecisionsFetchForTest(fetcher) {
     decisionsFetchForTest = fetcher;
   },
@@ -98335,8 +98155,6 @@ var __browserRuntimeTest = {
     TEACHING_SOURCE_HIGHLIGHT_MAX,
     TEACHING_SOURCE_NOTE_MAX,
     REVIEW_SOURCE_HIGHLIGHT_SOFT_TARGET,
-    REVIEW_SOURCE_HIGHLIGHT_MAX,
-    REVIEW_SOURCE_NOTE_MAX,
     ON_PAGE_NOTE_MAX_CHARS
   },
   markPolicyForTest: MARK_POLICY,
@@ -98365,27 +98183,22 @@ var __browserRuntimeTest = {
   buildStructuredNoteBudgetGuardResultForTest: buildStructuredNoteBudgetGuardResult,
   cleanMarkdownHeadingHighlightTextForTest: cleanMarkdownHeadingHighlightText,
   stripTrailingHeadingAnchorMarkerForTest: stripTrailingHeadingAnchorMarker,
-  looksLikeExpandedMathExtractionCandidateForTest: looksLikeExpandedMathExtractionCandidate,
   canRewriteToContainedReadablePhraseForTest: canRewriteToContainedReadablePhrase,
   sourceCitationProvidesExplanatoryComparisonSupportForTest: sourceCitationProvidesExplanatoryComparisonSupport,
   isCompletedSourceHighlightTraceForTest: isCompletedSourceHighlightTrace,
   rewriteHighlightTextToRecentReadableExactPhraseForTest: rewriteHighlightTextToRecentReadableExactPhrase,
   rewriteComparisonHighlightTextForTest: (value, _prompt, request2) => rewriteHighlightTextToRecentReadableExactPhrase(value, request2),
   shouldAbortAfterRepeatedHighlightFailuresForTest: shouldAbortAfterRepeatedHighlightFailures,
-  shouldStopHighlightingAfterMissesForTest: shouldStopHighlightingAfterMisses,
   highlightTargetIsOnhandPdfViewerForTest: highlightTargetIsOnhandPdfViewer,
   preferredHighlightMissErrorForTest: preferredHighlightMissError,
-  buildPlannerAnchorCandidates,
   buildReplayAnnotationsFromPageActions,
   computeDueReviews,
   createEmptyLearnerState,
   extractTrailingCheckQuestion,
-  normalizeReviewConceptKey,
   withFallbackOpenCheck,
   appendAssistantDraftTextDeltaForTest: appendAssistantDraftTextDelta,
   joinAssistantTextBlocksForTest: joinAssistantTextBlocks,
   resetAssistantDraftTextForTest: resetAssistantDraftText,
-  applyNavigateNewTabDefaultForTest: applyNavigateNewTabDefault,
   formatPdfCitationForModel,
   formatVisibleTextForModel,
   formatToolResultForModel: toolResultTextForModel,
@@ -98398,7 +98211,6 @@ var __browserRuntimeTest = {
   buildRepeatedViewportReadGuardResultForTest: buildRepeatedViewportReadGuardResult,
   buildRepeatedHighlightFailureGuardResultForTest: buildRepeatedHighlightFailureGuardResult,
   buildPostHighlightFailureAnswerNowGuardResultForTest: buildPostHighlightFailureAnswerNowGuardResult,
-  buildOptionalFrameFallbackNoteGuardResultForTest: buildOptionalFrameFallbackNoteGuardResult,
   buildVisiblePdfSelectionFirstPassGuardResultForTest: buildVisiblePdfSelectionFirstPassGuardResult,
   promptAllowsPageSourceHighlightsForTest: promptAllowsPageSourceHighlights,
   shouldRequirePageSourceMarkerRetryForTest: shouldRequirePageSourceMarkerRetry,
@@ -98433,7 +98245,6 @@ var __browserRuntimeTest = {
   normalizeApiKeys,
   normalizeProviderForAuthMode,
   normalizeModelForProvider,
-  validateProviderApiKey,
   getReplayHighlightCandidates,
   getPublicActivities,
   buildPriorExtractedPageContextForTest: buildPriorExtractedPageContext,
@@ -98441,7 +98252,6 @@ var __browserRuntimeTest = {
   stillShownPiecesForTest: stillShownPieces,
   savedReadPiecesForTest: savedReadPieces,
   earlierPageCheckItemsForTest: earlierPageCheckItems,
-  readEarlierPageCheckForTest: readEarlierPageCheck,
   findEarlierPageContentThatIsGoneForTest: findEarlierPageContentThatIsGone,
   buildPageChangedNoticeForTest: buildPageChangedNotice,
   pageChangedPolicyForTest: PAGE_CHANGED_POLICY,
@@ -98461,12 +98271,9 @@ var __browserRuntimeTest = {
   splitReadablePhraseCandidatesForTest: splitReadablePhraseCandidates,
   redactEmailAddressesForTest: (text) => text.replace(EMAIL_ADDRESSES_PATTERN, redactedEmailAddresses),
   getSelectionText,
-  getSelectionPageNumber,
   inferPdfPageNumberFromBrowserContextDetails,
-  inferPdfCurrentPageNumberFromBrowserContextDetails,
   inferPdfVisualPageNumberFromBrowserContextDetails,
   inferPdfVisualPageNumberFromPdfHandoffResult,
-  shouldCapturePdfPageImageForPrompt,
   browserContextLooksLikePdf,
   isOnhandPdfViewerUrl,
   parseExplicitPdfHandoffParams,
@@ -98480,8 +98287,6 @@ var __browserRuntimeTest = {
   buildVisualResponseFormatRequirementForTest: buildVisualResponseFormatRequirement,
   shouldDeferPdfViewerForVisibleSelectionPrompt,
   shouldCaptureVisualRegionForPrompt,
-  shouldCaptureVisualRegionForPdfSelectionFallback,
-  normalizePlannerMove,
   normalizeLearnerState,
   getPromptContractForTest() {
     const learnerState = applyLearningEvent(
@@ -98671,6 +98476,7 @@ function summarizeModelCalls(request2) {
   };
 }
 var MODEL_STREAM_IDLE_TIMEOUT_MS = 9e4;
+var MODEL_CALL_WENT_SILENT = new Error("model stream idle timeout");
 var MODEL_FIRST_REPLY_TIMEOUT_MS = 3e4;
 var MODEL_FIRST_REPLY_BESIDES_UPLOAD_MS = 15e3;
 var MODEL_FIRST_REPLY_UPLOAD_BYTES_PER_SECOND = 4e3;
@@ -98754,7 +98560,7 @@ function withModelStreamIdleTimeout(model2, options, startStream, idleTimeoutMs 
     const limitMs = !replied && firstReplyMs > 0 ? Math.min(firstReplyMs, idleTimeoutMs) : idleTimeoutMs;
     timer = setTimeout(() => {
       wentSilent = true;
-      controller.abort(new Error("model stream idle timeout"));
+      controller.abort(MODEL_CALL_WENT_SILENT);
       const seconds = Math.round(limitMs / 1e3);
       fail2(replied ? `The model stopped responding: no data for ${seconds}s, so the request timed out.` : `${NO_MODEL_REPLY}: nothing came back for ${seconds}s, so the request timed out.`);
     }, limitMs);
@@ -98835,7 +98641,7 @@ function streamOnhandProvider(model2, context, options = {}) {
   const baseOptions = {
     ...telemetryOptions,
     identity: ONHAND_CLIENT_IDENTITY,
-    ...effectiveModel?.provider === ONHAND_FREE_PROVIDER ? { fetch: fetchFreeTierPacked } : {},
+    ...effectiveModel?.provider === ONHAND_FREE_PROVIDER ? { fetch: (input, init2) => fetchFreeTierPacked(input, init2, fetch, streamOptions.signal) } : {},
     // "short" lets pi-ai pass the session id as the prompt cache key so
     // providers route the loop's repeated prefixes to the same cache
     // shard; tool loops are mostly cache hits.
@@ -100031,14 +99837,12 @@ function normalizeOptionalBrowserTargetNumber(value) {
   if (typeof value === "number") return asValidId(value);
   if (typeof value !== "string") return void 0;
   const text = value.trim();
-  if (!text || /^(?:undefined|null|none|nan)$/i.test(text)) return void 0;
   return asValidId(Number(text));
 }
 function normalizeOptionalBrowserTargetNumbers(params = {}) {
   if (!params || typeof params !== "object") return {};
   const normalized = { ...params };
   for (const key of ["tabId", "windowId"]) {
-    if (!Object.prototype.hasOwnProperty.call(normalized, key)) continue;
     const number = normalizeOptionalBrowserTargetNumber(normalized[key]);
     if (typeof number === "number") normalized[key] = number;
     else delete normalized[key];
@@ -100119,6 +99923,7 @@ function createOnhandBrowserRuntime(host) {
   let activeAgent = null;
   let activeDevelopmentAgentObserver = null;
   let activeRequest = null;
+  let stayAwakeTimer;
   let submissionInProgress = false;
   let sessionTransitionInProgress = false;
   async function endOfAnsweredRequest() {
@@ -100402,12 +100207,8 @@ function createOnhandBrowserRuntime(host) {
       auth_mode: compactTelemetryValue(settings2.authMode, 40),
       ai_provider: compactTelemetryValue(settings2.aiProvider, 80),
       ai_model: compactTelemetryValue(settings2.aiModel, 120),
-      realtime_voice_enabled: Boolean(settings2.realtimeVoiceEnabled),
-      learning_mode: Boolean(settings2.learningMode),
       result: compactTelemetryValue(data.result, 48),
-      status: finiteTelemetryNumber(data.status),
       duration_ms: finiteTelemetryNumber(data.duration_ms ?? data.durationMs),
-      body_bytes: finiteTelemetryNumber(data.body_bytes ?? data.bodyBytes),
       action_count: finiteTelemetryNumber(data.action_count ?? data.actionCount),
       artifact_count: finiteTelemetryNumber(data.artifact_count ?? data.artifactCount),
       tool_step_count: finiteTelemetryNumber(data.tool_step_count ?? data.toolStepCount),
@@ -100443,7 +100244,6 @@ function createOnhandBrowserRuntime(host) {
     return "runtime_error";
   }
   function shouldSuppressSentryException(kind, error2, data = {}) {
-    if (data.force_sentry_capture || data.forceSentryCapture) return false;
     const message = compactTelemetryValue(error2?.message || error2, 500).toLowerCase();
     const messageType = compactTelemetryValue(data.message_type || data.messageType, 120);
     const errorKind = compactTelemetryValue(data.error_kind || data.errorKind || classifyTelemetryError(error2), 80);
@@ -100452,10 +100252,9 @@ function createOnhandBrowserRuntime(host) {
       return true;
     }
     if (/daily_request_cap|today's onhand free limit|region_unavailable|unsupported_country_region_territory|onhand free isn't available in your region|the browser is shutting down|extension context invalidated/.test(message)) return true;
+    if (/the tab you asked about was closed|the page you asked about has changed/.test(message)) return true;
     if (/voice needs an openai|runs on your own openai api key|this is a local file tab|asking the reader to choose|this tab is the chrome web store|no saved pages or highlights to restore/.test(message)) return true;
     if (kind !== "runtime_exception") return false;
-    if (messageType === "sidebar:submit-prompt" && /already responding|already processing|wait for the current reply/.test(message)) return true;
-    if (messageType === "browser-runtime:oauth-sign-in" && /closed before authorization completed/.test(message)) return true;
     if (/^sidebar:(?:activate-action|scroll-to-annotation|jump-learner-source)$/.test(messageType)) {
       return /source not found|saved source text is not currently loaded|no annotation found|no visible text matched/.test(message);
     }
@@ -100625,10 +100424,7 @@ function createOnhandBrowserRuntime(host) {
     sentryInitialized = true;
   }
   function setSentryTags(scope, settings2, kind, data = {}) {
-    scope.setTag("surface", "browser_runtime");
     scope.setTag("kind", compactTelemetryValue(kind, 80));
-    scope.setTag("extension_version", compactTelemetryValue(host.extensionVersion || "", 40));
-    scope.setTag("runtime_revision", compactTelemetryValue(host.runtimeRevision || "", 80));
     scope.setTag("auth_mode", compactTelemetryValue(settings2.authMode, 40));
     scope.setTag("ai_provider", compactTelemetryValue(settings2.aiProvider, 80));
     scope.setTag("ai_model", compactTelemetryValue(settings2.aiModel, 120));
@@ -100762,7 +100558,7 @@ function createOnhandBrowserRuntime(host) {
       answer_chars: String(turn.reply || "").length,
       action_count: Array.isArray(turn.pageActions) ? turn.pageActions.length : 0,
       tool_failure_reasons: reliability.tool_failure_reasons,
-      activity_summary: getPublicActivities(turn.activities || []).filter((activity) => activity?.kind === "tool").slice(-16).map((activity) => ({
+      activity_summary: getPublicActivities(turn.activities || []).slice(-16).map((activity) => ({
         kind: "tool",
         tool_name: compactTelemetryValue(activity?.toolName, 80),
         state: compactTelemetryValue(activity?.state, 32)
@@ -100774,7 +100570,6 @@ function createOnhandBrowserRuntime(host) {
     const settings2 = store2.settings;
     if (settings2.diagnosticsClientId) return settings2.diagnosticsClientId;
     settings2.diagnosticsClientId = crypto.randomUUID();
-    store2.settings = settings2;
     await saveStore(store2, {});
     return settings2.diagnosticsClientId;
   }
@@ -102329,53 +102124,41 @@ function createOnhandBrowserRuntime(host) {
       return null;
     }
     if (!shouldAutoOpenPdfViewerForTab(activeTab)) return null;
-    try {
-      return await runPdfHandoffPreflight(
-        {
-          active: true,
-          newTab: false,
-          waitForLoad: true,
-          timeoutMs: 2e4
-        },
-        targetWindowId,
-        {
-          activityId: "tool:preflight:browser_open_pdf_in_onhand_viewer:auto",
-          failRequest: false,
-          tabId: Number(activeTab?.id || 0)
-        },
-        requestHost
-      );
-    } catch (error2) {
-      host.log?.("automatic PDF handoff failed", error2);
-      await publishState({ status: "Could not open PDF in Onhand viewer; reading the current page..." });
-      return null;
-    }
+    return await runPdfHandoffPreflight(
+      {
+        active: true,
+        newTab: false,
+        waitForLoad: true,
+        timeoutMs: 2e4
+      },
+      targetWindowId,
+      {
+        activityId: "tool:preflight:browser_open_pdf_in_onhand_viewer:auto",
+        failRequest: false,
+        tabId: Number(activeTab?.id || 0)
+      },
+      requestHost
+    );
   }
   async function runUnknownPdfSelectionHandoffIfNeeded(prompt, details, targetWindowId, requestHost = host) {
     if (!activeRequest || !shouldOpenPdfViewerForUnknownPdfSelection(prompt, details)) return null;
     const pageLocation = inferPdfPageNumberFromBrowserContextDetails(details);
-    try {
-      return await runPdfHandoffPreflight(
-        {
-          active: true,
-          newTab: false,
-          waitForLoad: true,
-          timeoutMs: 2e4,
-          ...pageLocation?.pageNumber ? { pageNumber: pageLocation.pageNumber, initialPageSource: pageLocation.source } : {},
-          ...details?.selection ? { selection: details.selection } : {}
-        },
-        targetWindowId,
-        {
-          activityId: "tool:preflight:browser_open_pdf_in_onhand_viewer:unknown-selection",
-          failRequest: false
-        },
-        requestHost
-      );
-    } catch (error2) {
-      host.log?.("unknown PDF selection handoff failed", error2);
-      await publishState({ status: "Could not open PDF in Onhand viewer; reading the current page..." });
-      return null;
-    }
+    return await runPdfHandoffPreflight(
+      {
+        active: true,
+        newTab: false,
+        waitForLoad: true,
+        timeoutMs: 2e4,
+        ...pageLocation?.pageNumber ? { pageNumber: pageLocation.pageNumber, initialPageSource: pageLocation.source } : {},
+        ...details?.selection ? { selection: details.selection } : {}
+      },
+      targetWindowId,
+      {
+        activityId: "tool:preflight:browser_open_pdf_in_onhand_viewer:unknown-selection",
+        failRequest: false
+      },
+      requestHost
+    );
   }
   async function runReadablePagePreflight(prompt, details, targetWindowId, requestHost = host) {
     if (!activeRequest) return "";
@@ -102484,7 +102267,11 @@ ${notice}` : text;
   async function runPdfVisualCapturePreflight(prompt, details, targetWindowId, pdfHandoff, requestHost = host) {
     if (!activeRequest || !promptAsksAboutVisualRegion(prompt)) return null;
     if (!browserContextLooksLikePdf(details) && !pdfHandoff) return null;
-    const pageLocation = inferPdfVisualPageNumberFromBrowserContextDetails(details) || inferPdfVisualPageNumberFromPdfHandoffResult(pdfHandoff);
+    const located = inferPdfVisualPageNumberFromBrowserContextDetails(details);
+    const viewerPage = inferPdfVisualPageNumberFromPdfHandoffResult(pdfHandoff);
+    const pagesInView = details?.visible?.pagesInView;
+    const passageOutOfView = located?.source === "selection" && Array.isArray(pagesInView) && !pagesInView.includes(located.pageNumber);
+    const pageLocation = passageOutOfView ? viewerPage : located || viewerPage;
     if (!pageLocation?.pageNumber) return null;
     const commandName = "pdf_capture_page_image";
     const toolName2 = "browser_pdf_capture_page_image";
@@ -102534,7 +102321,6 @@ ${notice}` : text;
     }
   }
   function unknownPdfSelectionHandoffNeedsReselect(result, details) {
-    if (!result) return false;
     return !getSelectionText(result.selectionHandoff) && !getSelectionText(details?.selection);
   }
   function buildUnknownPdfSelectionHandoffReply(result, originalDetails) {
@@ -102569,7 +102355,7 @@ ${notice}` : text;
           learningMode ? "learning" : "answer"
         ),
         (toolName2, toolCallId, _requestedParams, effectiveParams) => recordToolTraceEffectiveArgs(toolName2, toolCallId, effectiveParams),
-        (toolName2, commandName, effectiveParams) => buildUntrustedTabTargetGuardResult(toolName2, commandName, effectiveParams) || buildNoPageChangesGuardResult(toolName2, commandName, prompt) || buildHighlightTimeoutTabGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildRepeatedHighlightFailureGuardResult(toolName2, commandName, activeRequest) || buildPostHighlightFailureAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildRepeatedToolFailureAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildClosedTabGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildTurnLengthAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildNoProgressAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildRepeatedViewportReadGuardResult(toolName2, commandName, activeRequest) || buildReferredMaterialFirstGuardResult(toolName2, commandName, prompt, activeRequest) || buildVisiblePdfSelectionFirstPassGuardResult(toolName2, commandName, prompt, firstPassPdfSelectionQuestion, activeRequest?.toolTraces || []) || buildTextbookContextReadyGuardResult(toolName2, commandName, effectiveParams, activeRequest?.toolTraces || []) || buildEmptyHighlightTextGuardResult(toolName2, commandName, effectiveParams) || buildDuplicateTabNavigationGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildFruitlessSearchGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildReviewExtractionFirstGuardResult(toolName2, commandName, prompt, activeRequest) || buildWeakStructuredHighlightTextGuardResult(toolName2, commandName, effectiveParams, prompt) || buildWeakCompactTeachingHighlightGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildNamedFormulaHighlightGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildConceptLocationHighlightGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildSurplusReviewNoteGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusTeachingNoteGuardResult(toolName2, commandName, prompt, activeRequest) || buildCompactTeachingNoteFailureGuardResult(toolName2, commandName, prompt, activeRequest) || buildStructuredNoteBudgetGuardResult(toolName2, commandName, prompt, activeRequest) || buildOptionalFrameFallbackNoteGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildCompactTeachingHighlightBudgetGuardResult(toolName2, commandName, prompt, activeRequest) || buildStructuredHighlightBudgetGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusReviewHighlightGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusTeachingHighlightGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusHighlightGuardResult(toolName2, commandName, prompt, activeRequest),
+        (toolName2, commandName, effectiveParams) => buildUntrustedTabTargetGuardResult(toolName2, commandName, effectiveParams) || buildNoPageChangesGuardResult(toolName2, commandName, prompt) || buildHighlightTimeoutTabGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildRepeatedHighlightFailureGuardResult(toolName2, commandName, activeRequest) || buildPostHighlightFailureAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildRepeatedToolFailureAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildClosedTabGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildTurnLengthAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildNoProgressAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildRepeatedViewportReadGuardResult(toolName2, commandName, activeRequest) || buildReferredMaterialFirstGuardResult(toolName2, commandName, prompt, activeRequest) || buildVisiblePdfSelectionFirstPassGuardResult(toolName2, commandName, prompt, firstPassPdfSelectionQuestion, activeRequest?.toolTraces || []) || buildTextbookContextReadyGuardResult(toolName2, commandName, effectiveParams, activeRequest?.toolTraces || []) || buildEmptyHighlightTextGuardResult(toolName2, commandName, effectiveParams) || buildDuplicateTabNavigationGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildFruitlessSearchGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildReviewExtractionFirstGuardResult(toolName2, commandName, prompt, activeRequest) || buildWeakStructuredHighlightTextGuardResult(toolName2, commandName, effectiveParams, prompt) || buildWeakCompactTeachingHighlightGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildNamedFormulaHighlightGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildConceptLocationHighlightGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildSurplusReviewNoteGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusTeachingNoteGuardResult(toolName2, commandName, prompt, activeRequest) || buildCompactTeachingNoteFailureGuardResult(toolName2, commandName, prompt, activeRequest) || buildStructuredNoteBudgetGuardResult(toolName2, commandName, prompt, activeRequest) || buildCompactTeachingHighlightBudgetGuardResult(toolName2, commandName, prompt, activeRequest) || buildStructuredHighlightBudgetGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusReviewHighlightGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusTeachingHighlightGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusHighlightGuardResult(toolName2, commandName, prompt, activeRequest),
         (effectiveParams) => scanPageForMissedQuote(session, effectiveParams),
         (...call) => recordCompanionToolCall(session, ...call),
         (effectiveParams) => restoreMissingSessionAnnotation(session, effectiveParams),
@@ -102637,7 +102423,6 @@ ${notice}` : text;
     }
     if (finalError && !activeRequest.aborted && Number(activeRequest.contentFilterRetryCount || 0) < 2 && activeAgent && /content_filter/i.test(String(finalError?.message || finalError))) {
       activeRequest.contentFilterRetryCount = Number(activeRequest.contentFilterRetryCount || 0) + 1;
-      activeRequest.contentFilterRetry = true;
       resetAssistantDraftText(activeRequest);
       blankSupersededAssistantDraft(requestId);
       await publishState({ status: "Continuing after a provider filter..." });
@@ -102693,7 +102478,6 @@ ${notice}` : text;
     if (!finalError && !activeRequest.aborted && activeRequest.learningResearchPlan?.requiresWorkspaceResearch && !activeRequest.learningFinalAnswerRetry) {
       await publishState({ status: "Evaluating the supporting material..." });
       const assessment = await assessLearningResearchEvidence(activeRequest, assistantText);
-      activeRequest.learningEvidenceAssessment = assessment;
       const sufficient = assessment?.sufficient ?? hasCompletedNonActiveWorkspaceRead(activeRequest);
       if (!sufficient) {
         const retryCount = Number(activeRequest.learningResearchPlanRetryCount || 0);
@@ -102951,7 +102735,6 @@ ${notice}` : text;
           const cleanup = await host.runCommand("close_scaffolding_tabs", { tabIds: scaffoldingTabIds });
           const closedCount = Number(cleanup?.closedCount || 0);
           if (closedCount) {
-            activeRequest.closedResearchTabCount = closedCount;
             appendActivity({
               id: `cleanup:${activeRequest.id}`,
               kind: "tool",
@@ -102969,6 +102752,7 @@ ${notice}` : text;
     const followUpSettings = activeRequest.settings;
     const suggestFollowUp = !persistenceError && shouldSuggestFollowUp(reply, activeRequest, finalError);
     activeRequest = null;
+    clearInterval(stayAwakeTimer);
     if (suggestFollowUp) void suggestFollowUpForTurn(session.id, turn, followUpSettings);
   }
   function handleAgentEvent(session, requestId, event) {
@@ -103061,9 +102845,6 @@ ${notice}` : text;
           if (toolName2 === "browser_run_js") {
             void trackExtensionEvent("browser_run_js_failed", { result: "error" }).catch(() => {
             });
-          }
-          if (toolName2 === "browser_highlight_text" && shouldAbortAfterRepeatedHighlightFailures(activeRequest)) {
-            void publishState({ status: "Answering without highlights..." });
           }
           void publishState({ status: "Trying a different approach..." });
         } else {
@@ -103437,6 +103218,7 @@ ${notice}` : text;
         try {
           const screenshot = await host.runCommand("capture_screenshot", { ...captureParams, tabId: tab?.id || captureParams.tabId });
           screenshotDataUrl = typeof screenshot?.dataUrl === "string" ? screenshot.dataUrl : null;
+          if (screenshotDataUrl && outerHTML?.trim()) screenshotDataUrl = await smallSavedPicture(screenshotDataUrl);
         } catch (error2) {
           host.log?.("artifact screenshot capture failed", error2);
         }
@@ -104367,9 +104149,6 @@ ${notice}` : text;
     if (!leftKeys.length || !rightKeys.length) return null;
     return leftKeys.some((key) => rightKeys.includes(key));
   }
-  function actionUrlKey(action) {
-    return restorablePageUrlMatchKey(action?.url);
-  }
   function actionTitleKey(action) {
     return compactActionText(action?.title).toLowerCase();
   }
@@ -104437,10 +104216,6 @@ ${notice}` : text;
       if (nearestPrior) return nearestPrior;
     }
     return samePageHighlights.length === 1 ? samePageHighlights[0] : null;
-  }
-  function findPairedHighlightSourceText(action, actions = []) {
-    const paired = findPairedHighlightAction(action, actions);
-    return compactActionText(paired?.citationText || paired?.detail);
   }
   function activationSourceText(action, actions = []) {
     const paired = findPairedHighlightAction(action, actions);
@@ -105244,14 +105019,9 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
         diagnosticsClientId: typeof nextPartial.diagnosticsClientId === "string" ? nextPartial.diagnosticsClientId : store2.settings.diagnosticsClientId,
         advancedRuntimeInspectionEnabled: RUNTIME_JS_ALLOWED && (nextPartial.advancedRuntimeInspectionEnabled ?? store2.settings.advancedRuntimeInspectionEnabled) !== false,
         experimentalModelLaneClassifier: (nextPartial.experimentalModelLaneClassifier ?? store2.settings.experimentalModelLaneClassifier) === true,
-        // Any settings save settles the migration: a subsequent stored false is
-        // now an authoritative opt-out, not a legacy artifact.
-        modelLaneClassifierDefaultMigrated: true,
-        voiceDefaultsMigrated: true,
         codexSpeed: normalizeCodexSpeed(nextPartial.codexSpeed ?? store2.settings.codexSpeed),
         followUpSuggestionsEnabled: (nextPartial.followUpSuggestionsEnabled ?? store2.settings.followUpSuggestionsEnabled) !== false
       };
-      delete store2.settings.voiceEngine;
       syncSentryDiagnostics(store2.settings);
       const session = store2.sessions[store2.currentSessionId];
       session.learnerState = setLearnerStateMode(session.learnerState, store2.settings.learningMode ? "learning" : "answer");
@@ -105315,12 +105085,6 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
         detail: `Using ${provider2.name} with ${nextModel}.`
       });
       return await getPublicSettings();
-    },
-    async validateApiKey(request2 = {}) {
-      const store2 = await loadStore();
-      const providerId = normalizeProviderForAuthMode(String(request2.providerId || store2.settings.aiProvider || OPENAI_API_PROVIDER).trim(), "api-key", true);
-      const apiKey = typeof request2.apiKey === "string" ? request2.apiKey : getApiKeyForProvider(store2.settings, providerId);
-      return validateProviderApiKey(providerId, apiKey);
     },
     async removeApiKey(providerId) {
       await endOfAnsweredRequest();
@@ -105429,7 +105193,6 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
     },
     async startNewSession(options = {}) {
       return await runSessionTransition(async () => {
-        if (activeRequest) throw new Error("Wait for the current Onhand reply to finish before starting a new session.");
         const targetWindowId = typeof options?.targetWindowId === "number" && Number.isFinite(options.targetWindowId) ? options.targetWindowId : void 0;
         if (options?.keepPageMarks !== true) await clearActivePageAnnotations(targetWindowId);
         const store2 = await loadStore();
@@ -105449,7 +105212,6 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
     },
     async switchSession(sessionId, options = {}) {
       return await runSessionTransition(async () => {
-        if (activeRequest) throw new Error("Wait for the current Onhand reply to finish before switching sessions.");
         const targetWindowId = typeof options?.targetWindowId === "number" && Number.isFinite(options.targetWindowId) ? options.targetWindowId : void 0;
         await clearActivePageAnnotations(targetWindowId);
         const store2 = await loadStore();
@@ -105470,7 +105232,6 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
     },
     async deleteSession(sessionId, options = {}) {
       return await runSessionTransition(async () => {
-        if (activeRequest) throw new Error("Wait for the current Onhand reply to finish before deleting a session.");
         const store2 = await loadStore();
         const targetSessionId = String(sessionId || store2.currentSessionId || "").trim();
         if (!store2.summaries[targetSessionId]) await ensureSessionLoaded(store2, targetSessionId);
@@ -105626,10 +105387,22 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
       });
     },
     async submitPrompt(request2) {
-      await endOfAnsweredRequest();
+      const [askedOn] = await Promise.all([
+        activeRequest?.answered && request2?.source !== "live-voice" ? host.snapshotState().then((state2) => pickActiveTab(state2, request2?.targetWindowId)).catch(() => null) : null,
+        endOfAnsweredRequest()
+      ]);
       if (activeRequest || activeAgent || submissionInProgress || sessionTransitionInProgress) throw new Error("Onhand is already responding. Please wait for the current reply to finish.");
       submissionInProgress = true;
       try {
+        if (askedOn) {
+          const tab = flattenTabs(await host.snapshotState()).find((entry) => entry.id === askedOn.id);
+          if (!tab) throw new Error("Not sent: the tab you asked about was closed.");
+          const wasOpening = askedOn.nextUrl || !askedOn.url || askedOn.url === "about:blank";
+          if (!wasOpening && shownPageAddress(tab) !== shownPageAddress(askedOn)) {
+            throw new Error("Not sent: the page you asked about has changed. Send again to ask about the new one.");
+          }
+          request2 = { ...request2, targetWindowId: tab.windowId };
+        }
         const store2 = await loadStore();
         let session = store2.sessions[store2.currentSessionId];
         if (request2.source === "live-voice" && request2.sessionId !== session.id) throw new Error("The voice conversation changed. Start Voice again in this session.");
@@ -105666,6 +105439,7 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
         }
         const followsEarlierTurn = (Array.isArray(session.turns) ? session.turns : []).some((turn) => !turn.pending && !turn.error && turn.id !== requestId);
         beginRequest(session, requestSettings, requestId, displayPrompt);
+        if (host.stayAwake) stayAwakeTimer = setInterval(host.stayAwake, STAY_AWAKE_MS);
         activeRequest = {
           id: requestId,
           followsEarlierTurn,
@@ -105694,7 +105468,8 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
           provisionalAnswerExposed: false
         };
         const requestContext = activeRequest;
-        const preparationHost = requestHostFor(requestContext);
+        const requestHost = requestHostFor(requestContext);
+        const preparationHost = askedOn ? hostAskedOnTab(requestHost, askedOn.id) : requestHost;
         const prepare = (run) => withAbortSignal(requestContext.abortController.signal, run);
         const preparationTiming = {};
         const preparationStartedAt = Date.now();
@@ -105789,6 +105564,7 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
             learningMode
           });
           requestContext.abortController.signal.throwIfAborted();
+          if (browserContextDetails.warning === ASKED_TAB_CLOSED_MESSAGE) throw new Error(ASKED_TAB_CLOSED_MESSAGE);
           for (const feature of askFeatureNames({
             entry: request2?.entry,
             learningMode,
@@ -105815,7 +105591,8 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
                 targetWindowId,
                 includeVisualRegionImage: promptAsksAboutVisualRegion(prompt),
                 prompt,
-                learningMode
+                learningMode,
+                earlier: browserContextDetails
               });
               requestContext.abortController.signal.throwIfAborted();
               if (unknownPdfSelectionHandoffNeedsReselect(unknownSelectionHandoff, browserContextDetails)) {
@@ -105831,7 +105608,8 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
               targetWindowId,
               includeVisualRegionImage: true,
               prompt,
-              learningMode
+              learningMode,
+              earlier: browserContextDetails
             });
           }
           preparationTiming.captureMs = Date.now() - preparationStartedAt;
@@ -105893,8 +105671,7 @@ Mark and answer from this text. Call browser_extract_content again only to conti
             // visiblePdfSelectionFirstPass reaches the retry guard chain.
             forcePdfTools,
             visiblePdfSelectionFirstPass: firstPassPdfSelectionQuestion,
-            advancedRuntimeInspectionEnabled: requestSettings.advancedRuntimeInspectionEnabled,
-            ...learningResearchPlan?.requiresWorkspaceResearch ? { forceToolNames: LEARNING_RESEARCH_FORCE_TOOL_NAMES } : {}
+            advancedRuntimeInspectionEnabled: requestSettings.advancedRuntimeInspectionEnabled
           };
           activeRequest.toolSelectionOptions = toolSelectionOptions;
           const tools = selectToolsForPrompt(
@@ -105908,7 +105685,7 @@ Mark and answer from this text. Call browser_extract_content again only to conti
                 learningMode ? "learning" : "answer"
               ),
               (toolName2, toolCallId, _requestedParams, effectiveParams) => recordToolTraceEffectiveArgs(toolName2, toolCallId, effectiveParams),
-              (toolName2, commandName, effectiveParams) => buildUntrustedTabTargetGuardResult(toolName2, commandName, effectiveParams) || buildNoPageChangesGuardResult(toolName2, commandName, prompt) || buildHighlightTimeoutTabGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildRepeatedHighlightFailureGuardResult(toolName2, commandName, activeRequest) || buildPostHighlightFailureAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildRepeatedToolFailureAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildClosedTabGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildTurnLengthAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildNoProgressAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildRepeatedViewportReadGuardResult(toolName2, commandName, activeRequest) || buildReferredMaterialFirstGuardResult(toolName2, commandName, prompt, activeRequest) || buildVisiblePdfSelectionFirstPassGuardResult(toolName2, commandName, prompt, firstPassPdfSelectionQuestion, activeRequest?.toolTraces || []) || buildTextbookContextReadyGuardResult(toolName2, commandName, effectiveParams, activeRequest?.toolTraces || []) || buildEmptyHighlightTextGuardResult(toolName2, commandName, effectiveParams) || buildDuplicateTabNavigationGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildFruitlessSearchGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildReviewExtractionFirstGuardResult(toolName2, commandName, prompt, activeRequest) || buildWeakStructuredHighlightTextGuardResult(toolName2, commandName, effectiveParams, prompt) || buildWeakCompactTeachingHighlightGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildNamedFormulaHighlightGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildConceptLocationHighlightGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildSurplusReviewNoteGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusTeachingNoteGuardResult(toolName2, commandName, prompt, activeRequest) || buildCompactTeachingNoteFailureGuardResult(toolName2, commandName, prompt, activeRequest) || buildStructuredNoteBudgetGuardResult(toolName2, commandName, prompt, activeRequest) || buildOptionalFrameFallbackNoteGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildCompactTeachingHighlightBudgetGuardResult(toolName2, commandName, prompt, activeRequest) || buildStructuredHighlightBudgetGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusReviewHighlightGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusTeachingHighlightGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusHighlightGuardResult(toolName2, commandName, prompt, activeRequest),
+              (toolName2, commandName, effectiveParams) => buildUntrustedTabTargetGuardResult(toolName2, commandName, effectiveParams) || buildNoPageChangesGuardResult(toolName2, commandName, prompt) || buildHighlightTimeoutTabGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildRepeatedHighlightFailureGuardResult(toolName2, commandName, activeRequest) || buildPostHighlightFailureAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildRepeatedToolFailureAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildClosedTabGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildTurnLengthAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildNoProgressAnswerNowGuardResult(toolName2, commandName, activeRequest) || buildRepeatedViewportReadGuardResult(toolName2, commandName, activeRequest) || buildReferredMaterialFirstGuardResult(toolName2, commandName, prompt, activeRequest) || buildVisiblePdfSelectionFirstPassGuardResult(toolName2, commandName, prompt, firstPassPdfSelectionQuestion, activeRequest?.toolTraces || []) || buildTextbookContextReadyGuardResult(toolName2, commandName, effectiveParams, activeRequest?.toolTraces || []) || buildEmptyHighlightTextGuardResult(toolName2, commandName, effectiveParams) || buildDuplicateTabNavigationGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildFruitlessSearchGuardResult(toolName2, commandName, effectiveParams, activeRequest) || buildReviewExtractionFirstGuardResult(toolName2, commandName, prompt, activeRequest) || buildWeakStructuredHighlightTextGuardResult(toolName2, commandName, effectiveParams, prompt) || buildWeakCompactTeachingHighlightGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildNamedFormulaHighlightGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildConceptLocationHighlightGuardResult(toolName2, commandName, effectiveParams, prompt, activeRequest) || buildSurplusReviewNoteGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusTeachingNoteGuardResult(toolName2, commandName, prompt, activeRequest) || buildCompactTeachingNoteFailureGuardResult(toolName2, commandName, prompt, activeRequest) || buildStructuredNoteBudgetGuardResult(toolName2, commandName, prompt, activeRequest) || buildCompactTeachingHighlightBudgetGuardResult(toolName2, commandName, prompt, activeRequest) || buildStructuredHighlightBudgetGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusReviewHighlightGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusTeachingHighlightGuardResult(toolName2, commandName, prompt, activeRequest) || buildSurplusHighlightGuardResult(toolName2, commandName, prompt, activeRequest),
               (effectiveParams) => scanPageForMissedQuote(session, effectiveParams),
               (...call) => recordCompanionToolCall(session, ...call),
               (effectiveParams) => restoreMissingSessionAnnotation(session, effectiveParams),

@@ -285,7 +285,6 @@ export async function startAgentTrajectoryFixtureServer(suite, { host = "127.0.0
 	const actualPort = typeof address === "object" && address ? address.port : port;
 	catalog = createTrajectoryFixtureCatalog(suite, `http://${host}:${actualPort}`);
 	return {
-		server,
 		catalog,
 		baseUrl: catalog.baseUrl,
 		close: () => new Promise((resolve, reject) => server.close((error) => (error ? reject(error) : resolve()))),
@@ -303,10 +302,6 @@ function traceText(trace) {
 		resultSummary: trace?.resultSummary || "",
 		resultDetails: trace?.resultDetails || trace?.details || null,
 	});
-}
-
-function actionText(action) {
-	return [action?.citationText, action?.detail, action?.noteText, action?.title, action?.url].filter(Boolean).join("\n");
 }
 
 function normalizedEvidenceText(value) {

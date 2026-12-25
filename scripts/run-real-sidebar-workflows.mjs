@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { findBrowser, pickAvailablePort, launchBrowser, openContext } from "./run-real-browser-anchoring.mjs";
 import { createPerformanceState, installPerformanceFixture } from "./run-sidebar-performance.mjs";
@@ -124,6 +124,7 @@ async function serveFixtures() {
 				body = await readFile(join(EXTENSION, path.slice("/assets/".length)));
 				type = path.endsWith(".mjs") ? "text/javascript" : "font/woff2";
 			} else if (path === "/") { body = '<!doctype html><title>Generated garden handbook</title><h1>Generated garden handbook</h1><a href="/fixture.pdf">Open generated PDF</a>'; type = "text/html"; }
+			else if (path === "/article") { body = `<!doctype html><meta charset="utf-8"><title>Generated garden article</title><style>html{font-size:1.25vw}</style>${QUOTES.map((quote) => `<p>${quote}</p>`).join("")}`; type = "text/html"; }
 			else { response.writeHead(404).end(); return; }
 			response.writeHead(200, { "Content-Type": type, "Cache-Control": "no-store" }).end(body);
 		} catch { response.writeHead(500).end(); }
@@ -191,6 +192,35 @@ async function scrollGroup(ctx, base) {
 	assert.ok(g.height - g.client - g.top < 2, "scrolling back to the bottom must resume following");
 	await ctx.driverEval(`chrome.tabs.remove(${tab.id})`);
 	return { syntheticState: true, trustedWheelUpdatesPreserved: 5, keyboardPositionPreserved: true, smallScrollUpPreserved: true, jumpFocus: g.focus, followingResumed: true };
+}
+
+// A chat app writes its notes on a page the reader has left for the chat's tab.
+// A hidden tab lays nothing out by itself, so nothing here may look at the page
+// until the notes are done: a look alone would give their frames a size.
+async function hiddenNotesGroup(ctx, base) {
+	const tab = await ctx.driverEval(`chrome.tabs.create({url:${JSON.stringify(`${base}/article`)},active:true})`);
+	await waitUntil(() => ctx.driverEval(`chrome.tabs.get(${tab.id}).then(tab=>tab.status==='complete')`), "garden article");
+	const chat = await ctx.driverEval(`chrome.tabs.create({url:${JSON.stringify(base)},active:true})`);
+	const drawNotes = async (tabId) => {
+		const drawn = [];
+		for (const quote of QUOTES) {
+			const mark = checked(await ctx.tool("browser_highlight_text", { tabId, text: quote, clearExisting: false, scrollIntoView: false })).result.annotation;
+			const { note } = checked(await ctx.tool("browser_show_note", { tabId, annotationId: mark.annotationId, note: "Fixture explanation.", label: "Onhand QA", framed: true, scrollIntoView: false })).result;
+			drawn.push(note.frameLoaded);
+		}
+		return drawn;
+	};
+	assert.deepEqual(await drawNotes(tab.id), QUOTES.map(() => true), "a note on a hidden tab must be drawn before its wait ends");
+	// Put to sleep by the browser, the tab is loaded again without a viewport,
+	// and this page's rem, which comes from the viewport, is 0 there.
+	const asleep = await ctx.driverEval(`chrome.tabs.discard(${tab.id})`);
+	assert.deepEqual(await drawNotes(asleep.id), QUOTES.map(() => true), "so must a note on a tab that was asleep");
+	const target = await attach(ctx, (t) => t.url === `${base}/article`);
+	assert.equal(await evaluate(ctx, target.sessionId, "document.visibilityState"), "hidden");
+	await ctx.driverEval(`chrome.tabs.update(${asleep.id},{active:true})`);
+	await waitUntil(() => evaluate(ctx, target.sessionId, `(()=>{const sizes=[...document.querySelectorAll('iframe[data-onhand-note-frame]')].map(f=>f.getBoundingClientRect());return sizes.length===${QUOTES.length}&&sizes.every(size=>size.width>50&&size.height>20)})()`), "the notes in full once the tab is shown");
+	await ctx.driverEval(`chrome.tabs.remove([${asleep.id},${chat.id}])`);
+	return { notesDrawnOnHiddenTab: QUOTES.length, notesDrawnOnSleepingTab: QUOTES.length };
 }
 
 async function openNativePanel(ctx, windowId) {
@@ -452,6 +482,8 @@ try {
 		results.browser = await ctx.cdp.send("Browser.getVersion");
 		results.scrolling = await scrollGroup(ctx, fixtures.base);
 		console.log("Real sidebar scrolling: PASS (wheel, PageUp, streaming stability, Jump to latest)");
+		results.hiddenNotes = await hiddenNotesGroup(ctx, fixtures.base);
+		console.log("Notes on a hidden tab: PASS (each drawn before its wait ends, on a tab that was asleep too)");
 		const native = await nativeGroup(ctx, fixtures.base); results.native = native.result;
 		console.log("Native PDF sidebar: PASS (citations, history reuse, updates, session switching)");
 		await stopBrowser();
@@ -468,7 +500,6 @@ try {
 	process.exitCode = 1;
 } finally {
 	cancelled = true;
-	await mkdir(dirname(join(OUTPUT, "results.json")), { recursive: true });
 	await writeFile(join(OUTPUT, "results.json"), `${JSON.stringify(results, null, 2)}\n`);
 	await stopBrowser().catch((error) => { console.error(error); process.exitCode = 1; });
 	if (server) { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); }

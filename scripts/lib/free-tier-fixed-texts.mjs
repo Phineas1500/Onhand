@@ -17,7 +17,7 @@ export async function currentFixedTexts() {
 	const { __browserRuntimeTest: test } = await import(BUNDLE);
 	const originalFetch = globalThis.fetch;
 	let request = null;
-	globalThis.fetch = async (_url, init) => { request = JSON.parse(gunzipSync(init.body).toString()); return new Response("{}", { status: 400 }); };
+	globalThis.fetch = async (_url, init) => { request = JSON.parse(gunzipSync(init.body).toString()); return Response.json({ error: { message: "Read." } }, { status: 400 }); };
 	try {
 		const model = { id: "gpt-6-luna", api: "openai-completions", provider: "onhand-free", baseUrl: "https://free.test/v1", reasoning: false, input: ["text"], contextWindow: 1_050_000, maxTokens: 32_768, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
 		const context = { systemPrompt: test.systemPromptForTest, tools: test.allToolsForTest(), messages: [{ role: "user", content: "Hello.", timestamp: 1 }] };
@@ -50,6 +50,14 @@ export async function addFixedTexts(version) {
 	];
 	await writeFile(FIXED_TEXTS_FILE, `${lines.join("\n")}\n`);
 	return { added: current.filter(([id]) => !texts[id]).length, texts: used.length, releases: Object.keys(kept) };
+}
+
+// How many of this version's texts the Worker at an address does not know yet,
+// read off its reply to OPTIONS: that needs no token and changes nothing.
+export async function fixedTextsNotDeployed(baseUrl) {
+	const reply = await fetch(`${baseUrl}/chat/completions`, { method: "OPTIONS", signal: AbortSignal.timeout(10_000) });
+	const known = new Set(String(reply.headers.get("X-Onhand-Fixed-Texts")).split(","));
+	return (await currentFixedTexts()).filter(([id]) => !known.has(id)).length;
 }
 
 // What of this version the Worker's file does not have.

@@ -318,7 +318,6 @@
 				host.onStatus("Live · reading your sources");
 				const result = await host.submit(task);
 				if (result.requestId !== task.requestId) throw new Error("Onhand returned a different voice request ID.");
-				if (!task.requestId) throw new Error("Onhand did not return a request ID.");
 				if (task.superseded && !task.stopRequested) {
 					task.stopRequested = true;
 					await host.stop(task.requestId);
@@ -373,7 +372,6 @@
 			if (event.type === "session.delegation.created") host.onDelegation?.(event);
 			if (event.type === "session.started") {
 				started = true; sessionId = event.session?.id || "";
-				if (event.session?.delegation?.type === "decisions") nativeDecisions = true;
 				host.onStarted?.(sessionId); updateState(host.getState()); resolvePending(); refreshDecisionState(); return;
 			}
 			if (event.type === "decision.event") {

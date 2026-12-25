@@ -119,6 +119,10 @@ function getOnhandBrowserRuntime() {
 			onSidebarStateChanged: ({ now }) => {
 				chrome.runtime.sendMessage({ type: "sidebar:state-changed", now }).catch(() => {});
 			},
+			// Firefox stops a background that has made no extension call for 30 s,
+			// and one that waits for a model makes none. Chrome has the offscreen
+			// page's heartbeat instead (offscreen.js).
+			stayAwake: IS_FIREFOX ? () => void chrome.runtime.getPlatformInfo().catch(() => {}) : undefined,
 		});
 	}
 	return onhandBrowserRuntime;
@@ -156,16 +160,12 @@ function configureOperaSidebarAction() {
 	} catch (error) {
 		log("Could not configure Opera sidebar panel", error?.message || String(error));
 	}
-	if (chrome.action?.setTitle) {
-		chrome.action.setTitle({ title: OPERA_TOOLBAR_ACTION_TITLE }).catch((error) => {
-			log("Could not configure Opera toolbar action title", error?.message || String(error));
-		});
-	}
-	if (chrome.action?.setPopup) {
-		chrome.action.setPopup({ popup: OPERA_TOOLBAR_POPUP_PATH }).catch((error) => {
-			log("Could not configure Opera toolbar action popup", error?.message || String(error));
-		});
-	}
+	chrome.action.setTitle({ title: OPERA_TOOLBAR_ACTION_TITLE }).catch((error) => {
+		log("Could not configure Opera toolbar action title", error?.message || String(error));
+	});
+	chrome.action.setPopup({ popup: OPERA_TOOLBAR_POPUP_PATH }).catch((error) => {
+		log("Could not configure Opera toolbar action popup", error?.message || String(error));
+	});
 }
 
 function restrictStorageToTrustedContexts() {
@@ -226,23 +226,6 @@ function initializeExtensionSurface() {
 	ensureOffscreenDocument().catch((error) => {
 		log("Could not initialize offscreen runtime document", error?.message || String(error));
 	});
-}
-
-async function openOnhandOptionsPage() {
-	const optionsUrl = chrome.runtime.getURL("options.html");
-	if (chrome.runtime?.openOptionsPage) {
-		try {
-			await chrome.runtime.openOptionsPage();
-			return;
-		} catch (error) {
-			log("Could not open extension options page with runtime API", error?.message || String(error));
-		}
-	}
-	if (chrome.tabs?.create) {
-		await chrome.tabs.create({ url: optionsUrl, active: true });
-		return;
-	}
-	throw new Error("Could not open Onhand options page.");
 }
 
 function delay(ms) {
@@ -386,7 +369,6 @@ function createQuickOpenRequest(windowId) {
 	return {
 		id: randomId,
 		windowId,
-		target: "composer",
 		createdAt: Date.now(),
 	};
 }
@@ -408,7 +390,6 @@ async function requestSidebarQuickOpen(windowId, extra = {}) {
 }
 
 async function showOperaToolbarInstruction(tabId) {
-	if (!chrome.action) return;
 	if (operaToolbarHintTimer) {
 		clearTimeout(operaToolbarHintTimer);
 		operaToolbarHintTimer = null;
@@ -497,7 +478,8 @@ function simplifyWindow(windowInfo) {
 		focused: Boolean(windowInfo.focused),
 		type: windowInfo.type,
 		state: windowInfo.state,
-		tabs: (windowInfo.tabs || []).map(simplifyTab),
+		// nextUrl: where the tab is going, while that page has not answered.
+		tabs: (windowInfo.tabs || []).map((tab) => ({ ...simplifyTab(tab), ...(tab.pendingUrl ? { nextUrl: tab.pendingUrl } : {}) })),
 	};
 }
 
@@ -1519,10 +1501,6 @@ function onhandPdfViewerPortKey(tabId, pdfUrl) {
 	return `${Number(tabId)}:${normalizePdfUrlCandidate(pdfUrl) || String(pdfUrl || "")}`;
 }
 
-function onhandPdfViewerSourcePortKey(pdfUrl) {
-	return `source:${normalizePdfUrlCandidate(pdfUrl) || String(pdfUrl || "")}`;
-}
-
 function unregisterOnhandPdfViewerPort(port) {
 	for (const [key, record] of onhandPdfViewerPortRecords.entries()) {
 		if (record?.port === port) onhandPdfViewerPortRecords.delete(key);
@@ -1534,11 +1512,7 @@ function registerOnhandPdfViewerPort(port, sourceUrl) {
 	const normalizedSourceUrl = normalizePdfUrlCandidate(sourceUrl, "", { allowFile: true }) || extractPdfSourceUrlFromViewerLikeUrl(port?.sender?.url);
 	if (!normalizedSourceUrl) return null;
 	const record = {
-		key: typeof tabId === "number" ? onhandPdfViewerPortKey(tabId, normalizedSourceUrl) : onhandPdfViewerSourcePortKey(normalizedSourceUrl),
-		tabId: typeof tabId === "number" ? tabId : null,
-		sourceUrl: normalizedSourceUrl,
 		port,
-		registeredAt: Date.now(),
 	};
 	if (typeof tabId === "number") {
 		onhandPdfViewerPortRecords.set(onhandPdfViewerPortKey(tabId, normalizedSourceUrl), record);
@@ -1563,7 +1537,6 @@ function createBridgeToken() {
 }
 
 async function setInlinePdfViewerBridgeToken(pdfUrl, token) {
-	if (!chrome.storage?.session) return token;
 	await chrome.storage.session.set({
 		[inlinePdfViewerBridgeStorageKey(pdfUrl)]: token,
 	});
@@ -1571,7 +1544,6 @@ async function setInlinePdfViewerBridgeToken(pdfUrl, token) {
 }
 
 async function getInlinePdfViewerBridgeToken(pdfUrl) {
-	if (!chrome.storage?.session) return "";
 	const key = inlinePdfViewerBridgeStorageKey(pdfUrl);
 	const stored = await chrome.storage.session.get(key);
 	return String(stored?.[key] || "");
@@ -1765,7 +1737,6 @@ async function inferPdfPageNumberFromTabDom(tabId) {
 			'input[id*="page" i]',
 			'[role="spinbutton"][aria-label*="page" i]',
 			'[aria-valuenow][aria-label*="page" i]',
-			'viewer-page-selector input',
 			'#pageSelector input',
 			'#page-selector input',
 			'#pageNumber',
@@ -1790,53 +1761,9 @@ async function inferPdfPageNumberFromTabDom(tabId) {
 		const preferredControl = controlCandidates.find((candidate) => candidate.pageNumber > 1) || controlCandidates[0];
 		if (preferredControl) return preferredControl;
 
-		const propertyCandidates = [];
-		for (const root of roots) {
-			for (const selector of ["pdf-viewer", "viewer-page-selector", "viewer-toolbar", "viewer-viewport"]) {
-				let matches = [];
-				try {
-					matches = Array.from(root.querySelectorAll(selector)).slice(0, 1000);
-				} catch {
-					continue;
-				}
-				propertyCandidates.push(...matches);
-			}
-		}
-		for (const candidate of propertyCandidates) {
-			if (isOnhandPdfViewerElement(candidate)) continue;
-			for (const path of [
-				["page"],
-				["pageNo"],
-				["pageNo_"],
-				["pageNumber"],
-				["pageNumber_"],
-				["currentPage"],
-				["currentPage_"],
-				["currentPageNumber"],
-				["currentPageNumber_"],
-				["index"],
-				["index_"],
-				["viewport", "page"],
-				["viewport", "position", "page"],
-				["viewport", "position_", "page"],
-				["viewport", "pageNo"],
-				["viewport_", "page"],
-				["viewport_", "pageNo"],
-				["viewport_", "position", "page"],
-				["viewport_", "position_", "page"],
-				["viewport_", "getMostVisiblePage"],
-			]) {
-				let value = candidate;
-				for (const key of path) value = typeof value?.[key] === "function" ? value[key]() : value?.[key];
-				const pageNumber = normalizePageNumber(value);
-				if (pageNumber) return { pageNumber, source: "native-pdf-viewer-property" };
-			}
-		}
-
 		const pageSelectors = [
 			".page[data-page-number]",
 			".gsr-page[data-pn]",
-			"[data-onhand-pdf-page]",
 			"[data-page-number]",
 			"[data-page-index]",
 			"[data-page]",
@@ -1923,28 +1850,12 @@ async function inferPdfScrollRatioFromTabDom(tabId) {
 			if (ratio) candidates.push({ scrollRatio: ratio, source, scrollTop, scrollHeight, clientHeight });
 		};
 		addCandidate(document.scrollingElement, "document-scrolling-element");
-		addCandidate(document.documentElement, "document-element");
 		addCandidate(document.body, "document-body");
-		const windowMaxScroll = Math.max(
-			0,
-			Number(document.documentElement?.scrollHeight || document.body?.scrollHeight || 0) - Number(window.innerHeight || 0),
-		);
-		const windowRatio = normalizeScrollRatio(windowMaxScroll > 0 ? Number(window.scrollY || window.pageYOffset || 0) / windowMaxScroll : null);
-		if (windowRatio) {
-			candidates.push({
-				scrollRatio: windowRatio,
-				source: "window-scroll",
-				scrollTop: Number(window.scrollY || window.pageYOffset || 0),
-				scrollHeight: windowMaxScroll + Number(window.innerHeight || 0),
-				clientHeight: Number(window.innerHeight || 0),
-			});
-		}
 		for (const root of roots) {
 			for (const selector of [
 				"#viewerContainer",
 				"#viewer",
 				"#scroller",
-				"viewer-viewport",
 				"pdf-viewer",
 				".pdfViewer",
 				".viewer",
@@ -3124,10 +3035,6 @@ function normalizeReadableContentText(payload) {
 		.trim();
 }
 
-function readableContentPayloadTextLength(payload) {
-	return normalizeReadableContentText(payload).length;
-}
-
 function readableContentQueryTokens(query) {
 	const stopWords = new Set([
 		"about",
@@ -4305,11 +4212,6 @@ async function inferInitialPdfViewerPageLocation(args = {}, tab = null, pdfUrl =
 	if (onhandViewerDetection) return onhandViewerDetection;
 
 	return null;
-}
-
-async function inferInitialPdfViewerPageNumber(args = {}, tab = null, pdfUrl = "") {
-	const location = await inferInitialPdfViewerPageLocation(args, tab, pdfUrl);
-	return location?.pageNumber || null;
 }
 
 async function assertDebuggerEligibleTab(tabId) {
@@ -5936,23 +5838,6 @@ const createPageToolkit = (options = {}) => {
 		style.textContent = `
 			${annotationFontFaces()}
 
-			/* ============================================================
-			   Onhand in-browser annotations — Ramaway Dawn reskin.
-
-			   Paste this verbatim into the template-literal body of
-			   \`ensureAnnotationStyles()\` in background.js, replacing the
-			   existing yellow+red rules.
-
-			   DOM contract unchanged:
-			     span[data-onhand-highlight-kind="inline"]      — inline highlight
-			     [data-onhand-highlight-kind="block"]           — block highlight
-			     [data-onhand-highlight-kind="pdf"]             — PDF overlay highlight
-			     [data-onhand-pdf-segment-kind="highlight"]     — extra PDF overlay segment
-			     [data-onhand-note-kind="card"]                 — note card
-			       [data-onhand-note-part="label"]              — eyebrow
-			       [data-onhand-note-part="body"]               — prose
-			   ============================================================ */
-
 			/* Palette is scoped to Onhand nodes only so we never leak into the host page. */
 			span[data-onhand-highlight-kind="inline"],
 			[data-onhand-highlight-kind="block"],
@@ -6023,6 +5908,11 @@ const createPageToolkit = (options = {}) => {
 			  box-decoration-break: clone !important;
 			  -webkit-box-decoration-break: clone !important;
 			  transition: background 150ms ease-out !important;
+			}
+
+			/* A display formula drawn inside a mark is a block: the mark's own wash does not reach it */
+			span[data-onhand-highlight-kind="inline"] :is(.katex-display, mjx-container[display="true"], .MathJax_Display, .MathJax_SVG_Display, .MJXc-display) {
+			  background: var(--onhand-hl-bg) !important;
 			}
 
 			/* Block highlight — left gold rail + faint wash, preserves surrounding text */
@@ -6606,7 +6496,6 @@ const createPageToolkit = (options = {}) => {
 		"[data-onhand-pdf-page]",
 		".page:has(.textLayer)",
 		".page:has([data-onhand-pdf-text-layer])",
-		".gsr-page:has(.gsr-text-ctn)",
 	];
 
 	const PDF_GENERIC_PAGE_SELECTORS = [
@@ -6660,8 +6549,6 @@ const createPageToolkit = (options = {}) => {
 		const includeGeneric = options.includeGeneric === true;
 		const selectors = [
 			...PDF_EXPLICIT_PAGE_SELECTORS,
-			"[data-page-number] .textLayer",
-			"[data-page-number] [data-onhand-pdf-text-layer]",
 			...(includeGeneric ? PDF_GENERIC_PAGE_SELECTORS : []),
 		];
 		for (const selector of selectors) {
@@ -7053,32 +6940,6 @@ const createPageToolkit = (options = {}) => {
 		return note;
 	};
 
-	const hasStaleCollapsedPdfNoteStyle = (note) => {
-		if (!(note instanceof HTMLElement)) return false;
-		const collapsedValues = new Map([
-			["height", "30px"],
-			["min-height", "30px"],
-			["padding", "0px"],
-			["padding-top", "0px"],
-			["padding-right", "0px"],
-			["padding-bottom", "0px"],
-			["padding-left", "0px"],
-			["overflow", "hidden"],
-			["display", "flex"],
-			["align-items", "center"],
-			["justify-content", "center"],
-			["cursor", "pointer"],
-			["border-radius", "4px"],
-			["opacity", "0.48"],
-		]);
-		for (const [property, expectedValue] of collapsedValues) {
-			const value = note.style.getPropertyValue(property);
-			if (!value) continue;
-			if (value === expectedValue || (expectedValue === "0px" && value === "0")) return true;
-		}
-		return false;
-	};
-
 	const expandPdfNoteForAnnotation = (annotationId) => {
 		const rawAnnotationId = String(annotationId || "").trim();
 		if (!rawAnnotationId) return null;
@@ -7095,10 +6956,6 @@ const createPageToolkit = (options = {}) => {
 
 	const makePdfHighlightOverlayPassive = (element) => {
 		if (!(element instanceof HTMLElement)) return;
-		element.removeAttribute("role");
-		element.removeAttribute("tabindex");
-		element.removeAttribute("title");
-		element.removeAttribute("data-onhand-note-trigger-bound");
 		if (element.getAttribute("aria-hidden") !== "true") element.setAttribute("aria-hidden", "true");
 		setPdfOverlayStyle(element, "pointer-events", "none");
 		setPdfOverlayStyle(element, "cursor", "default");
@@ -7462,7 +7319,6 @@ const createPageToolkit = (options = {}) => {
 	const positionPdfNoteElement = (note, annotationElement, page) => {
 		if (!(note instanceof HTMLElement) || !(annotationElement instanceof HTMLElement) || !(page instanceof HTMLElement)) return false;
 		const wasCollapsed = note.getAttribute("data-onhand-note-collapsed") === "true";
-		if (!wasCollapsed && hasStaleCollapsedPdfNoteStyle(note)) setPdfNoteCollapsed(note, false);
 		const pageRect = page.getBoundingClientRect();
 		const anchorRect = annotationElement.getBoundingClientRect();
 		const pageSize = getPdfPageLayoutSize(page, pageRect);
@@ -8352,68 +8208,6 @@ const createPageToolkit = (options = {}) => {
 
 	const HIGHLIGHT_CHARACTER_ALIASES = new Map(
 		Object.entries({
-			"₀": "0",
-			"₁": "1",
-			"₂": "2",
-			"₃": "3",
-			"₄": "4",
-			"₅": "5",
-			"₆": "6",
-			"₇": "7",
-			"₈": "8",
-			"₉": "9",
-			"⁰": "0",
-			"¹": "1",
-			"²": "2",
-			"³": "3",
-			"⁴": "4",
-			"⁵": "5",
-			"⁶": "6",
-			"⁷": "7",
-			"⁸": "8",
-			"⁹": "9",
-			"ₐ": "a",
-			"ₑ": "e",
-			"ₕ": "h",
-			"ᵢ": "i",
-			"ⱼ": "j",
-			"ₖ": "k",
-			"ₗ": "l",
-			"ₘ": "m",
-			"ₙ": "n",
-			"ₒ": "o",
-			"ₚ": "p",
-			"ᵣ": "r",
-			"ₛ": "s",
-			"ₜ": "t",
-			"ᵤ": "u",
-			"ᵥ": "v",
-			"ₓ": "x",
-			"ᵃ": "a",
-			"ᵇ": "b",
-			"ᶜ": "c",
-			"ᵈ": "d",
-			"ᵉ": "e",
-			"ᶠ": "f",
-			"ᵍ": "g",
-			"ʰ": "h",
-			"ⁱ": "i",
-			"ʲ": "j",
-			"ᵏ": "k",
-			"ˡ": "l",
-			"ᵐ": "m",
-			"ⁿ": "n",
-			"ᵒ": "o",
-			"ᵖ": "p",
-			"ʳ": "r",
-			"ˢ": "s",
-			"ᵗ": "t",
-			"ᵘ": "u",
-			"ᵛ": "v",
-			"ʷ": "w",
-			"ˣ": "x",
-			"ʸ": "y",
-			"ᶻ": "z",
 			"√": "sqrt",
 			"−": "-",
 			"‐": "-",
@@ -8438,7 +8232,6 @@ const createPageToolkit = (options = {}) => {
 			"’": "'",
 			"‚": "'",
 			"‛": "'",
-			"…": "...",
 			"×": "x",
 			"∗": "*",
 		}),
@@ -8978,7 +8771,6 @@ const createPageToolkit = (options = {}) => {
 		const holders = [findHolders([compactPrefix]), findHolders([compactSuffix])];
 		if (holders.some((elements) => !elements.size)) return candidates;
 		for (const container of root.querySelectorAll(`${ANNOTATION_CONTAINER_SELECTOR}, ${MATH_CONTAINER_SELECTOR}`)) {
-			if (!(container instanceof Element)) continue;
 			if (holders.some((elements) => !elements.has(container))) continue;
 			if (!isVisible(container)) continue;
 			if (isInsideExcludedAnnotationAncestor(container)) continue;
@@ -9415,7 +9207,6 @@ const createPageToolkit = (options = {}) => {
 	const findBestApproximateHighlightRange = (mappedText, query) => {
 		const queryTokens = tokenizeApproximateQuery(query);
 		if (queryTokens.length < 2) return null;
-		const tokenSet = new Set(queryTokens);
 		let best = findBestTokenWindowHighlightRange(mappedText, query);
 		const primaryToken = queryTokens[0] || null;
 
@@ -9459,6 +9250,53 @@ const createPageToolkit = (options = {}) => {
 			},
 		};
 	};
+
+	// An engine draws a formula only when it finds it whole in one text node. A
+	// mark that begins or ends inside raw TeX would split it, and the reader would
+	// never see that formula drawn. So the mark takes the whole formula in.
+	const RAW_FORMULA = /\\\([^]*?\\\)|\\\[[^]*?\\\]|\\begin\{(\w+\*?)\}[^]*?\\end\{\1\}|\$\$[^]*?\$\$/g;
+	const takeInRawFormulas = (range) => {
+		// A shell's "$$" can stand on both sides of a few words or of a sentence.
+		const isFormula = (tex) => {
+			const inner = tex.replace(/^\$\$|\$\$$/g, "");
+			if (!isMathLikeHighlightQuery(inner) && /\p{L}{2}/u.test(inner)) return false;
+			// The words of a command or in an index ("P_{total}") are no sentence.
+			return !isProseDominantHighlightQuery(inner.replace(/\\[a-z]+\*?(?:\{[^{}]*\})?|[_^]\{[^{}]*\}/gi, " "));
+		};
+		const formulaAround = (node, offset) => {
+			if (node.nodeType !== Node.TEXT_NODE || node.parentElement?.closest("pre, code")) return null;
+			for (const { 0: tex, index } of node.data.matchAll(RAW_FORMULA)) {
+				if (offset <= index) return null;
+				if (offset < index + tex.length) return isFormula(tex) ? { start: index, end: index + tex.length } : null;
+			}
+			return null;
+		};
+		// A mark that took a formula in can hold where another quote begins or ends:
+		// that quote's mark goes around it, for one cut in two would be there twice.
+		const markAround = (node, otherEnd) => {
+			let outermost = null;
+			for (let mark = node.parentElement; mark; mark = mark.parentElement) {
+				if (mark.hasAttribute("data-onhand-quote") && !mark.contains(otherEnd)) outermost = mark;
+			}
+			return outermost;
+		};
+		const { startContainer, startOffset, endContainer, endOffset } = range;
+		const first = formulaAround(startContainer, startOffset);
+		const last = formulaAround(endContainer, endOffset);
+		const markBefore = markAround(startContainer, endContainer);
+		const markAfter = markAround(endContainer, startContainer);
+		if (!first && !last && !markBefore && !markAfter) return null;
+		const whole = range.cloneRange();
+		if (markBefore) whole.setStartBefore(markBefore);
+		else if (first) whole.setStart(startContainer, first.start);
+		if (markAfter) whole.setEndAfter(markAfter);
+		else if (last) whole.setEnd(endContainer, last.end);
+		return whole;
+	};
+
+	// A mark that took a formula in is still the mark of its quote: two quotes from
+	// one formula are two marks, and each is saved and found again by its own words.
+	const getMarkText = (mark) => mark.getAttribute("data-onhand-quote") || getElementText(mark);
 
 	const wrapRangeInHighlight = (range, annotationId) => {
 		const highlight = document.createElement("span");
@@ -9626,7 +9464,7 @@ const createPageToolkit = (options = {}) => {
 		return {
 			annotationId,
 			kind,
-			matchedText: getElementText(annotationElement).slice(0, 500) || normalizeText(rawQuery),
+			matchedText: getMarkText(annotationElement).slice(0, 500) || normalizeText(rawQuery),
 			container: summarizeElement(findAnnotationContainer(annotationElement)),
 			rect: rectToObject(annotationElement.getBoundingClientRect()),
 			scrollY: window.scrollY,
@@ -9645,9 +9483,8 @@ const createPageToolkit = (options = {}) => {
 		if (!normalizedQuery && !searchQuery && !compactQuery) return null;
 		let matchIndex = 0;
 		for (const annotationElement of Array.from(document.querySelectorAll("[data-onhand-highlight-kind]"))) {
-			if (!(annotationElement instanceof Element)) continue;
 			if (!isVisible(annotationElement)) continue;
-			const text = getElementText(annotationElement);
+			const text = getMarkText(annotationElement);
 			if (!text) continue;
 			const lower = lowerText(text);
 			const searchText = normalizeHighlightSearchText(text);
@@ -9745,7 +9582,6 @@ const createPageToolkit = (options = {}) => {
 		for (const annotationId of ids) {
 			let removedThis = false;
 			for (const element of Array.from(document.querySelectorAll(annotationSelector(annotationId)))) {
-				if (!(element instanceof Element)) continue;
 				const kind = element.getAttribute("data-onhand-highlight-kind");
 				if (kind === "pdf") {
 					removedThis = removePdfOverlayAnnotation(element) || removedThis;
@@ -9901,8 +9737,12 @@ const createPageToolkit = (options = {}) => {
 			});
 		}
 		const annotationId = nextAnnotationId();
-		const highlight = wrapRangeInHighlight(range, annotationId);
-		const matchedText = getElementText(highlight).slice(0, 500) || normalizeText(options.fallbackText || rawQuery);
+		const whole = takeInRawFormulas(range);
+		const quoted = document.createElement("span");
+		if (whole) quoted.appendChild(range.cloneContents());
+		const highlight = wrapRangeInHighlight(whole || range, annotationId);
+		if (whole) highlight.setAttribute("data-onhand-quote", getElementText(quoted));
+		const matchedText = getMarkText(highlight).slice(0, 500) || normalizeText(options.fallbackText || rawQuery);
 		applyHighlightAnchorAttributes(highlight, matchedText, options);
 		if (options.scrollIntoView !== false) {
 			highlight.scrollIntoView({ behavior: "auto", block: "center", inline: "nearest" });
@@ -10044,7 +9884,6 @@ const createPageToolkit = (options = {}) => {
 			consider(findMathImageHighlightTarget(image), sourceText, 1100);
 		}
 		for (const element of Array.from(document.querySelectorAll(MATH_CONTAINER_SELECTOR))) {
-			if (!(element instanceof Element)) continue;
 			for (const sourceText of mathSourceTextsForElement(element)) {
 				consider(element, sourceText, 1000);
 			}
@@ -10060,7 +9899,6 @@ const createPageToolkit = (options = {}) => {
 		const queryTokens = tokenizeApproximateQuery(rawQuery);
 		let best = null;
 		for (const element of root.querySelectorAll(MATH_CONTAINER_SELECTOR)) {
-			if (!(element instanceof Element)) continue;
 			if (!isVisible(element)) continue;
 			if (isInsideExcludedAnnotationAncestor(element)) continue;
 			if (element.closest('[data-onhand-highlight-kind]')) continue;
@@ -10717,7 +10555,6 @@ const createPageToolkit = (options = {}) => {
 		let totalChars = 0;
 
 		for (const element of document.querySelectorAll('h1, h2, h3, h4, h5, h6, p, li, blockquote, pre, code, figcaption, caption, summary, td, th, [data-testid="tweetText"]')) {
-			if (!(element instanceof Element)) continue;
 			if (!isVisible(element)) continue;
 			const rect = element.getBoundingClientRect();
 			if (rect.bottom <= viewportTop || rect.top >= viewportBottom) continue;
@@ -10868,7 +10705,6 @@ const createPageToolkit = (options = {}) => {
 		const elements = new Map();
 
 		for (const element of document.querySelectorAll("h1, h2, h3, h4, h5, h6")) {
-			if (!(element instanceof Element)) continue;
 			if (!isVisible(element)) continue;
 			const text = getElementText(element);
 			if (!text) continue;
@@ -10927,24 +10763,18 @@ const createPageToolkit = (options = {}) => {
 		const doc = document.documentElement;
 		const body = document.body;
 		const scrollHeight = Math.max(doc?.scrollHeight || 0, body?.scrollHeight || 0);
-		const scrollWidth = Math.max(doc?.scrollWidth || 0, body?.scrollWidth || 0);
 		const maxScrollY = Math.max(0, scrollHeight - window.innerHeight);
-		const maxScrollX = Math.max(0, scrollWidth - window.innerWidth);
 		const scrollY = window.scrollY;
 		const scrollX = window.scrollX;
 		const progressY = maxScrollY > 0 ? scrollY / maxScrollY : 0;
-		const progressX = maxScrollX > 0 ? scrollX / maxScrollX : 0;
 
 		return {
 			url: location.href,
 			title: document.title,
 			scrollX,
 			scrollY,
-			maxScrollX,
 			maxScrollY,
-			scrollWidth,
 			scrollHeight,
-			progressX,
 			progressY,
 			viewport: {
 				width: window.innerWidth,
@@ -10952,8 +10782,6 @@ const createPageToolkit = (options = {}) => {
 			},
 			atTop: scrollY <= 2,
 			atBottom: scrollY >= maxScrollY - 2,
-			atLeft: scrollX <= 2,
-			atRight: scrollX >= maxScrollX - 2,
 		};
 	};
 
@@ -11042,7 +10870,6 @@ const createPageToolkit = (options = {}) => {
 		'input[id*="page" i]',
 		'[role="spinbutton"][aria-label*="page" i]',
 		'[contenteditable="true"][aria-label*="page" i]',
-		"[contenteditable=true][aria-label*='page' i]",
 	].join(", ");
 
 	const waitForPdfPageRendered = async (pageNumber, timeoutMs = 900) => {
@@ -11375,11 +11202,21 @@ const createPageToolkit = (options = {}) => {
 		let frameLoaded = null;
 		if (frame) {
 			note.setAttribute("data-onhand-note-framed", "true");
-			note.append(createNoteFrameElement(frame));
+			const frameElement = createNoteFrameElement(frame);
+			// A sleeping tab that is loaded again in the background has no
+			// viewport until it is shown, so its columns are 0 wide. The frame
+			// has a width of its own while it is waited for, in px because a
+			// page may take its rem from the viewport too.
+			if (!window.innerWidth) frameElement.style.setProperty("min-width", "512px", "important");
+			note.append(frameElement);
 			const frameReady = waitForNoteFrame(frame);
 			insertNoteAtPlacement(note, insertionPlacement);
 			note.style.boxSizing = "border-box";
+			// Asks for the page to be laid out. A hidden tab does not do that
+			// by itself, and the frame cannot measure its note before then.
+			void note.offsetWidth;
 			frameLoaded = await frameReady;
+			frameElement.style.removeProperty("min-width");
 			watchNoteFrameWidth(note);
 		} else {
 			const parts = await buildNoteParts(rawNoteText, options.label);
@@ -12173,14 +12010,6 @@ async function callOnhandPdfViewerFrameViaBridge(tabId, commandPayload, missingM
 					channel.port1.start?.();
 					frame.contentWindow.postMessage(
 						{
-							type: "onhand-pdf-viewer-bridge-init",
-							token: bridgeToken,
-							sourceUrl: targetPdfUrl,
-						},
-						"*",
-					);
-					frame.contentWindow.postMessage(
-						{
 							...(targetCommandPayload && typeof targetCommandPayload === "object" ? targetCommandPayload : {}),
 							type: "onhand-pdf-viewer-bridge-command",
 							requestId,
@@ -12209,10 +12038,6 @@ async function callOnhandPdfViewerFrameViaBridge(tabId, commandPayload, missingM
 	}
 	if (!payload?.ok) throw new Error(payload?.error || missingMessage);
 	return normalizeExecuteScriptValue(payload.value);
-}
-
-async function evaluateInOnhandPdfViewerFrameViaBridge(tabId, expression, missingMessage) {
-	return await callOnhandPdfViewerFrameViaBridge(tabId, { command: "evaluate", expression }, missingMessage);
 }
 
 async function callOnhandPdfViewerFrameViaRuntimePort(tabId, commandPayload, missingMessage, sourceUrl = "") {
@@ -12260,10 +12085,6 @@ async function callOnhandPdfViewerFrameViaRuntimePort(tabId, commandPayload, mis
 			finish(reject, error);
 		}
 	});
-}
-
-async function evaluateInOnhandPdfViewerFrameViaRuntimePort(tabId, expression, missingMessage) {
-	return await callOnhandPdfViewerFrameViaRuntimePort(tabId, { command: "evaluate", expression }, missingMessage);
 }
 
 function collectDebuggerFrameTree(frameTree, frames = []) {
@@ -12495,22 +12316,18 @@ async function evaluateInMatchingFrame(tabId, findMatchingContexts, expression, 
 	try {
 		return await evaluateInMatchingDebuggerFrame(tabId, findMatchingContexts, expression, missingMessage);
 	} catch (frameError) {
-		try {
-			return await withDebuggerFrameContexts(tabId, findMatchingContexts, async ({ send, candidates }) => {
-				if (!candidates.length) throw frameError || new Error(missingMessage);
-				let lastError = null;
-				for (const context of candidates) {
-					try {
-						return await evaluateDebuggerExpression(send, expression, context.id, missingMessage);
-					} catch (error) {
-						lastError = error;
-					}
+		return await withDebuggerFrameContexts(tabId, findMatchingContexts, async ({ send, candidates }) => {
+			if (!candidates.length) throw frameError || new Error(missingMessage);
+			let lastError = null;
+			for (const context of candidates) {
+				try {
+					return await evaluateDebuggerExpression(send, expression, context.id, missingMessage);
+				} catch (error) {
+					lastError = error;
 				}
-				throw lastError || frameError || new Error(missingMessage);
-			});
-		} catch (contextError) {
-			throw contextError || frameError;
-		}
+			}
+			throw lastError || frameError || new Error(missingMessage);
+		});
 	}
 }
 
@@ -12576,6 +12393,7 @@ async function transferPdfSelectionToOnhandViewer(tabId, selection, pdfUrl = "")
 				pdfAnchor: handoffSelection.pdfAnchor,
 				scrollIntoView: true,
 				reuseExisting: true,
+				readerSelection: true,
 			},
 		]);
 		return {
@@ -12776,20 +12594,10 @@ async function checkStillShownInFrames(tabId, items, toolkitOptions) {
 function aggregateClearAnnotationFrameValues(payloads, method = "chrome-scripting-all-frames") {
 	const numericKeys = ["clearedNotes", "clearedInline", "clearedBlock", "clearedPdf", "clearedPdfSegments"];
 	const totals = Object.fromEntries(numericKeys.map((key) => [key, 0]));
-	const frames = [];
 	for (const payload of payloads) {
 		const value = payload?.value;
 		if (!value || typeof value !== "object") continue;
-		const clearedTotal = Number(value.clearedTotal || 0);
 		for (const key of numericKeys) totals[key] += Number(value[key] || 0);
-		if (clearedTotal > 0) {
-			frames.push({
-				frameId: payload.frameId,
-				frameUrl: payload.frameUrl || payload.url || "",
-				frameTitle: payload.frameTitle || payload.title || "",
-				clearedTotal,
-			});
-		}
 	}
 	return {
 		...totals,
@@ -12799,8 +12607,6 @@ function aggregateClearAnnotationFrameValues(payloads, method = "chrome-scriptin
 			ok: true,
 			method,
 			frameCount: payloads.length,
-			clearedFrameCount: frames.length,
-			frames: frames.slice(0, 10),
 		},
 	};
 }
@@ -13507,10 +13313,12 @@ const TAB_NAVIGATION_START_GRACE_MS = 3000;
 
 // The navigatingFrom option for a tab that was just sent to url. Only
 // Firefox needs it, and a move within the same document never loads.
-function tabNavigationWait(tab, url) {
+// With commits (watchMainFrameCommits), it also waits out the moment in which
+// Firefox has given up on an address and does not show its error page yet.
+function tabNavigationWait(tab, url, commits = null) {
 	const from = String(tab?.url || "");
 	if (!IS_FIREFOX || !from || stripUrlHash(from) === stripUrlHash(String(url || ""))) return {};
-	return { navigatingFrom: from };
+	return { navigatingFrom: from, ...(commits ? { showing: ({ id }) => !commits.errorPageDue(id) } : {}) };
 }
 
 async function waitForTabComplete(tabId, timeoutMs = 15000, options = {}) {
@@ -13597,17 +13405,39 @@ function isDownloadLinkUrl(value) {
 	return false;
 }
 
-// Which tabs' main frames commit a navigation while watched.
+// How Firefox reports a navigation that was dropped, not refused: an empty
+// reply (204), or another navigation in its place.
+const FIREFOX_NAVIGATION_DROPPED = "Error code 2152398850";
+// The error page follows the error within a few hundredths of a second, or not
+// at all (an address that another add-on blocks).
+const FIREFOX_ERROR_PAGE_WAIT_MS = 1000;
+
+// Which tabs' main frames commit a navigation while watched. In Firefox also
+// which could not open their address (no such site, no answer, a refused
+// certificate): the tab reads as loaded, still where it started, just before
+// it commits the error page. Chrome's tab goes straight to its error page.
 function watchMainFrameCommits() {
 	const committed = new Set();
+	const failed = new Map();
 	const onCommitted = (details) => {
 		if (details?.frameId === 0 && typeof details.tabId === "number") committed.add(details.tabId);
 	};
+	const onErrorOccurred = (details) => {
+		// One after the commit is a page that was cut off while it loaded.
+		if (details?.frameId === 0 && !committed.has(details.tabId) && details.error !== FIREFOX_NAVIGATION_DROPPED) failed.set(details.tabId, Date.now());
+	};
 	const event = chrome.webNavigation?.onCommitted;
+	const errorEvent = IS_FIREFOX ? chrome.webNavigation?.onErrorOccurred : null;
 	event?.addListener?.(onCommitted);
+	errorEvent?.addListener?.(onErrorOccurred);
 	return {
 		committed: (tabId) => committed.has(tabId),
-		stop: () => event?.removeListener?.(onCommitted),
+		failed: (tabId) => failed.has(tabId),
+		errorPageDue: (tabId) => failed.has(tabId) && !committed.has(tabId) && Date.now() - failed.get(tabId) < FIREFOX_ERROR_PAGE_WAIT_MS,
+		stop: () => {
+			event?.removeListener?.(onCommitted);
+			errorEvent?.removeListener?.(onErrorOccurred);
+		},
 	};
 }
 
@@ -13849,7 +13679,7 @@ function assertSafeBrowserNavigationUrl(url) {
 // (Cloudflare "Just a moment...") are real pages with telltale titles. The
 // agent must report these and move on — only the user may click through a
 // security warning.
-function classifyBlockedNavigation(tab, probeError) {
+function classifyBlockedNavigation(tab, probeError, addressFailed = false) {
 	const url = String(tab?.url || "");
 	const title = String(tab?.title || "").trim();
 	if (probeError) {
@@ -13860,7 +13690,7 @@ function classifyBlockedNavigation(tab, probeError) {
 				detail: "The page is not responding to scripts, usually because it opened a dialog such as a print prompt. Do not retry this URL; read the same source from a plain URL (for example without print parameters) or use another source.",
 			};
 		}
-		if (/chrome-error:\/\/chromewebdata|showing error page/i.test(message)) {
+		if (addressFailed || /chrome-error:\/\/chromewebdata|showing error page/i.test(message)) {
 			// A plain-HTTP address shows the same unscriptable page for a site
 			// that could not be reached as for the browser's not-secure warning,
 			// so the wording covers both. It used to name only the warning, and a
@@ -13963,7 +13793,9 @@ async function navigateBrowser(args = {}) {
 				active: args.active !== false,
 				windowId,
 			});
-			finalTab = await (waitForLoad ? waitForTabComplete(createdTab.id, timeoutMs) : chrome.tabs.get(createdTab.id)).catch((error) => {
+			// Firefox shows a new tab as a loaded empty page before it sets off.
+			const newTabWait = tabNavigationWait({ url: "about:blank" }, args.url, commits);
+			finalTab = await (waitForLoad ? waitForTabComplete(createdTab.id, timeoutMs, newTabWait) : chrome.tabs.get(createdTab.id)).catch((error) => {
 				// A tab opened for an address the browser saves closes itself.
 				if (!isMissingTabError(error)) throw error;
 				return null;
@@ -13980,6 +13812,7 @@ async function navigateBrowser(args = {}) {
 			tab: finalTab,
 			createdNewTab: true,
 			reusedExistingTab: false,
+			addressFailed: commits.failed(finalTab.id),
 		};
 	}
 
@@ -13992,7 +13825,7 @@ async function navigateBrowser(args = {}) {
 			active: args.active === true ? true : undefined,
 		});
 		finalTab = waitForLoad
-			? await waitForTabComplete(updatedTab.id, timeoutMs, tabNavigationWait(targetTab, args.url))
+			? await waitForTabComplete(updatedTab.id, timeoutMs, tabNavigationWait(targetTab, args.url, commits))
 			: await chrome.tabs.get(updatedTab.id);
 	} finally {
 		commits.stop();
@@ -14001,6 +13834,7 @@ async function navigateBrowser(args = {}) {
 		tab: finalTab,
 		createdNewTab: false,
 		reusedExistingTab: false,
+		addressFailed: commits.failed(finalTab.id),
 		// The tab is still on the page it was sent from.
 		...(waitForLoad && tabWasHandedAFile(targetTab.url, args.url, finalTab, commits.committed(finalTab.id)) ? { savedAddress: true } : {}),
 	};
@@ -14392,8 +14226,6 @@ async function openPdfInOnhandViewer(args = {}) {
 			viewerUrl: buildOnhandPdfViewerUrl(pdfUrl, existingPageNumber ? { pageNumber: existingPageNumber } : {}),
 			initialPageNumber: existingPageNumber || null,
 			initialPageSource: "existing-onhand-pdf-viewer",
-			requestedInitialPageNumber: initialPageNumber || null,
-			requestedInitialPageSource: initialPageSource,
 			initialScrollRatio: null,
 			selectionHandoff,
 			viewerReady,
@@ -14401,7 +14233,6 @@ async function openPdfInOnhandViewer(args = {}) {
 			opened: false,
 			replacedCurrentTab: false,
 			reusedExistingViewer: true,
-			preservedSourceUrl: true,
 			pageLocationDiagnostics: diagnostics,
 		};
 	};
@@ -14529,7 +14360,6 @@ async function openPdfInOnhandViewer(args = {}) {
 			alreadyOpen: !created,
 			opened: created,
 			replacedCurrentTab: false,
-			preservedSourceUrl: true,
 			savedAddress: true,
 			pageLocationDiagnostics: diagnostics,
 		};
@@ -14551,6 +14381,7 @@ async function openPdfInOnhandViewer(args = {}) {
 					active: args.active !== false,
 					windowId: typeof sourceTab.windowId === "number" ? sourceTab.windowId : undefined,
 				});
+				targetTabWait = tabNavigationWait({ url: "about:blank" }, pdfUrl);
 			} else if (sourceShowsAddress) {
 				targetTab = args.active === false ? sourceTab : await focusTab(sourceTab.id);
 			} else {
@@ -14625,7 +14456,6 @@ async function openPdfInOnhandViewer(args = {}) {
 				alreadyOpen: false,
 				opened: true,
 				replacedCurrentTab: !shouldOpenViewerInNewTab,
-				preservedSourceUrl: false,
 				pageLocationDiagnostics: diagnostics,
 			};
 		}
@@ -14657,7 +14487,6 @@ async function openPdfInOnhandViewer(args = {}) {
 				alreadyOpen: sourceTab.url === pdfUrl,
 				opened: true,
 				replacedCurrentTab: !shouldOpenViewerInNewTab && args.detachedNewTab !== true,
-				preservedSourceUrl: true,
 				pageLocationDiagnostics: diagnostics,
 			};
 		}
@@ -14721,7 +14550,6 @@ async function openPdfInOnhandViewer(args = {}) {
 		alreadyOpen: false,
 		opened: true,
 		replacedCurrentTab: !shouldOpenViewerInNewTab,
-		preservedSourceUrl: sourceIsGoogleDocs && shouldOpenViewerInNewTab,
 		pageLocationDiagnostics: diagnostics,
 	};
 }
@@ -14753,18 +14581,7 @@ async function highlightGoogleDocsViaPdfViewer(sourceTab, args = {}) {
 	const viewerTab = await chrome.tabs.get(viewerTabId);
 	return {
 		tab: simplifyTab(viewerTab),
-		sourceTab: simplifyTab(sourceTab),
 		annotation,
-		handoff: {
-			surface: "google-docs",
-			mode: "pdf-export",
-			pdfUrl,
-			viewerUrl: handoff.viewerUrl,
-			opened: Boolean(handoff.opened),
-			alreadyOpen: Boolean(handoff.alreadyOpen),
-			replacedCurrentTab: Boolean(handoff.replacedCurrentTab),
-			preservedSourceUrl: true,
-		},
 	};
 }
 
@@ -15089,12 +14906,6 @@ async function resolveVisibleRegionTargetInPage(selector, match, shouldScrollInt
 			visibleRatio,
 			clipped: visibleRatio < 0.98 || rect.left < 0 || rect.top < 0 || rect.right > viewportWidth || rect.bottom > viewportHeight,
 			smallRegion: rect.width < 120 || rect.height < 120,
-			visibleRect: {
-				x: Math.round(visibleLeft),
-				y: Math.round(visibleTop),
-				width: Math.round(visibleWidth),
-				height: Math.round(visibleHeight),
-			},
 			...(selectorMatchCount > 1 ? { selectorMatchCount } : {}),
 			...(matchedLabel ? { matchedLabel } : {}),
 		};
@@ -15111,7 +14922,6 @@ async function getVisibleRegionSnapshot(tabId, options = {}) {
 			String(options.match || ""),
 			options.scrollIntoView !== false,
 		]);
-		if (viewport && typeof viewport === "object") viewport.source = viewport.source || "page-script";
 	} catch (error) {
 		viewport = await getVisibleRegionViewportFallback(focusedTab, error);
 		if (viewport && (options.selector || options.match)) viewport.targetUnresolved = true;
@@ -15136,7 +14946,6 @@ async function getVisibleRegionSnapshot(tabId, options = {}) {
 		y,
 		width,
 		height,
-		coordinateSystem: "viewport-css-pixels",
 		...(selectorRegion?.selector ? { selector: selectorRegion.selector } : {}),
 		...(selectorRegion ? { visibleRatio: selectorRegion.visibleRatio, clipped: Boolean(selectorRegion.clipped), smallRegion: Boolean(selectorRegion.smallRegion) } : {}),
 		...(selectorRegion?.selectorMatchCount > 1 ? { selectorMatchCount: selectorRegion.selectorMatchCount } : {}),
@@ -15169,25 +14978,7 @@ async function getVisibleRegionSnapshot(tabId, options = {}) {
 		mimeType: options.format === "jpeg" ? "image/jpeg" : "image/png",
 		label: String(options.label || selectorRegion?.matchedLabel || selectorRegion?.selector || "visible region").trim().slice(0, 80) || "visible region",
 		region,
-		...(selectorRegion
-			? {
-				selectorRegion: {
-					x: selectorRegion.x,
-					y: selectorRegion.y,
-					width: selectorRegion.width,
-					height: selectorRegion.height,
-					selector: selectorRegion.selector,
-					visibleRatio: selectorRegion.visibleRatio,
-					clipped: Boolean(selectorRegion.clipped),
-					smallRegion: Boolean(selectorRegion.smallRegion),
-					visibleRect: selectorRegion.visibleRect,
-				},
-			}
-			: {}),
 		viewport: viewportInfo,
-		viewportSource: viewport?.source || "page-script",
-		...(viewport?.scriptError ? { viewportScriptError: viewport.scriptError } : {}),
-		...(viewport?.debuggerError ? { viewportDebuggerError: viewport.debuggerError } : {}),
 		capturedAt: new Date().toISOString(),
 	};
 }
@@ -15827,7 +15618,6 @@ async function extractReadableContentInPage(options = {}) {
 		if (!text) return 0;
 		let score = 0;
 		for (const token of queryTokens) {
-			if (!token) continue;
 			if (text.includes(token)) score += /[0-9.%]/.test(token) ? 5 : Math.min(4, Math.max(1, token.length - 2));
 			if (token.endsWith("s") && token.length > 4 && text.includes(token.slice(0, -1))) score += 1;
 		}
@@ -15835,7 +15625,6 @@ async function extractReadableContentInPage(options = {}) {
 	};
 	const queryTokenMatches = (value, token) => {
 		const text = normalize(value).toLowerCase();
-		if (!text || !token) return false;
 		if (text.includes(token)) return true;
 		return token.endsWith("s") && token.length > 4 && text.includes(token.slice(0, -1));
 	};
@@ -15845,7 +15634,6 @@ async function extractReadableContentInPage(options = {}) {
 		const lower = clean.toLowerCase();
 		const hits = [];
 		for (const token of queryTokens) {
-			if (!token) continue;
 			const variants = [token];
 			if (token.endsWith("s") && token.length > 4) variants.push(token.slice(0, -1));
 			for (const variant of variants) {
@@ -16507,7 +16295,6 @@ async function searchTextbookReaderInPage(options = {}) {
 	const readyTimeoutMs = Math.max(0, Math.min(20000, Number(options.readyTimeoutMs || 10000) || 10000));
 	const openResult = Boolean(options.openResult);
 	const resultIndex = Math.max(1, Math.min(50, Number(options.resultIndex || 1) || 1));
-	const startedAt = Date.now();
 	const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 	const normalize = (value) => String(value || "").replace(/\s+/g, " ").trim();
 	const lower = (value) => normalize(value).toLowerCase();
@@ -16815,7 +16602,6 @@ async function searchTextbookReaderInPage(options = {}) {
 			if (resultPageLabel(text)) score += 8;
 			if (clickableForResult(element)) score += 5;
 			if (searchish) score += 4;
-			if (score <= 0) continue;
 			const key = lower(text).slice(0, 360);
 			if (seen.has(key)) continue;
 			seen.add(key);
@@ -16860,7 +16646,6 @@ async function searchTextbookReaderInPage(options = {}) {
 		return {
 			controls,
 			searchInput: input,
-			waitedMs: Math.max(0, Date.now() - startedAt),
 		};
 	};
 	const waitForResultNavigation = async (previousUrl, previousTitle) => {
@@ -16873,7 +16658,6 @@ async function searchTextbookReaderInPage(options = {}) {
 			if (lastUrl !== previousUrl || lastTitle !== previousTitle) {
 				return {
 					afterUrl: lastUrl,
-					afterTitle: lastTitle,
 					navigated: true,
 				};
 			}
@@ -16881,7 +16665,6 @@ async function searchTextbookReaderInPage(options = {}) {
 		}
 		return {
 			afterUrl: location.href,
-			afterTitle: document.title,
 			navigated: location.href !== previousUrl || document.title !== previousTitle,
 		};
 	};
@@ -16976,7 +16759,6 @@ async function searchTextbookReaderInPage(options = {}) {
 				selector: selectorFor(entry.element),
 				score: entry.score,
 			})),
-			waitedForSearchMs: shell.waitedMs,
 			results: [],
 			resultCount: 0,
 			url: location.href,
@@ -17016,7 +16798,6 @@ async function searchTextbookReaderInPage(options = {}) {
 				index: resultIndex,
 				title: target.title,
 				pageLabel: target.pageLabel,
-				beforeUrl,
 				...navigation,
 				dismissedSearchUi,
 			};
@@ -17064,12 +16845,8 @@ async function searchTextbookReaderInPage(options = {}) {
 		totalResultCount,
 		results,
 		openedResult,
-		waitedForSearchMs: shell.waitedMs,
 		url: location.href,
 		title: document.title,
-		beforeUrl,
-		beforeTitle,
-		elapsedMs: Date.now() - startedAt,
 	};
 }
 
@@ -17267,7 +17044,6 @@ async function collectNetworkEvents(tabId, options = {}) {
 				record.mimeType = params.response?.mimeType;
 				record.fromDiskCache = Boolean(params.response?.fromDiskCache);
 				record.fromServiceWorker = Boolean(params.response?.fromServiceWorker);
-				record.remoteIPAddress = params.response?.remoteIPAddress;
 				if (includeResponseHeaders) {
 					record.responseHeaders = normalizeHeaders(params.response?.headers);
 				}
@@ -17277,7 +17053,6 @@ async function collectNetworkEvents(tabId, options = {}) {
 			if (method === "Network.loadingFinished") {
 				const record = getRecord(params.requestId);
 				record.finished = true;
-				record.encodedDataLength = params.encodedDataLength;
 				record.endTime = typeof params.timestamp === "number" ? params.timestamp : undefined;
 				return;
 			}
@@ -17477,7 +17252,7 @@ async function handleCommandInner(name, args = {}) {
 				const navigation = await navigateBrowser(args);
 				if (navigation.savedAddress) return await openSavedAddressAfterNavigation(args, navigation);
 				const probeError = await probeTabScriptable(navigation.tab?.id);
-				const blocked = classifyBlockedNavigation(navigation.tab, probeError);
+				const blocked = classifyBlockedNavigation(navigation.tab, probeError, navigation.addressFailed);
 				const onhandPdfViewer = await mountOnhandPdfViewerForBackgroundPdf(navigation, blocked);
 				return {
 					tab: simplifyTab(navigation.tab),
@@ -18489,39 +18264,8 @@ const REALTIME_BROWSER_TOOL_COMMANDS = Object.freeze({
 	browser_clear_annotations: "clear_annotations",
 });
 
-const REALTIME_BROWSER_SELECTOR_COMMANDS = new Set([
-	"activate_tab",
-	"navigate",
-	"find_elements",
-	"find_citation",
-	"click",
-	"click_text",
-	"open_pdf_in_onhand_viewer",
-	"pdf_search",
-	"pdf_read_pages",
-	"pdf_jump_to_page",
-	"pdf_capture_page_image",
-	"pdf_find_citation",
-	"get_visible_text",
-	"get_visible_region_image",
-	"extract_content",
-	"textbook_search",
-	"get_selection",
-	"get_viewport_headings",
-	"get_scroll_state",
-	"highlight_text",
-	"show_note",
-	"scroll_to_annotation",
-	"clear_annotations",
-]);
-
 function sanitizeRealtimeBrowserToolArgsForCommand(command, args = {}) {
 	const sanitized = args && typeof args === "object" && !Array.isArray(args) ? { ...args } : {};
-	if (!REALTIME_BROWSER_SELECTOR_COMMANDS.has(command)) {
-		delete sanitized.tabId;
-		delete sanitized.titleContains;
-		delete sanitized.urlContains;
-	}
 	if (command === "navigate" || command === "open_pdf_in_onhand_viewer") {
 		if (!Object.prototype.hasOwnProperty.call(sanitized, "newTab")) sanitized.newTab = false;
 		if (sanitized.newTab === true && !Object.prototype.hasOwnProperty.call(sanitized, "active")) sanitized.active = false;
@@ -18809,20 +18553,6 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 		}
 
 
-		if (message?.type === "browser-runtime:validate-api-key") {
-			const runtime = getOnhandBrowserRuntime();
-			const result = await runtime.validateApiKey({
-				providerId: message.providerId,
-				apiKey: message.apiKey,
-			});
-			sendResponse({
-				ok: Boolean(result?.ok),
-				result,
-				error: result?.ok ? undefined : result?.error,
-			});
-			return;
-		}
-
 		if (message?.type === "browser-runtime:remove-api-key") {
 			const runtime = getOnhandBrowserRuntime();
 			const settings = await runtime.removeApiKey(message.providerId);
@@ -18833,21 +18563,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 			return;
 		}
 
-		if (message?.type === "browser-runtime:auth-progress") {
-			sendResponse({ ok: true });
-			return;
-		}
-
 		if (message?.type === "browser-runtime:track-event") {
 			const runtime = getOnhandBrowserRuntime();
 			const result = await runtime.trackEvent(String(message.eventName || ""), message.data && typeof message.data === "object" ? message.data : {});
-			sendResponse({ ok: true, result });
-			return;
-		}
-
-		if (message?.type === "browser-runtime:submit-error-report") {
-			const runtime = getOnhandBrowserRuntime();
-			const result = await runtime.submitErrorReport(String(message.turnId || ""));
 			sendResponse({ ok: true, result });
 			return;
 		}
@@ -19117,19 +18835,6 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 			sendResponse({
 				ok: true,
 				settings,
-			});
-			return;
-		}
-
-		if (message?.type === "sidebar:list-due-reviews") {
-			const runtime = getOnhandBrowserRuntime();
-			const response = await runtime.listDueReviews({
-				limit: typeof message.limit === "number" && Number.isFinite(message.limit) ? message.limit : undefined,
-				targetWindowId: typeof message.windowId === "number" ? message.windowId : undefined,
-			});
-			sendResponse({
-				ok: true,
-				reviews: response.reviews,
 			});
 			return;
 		}
@@ -19516,9 +19221,6 @@ chrome.runtime.onInstalled.addListener((details) => {
 	const reason = details?.reason === "update" ? "extension_updated" : details?.reason === "install" ? "extension_installed" : "";
 	if (!reason) return;
 	getOnhandBrowserRuntime().trackEvent(reason, { result: "ok" }).catch(() => {});
-	// Run the one-time classifier-default migration eagerly on install/update, so
-	// it lands before the options page (which reads raw storage) is opened.
-	getOnhandBrowserRuntime().getSettings().catch(() => {});
 });
 
 // The browser keeps the uninstall page between sessions; refreshing it at
@@ -19528,31 +19230,11 @@ chrome.runtime.onStartup?.addListener(() => {
 	void syncContextMenu().catch((error) => log("Could not set up the right-click menu", error?.message || String(error)));
 });
 
-chrome.action.onClicked.addListener((tab) => {
+chrome.action.onClicked.addListener(() => {
 	const firefoxSidebarAction = chrome.sidePanel?.open ? null : getFirefoxSidebarAction();
 	if (firefoxSidebarAction) {
 		firefoxSidebarAction.toggle().catch((error) => log("Could not toggle the Firefox sidebar", error?.message || String(error)));
-		return;
 	}
-	(async () => {
-		const windowId =
-			typeof tab?.windowId === "number" ? tab.windowId : await resolveSidebarWindowId({ windowId: tab?.windowId });
-		if (typeof windowId !== "number") {
-			await openOnhandOptionsPage();
-			return;
-		}
-		const isOperaSidebarToolbarAction = !chrome.sidePanel?.open && Boolean(getOperaSidebarAction());
-		if (isOperaSidebarToolbarAction) {
-			await handleOperaToolbarAction(windowId, tab?.id);
-			return;
-		}
-		if (await isSidebarOpenForWindow(windowId)) {
-			await closeSidebarForWindow(windowId);
-			return;
-		}
-		await openSidebarForWindow(windowId);
-		await requestSidebarQuickOpen(windowId);
-	})().catch((error) => log("Could not toggle Onhand sidebar from toolbar action", error?.message || String(error)));
 });
 
 // The welcome page on useonhand.com has an "Open Onhand" button, so a new

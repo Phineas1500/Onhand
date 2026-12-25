@@ -5,7 +5,6 @@ export interface EvidenceSlot {
 }
 
 export interface LearningResearchPlan {
-	problemHelp: boolean;
 	selectedTextIsTarget: boolean;
 	requiresWorkspaceResearch: boolean;
 	target: string;

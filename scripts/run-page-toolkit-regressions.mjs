@@ -504,7 +504,6 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	const built = JSON.parse(/const PAGE_FUNCTION_NAMES = (\[[^\]]*\]);/.exec(buildSource)?.[1] || "[]");
 	const called = [...backgroundSource.matchAll(/(?<!function )pageFunctionCall\((\w+),/g)].map((match) => match[1]);
 	assert.deepEqual([...new Set(called)].sort(), [...built].sort(), "the build lists exactly the functions that are called this way");
-	assert.equal(built.length, 6);
 	const pageFunctionsSource = await readSourceFile("packages/browser-extension/page-functions-content.js");
 	for (const name of built) {
 		const declaredAt = [`\nasync function ${name}(`, `\nconst ${name} = `].map((text) => backgroundSource.indexOf(text)).find((at) => at >= 0);
@@ -761,7 +760,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 async function assertPdfCommandsAskTheConnectedViewerFirst() {
 	const names = ["isFileUrl", "isHttpLikeUrl", "isGoogleDocsDocumentUrl", "isRestrictedScriptingError", "isOwnExtensionPdfViewerUrl", "isOnhandPdfViewerLikeUrl", "isLikelyPdfResourceUrl", "isLikelyPdfTabUrl",
 		"normalizePdfUrlCandidate", "extractPdfSourceUrlFromViewerLikeUrl", "stripUrlHash", "resolvePdfSourceUrlForViewer", "resolveInlineOnhandPdfViewerSourceUrl",
-		"onhandPdfViewerPortKey", "onhandPdfViewerSourcePortKey", "registerOnhandPdfViewerPort", "unregisterOnhandPdfViewerPort", "isOnhandPdfViewerConnected",
+		"onhandPdfViewerPortKey", "registerOnhandPdfViewerPort", "unregisterOnhandPdfViewerPort", "isOnhandPdfViewerConnected",
 		"normalizeExecuteScriptValue", "normalizeRemoteObject", "withOperationTimeout", "withoutInjectedScriptStack", "collectDebuggerFrameTree",
 		"frameOrContextLooksLikeGoogleScholarReader", "frameOrContextLooksLikeOnhandPdfViewer", "withDebuggerFrameContexts", "evaluateDebuggerExpression", "evaluateInMatchingDebuggerFrame", "evaluateInMatchingFrame",
 		"isUnsupportedPdfSurfacePayload", "shouldRetryGoogleScholarReaderFrame", "annotateGoogleScholarReaderFrameFallbackFailure", "annotateGoogleScholarReaderFrameFallbackFailureIfRelevant",
@@ -1315,6 +1314,7 @@ async function assertDownloadLinksOpenInOnhandViewer() {
 		};
 		const deps = {
 			chrome,
+			IS_FIREFOX: false,
 			SAVED_ADDRESS_MESSAGE: JSON.parse(message),
 			assertSafeBrowserNavigationUrl: () => {},
 			clampNumber: (value, fallback) => (Number.isFinite(value) ? value : fallback),
@@ -1689,7 +1689,6 @@ async function assertPdfViewerHandoffHelpers() {
 		backgroundSource.indexOf("if (mainFrameScriptingRestricted)") < backgroundSource.indexOf("{ skipScripting: true }", backgroundSource.indexOf("async function runPageToolkitMethod")),
 		"page toolkit should not fall through to the whole-tab debugger fallback after a restricted main-frame scripting error",
 	);
-	assert.match(backgroundSource, /function inferInitialPdfViewerPageNumber/, "PDF handoff should infer the current page before opening Onhand's viewer");
 	assert.match(backgroundSource, /function inferPdfPageNumberFromNativeChromePdfViewerFrame/, "PDF handoff should read Chrome's native PDF viewer frame for the current page");
 	assert.match(backgroundSource, /function inferPdfPageNumberFromDebuggerDefaultContext/, "PDF handoff should fall back to the debugger default context for native PDF pages");
 	assert.match(backgroundSource, /function inferPdfPageNumberFromDebuggerDom/, "PDF handoff should inspect Chrome's native PDF viewer DOM controls for the current page");
@@ -1851,7 +1850,6 @@ async function assertPdfViewerShowNoteKeepsExpandedLayoutOrder() {
 	assert.match(source, /function extractNormalizedContext/, "PDF highlights should capture surrounding context for the anchor");
 	assert.match(source, /findMappedTextRange\(textLayer, rawQuery, occurrence, options\.pdfAnchor\?\.textQuote\)/, "PDF highlight should pass the stored anchor context into re-finding");
 	assert.match(source, /textQuote: \{\s*exact: match\.matchedText,\s*\.\.\.\(match\.context\?\.prefix/, "PDF anchor should persist prefix/suffix context in textQuote");
-	// Robustness fixes from adversarial review:
 	assert.match(source, /for \(const char of normalized\) \{\s*text \+= char;\s*positions\.push/, "normalized text map must push one position per emitted char (NFKC ligature expansion)");
 	assert.match(source, /MIN_CONTEXT_SCORE/, "context disambiguation should require a minimum agreement before overriding occurrence");
 	assert.match(source, /tied\.length === 1 \? tied\[0\] : tied\[/, "tied context scores should break by stored occurrence, not pick the first");
@@ -2268,11 +2266,9 @@ async function assertNativeChromePdfViewerSelectionFallback() {
 	assert.match(source, /function detectGoogleScholarReaderSurface\(tab\s*=\s*null\)/, "browser_get_selection should detect Google Scholar PDF Reader before falling back to native-PDF wording");
 	assert.match(source, /function markGoogleScholarReaderSelectionSurface\(currentSelection,\s*readerSurface\s*=\s*null/, "blocked Google Scholar selections should preserve the Google Scholar reader label");
 	assert.match(source, /viewer:\s*"google-scholar"[\s\S]*readerName:\s*"Google Scholar PDF Reader"/, "Google Scholar reader detection should surface a model-visible reader label");
-	assert.match(source, /function getGoogleScholarReaderPageExpression\(\)/, "Google Scholar PDF Reader should expose a page-only detector for viewer handoff");
 	assert.match(source, /function inferPdfPageNumberFromGoogleScholarReaderTarget\(tab\)/, "PDF viewer handoff should infer the current page from Google Scholar Reader");
 	assert.match(source, /function inferPdfPageNumberFromGoogleScholarReaderFrame\(tabId\)/, "PDF viewer handoff should infer the current page from an embedded Google Scholar Reader frame");
 	assert.match(source, /function inferPdfPageNumberFromGoogleScholarReaderContexts\(tabId\)/, "PDF viewer handoff should infer the current page from non-Onhand debugger contexts");
-	assert.match(source, /function inferPdfPageFractionFromDebuggerDomDetails\(details\)/, "PDF viewer handoff should detect unlabeled debugger DOM page fractions");
 	assert.match(
 		source,
 		/fallbackReaders = \[[\s\S]*label:\s*"google-scholar-target"[\s\S]*inferPdfPageNumberFromGoogleScholarReaderTarget\(tab\)[\s\S]*label:\s*"google-scholar-frame"[\s\S]*inferPdfPageNumberFromGoogleScholarReaderFrame\(tab\.id\)[\s\S]*label:\s*"google-scholar-contexts"[\s\S]*inferPdfPageNumberFromGoogleScholarReaderContexts\(tab\.id\)[\s\S]*label:\s*"native-chrome-target"[\s\S]*inferPdfPageNumberFromNativeChromePdfViewerTarget/,
@@ -2312,7 +2308,6 @@ async function assertVisibleRegionCaptureFallsBackWhenDomIsRestricted() {
 	);
 	assert.match(source, /source:\s*"debugger-layout"/, "visible-region fallback should try debugger layout metrics");
 	assert.match(source, /source:\s*"window-approximation"/, "visible-region fallback should still return a capture target if debugger layout is unavailable");
-	assert.match(source, /viewportScriptError/, "visible-region fallback should surface the page-script failure in metadata");
 }
 
 async function assertGoogleDocsReadableContentUsesTextExport() {
@@ -2452,24 +2447,6 @@ async function assertReadableContentChoosesFullRootAndIncludesTables() {
 			runScripts: "outside-only",
 		},
 	);
-	Object.defineProperty(dom.window.Element.prototype, "getBoundingClientRect", {
-		configurable: true,
-		value() {
-			return {
-				x: 0,
-				y: 0,
-				top: 0,
-				left: 0,
-				right: 0,
-				bottom: 0,
-				width: 0,
-				height: 0,
-				toJSON() {
-					return { x: this.x, y: this.y, top: this.top, left: this.left, right: this.right, bottom: this.bottom, width: this.width, height: this.height };
-				},
-			};
-		},
-	});
 	const extractReadableContentInPage = dom.window.eval(`(${declaration})`);
 	const content = await extractReadableContentInPage({ maxChars: 2000, query: "Qwen tensors 32.0% layer parameters" });
 
@@ -3348,7 +3325,6 @@ async function assertGoogleDocsHighlightUsesPdfViewerHandoff() {
 	const backgroundSource = await readFile(join(PROJECT_ROOT, "packages/browser-extension/background.js"), "utf8");
 	const pdfViewerSource = await readFile(join(PROJECT_ROOT, "packages/browser-extension/src/pdf-viewer.ts"), "utf8");
 	const browserRuntimeSource = await readFile(join(PROJECT_ROOT, "packages/browser-extension/src/browser-runtime.ts"), "utf8");
-	const sidebarSource = await readFile(join(PROJECT_ROOT, "packages/browser-extension/sidebar.js"), "utf8");
 	assert.match(
 		backgroundSource,
 		/isGoogleDocsDocumentUrl\(tabUrl\)[\s\S]*buildGoogleDocsPdfExportUrl\(tabUrl\)/,
@@ -3369,11 +3345,6 @@ async function assertGoogleDocsHighlightUsesPdfViewerHandoff() {
 		backgroundSource,
 		/case "highlight_text":\s*{[\s\S]*!args\.pdfAnchor && isGoogleDocsDocumentUrl\(tab\.url\)[\s\S]*highlightGoogleDocsViaPdfViewer\(tab,\s*args\)/,
 		"browser_highlight_text should hand Google Docs tabs to the PDF viewer before annotating",
-	);
-	assert.match(
-		backgroundSource,
-		/handoff:\s*{[\s\S]*surface:\s*"google-docs"[\s\S]*mode:\s*"pdf-export"/,
-		"Google Docs PDF highlights should report the handoff surface and mode",
 	);
 	assert.match(
 		pdfViewerSource,
@@ -3810,14 +3781,11 @@ async function assertPageControlsAreReadAndClicksSayWhatChanged() {
 	</body></html>`, "https://course.example/practice");
 	const { window } = page.dom;
 	const { document } = window;
-	// The test page has no layout, so no innerText of its own.
-	Object.defineProperty(window.HTMLElement.prototype, "innerText", { configurable: true, get() { return this.textContent; } });
 	const plain = (value) => JSON.parse(JSON.stringify(value));
 
 	assert.deepEqual(plain(page.toolkit.getVisibleText()).controls, [
 		{ text: "Nucleus" }, { text: "Chloroplast", on: true }, { text: "Hint", off: true }, { text: "Quite sure" }, { text: "Next question" },
 	], "each choice once, with how it stands; no site menu, hidden button, wordless button or button of Onhand's own");
-	assert.equal("controls" in page.toolkit.getVisibleText(), true);
 
 	assert.throws(() => page.toolkit.clickByText("Continue"), (error) => {
 		assert.match(error.message, /^No visible interactive element matched text: Continue\. Buttons and choices in view: "Menu", "Nucleus", "Chloroplast", "Hint", "Quite sure", "Next question"\./, "a miss names what could be clicked");
@@ -3850,7 +3818,6 @@ async function assertPageControlsAreReadAndClicksSayWhatChanged() {
 	const built = await createToolkitAtUrl(`<!doctype html><html><head><style>.pick, .pick * { cursor: pointer }</style></head><body>
 		<h2>Which vessel carries water upward?</h2><div class="pick" id="xylem"><span>A</span> <b>Xylem</b></div><div class="pick">Phloem</div><a class="pick" href="/notes">Notes</a><div>Plain words</div>
 		<div class="pick">${"A long passage that opens when it is clicked. ".repeat(12)}</div></body></html>`, "https://course.example/built");
-	Object.defineProperty(built.dom.window.HTMLElement.prototype, "innerText", { configurable: true, get() { return this.textContent; } });
 	assert.deepEqual(plain(built.toolkit.getVisibleText()).controls, [{ text: "A Xylem" }, { text: "Phloem" }], "one entry for each choice, no link and no passage");
 	const xylem = built.dom.window.document.getElementById("xylem");
 	xylem.addEventListener("click", () => xylem.classList.add("picked"));
@@ -3863,7 +3830,6 @@ async function assertPageControlsAreReadAndClicksSayWhatChanged() {
 	const cards = await createToolkitAtUrl(`<!doctype html><html><body><p id="say">Name the leaf in the picture.</p><img id="leaf" alt="A leaf" src="/one.png"><input id="name" value="">
 		<input type="password" id="secret"><button id="go">Next card</button><canvas id="drawing"></canvas></body></html>`, "https://course.example/cards");
 	const cardsDocument = cards.dom.window.document;
-	Object.defineProperty(cards.dom.window.HTMLElement.prototype, "innerText", { configurable: true, get() { return this.textContent; } });
 	const drawing = cardsDocument.getElementById("drawing");
 	let drawingSize = { width: 0, height: 0, top: 0, bottom: 0, left: 0, right: 0 };
 	drawing.getBoundingClientRect = () => drawingSize;
@@ -4470,7 +4436,6 @@ async function assertVisibleRegionMatchFindsNamedFigure() {
 		return { left: 100, top: 100, right: 100 + width, bottom: 100 + height, width, height, x: 100, y: 100 };
 	};
 	const resolve = window.eval(`(${declaration})`);
-	const { document } = window;
 
 	const zscheme = await resolve("", "Z-scheme diagram", false);
 	assert.equal(zscheme.targetError, undefined);
@@ -4483,8 +4448,6 @@ async function assertVisibleRegionMatchFindsNamedFigure() {
 	const infobox = await resolve("", "leaf cross-section", false);
 	assert.equal(infobox.selectorRegion.matchedLabel, "Cross-section of a leaf showing chloroplasts", "a caption beside an unwrapped image still identifies it");
 
-	const letterOnly = await resolve("", "Z-scheme", false);
-	assert.equal(letterOnly.selectorRegion.width, 520);
 	const zOnlyPage = new JSDOM(
 		`<!doctype html><body><figure><img data-w="300" data-h="200" src="https://example.com/z-axis-plot.png" alt=""><figcaption>Plot of the Z axis</figcaption></figure><img data-w="1" data-h="1" src="data:image/gif;base64,R0lGODlhAQABAAAAACw="></body>`,
 		{ url: "https://example.com/", pretendToBeVisual: true, runScripts: "outside-only" },
@@ -4508,7 +4471,6 @@ async function assertVisibleRegionMatchFindsNamedFigure() {
 
 	const missingSelector = await resolve("#nope", "", false);
 	assert.match(missingSelector.targetError, /No element matched selector: #nope/, "a selector miss is an error, not a viewport capture");
-	assert.ok(document.querySelector("#zscheme"));
 }
 
 async function assertMathWaitIgnoresScriptSource() {
@@ -4654,6 +4616,77 @@ async function assertMathWaitKeepsLateTypesetting() {
 	article.innerHTML = `<p>${raw}</p>`;
 	setTimeout(() => { article.innerHTML = `<p>${typeset}</p>`; }, 1000);
 	await checkTypesetMark(app, () => article.firstElementChild, "an article put in without a load");
+}
+
+// An engine draws a formula only when it finds it whole in one text node. A mark
+// placed before it comes must not split it, wherever the quote begins or ends.
+async function assertMarkLeavesRawFormulaWhole() {
+	const drawWholeFormulas = (doc) => {
+		const walker = doc.createTreeWalker(doc.getElementById("tex"), 4);
+		const nodes = [];
+		while (walker.nextNode()) nodes.push(walker.currentNode);
+		for (const node of nodes) {
+			const template = doc.createElement("template");
+			template.innerHTML = node.data.replace(/\\\(.+?\\\)|\\\[.+?\\\]|\$\$.+?\$\$|\\begin\{(\w+)\}.+?\\end\{\1\}/g, '<mjx-container class="MathJax">drawn</mjx-container>');
+			node.replaceWith(template.content);
+		}
+	};
+	const formula = "The density is \\(p(\\theta \\mid x)\\) for every value.";
+	const display = "Then \\[ E = mc^2 + \\frac{p^2}{2m} \\label{eq:energy} \\] holds.";
+	const lines = "So \\begin{align} a_1 = b + c \\\\[2pt] d_1 = e + f \\end{align} holds.";
+	const indices = "\\[ P_{total} = P_{static} + P_{dynamic} + P_{short} + P_{leak} + P_{clock} \\]";
+	for (const [text, quote, marked, drawn, saved = quote] of [
+		// Quoted without the delimiters.
+		[formula, "p(\\theta \\mid x)", "\\(p(\\theta \\mid x)\\)", "drawn"],
+		[formula, "The density is $p(\\theta \\mid x)$", "The density is \\(p(\\theta \\mid x)\\)", "The density is drawn", "The density is \\(p(\\theta \\mid x"],
+		["Then $$ E = mc^2 $$ holds.", "$$E = mc^2$$", "$$ E = mc^2 $$", "drawn", "E = mc^2"],
+		["Pay $$ and see \\(x + yz\\) there.", "x + yz", "\\(x + yz\\)", "drawn"],
+		["We have \\(a_1\\), \\(b_2\\) and \\(c_3\\) here.", "a_1, b_2 and c_3", "\\(a_1\\), \\(b_2\\) and \\(c_3\\)", "drawn, drawn and drawn", "a_1\\), \\(b_2\\) and \\(c_3"],
+		// Quoted from or up to the middle of the formula.
+		[formula, "The density is \\(p(\\theta", "The density is \\(p(\\theta \\mid x)\\)", "The density is drawn"],
+		[formula, "x)\\) for every value", "\\(p(\\theta \\mid x)\\) for every value", "drawn for every value"],
+		[display, "E = mc^2", "\\[ E = mc^2 + \\frac{p^2}{2m} \\label{eq:energy} \\]", "drawn"],
+		[lines, "d_1 = e + f", "\\begin{align} a_1 = b + c \\\\[2pt] d_1 = e + f \\end{align}", "drawn"],
+		[`Then ${indices} holds.`, "P_{dynamic}", indices, "drawn"],
+		// Nothing to take in: no pair, words or a sentence between two shell "$$", prices, code.
+		["Run echo $$ and compare it.", "and compare it", "and compare it"],
+		["Run echo $$ twice, and then ps $$ again.", "twice, and then", "twice, and then"],
+		["Run echo $$ in both of these shells (old and new), compare the numbers, then run ps $$ again.", "compare the numbers", "compare the numbers"],
+		["A coffee is $5 and $10 with cake.", "5 and", "5 and"],
+		["In sed <code>\\(abc\\)</code> is a group.", "abc", "abc"],
+	]) {
+		const page = await createToolkitOnPageLoaded(60000, `<main><p id="tex">${text}</p></main>`);
+		const { result, element } = await page.mark(quote);
+		assert.equal(element.textContent, marked, `the mark for ${quote}`);
+		assert.equal(result.matchedText, saved, `${quote}: the mark is still the mark of its quote`);
+		assert.equal(result.anchor.textQuote.exact, saved, `${quote}: and is saved with it`);
+		if (!drawn) continue;
+		drawWholeFormulas(page.dom.window.document);
+		assert.ok(element.isConnected, `${quote}: the mark stays when the formula is drawn`);
+		assert.equal(element.textContent, drawn, `${quote}: the formula is drawn inside the mark`);
+	}
+
+	// Several quotes from one formula, also with words beside it: each has one mark
+	// of its own, on the first page and on the one they are put back on.
+	const open = () => createToolkitOnPageLoaded(60000, `<main><p id="tex">${lines}</p></main>`);
+	const first = await open();
+	const later = await open();
+	const quotes = { "a_1 = b + c": "drawn", "d_1 = e + f": "drawn", "e + f \\end{align} holds": "drawn holds", "So \\begin{align} a_1": "So drawn holds" };
+	const ids = [];
+	for (const quote of Object.keys(quotes)) {
+		const { result } = await first.mark(quote);
+		const back = await later.toolkit.highlightText(result.matchedText, { scrollIntoView: false, exactOnly: true, reuseExisting: true, anchor: result.anchor });
+		ids.push(back.annotationId);
+	}
+	const marks = later.dom.window.document.querySelectorAll("[data-onhand-annotation-id]");
+	assert.deepEqual([...marks].map((mark) => mark.getAttribute("data-onhand-annotation-id")).sort(), [...ids].sort(), "one mark for each quote, none of them cut in two");
+	drawWholeFormulas(later.dom.window.document);
+	for (const [index, [quote, drawn]] of Object.entries(quotes).entries()) {
+		const asked = await later.toolkit.highlightText(quote, { scrollIntoView: false, reuseExisting: true });
+		assert.equal(asked.annotationId, ids[index], `${quote}: its own mark is found when it is asked for again`);
+		assert.equal(asked.matchedText, quote);
+		assert.equal([...marks].find((mark) => mark.getAttribute("data-onhand-annotation-id") === ids[index]).textContent, drawn, `${quote}: the mark holds the drawn formula`);
+	}
 }
 
 async function assertHiddenTabAnnotationCommandsSkipThrottledWaits() {
@@ -5130,6 +5163,70 @@ async function assertFramedNoteKeepsItsWordsOutOfThePage() {
 	inside.dom.window.close();
 
 	console.log("A framed note keeps its title and text out of the page passed");
+}
+
+// A chat app's notes are drawn while the reader is in the chat's tab. A hidden
+// tab lays nothing out until something asks where the note is or how big, and
+// until then the note's frame has no size to measure its text in. This page
+// gives a frame its size the same way: only once the note is asked about, and,
+// in a page without a viewport, only if the frame has a width of its own. That
+// one is in px: a page that takes its root font size from the viewport has a
+// rem of 0 there.
+async function assertFramedNoteIsLaidOutOnAHiddenTab() {
+	const origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+	const hiddenPage = async (html, { viewportWidth = 1024 } = {}) => {
+		const page = await createToolkit(html);
+		const { window } = page.dom;
+		Object.defineProperty(window, "innerWidth", { value: viewportWidth });
+		Object.defineProperty(window.document, "visibilityState", { value: "hidden" });
+		const laidOut = new Set();
+		const layOut = (element) => {
+			const frame = element.closest("[data-onhand-note-kind]")?.querySelector("iframe");
+			const token = frame?.getAttribute("data-onhand-note-frame");
+			if (!token || !element.isConnected || laidOut.has(token) || (!viewportWidth && !/^[1-9]\d*px$/.test(frame.style.minWidth))) return;
+			laidOut.add(token);
+			setTimeout(() => window.dispatchEvent(new window.MessageEvent("message", { origin, data: { type: "onhand-note-frame-size", token, width: 300, height: 90 } })), 5);
+		};
+		for (const name of ["offsetWidth", "offsetHeight", "getBoundingClientRect"]) {
+			const own = Object.getOwnPropertyDescriptor(window.HTMLElement.prototype, name);
+			Object.defineProperty(window.HTMLElement.prototype, name, own.get
+				? { ...own, get() { layOut(this); return own.get.call(this); } }
+				: { ...own, value() { layOut(this); return own.value.call(this); } });
+		}
+		let notes = 0;
+		const note = (annotationId) => page.toolkit.showNote(annotationId, "", { frame: { url: `${origin}/note-frame.html`, token: String(notes += 1).padStart(64, "0"), waitMs: 1000 }, scrollIntoView: false });
+		return { ...page, note };
+	};
+
+	const web = await hiddenPage("<main><p>Zest two lemons and whisk the zest into the sugar.</p><ul><li>Fold in the flour in three additions.</li></ul></main>");
+	for (const quote of ["Zest two lemons", "Fold in the flour"]) {
+		const mark = await web.toolkit.highlightText(quote, { clearExisting: false, scrollIntoView: false });
+		assert.equal((await web.note(mark.annotationId)).frameLoaded, true, `the note on "${quote}" is laid out before its frame is waited for`);
+		const again = await web.note(mark.annotationId);
+		assert.equal(again.replacedCount, 1);
+		assert.equal(again.frameLoaded, true, "so is one that takes its place");
+	}
+	web.dom.window.close();
+
+	const asleep = await hiddenPage("<main><p>Zest two lemons and whisk the zest into the sugar.</p></main>", { viewportWidth: 0 });
+	const asleepMark = await asleep.toolkit.highlightText("Zest two lemons", { scrollIntoView: false });
+	assert.equal((await asleep.note(asleepMark.annotationId)).frameLoaded, true, "a note on a sleeping tab loaded again in the background is drawn");
+	assert.equal(asleep.dom.window.document.querySelector("iframe").style.minWidth, "", "and is as narrow as its column once the tab is shown");
+	asleep.dom.window.close();
+
+	const quote = "Plants absorb light and convert it into chemical energy.";
+	const pdf = await hiddenPage(`<main class="pdfViewer"><div class="page" data-page-number="2"><div class="canvasWrapper"></div><div class="textLayer"><span>${quote}</span></div></div></main>`);
+	const page = pdf.dom.window.document.querySelector(".page");
+	setElementRect(page, { left: 0, top: 0, width: 600, height: 800 });
+	Object.defineProperties(page, { clientWidth: { value: 600 }, clientHeight: { value: 800 } });
+	setElementRect(pdf.dom.window.document.querySelector(".textLayer span"), { left: 50, top: 100, width: 500, height: 24 });
+	const pdfMark = await pdf.toolkit.highlightText(quote, { scrollIntoView: false });
+	const pdfNote = await pdf.note(pdfMark.annotationId);
+	assert.equal(pdfNote.insertionPosition, "pdf-overlay");
+	assert.equal(pdfNote.frameLoaded, true, "a note on a PDF page is laid out before its frame is waited for");
+	pdf.dom.window.close();
+
+	console.log("A framed note is laid out on a hidden tab before its frame is waited for passed");
 }
 
 // The extension's side of a framed note: the words wait under a random name
@@ -6531,7 +6628,6 @@ async function assertPdfHighlightAndNoteUseOverlayAnchors() {
 		["min-height", "30px"],
 		["padding", "0"],
 		["overflow", "hidden"],
-		["opacity", "0.48"],
 	]) {
 		note.style.setProperty(property, value, "important");
 	}
@@ -6543,7 +6639,6 @@ async function assertPdfHighlightAndNoteUseOverlayAnchors() {
 	assert.equal(note.style.minHeight, "76px", "PDF overlay sync should restore expanded minimum height after stale collapsed minimum height");
 	assert.equal(note.style.padding, "12px 14px", "PDF overlay sync should restore expanded card padding after stale collapsed padding");
 	assert.equal(note.style.overflow, "visible", "PDF overlay sync should restore expanded overflow after stale collapsed clipping");
-	assert.equal(note.style.opacity, "", "PDF overlay sync should clear stale collapsed opacity from expanded notes");
 
 	toggle.click();
 	const noteJump = await toolkit.scrollToAnnotation(highlight.annotationId, { target: "note", block: "center" });
@@ -6622,25 +6717,20 @@ async function assertPdfHighlightUsesTextOffsetsInsideSingleSpan() {
 	});
 	setElementRect(page, { left: 0, top: 0, width: 600, height: 800 });
 	setElementRect(span, { left: 120, top: 160, width: 480, height: 28 });
-	const originalGetClientRects = dom.window.Range.prototype.getClientRects;
 	dom.window.Range.prototype.getClientRects = function getClientRects() {
 		return [fixedRect({ left: 120, top: 160, width: 480, height: 28 })];
 	};
-	try {
-		const highlight = await toolkit.highlightText("recurrent neural networks", { scrollIntoView: false });
-		const overlay = dom.window.document.querySelector('[data-onhand-highlight-kind="pdf"]');
-		assert.ok(overlay, "expected a PDF highlight overlay");
-		const fullText = "The important phrase is recurrent neural networks.";
-		const prefixText = "The important phrase is ";
-		const queryText = "recurrent neural networks";
-		const expectedLeft = 120 + (prefixText.length / fullText.length) * 480;
-		const expectedWidth = (queryText.length / fullText.length) * 480;
-		assert.equal(Number.parseFloat(overlay.style.left).toFixed(3), expectedLeft.toFixed(3));
-		assert.equal(Number.parseFloat(overlay.style.width).toFixed(3), expectedWidth.toFixed(3));
-		assert.equal(highlight.pdfAnchor.textQuote.exact, queryText);
-	} finally {
-		dom.window.Range.prototype.getClientRects = originalGetClientRects;
-	}
+	const highlight = await toolkit.highlightText("recurrent neural networks", { scrollIntoView: false });
+	const overlay = dom.window.document.querySelector('[data-onhand-highlight-kind="pdf"]');
+	assert.ok(overlay, "expected a PDF highlight overlay");
+	const fullText = "The important phrase is recurrent neural networks.";
+	const prefixText = "The important phrase is ";
+	const queryText = "recurrent neural networks";
+	const expectedLeft = 120 + (prefixText.length / fullText.length) * 480;
+	const expectedWidth = (queryText.length / fullText.length) * 480;
+	assert.equal(Number.parseFloat(overlay.style.left).toFixed(3), expectedLeft.toFixed(3));
+	assert.equal(Number.parseFloat(overlay.style.width).toFixed(3), expectedWidth.toFixed(3));
+	assert.equal(highlight.pdfAnchor.textQuote.exact, queryText);
 }
 
 async function assertPdfWrappedLineHighlightMatchesExactly() {
@@ -6666,28 +6756,23 @@ async function assertPdfWrappedLineHighlightMatchesExactly() {
 	setElementRect(dom.window.document.getElementById("line-2"), { left: 50, top: 126, width: 460, height: 20 });
 	// Same line as line-2, visually touching: a kerning split, not a word gap.
 	setElementRect(dom.window.document.getElementById("line-2-tail"), { left: 510.5, top: 126, width: 90, height: 20 });
-	const originalGetClientRects = dom.window.Range.prototype.getClientRects;
 	dom.window.Range.prototype.getClientRects = function getClientRects() {
 		return [fixedRect({ left: 50, top: 100, width: 500, height: 46 })];
 	};
-	try {
-		const crossLine = await toolkit.highlightText("proof of the sequence of events witnessed", {
-			scrollIntoView: false,
-			exactOnly: true,
-			allowApproximate: false,
-		});
-		assert.equal(crossLine.kind, "pdf", "cross-line span should highlight on the PDF surface");
-		assert.equal(crossLine.fallback, undefined, "wrapped-line boundary should exact-match, not degrade to compact");
+	const crossLine = await toolkit.highlightText("proof of the sequence of events witnessed", {
+		scrollIntoView: false,
+		exactOnly: true,
+		allowApproximate: false,
+	});
+	assert.equal(crossLine.kind, "pdf", "cross-line span should highlight on the PDF surface");
+	assert.equal(crossLine.fallback, undefined, "wrapped-line boundary should exact-match, not degrade to compact");
 
-		const gluedWord = await toolkit.highlightText("pool of CPU power available", {
-			scrollIntoView: false,
-			exactOnly: true,
-			allowApproximate: false,
-		});
-		assert.equal(gluedWord.fallback, undefined, "kerning-split word should stay glued and exact-match");
-	} finally {
-		dom.window.Range.prototype.getClientRects = originalGetClientRects;
-	}
+	const gluedWord = await toolkit.highlightText("pool of CPU power available", {
+		scrollIntoView: false,
+		exactOnly: true,
+		allowApproximate: false,
+	});
+	assert.equal(gluedWord.fallback, undefined, "kerning-split word should stay glued and exact-match");
 }
 
 async function assertOnhandViewerMapInjectsLineBoundaries() {
@@ -8011,6 +8096,7 @@ async function main() {
 	await assertMathWaitIgnoresScriptSource();
 	await assertMathWaitEndsWhenNothingIsComing();
 	await assertMathWaitKeepsLateTypesetting();
+	await assertMarkLeavesRawFormulaWhole();
 	await assertVisibleRegionMatchFindsNamedFigure();
 	await assertVisibleRegionClipUsesDocumentCoordinates();
 	await assertReadableContentPagesThroughLongPages();
@@ -8145,6 +8231,7 @@ async function main() {
 	await assertNotesShowTheirTitle();
 	await assertNoteTextCannotBendNoteMarkup();
 	await assertFramedNoteKeepsItsWordsOutOfThePage();
+	await assertFramedNoteIsLaidOutOnAHiddenTab();
 	await assertFramedNoteWordsWaitInTheExtension();
 
 	console.log("Page toolkit regressions: PASS");

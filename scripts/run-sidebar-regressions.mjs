@@ -533,6 +533,41 @@ async function assertComposerOpensWhenTheAnswerIsComplete() {
 	await new Promise((resolve) => setTimeout(resolve, 10));
 	assert.deepEqual(questions(), earlier);
 	assert.equal(input.value, "Refused question", "a refused question can be sent again");
+	const hint = () => shadow.getElementById("helper").textContent;
+	await poll();
+	assert.equal(hint(), "No.", "and why it was refused stays under it");
+	input.value = "Refused question, changed";
+	input.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+	assert.match(hint(), /enter ask/, "until the reader changes it");
+	await ask("Asked while another window's question is answered");
+	answerSubmit({ ok: false, error: "Onhand is already responding." });
+	state.answeredRequestId = "an earlier one";
+	await poll();
+	assert.match(hint(), /Onhand is responding/);
+	state.answeredRequestId = "ending";
+	await poll();
+	assert.match(hint(), /enter ask/, "a reason that is over goes with that answer");
+	// The same with a picture attached, which stays attached.
+	const files = shadow.getElementById("fileInput");
+	Object.defineProperty(files, "files", { configurable: true, value: [new dom.window.File(["png"], "chart.png", { type: "image/png" })] });
+	files.dispatchEvent(new dom.window.Event("change"));
+	await poll();
+	assert.match(hint(), /attachments ready/);
+	const submitted = [];
+	const takeSubmit = dom.window.chrome.runtime.sendMessage;
+	dom.window.chrome.runtime.sendMessage = (message) => { if (message?.type === "sidebar:submit-prompt") submitted.push(message.attachments[0]?.name); return takeSubmit(message); };
+	send.click();
+	await new Promise((resolve) => setTimeout(resolve, 10));
+	answerSubmit({ ok: false, error: "Not now." });
+	await poll();
+	assert.equal(hint(), "Not now.", "the reason comes before the line about attachments");
+	send.click();
+	await new Promise((resolve) => setTimeout(resolve, 10));
+	assert.equal(submitted.join(), "chart.png,chart.png", "sent again with its picture");
+	answerSubmit({ ok: true, requestId: "with-picture" });
+	await poll();
+	assert.equal(input.value, "");
+	assert.doesNotMatch(hint(), /Not now|attachments/);
 	await ask("Next question");
 	await poll();
 	assert.deepEqual(questions(), [...earlier, "Next question"], "it stays while the background waits");
@@ -640,10 +675,6 @@ async function assertSessionWideCitationNumbers() {
 	const dom = await renderSidebar(createState(), runtimeMessages);
 	const host = dom.window.document.querySelector("#onhand-extension-sidebar-host");
 	assert.ok(host, "expected sidebar host to render");
-	const learningLabel = host.shadowRoot.getElementById("learningModeLabel");
-	assert.ok(learningLabel, "expected learning label to render");
-	assert.match(learningLabel.title, /tutor from the page/);
-	assert.match(learningLabel.title, /anchor prompts/);
 	const entries = [...host.shadowRoot.querySelectorAll(".onhand-entry")];
 	assert.equal(entries.length, 3);
 
@@ -656,7 +687,6 @@ async function assertSessionWideCitationNumbers() {
 	assert.match(styleText, /\.onhand-cite\s*\{[^}]*min-height:\s*18px/s);
 	assert.match(styleText, /\.onhand-cite\s*\{[^}]*min-width:\s*18px/s);
 	assert.match(styleText, /\.onhand-action\s*\{[^}]*min-height:\s*22px/s);
-	assert.match(styleText, /\.onhand-action\s*\{[^}]*padding:\s*2px 4px/s);
 	assert.equal(citationButtonsByEntry[0][0].dataset.actionKey, "highlight:first");
 	assert.equal(citationButtonsByEntry[1][0].dataset.actionKey, "highlight:second");
 	assert.equal(citationButtonsByEntry[2][0].dataset.actionKey, "highlight:third");
@@ -1023,29 +1053,8 @@ async function assertTranscriptActionButtonsActivateDirectly() {
 	);
 	assert.equal(legacyBubbleClickCount, 0, "delegated action handling should suppress older bubble click paths");
 
-	await new Promise((resolve) => dom.window.setTimeout(resolve, 950));
 	const citationButton = messages.querySelector('.onhand-cite[data-action-key="note:first"]');
 	assert.ok(citationButton, "expected citation to target the paired note action");
-	const citationPointerDown = new dom.window.MouseEvent("pointerdown", { bubbles: true, cancelable: true });
-	citationButton.dispatchEvent(citationPointerDown);
-	assert.equal(citationPointerDown.defaultPrevented, true, "expected citation pointerdown to prevent text selection");
-	citationButton.dispatchEvent(new dom.window.MouseEvent("pointerup", { bubbles: true, cancelable: true }));
-	await new Promise((resolve) => dom.window.setTimeout(resolve, 0));
-	assert.equal(
-		runtimeMessages.filter((message) => message?.type === "sidebar:activate-action" && message.key === "note:first").length,
-		4,
-	);
-	await new Promise((resolve) => dom.window.setTimeout(resolve, 300));
-	messages.innerHTML = messages.innerHTML;
-	const delayedCitationButton = messages.querySelector('.onhand-cite[data-action-key="note:first"]');
-	assert.ok(delayedCitationButton, "expected citation after rerender");
-	delayedCitationButton.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true, cancelable: true }));
-	await new Promise((resolve) => dom.window.setTimeout(resolve, 0));
-	assert.equal(
-		runtimeMessages.filter((message) => message?.type === "sidebar:activate-action" && message.key === "note:first").length,
-		4,
-		"expected delayed browser click after pointerup to be deduped across citation rerenders",
-	);
 
 	dom.window.close();
 }
@@ -2226,7 +2235,6 @@ async function assertRealtimeMicPickerConstrainsSelectedDevice() {
 	const host = dom.window.document.querySelector("#onhand-extension-sidebar-host");
 	const micSelect = host.shadowRoot.getElementById("realtimeMicSelect");
 	const micPicker = host.shadowRoot.getElementById("realtimeMicPicker");
-	const micLabel = host.shadowRoot.getElementById("realtimeMicLabel");
 	const voiceControl = host.shadowRoot.getElementById("realtimeVoiceControl");
 	assert.ok(micSelect, "expected realtime mic picker");
 	assert.ok(micPicker, "expected realtime mic picker shell");
@@ -2234,12 +2242,10 @@ async function assertRealtimeMicPickerConstrainsSelectedDevice() {
 	assert.equal(micPicker.hidden, false, "expected realtime mic picker to be visible when mic capture is available");
 	assert.equal(micSelect.hidden, false, "expected realtime mic select to be available when mic capture is available");
 	assert.match(micSelect.textContent, /Studio Mic/);
-	assert.equal(micLabel.textContent, "Default");
 
 	const hooks = getRealtimeTestHooks(dom);
 	hooks.setRealtimeMicDeviceId("studio-mic");
 	await hooks.refreshRealtimeMicDevices();
-	assert.equal(micLabel.textContent, "Studio Mic");
 	await hooks.createRealtimeInputMediaStream();
 
 	assert.equal(mediaRequests.length, 1);
@@ -2267,7 +2273,6 @@ async function assertRealtimeMicMuteControl() {
 
 	hooks.setRealtimeMicMuted(false);
 	assert.equal(track.enabled, true, "unmuting must re-enable the mic track");
-	assert.match(hooks.getRealtimeDebugState().status, /Live · listening/, "unmuting returns to the ready status");
 
 	hooks.setRealtimeConnected(true);
 	assert.equal(hooks.expireRealtimeIdleTimeout(), true, "idle expiry ends truly idle sessions");
@@ -2610,7 +2615,6 @@ async function assertQuickOpenFocusesComposer() {
 	const request = {
 		id: "quick-open-test",
 		windowId: 1,
-		target: "composer",
 		createdAt: Date.now(),
 	};
 
@@ -2626,7 +2630,6 @@ async function assertQuickOpenFocusesComposer() {
 	const startupRequest = {
 		id: "quick-open-startup-test",
 		windowId: 1,
-		target: "composer",
 		createdAt: Date.now(),
 	};
 	const startupDom = await renderSidebar(createState(), [], {

@@ -65,7 +65,6 @@ let zoomRevision = 0;
 let queuedGestureScale = DEFAULT_SCALE;
 let queuedGestureClientX = 0;
 let queuedGestureClientY = 0;
-let nativeGestureStartScale = DEFAULT_SCALE;
 let transientZoomAnchor: PdfZoomAnchor | null = null;
 let transientZoomGeometry: PdfTransientZoomGeometry | null = null;
 let transientZoomCentersHorizontally = false;
@@ -200,27 +199,11 @@ function extensionUrl(path: string) {
 	return path;
 }
 
-function serializeBridgeValue(value: any) {
-	if (value == null) return value;
-	if (["string", "number", "boolean"].includes(typeof value)) return value;
-	try {
-		return JSON.parse(JSON.stringify(value));
-	} catch {
-		return String(value);
-	}
-}
-
 async function getBridgeToken() {
 	if (!sourceUrl || typeof chrome === "undefined" || !chrome?.storage?.session) return "";
 	const key = inlinePdfViewerBridgeStorageKey(sourceUrl);
 	const stored = await chrome.storage.session.get(key);
 	return String(stored?.[key] || "");
-}
-
-async function evaluateBridgeExpression(expression: any) {
-	const source = String(expression || "");
-	const value = await (0, eval)(source);
-	return serializeBridgeValue(value);
 }
 
 function rectToObject(rect: DOMRect | ClientRect | null) {
@@ -281,6 +264,12 @@ for (const type of ["wheel", "touchstart", "touchmove", "keydown", "pointerdown"
 		if (event.isTrusted) lastReaderInputAt = Date.now();
 	}, { capture: true, passive: true });
 }
+
+// The passage that was selected in the browser's own viewer when this one opened
+// over it. The reader has not selected anything else since, until they click
+// here or Onhand's marks are cleared, as for a new conversation.
+let handedOverSelection: { text: string; pdfAnchor: any } | null = null;
+window.addEventListener("pointerdown", () => { handedOverSelection = null; }, true);
 
 type PageMoveDecision = { move: boolean; held: "" | "selection" | "reader" | "moved"; turn: string };
 
@@ -1188,9 +1177,6 @@ function applyHighlightStyles(highlight: HTMLElement, rects: PdfRect[], union: P
 		top: `${union.top}px`,
 		width: `${union.width}px`,
 		height: `${union.height}px`,
-		pointerEvents: "none",
-		cursor: "default",
-		userSelect: "none",
 		// Highlights and note cards share one annotation layer, so paint
 		// order would otherwise follow DOM order — a highlight added after
 		// a card would cover it. Pin highlights below cards explicitly.
@@ -1216,17 +1202,9 @@ function applyHighlightStyles(highlight: HTMLElement, rects: PdfRect[], union: P
 	}
 	highlight.style.setProperty("background", "transparent", "important");
 	highlight.style.setProperty("border-radius", "0", "important");
-	highlight.style.setProperty("pointer-events", "none", "important");
-	highlight.style.setProperty("cursor", "default", "important");
-	highlight.style.setProperty("user-select", "none", "important");
-	highlight.style.setProperty("-webkit-user-select", "none", "important");
 }
 
 function makePdfHighlightPassive(element: HTMLElement) {
-	element.removeAttribute("role");
-	element.removeAttribute("tabindex");
-	element.removeAttribute("title");
-	element.removeAttribute("data-onhand-note-trigger-bound");
 	element.setAttribute("aria-hidden", "true");
 	element.style.setProperty("pointer-events", "none", "important");
 	element.style.setProperty("cursor", "default", "important");
@@ -1370,11 +1348,9 @@ async function pdfHighlightRegion(label: string, regionRect: { left: number; top
 		regionRect,
 		rects: [rect],
 		occurrence: 1,
-		region: true,
 	};
 	const highlight = document.createElement("div");
 	highlight.setAttribute("data-onhand-highlight-kind", "pdf");
-	highlight.setAttribute("data-onhand-region", "true");
 	highlight.setAttribute("data-onhand-annotation-id", annotationId);
 	highlight.setAttribute("data-onhand-matched-text", label);
 	highlight.setAttribute("data-onhand-pdf-anchor", JSON.stringify(pdfAnchor));
@@ -2143,24 +2119,6 @@ async function pdfShowNote(annotationId: string, noteText: string, options: Reco
 		textTransform: titled ? "none" : "uppercase",
 		color: "#286983",
 	});
-	Object.assign(header.style, {
-		display: "flex",
-		alignItems: "center",
-		justifyContent: "space-between",
-		gap: "10px",
-		marginBottom: "6px",
-	});
-	Object.assign(toggle.style, {
-		width: "22px",
-		height: "22px",
-		border: "1px solid #cac1b9",
-		borderRadius: "3px",
-		background: "rgba(255, 255, 255, 0.35)",
-		color: "#286983",
-		cursor: "pointer",
-		font: "700 12px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
-		padding: "0",
-	});
 	setPdfNoteCollapsed(note, false);
 	markPdfNoteOpened(note);
 	attachPdfNoteInteractions(note, annotation);
@@ -2368,9 +2326,9 @@ function pdfGetVisibleText(options: Record<string, any> = {}) {
 	const maxChars = Math.max(200, Math.min(20000, Number(options.maxChars || 6000) || 6000));
 	const blocks: any[] = [];
 	let totalChars = 0;
-	for (const page of getPdfPages()) {
+	const pagesInView = getPdfPages().filter((page) => visibleEnough(page.getBoundingClientRect()));
+	for (const page of pagesInView) {
 		const rect = page.getBoundingClientRect();
-		if (!visibleEnough(rect)) continue;
 		const pageNumber = getPageNumber(page);
 		const text = pdfPageText(page);
 		if (!text) continue;
@@ -2396,6 +2354,8 @@ function pdfGetVisibleText(options: Record<string, any> = {}) {
 		title: document.title,
 		text,
 		blocks,
+		// Also the pages without text, and those the text above had no room for.
+		pagesInView: pagesInView.map(getPageNumber),
 		viewport: { width: window.innerWidth, height: window.innerHeight, scrollY: window.scrollY },
 	};
 }
@@ -2511,6 +2471,10 @@ function pdfGetSelectionInfo() {
 		scrollY: window.scrollY,
 		viewport: { width: window.innerWidth, height: window.innerHeight },
 	};
+	if (handedOverSelection && !normalizeText(String(selection || ""))) {
+		const { text, pdfAnchor } = handedOverSelection;
+		return { ...base, hasSelection: true, isCollapsed: false, text, rangeCount: 0, rect: null, container: null, pageNumber: pdfAnchorPageNumber(pdfAnchor), pdfAnchor };
+	}
 	if (!selection || selection.rangeCount === 0) {
 		return {
 			...base,
@@ -2872,7 +2836,6 @@ async function pdfSearchOne(options: Record<string, any> = {}) {
 	const matches: any[] = [];
 	const searchedPageNumbers: number[] = [];
 	const failedPageNumbers: number[] = [];
-	const matchedPageNumbers = new Set<number>();
 	const pageTexts: Array<{ pageNumber: number; text: string }> = [];
 	let totalMatchCount = 0;
 	await loadPageTexts(pages.filter((page) => isPendingPage(page)).map((page) => getPageNumber(page) || 0).filter(Boolean));
@@ -2899,7 +2862,6 @@ async function pdfSearchOne(options: Record<string, any> = {}) {
 			if (index === -1) break;
 			fromIndex = index + Math.max(1, normalizedQuery.length);
 			totalMatchCount += 1;
-			matchedPageNumbers.add(pageNumber);
 			if (matches.length >= maxMatches) continue;
 			const matchedText = pageText.slice(index, index + normalizedQuery.length);
 			const mappedMatch = textLayer ? findMappedTextRange(textLayer, query, occurrence) : null;
@@ -2960,7 +2922,6 @@ async function pdfSearchOne(options: Record<string, any> = {}) {
 			searchedAllPages,
 			searchedPageNumbers,
 			failedPageNumbers,
-			matchedPageNumbers: [...matchedPageNumbers].sort((left, right) => left - right),
 		},
 		matches,
 		...(wordMatches.length ? { wordMatches } : {}),
@@ -3307,7 +3268,6 @@ async function pdfFindCitation(options: Record<string, any> = {}) {
 			url: sourceUrl,
 			found: false,
 			reference: rawReference,
-			referencesStartPage: referencesStartPage || null,
 			coverage: coverage(),
 			message: failedPageNumbers.size
 				? `Bibliography lookup is incomplete: could not read pages ${[...failedPageNumbers].sort((a, b) => a - b).join(", ")}. No readable entry matched "${rawReference}".`
@@ -3317,9 +3277,6 @@ async function pdfFindCitation(options: Record<string, any> = {}) {
 		};
 	}
 
-	// An exact prefix of the entry anchors a highlight on that page once
-	// it renders (highlights render pending pages on demand).
-	const anchorQuote = entryText.slice(0, 110);
 	return {
 		surface: "pdf",
 		viewer: "onhand-pdf-viewer",
@@ -3327,19 +3284,9 @@ async function pdfFindCitation(options: Record<string, any> = {}) {
 		found: true,
 		reference: rawReference,
 		pageNumber: entryPageNumber,
-		referencesStartPage: referencesStartPage || null,
 		coverage: coverage(),
 		entryText,
 		identifiers: extractCitationIdentifiers(entryText),
-		highlightAnchor: {
-			surface: "pdf",
-			viewer: "onhand-pdf-viewer",
-			document: { url: sourceUrl, title: document.title },
-			pageNumber: entryPageNumber,
-			matchedText: anchorQuote,
-			textQuote: { exact: anchorQuote },
-			occurrence: 1,
-		},
 	};
 }
 
@@ -3403,8 +3350,6 @@ async function pdfCapturePageImage(options: Record<string, any> = {}) {
 		data: dataUrl.includes(",") ? dataUrl.split(",")[1] : "",
 		width: canvas.width,
 		height: canvas.height,
-		cssWidth: Number(canvas.style.width?.replace("px", "")) || page.clientWidth,
-		cssHeight: Number(canvas.style.height?.replace("px", "")) || page.clientHeight,
 	};
 }
 
@@ -3468,8 +3413,13 @@ async function runPdfToolkitMethod(methodName: string, args: any[] = []) {
 			return await pdfJumpToPage(args[0] || {});
 		case "capturePdfPageImage":
 			return await pdfCapturePageImage(args[0] || {});
-		case "highlightText":
-			return await pdfHighlightText(String(args[0] || ""), args[1] || {});
+		case "highlightText": {
+			const handedOver = args[1]?.readerSelection === true ? { text: normalizeText(args[0]), pdfAnchor: args[1].pdfAnchor } : null;
+			if (handedOver) handedOverSelection = handedOver;
+			const annotation = await pdfHighlightText(String(args[0] || ""), args[1] || {});
+			if (handedOver && annotation?.pdfAnchor) handedOver.pdfAnchor = annotation.pdfAnchor;
+			return annotation;
+		}
 		case "showNote":
 			return await pdfShowNote(String(args[0] || ""), String(args[1] || ""), args[2] || {});
 		case "scrollToAnnotation":
@@ -3477,6 +3427,7 @@ async function runPdfToolkitMethod(methodName: string, args: any[] = []) {
 		case "captureState":
 			return pdfCaptureState();
 		case "clearAnnotations":
+			handedOverSelection = null;
 			return pdfClearAnnotations();
 		case "removeAnnotations":
 			return pdfRemoveAnnotations(args[0] || []);
@@ -3489,7 +3440,6 @@ async function runPdfToolkitMethod(methodName: string, args: any[] = []) {
 
 async function runViewerCommand(data: any) {
 	const command = String(data?.command || "");
-	if (command === "evaluate") return await evaluateBridgeExpression(data?.expression);
 	if (command === "status") {
 		return {
 			ready: document.body?.getAttribute("data-onhand-pdf-rendered") === "true",
@@ -3612,7 +3562,6 @@ async function handleBridgeCommand(data: any, port: MessagePort) {
 
 window.addEventListener("message", (event) => {
 	const data = event?.data || {};
-	if (data?.type === "onhand-pdf-viewer-bridge-init") return;
 	if (data?.type !== "onhand-pdf-viewer-bridge-command") return;
 	const port = event.ports?.[0];
 	if (!port) return;
@@ -4615,28 +4564,6 @@ window.addEventListener(
 		queueGestureZoom(baseScale * factor, event.clientX, event.clientY);
 	},
 	{ passive: false },
-);
-
-// WebKit-style gesture events are also supported so the same interaction
-// remains native-feeling in Chromium-derived and Safari-derived shells.
-window.addEventListener(
-	"gesturestart" as any,
-	((event: any) => {
-		if (!pdfDocument) return;
-		event.preventDefault?.();
-		scaleMode = "custom";
-		nativeGestureStartScale = currentScale;
-	}) as EventListener,
-	{ passive: false } as AddEventListenerOptions,
-);
-window.addEventListener(
-	"gesturechange" as any,
-	((event: any) => {
-		if (!pdfDocument) return;
-		event.preventDefault?.();
-		queueGestureZoom(nativeGestureStartScale * (Number(event.scale) || 1), Number(event.clientX) || visibleViewportWidth() / 2, Number(event.clientY) || window.innerHeight / 2);
-	}) as EventListener,
-	{ passive: false } as AddEventListenerOptions,
 );
 
 window.addEventListener(
