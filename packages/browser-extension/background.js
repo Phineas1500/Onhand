@@ -12558,10 +12558,8 @@ async function executePageToolkitMethodViaScriptingFrames(tabId, methodName, arg
 				!visibleTextFrameAreas || payload.frameId === 0 || frameAreaIsDominant(visibleTextFrameAreas, payload.frameId),
 		);
 	if (methodName === "clearAnnotations") return aggregateClearAnnotationFrameValues(payloads.filter((payload) => payload.ok));
-	if (methodName === "checkStillShown") {
-		const failedToLoad = new Set(frameInfos.filter((frame) => frame.errorOccurred === true).map((frame) => frame.frameId));
-		return mergeStillShownFrameValues(payloads.filter((payload) => payload.ok), payloads.filter((payload) => !payload.ok && !failedToLoad.has(payload.frameId)).length);
-	}
+	const failedToLoad = new Set(frameInfos.filter((frame) => frame.errorOccurred === true).map((frame) => frame.frameId));
+	if (methodName === "checkStillShown") return mergeStillShownFrameValues(payloads.filter((payload) => payload.ok), payloads.filter((payload) => !payload.ok && !failedToLoad.has(payload.frameId)).length);
 	const bestPayload = pickBestPageToolkitFramePayload(payloads, methodName, args);
 	if (bestPayload) {
 		return annotatePageToolkitFrameValue(bestPayload.value, bestPayload, "chrome-scripting-all-frames");
