@@ -28514,6 +28514,7 @@ function nextPendingPageNumber() {
 function countPendingPages() {
   return getPdfPages().filter((pageElement) => isPendingPage(pageElement)).length;
 }
+var filledPages = /* @__PURE__ */ new Set();
 async function renderRemainingPages(sequence, options = {}) {
   if (backgroundFillRunning(sequence)) return;
   backgroundFillSequence = sequence;
@@ -28523,11 +28524,12 @@ async function renderRemainingPages(sequence, options = {}) {
       if (sequence !== renderSequence) return;
       trimPageImages();
       const pageNumber = nextPendingPageNumber();
-      if (!pageNumber) break;
+      if (!pageNumber || filledPages.has(pageNumber)) break;
       if (!backgroundFillHasRoomFor(pageNumber)) {
         if (backgroundFillTimer === null && backgroundFillHasRoomFor(pageNumber, true)) scheduleBackgroundFill(PAGE_IMAGE_RELEASE_GRACE_MS);
         break;
       }
+      filledPages.add(pageNumber);
       await ensurePageRendered(pageNumber, sequence);
       if (sequence !== renderSequence) return;
       if (options.quiet) continue;
@@ -28546,6 +28548,7 @@ async function renderRemainingPages(sequence, options = {}) {
 }
 function scheduleBackgroundFill(delay = BACKGROUND_FILL_DELAY_MS) {
   if (!pdfDocument) return;
+  if (delay !== PAGE_IMAGE_RELEASE_GRACE_MS) filledPages.clear();
   if (backgroundFillTimer !== null) window.clearTimeout(backgroundFillTimer);
   const sequence = renderSequence;
   backgroundFillTimer = window.setTimeout(() => {
@@ -28634,6 +28637,7 @@ async function renderDocument(options = {}) {
   viewer.replaceChildren();
   pageRenderPromises.clear();
   pageRenderedAt.clear();
+  filledPages.clear();
   pageCountElement.textContent = `/ ${pdfDocument.numPages}`;
   pageInput.max = String(pdfDocument.numPages);
   setStatus(`Preparing ${pdfDocument.numPages} pages...`);

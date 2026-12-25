@@ -116,7 +116,7 @@ async function assertPagesInViewAreDrawnWhenTheBudgetIsSpent() {
 		// The limit is a variable once a hidden tab keeps fewer images.
 		...constants, pageImageLimit: constants.PAGE_IMAGE_MAX_PAGES, document, HTMLElement: window.HTMLElement, pageRenderedAt, pageRenderPromises: new Map(), pageInput: { value: "20" }, statusElement: {}, setStatus() {},
 		window: { innerHeight: 900, scrollY: 0, setTimeout(run, delay) { if (delay === 40) return setTimeout(run, 0); timers.set(++lastTimer, { run, delay }); return lastTimer; }, clearTimeout: (id) => timers.delete(id) },
-		renderSequence: 1, zoomRevision: 1, backgroundFillSequence: null, backgroundFillTimer: null, activeToolkitCommands: 0, lastToolkitCommandAt: 0, TOOLKIT_QUIET_MS: 400,
+		renderSequence: 1, zoomRevision: 1, backgroundFillSequence: null, backgroundFillTimer: null, filledPages: new Set(), activeToolkitCommands: 0, lastToolkitCommandAt: 0, TOOLKIT_QUIET_MS: 400,
 		pdfDocument: { numPages: 40, getPage: async () => ({ cleanup() {} }) }, pageNeedsSharperRender: () => false, hasTransientZoom: () => false, scheduleViewportRender() {}, fillPendingPageText: async () => {},
 		async ensurePageRendered(pageNumber, sequence, options = {}) {
 			if (options.sharpen) sharpened.push(pageNumber);
@@ -149,6 +149,21 @@ async function assertPagesInViewAreDrawnWhenTheBudgetIsSpent() {
 	await viewerWith({ activeToolkitCommands: 1 }).renderSharpPagesNearViewport(1, 1);
 	assert.deepEqual(drawn(), [4, 5, ...inView], "a page drawn for a command that still runs keeps its image");
 
+	// A pass that finds no page blank takes no image away, and none is taken from a
+	// page that is being drawn.
+	zoomOut();
+	for (const pageNumber of inView) if (!drawn().includes(pageNumber)) draw(pageNumber, 370);
+	await viewerWith().renderSharpPagesNearViewport(1, 1);
+	assert.deepEqual(drawn(), [4, 5, ...inView], "images that were just drawn go only for a page that was blank in view");
+	zoomOut();
+	await viewerWith({ pageRenderPromises: new Map([[4, null]]) }).renderSharpPagesNearViewport(1, 1);
+	assert.deepEqual(drawn(), [4, ...inView], "a page that is being drawn is passed over, and the next one goes");
+
+	// The reader zooms again before the pass of the last zoom has run.
+	zoomOut();
+	await viewerWith({ zoomRevision: 2 }).renderSharpPagesNearViewport(1, 1);
+	assert.deepEqual([drawn().length, sharpened.length], [6, 0], "the pass of an older zoom draws nothing");
+
 	// The reader scrolls on while the pages are drawn.
 	zoomOut();
 	whileDrawing = () => { firstInView = 30; };
@@ -171,12 +186,73 @@ async function assertPagesInViewAreDrawnWhenTheBudgetIsSpent() {
 	await new Promise((resolve) => setTimeout(resolve, 50));
 	assert.equal(drawn().length, 40, "one large image has gone, and every other page fits in its place");
 
+	// A scroll during the fill has set its own, earlier time.
+	zoomOut();
+	await viewerWith({ backgroundFillTimer: 7 }).renderRemainingPages(1, { quiet: true });
+	assert.equal(timers.size, 0, "the fill leaves a time that is already set alone");
+
 	// Marks keep their pages' images for good: nothing to come back for.
 	zoomOut();
 	for (const pageNumber of [4, 5]) pageAt(pageNumber).insertAdjacentHTML("beforeend", '<i data-onhand-annotation-id="a"></i>');
 	await viewerWith().renderRemainingPages(1, { quiet: true });
 	assert.equal(timers.size, 0, "no timer runs for a place that will not come free");
 	assert.match(code, /addEventListener\("resize", scheduleViewportRender/, "a larger window draws the pages it brings into view");
+	window.close();
+}
+
+// Pages of different sizes can push each other's images out for ever: a large
+// sheet takes the places of small pages, which take them back three seconds later.
+async function assertDrawingEndsWithPagesOfDifferentSizes() {
+	const { window } = new JSDOM(`<body>${Array.from({ length: 40 }, (_, index) => `<section class="page" data-page-number="${index + 1}" data-onhand-pdf-pending="true"></section>`).join("")}</body>`);
+	const { document } = window;
+	const pages = [...document.querySelectorAll(".page")];
+	let readingPage = 1;
+	pages.forEach((page, index) => { page.getBoundingClientRect = () => ({ width: 80, height: 100, top: (index + 1 - readingPage) * 1000, bottom: (index + 1 - readingPage) * 1000 + 900 }); });
+	const timers = new Map();
+	let lastTimer = 0;
+	let now = 1e6;
+	let draws = 0;
+	const pageRenderedAt = new Map();
+	const viewer = loadFunctions([
+		"getPdfPages", "getPageNumber", "isPendingPage", "visibleEnough", "currentReadingPageNumber", "renderedPageImages", "pageImagesExceedBudget", "canReleasePageImage", "releasePageImage",
+		"trimPageImages", "backgroundFillHasRoomFor", "backgroundFillRunning", "nextPendingPageNumber", "countPendingPages", "waitForToolkitIdle", "renderRemainingPages", "scheduleBackgroundFill",
+	], {
+		...Object.fromEntries(["PAGE_IMAGE_BUDGET_BYTES", "PAGE_IMAGE_MAX_PAGES", "PAGE_IMAGE_MIN_PAGES", "PAGE_IMAGE_RELEASE_GRACE_MS", "BACKGROUND_FILL_DELAY_MS"].map((name) => [name, constant(name)])),
+		pageImageLimit: constant("PAGE_IMAGE_MAX_PAGES"), document, HTMLElement: window.HTMLElement, Date: { now: () => now }, pageRenderedAt, pageRenderPromises: new Map(), pageInput: { get value() { return String(readingPage); } }, statusElement: {}, setStatus() {},
+		window: { innerHeight: 900, setTimeout(run, delay) { timers.set(++lastTimer, { run, at: now + delay }); return lastTimer; }, clearTimeout: (id) => timers.delete(id) },
+		renderSequence: 1, backgroundFillSequence: null, backgroundFillTimer: null, filledPages: new Set(), activeToolkitCommands: 0, lastToolkitCommandAt: 0, TOOLKIT_QUIET_MS: 400,
+		pdfDocument: { numPages: 40, getPage: async () => ({ cleanup() {} }) }, hasTransientZoom: () => false, scheduleViewportRender() {}, fillPendingPageText: async () => {},
+		// Every ninth page is a sheet of six times the size.
+		async ensurePageRendered(pageNumber) {
+			pages[pageNumber - 1].innerHTML = '<div class="canvasWrapper"><canvas></canvas></div>';
+			const canvas = pages[pageNumber - 1].querySelector("canvas");
+			canvas.width = canvas.height = pageNumber % 9 === 4 ? 5792 : 2284;
+			pages[pageNumber - 1].removeAttribute("data-onhand-pdf-pending");
+			now += drawingTime;
+			draws += 1;
+			assert.ok(draws <= 40, `no page is drawn twice while the reader stays on page ${readingPage}`);
+			pageRenderedAt.set(pageNumber, now);
+		},
+	});
+	// The reader goes to a page and then leaves the PDF alone. On a slow computer
+	// an image is three seconds old before the next few are drawn.
+	let drawingTime = 20;
+	for (const [page, time] of [[1, 20], [2, 20], [10, 20], [16, 20], [35, 20], [1, 20], [10, 1200], [16, 1200]]) {
+		[readingPage, drawingTime] = [page, time];
+		now += 10000;
+		draws = 0;
+		viewer.scheduleBackgroundFill();
+		for (let turn = 0; timers.size && turn < 20; turn += 1) {
+			const [[id, timer]] = timers;
+			timers.delete(id);
+			now = timer.at;
+			timer.run();
+			await new Promise((resolve) => setTimeout(resolve, 0));
+		}
+		assert.equal(timers.size, 0, `drawing should come to rest on page ${page}`);
+		const near = [page - 2, page - 1, page, page + 1, page + 2].filter((pageNumber) => pageNumber > 0);
+		assert.deepEqual(near.filter((pageNumber) => !pages[pageNumber - 1].querySelector("canvas")), [], `the pages around page ${page} have their images`);
+	}
 	window.close();
 }
 
@@ -193,6 +269,7 @@ async function assertLongPdfsKeepOnlyNearbyPageImages() {
 	const pageInput = { value: "1" };
 	const pageRenderedAt = new Map();
 	const pageRenderPromises = new Map();
+	const filledPages = new Set();
 	const cleaned = [];
 	const statuses = [];
 	const visiblePages = new Set();
@@ -205,7 +282,7 @@ async function assertLongPdfsKeepOnlyNearbyPageImages() {
 		document, window: dom.window, HTMLElement: dom.window.HTMLElement,
 		pageInput, pageRenderedAt, pageRenderPromises,
 		renderSequence: 1, backgroundFillSequence: null, activeToolkitCommands: 0, lastToolkitCommandAt: 0, TOOLKIT_QUIET_MS: 400,
-		findViewportPage: () => null, backgroundFillTimer: null, scheduleBackgroundFill() {},
+		findViewportPage: () => null, backgroundFillTimer: null, scheduleBackgroundFill() {}, filledPages,
 		visibleEnough: (rect) => Boolean(rect.onScreen),
 		pdfDocument: { numPages: pageCount, async getPage(pageNumber) { return { cleanup() { cleaned.push(pageNumber); } }; } },
 		// A rendered page is a canvas and a ready text layer, as renderPageContent leaves it.
@@ -294,6 +371,7 @@ async function assertLongPdfsKeepOnlyNearbyPageImages() {
 	pageRenderPromises.clear();
 	visiblePages.clear();
 	canvasSide = 4000;
+	filledPages.clear();
 	pageInput.value = "50";
 	await viewer.renderRemainingPages(1, { quiet: true });
 	const largePages = renderedNumbers();
@@ -1497,6 +1575,7 @@ await assertExtractionCoverage();
 await assertSectionsComeFromBookmarksOrNumberedHeadings();
 await assertHandedOverSelectionStaysUntilTheReaderClicks();
 await assertPagesInViewAreDrawnWhenTheBudgetIsSpent();
+await assertDrawingEndsWithPagesOfDifferentSizes();
 assertPagesInViewAreNamedWithoutTheirText();
 await assertLongPdfsKeepOnlyNearbyPageImages();
 await assertUnrenderedPagesKeepTextWithoutBeingWalked();

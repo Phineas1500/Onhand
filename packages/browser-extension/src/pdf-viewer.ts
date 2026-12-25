@@ -4195,6 +4195,11 @@ function countPendingPages() {
 	return getPdfPages().filter((pageElement) => isPendingPage(pageElement)).length;
 }
 
+// The pages the fill has drawn since the reader last scrolled or zoomed. Pages of
+// different sizes can push each other out: a large sheet takes the places of
+// small pages, which then take them back. No page is drawn twice, so that ends.
+const filledPages = new Set<number>();
+
 // Renders the pending pages nearest the reading position, nearest first, while
 // their images fit the budget; once it is full, a nearer page takes the place
 // of the farthest one. Runs after the document opens and again when the
@@ -4208,12 +4213,13 @@ async function renderRemainingPages(sequence: number, options: { quiet?: boolean
 			if (sequence !== renderSequence) return;
 			trimPageImages();
 			const pageNumber = nextPendingPageNumber();
-			if (!pageNumber) break;
+			if (!pageNumber || filledPages.has(pageNumber)) break;
 			if (!backgroundFillHasRoomFor(pageNumber)) {
 				// If only pages that were just rendered are in the way, go on when they may go.
 				if (backgroundFillTimer === null && backgroundFillHasRoomFor(pageNumber, true)) scheduleBackgroundFill(PAGE_IMAGE_RELEASE_GRACE_MS);
 				break;
 			}
+			filledPages.add(pageNumber);
 			await ensurePageRendered(pageNumber, sequence);
 			if (sequence !== renderSequence) return;
 			if (options.quiet) continue;
@@ -4241,6 +4247,7 @@ async function renderRemainingPages(sequence: number, options: { quiet?: boolean
 
 function scheduleBackgroundFill(delay = BACKGROUND_FILL_DELAY_MS) {
 	if (!pdfDocument) return;
+	if (delay !== PAGE_IMAGE_RELEASE_GRACE_MS) filledPages.clear();
 	if (backgroundFillTimer !== null) window.clearTimeout(backgroundFillTimer);
 	const sequence = renderSequence;
 	backgroundFillTimer = window.setTimeout(() => {
@@ -4350,6 +4357,7 @@ async function renderDocument(options: { preserveView?: boolean } = {}) {
 	viewer.replaceChildren();
 	pageRenderPromises.clear();
 	pageRenderedAt.clear();
+	filledPages.clear();
 	pageCountElement.textContent = `/ ${pdfDocument.numPages}`;
 	pageInput.max = String(pdfDocument.numPages);
 	setStatus(`Preparing ${pdfDocument.numPages} pages...`);
