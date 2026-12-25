@@ -1,6 +1,7 @@
 // Regressions for the connector prototype: the MCP server logic, the
 // extension's tab choice and tools, pairing, and a full round trip between
 // the local program and the extension's connection code. No browser needed.
+import "./lib/skip-idle-time.mjs"; // first, so everything after it uses the test clock
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import net from "node:net";
