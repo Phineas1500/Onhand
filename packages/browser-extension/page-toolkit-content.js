@@ -2052,7 +2052,8 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		if (body instanceof HTMLElement) body.hidden = isCollapsed;
 		if (label instanceof HTMLElement) label.hidden = isCollapsed;
 		if (toggle instanceof HTMLButtonElement) {
-			toggle.textContent = isCollapsed ? "+" : "x";
+			const toggleText = isCollapsed ? "+" : "x";
+			if (toggle.textContent !== toggleText) toggle.textContent = toggleText;
 			toggle.setAttribute("aria-label", isCollapsed ? "Expand note" : "Collapse note");
 			toggle.setAttribute("title", isCollapsed ? "Expand note" : "Collapse note");
 			toggle.setAttribute("aria-expanded", isCollapsed ? "false" : "true");
@@ -2149,7 +2150,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		element.removeAttribute("tabindex");
 		element.removeAttribute("title");
 		element.removeAttribute("data-onhand-note-trigger-bound");
-		element.setAttribute("aria-hidden", "true");
+		if (element.getAttribute("aria-hidden") !== "true") element.setAttribute("aria-hidden", "true");
 		setPdfOverlayStyle(element, "pointer-events", "none");
 		setPdfOverlayStyle(element, "cursor", "default");
 		setPdfOverlayStyle(element, "user-select", "none");
@@ -2383,42 +2384,36 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		return true;
 	};
 
-	const removePdfHighlightSegments = (annotationId) => {
-		const rawAnnotationId = String(annotationId || "").trim();
-		if (!rawAnnotationId) return 0;
-		let removed = 0;
-		for (const segment of Array.from(document.querySelectorAll(`[data-onhand-pdf-segment-for="${attrEscape(rawAnnotationId)}"]`))) {
-			segment.remove();
-			removed += 1;
-		}
-		return removed;
-	};
-
+	// Moves the boxes a mark already has and adds or removes only the ones that
+	// differ: the page is watched for added and removed elements, so making the
+	// boxes again on every sync called for the next sync, without end.
 	const syncPdfHighlightSegments = (annotationId, pdfAnchor, primaryRectIndex = 0, options = {}) => {
 		const rawAnnotationId = String(annotationId || "").trim();
 		if (!rawAnnotationId || !pdfAnchor) return 0;
-		removePdfHighlightSegments(rawAnnotationId);
+		const unused = Array.from(document.querySelectorAll(`[data-onhand-pdf-segment-for="${attrEscape(rawAnnotationId)}"]`));
 		const rectEntries = getSanitizedPdfAnchorRectEntries(pdfAnchor, null, options);
-		let created = 0;
+		let placed = 0;
 		for (const { index, rect } of rectEntries) {
 			if (index === primaryRectIndex) continue;
 			const page = findPdfPageByNumber(rect.pageNumber);
 			if (!(page instanceof HTMLElement)) continue;
 			const overlayLayer = ensurePdfOverlayLayer(page);
 			if (!overlayLayer) continue;
-			const segment = document.createElement("div");
-			segment.setAttribute("data-onhand-pdf-segment-kind", "highlight");
-			segment.setAttribute("data-onhand-pdf-segment-for", rawAnnotationId);
-			segment.setAttribute("data-onhand-pdf-segment-index", String(index));
-			segment.setAttribute("data-onhand-matched-text", normalizeText(pdfAnchor.matchedText || pdfAnchor.textQuote?.exact || ""));
-			segment.setAttribute("aria-hidden", "true");
-			applyAnnotationThemeToElement(segment);
-			makePdfHighlightOverlayPassive(segment);
-			if (!positionPdfVisualRect(segment, page, rect)) continue;
-			overlayLayer.appendChild(segment);
-			created += 1;
+			const existingAt = unused.findIndex((candidate) => candidate.getAttribute("data-onhand-pdf-segment-index") === String(index));
+			const segment = existingAt >= 0 ? unused.splice(existingAt, 1)[0] : document.createElement("div");
+			if (existingAt < 0) {
+				segment.setAttribute("data-onhand-pdf-segment-kind", "highlight");
+				segment.setAttribute("data-onhand-pdf-segment-for", rawAnnotationId);
+				segment.setAttribute("data-onhand-pdf-segment-index", String(index));
+				segment.setAttribute("data-onhand-matched-text", normalizeText(pdfAnchor.matchedText || pdfAnchor.textQuote?.exact || ""));
+				applyAnnotationThemeToElement(segment);
+			}
+			positionPdfVisualRect(segment, page, rect);
+			if (segment.parentElement !== overlayLayer) overlayLayer.appendChild(segment);
+			placed += 1;
 		}
-		return created;
+		for (const segment of unused) segment.remove();
+		return placed;
 	};
 
 	const toPdfPageRect = (rect, page, pageRect) => {
@@ -2551,6 +2546,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		setPdfOverlayStyle(note, "z-index", "21");
 		if (wasCollapsed) setPdfNoteCollapsed(note, true);
 		else attachPdfNoteInteractions(note, annotationElement);
+		observePdfOverlaySize(note);
 		return true;
 	};
 
@@ -2622,29 +2618,52 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 			: window.setTimeout(runSync, 0);
 	};
 
-	const observePdfOverlayPage = (page) => {
-		if (!(page instanceof HTMLElement) || typeof window.ResizeObserver !== "function") return;
+	// A page, whose marks are placed by its size, or a note, whose place depends
+	// on its own height (a collapsed note, a font that arrives late).
+	const observePdfOverlaySize = (element) => {
+		if (!(element instanceof HTMLElement) || typeof window.ResizeObserver !== "function") return;
 		if (!window.__onhandPdfOverlayObservedPages) {
 			window.__onhandPdfOverlayObservedPages = new WeakSet();
 		}
-		if (window.__onhandPdfOverlayObservedPages.has(page)) return;
+		if (window.__onhandPdfOverlayObservedPages.has(element)) return;
 		if (!window.__onhandPdfOverlayResizeObserver) {
 			window.__onhandPdfOverlayResizeObserver = new window.ResizeObserver(schedulePdfOverlayPositionSync);
 			window.addEventListener("resize", schedulePdfOverlayPositionSync, { passive: true });
 		}
-		window.__onhandPdfOverlayObservedPages.add(page);
-		window.__onhandPdfOverlayResizeObserver.observe(page);
+		window.__onhandPdfOverlayObservedPages.add(element);
+		window.__onhandPdfOverlayResizeObserver.observe(element);
+	};
+
+	const PDF_OVERLAY_TEXT_LAYER_SELECTOR = ".textLayer, .gsr-text-ctn, [data-onhand-pdf-text-layer]";
+	const PDF_OVERLAY_SYNC_SELECTOR = [PDF_PAGE_CLOSEST_SELECTOR, PDF_OVERLAY_TEXT_LAYER_SELECTOR, ONHAND_ANNOTATION_DOM_SELECTOR].join(", ");
+
+	// Only a change to the PDF's pages, to their text or to Onhand's own marks
+	// (a viewer that draws a page again removes them with the rest) can ask for
+	// a mark to be placed again. A site may change the rest of its page all the
+	// time. The attributes watched are a page's number, which a viewer changes to
+	// use its page elements for other pages, and "hidden", by which PDF.js takes
+	// the text away while it draws.
+	const canMovePdfOverlay = (record) => {
+		if (record.target.closest?.(PDF_OVERLAY_TEXT_LAYER_SELECTOR)) return true;
+		if (record.type === "attributes") return record.attributeName !== "hidden";
+		return [...record.addedNodes, ...record.removedNodes].some(
+			(node) => node instanceof Element && (node.matches(PDF_OVERLAY_SYNC_SELECTOR) || node.querySelector(PDF_OVERLAY_SYNC_SELECTOR)),
+		);
 	};
 
 	const ensurePdfOverlayMutationObserver = () => {
 		if (window.__onhandPdfOverlayMutationObserver || typeof window.MutationObserver !== "function") return;
 		const root = document.body || document.documentElement;
 		if (!root) return;
-		window.__onhandPdfOverlayMutationObserver = new window.MutationObserver(() => {
-			if (!getPdfAnnotationRegistry().size) return;
-			schedulePdfOverlayPositionSync();
+		window.__onhandPdfOverlayMutationObserver = new window.MutationObserver((records) => {
+			if (!getPdfAnnotationRegistry().size || window.__onhandPdfOverlaySyncScheduled) return;
+			if (records.some(canMovePdfOverlay)) schedulePdfOverlayPositionSync();
 		});
-		window.__onhandPdfOverlayMutationObserver.observe(root, { childList: true, subtree: true });
+		window.__onhandPdfOverlayMutationObserver.observe(root, {
+			childList: true,
+			subtree: true,
+			attributeFilter: ["data-page-number", "data-pn", "data-page", "data-page-index", "hidden"],
+		});
 	};
 
 	const getRangeClientRects = (range, fallbackRect) => {
@@ -2742,7 +2761,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		if (!(page instanceof HTMLElement)) return null;
 		let layer = page.querySelector(":scope > [data-onhand-pdf-overlay-layer]");
 		if (layer instanceof HTMLElement) {
-			observePdfOverlayPage(page);
+			observePdfOverlaySize(page);
 			return layer;
 		}
 		const style = window.getComputedStyle(page);
@@ -2754,7 +2773,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		layer.style.pointerEvents = "none";
 		layer.style.zIndex = "20";
 		page.appendChild(layer);
-		observePdfOverlayPage(page);
+		observePdfOverlaySize(page);
 		return layer;
 	};
 
