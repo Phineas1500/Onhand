@@ -50,6 +50,12 @@ The fixture matrix uses `npm run serve:fixture` and `http://127.0.0.1:8765/`. Th
 - Network collection with reload and `ignoreCache` captures the expected document or API request.
 - The session list, new session, switch session, rename, stop, and learning mode controls still work.
 
+## Adding And Removing Checks
+
+A comment that starts `GOOD TEST:` marks a test that caught a real mistake, or was shown to fail on broken code. Keep those, and add the mark when a test earns it. `grep -rn "GOOD TEST" scripts workers` lists them.
+
+Do not add a check that cannot fail, that repeats another one, that tests a library or the test's own fixture, or that only looks for code that was deleted. Before removing a check, plant a bug that it catches and confirm that another check catches it too.
+
 ## Highlight Sweeps
 
 Two model-free sweeps check that text Onhand reads can be highlighted, across many real pages. Run them after changing the page toolkit's matching (`createPageToolkit` in `background.js`) or the PDF viewer's (`src/pdf-viewer.ts`). They need a live browser and the network, so they are not in CI.
