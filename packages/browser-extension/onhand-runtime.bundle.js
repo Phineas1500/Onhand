@@ -88009,8 +88009,9 @@ var ONHAND_FREE_VISUAL_IMAGE_EDGE_STEPS = [1440, 1200, 960];
 var ONHAND_FREE_VISUAL_IMAGE_QUALITY_STEPS = [0.76, 0.66, 0.56];
 var MODEL_IMAGE_SMALL_BASE64_CHARS = 6e5;
 var MODEL_IMAGE_JPEG_QUALITY = 0.9;
-var MODEL_IMAGE_EXACT_BASE64_CHARS = 5e6;
 var CLAUDE_IMAGE_MAX_EDGE_PX = 3e3;
+var CLAUDE_IMAGE_MAX_BASE64_CHARS = 1e7;
+var CLAUDE_ROUTED_IMAGE_MAX_BASE64_CHARS = 5e6;
 var ONHAND_FREE_TIER_DEFAULT_BASE_URL = true ? "" : "";
 var ONHAND_FREE_BASE_URL_STORAGE_KEY = "onhandFreeTierBaseUrl";
 var ONHAND_FREE_TOKEN_STORAGE_KEY = "onhandFreeTierToken";
@@ -94803,19 +94804,24 @@ async function compressImageDataUrlForFreeTier(dataUrl) {
     }
   }
 }
-async function jpegDullsColors(context, width, height, blob) {
+async function jpegLosesColors(context, width, height, blob) {
   const jpeg = await createImageBitmap(blob);
   context.globalCompositeOperation = "difference";
   context.drawImage(jpeg, 0, 0);
+  context.globalCompositeOperation = "source-over";
   jpeg.close();
   const { data } = context.getImageData(0, 0, width, height);
-  let dulled = 0;
-  for (let index = 0; index < data.length; index += 4) {
-    if (data[index] > 80 || data[index + 1] > 80 || data[index + 2] > 80) dulled += 1;
+  const columns = Math.ceil(width / 64);
+  const changed = new Uint16Array(columns * Math.ceil(height / 16));
+  for (let pixel = 0; pixel < width * height; pixel += 1) {
+    if (data[pixel * 4] + data[pixel * 4 + 1] + data[pixel * 4 + 2] <= 96) continue;
+    const tile = Math.floor(pixel / width / 16) * columns + Math.floor(pixel % width / 64);
+    changed[tile] += 1;
+    if (changed[tile] === 12) return true;
   }
-  return dulled > 100;
+  return false;
 }
-async function shrinkImageDataUrl(dataUrl, maxEdge = Infinity) {
+async function shrinkImageDataUrl(dataUrl, maxEdge = Infinity, maxChars = Infinity) {
   const png = /^data:image\/png;/i.test(dataUrl);
   if (!png && !(Number.isFinite(maxEdge) && /^data:image\/jpe?g;/i.test(dataUrl))) return dataUrl;
   const size = dataUrlBase64Length(dataUrl);
@@ -94823,16 +94829,33 @@ async function shrinkImageDataUrl(dataUrl, maxEdge = Infinity) {
   const image = await loadImageForFreeTierCompression(dataUrl);
   try {
     const dimensions = scaledImageDimensions(image?.width, image?.height, maxEdge);
-    if (!dimensions || !png && dimensions.width === image.width) return dataUrl;
+    if (!dimensions || !png && dimensions.width === image.width && size <= maxChars) return dataUrl;
     const { width, height } = dimensions;
     const canvas = new OffscreenCanvas(width, height);
     const context = canvas.getContext("2d", { willReadFrequently: true });
-    context.fillStyle = "#fff";
-    context.fillRect(0, 0, width, height);
-    context.drawImage(image, 0, 0, width, height);
-    const jpeg = await canvas.convertToBlob({ type: "image/jpeg", quality: MODEL_IMAGE_JPEG_QUALITY });
-    if (jpeg.size * 4 / 3 > (png ? size / 2 : size)) return dataUrl;
-    if (png && size <= MODEL_IMAGE_EXACT_BASE64_CHARS && await jpegDullsColors(context, width, height, jpeg)) return dataUrl;
+    const draw = (ground) => {
+      context.clearRect(0, 0, width, height);
+      context.fillStyle = "#fff";
+      if (ground) context.fillRect(0, 0, width, height);
+      context.drawImage(image, 0, 0, width, height);
+    };
+    const encode3 = (type, quality) => {
+      draw(type === "image/jpeg");
+      return canvas.convertToBlob({ type, quality });
+    };
+    const chars = (blob) => blob.size * 4 / 3;
+    const jpeg = await encode3("image/jpeg", MODEL_IMAGE_JPEG_QUALITY);
+    if (size <= maxChars && chars(jpeg) > (png ? size / 2 : size)) return dataUrl;
+    if (png) {
+      draw(false);
+      if (await jpegLosesColors(context, width, height, jpeg)) {
+        if (size <= maxChars) return dataUrl;
+        for (const type of ["image/png", "image/jpeg"]) {
+          const exact = await encode3(type, 1);
+          if (chars(exact) <= maxChars) return await blobToDataUrl(exact, type);
+        }
+      }
+    }
     return await blobToDataUrl(jpeg);
   } finally {
     image?.close?.();
@@ -94855,20 +94878,21 @@ async function compressVisualImageBlockOnce(block, compressDataUrl) {
     return block;
   }
 }
-async function compressVisualContextMessages(messages = [], compressDataUrl = compressImageDataUrlForFreeTier) {
+async function compressVisualContextMessages(messages = [], compressDataUrl = compressImageDataUrlForFreeTier, signal) {
   if (!messagesContainImage(messages)) return messages;
-  return await Promise.all(
-    messages.map(async (message) => {
-      const content = message?.content;
-      if (!Array.isArray(content)) return message;
-      const nextContent = await Promise.all(
-        content.map(
-          (block) => contentBlockIsImage(block) ? compressVisualImageBlock(block, compressDataUrl) : block
-        )
-      );
-      return { ...message, content: nextContent };
-    })
-  );
+  const next = [];
+  for (const message of messages) {
+    if (!Array.isArray(message?.content)) {
+      next.push(message);
+      continue;
+    }
+    const content = [];
+    for (const block of message.content) {
+      content.push(contentBlockIsImage(block) && !signal?.aborted ? await compressVisualImageBlock(block, compressDataUrl) : block);
+    }
+    next.push({ ...message, content });
+  }
+  return next;
 }
 function contextContainsImage(context) {
   const messages = Array.isArray(context?.messages) ? context.messages : [];
@@ -95033,13 +95057,15 @@ function compactFreeTierVisualContextMessages(messages = [], launcherParts = nul
   });
   return enforceFreeTierVisualTextBudget(compacted, latestImageIndex, settled);
 }
-async function transformContextForModel(model2, messages, launcherParts = null) {
+async function transformContextForModel(model2, messages, signal, launcherParts = null) {
   if (model2?.provider !== ONHAND_FREE_PROVIDER) {
-    const maxEdge = /claude/i.test(String(model2?.id || "")) ? CLAUDE_IMAGE_MAX_EDGE_PX : Infinity;
-    return await compressVisualContextMessages(messages, (dataUrl) => shrinkImageDataUrl(dataUrl, maxEdge));
+    const claude = /claude/i.test(String(model2?.id || ""));
+    const maxEdge = claude ? CLAUDE_IMAGE_MAX_EDGE_PX : Infinity;
+    const maxChars = !claude ? Infinity : model2.provider === ANTHROPIC_API_PROVIDER ? CLAUDE_IMAGE_MAX_BASE64_CHARS : CLAUDE_ROUTED_IMAGE_MAX_BASE64_CHARS;
+    return await compressVisualContextMessages(messages, (dataUrl) => shrinkImageDataUrl(dataUrl, maxEdge, maxChars), signal);
   }
   const compacted = compactFreeTierVisualContextMessages(messages, launcherParts);
-  return await compressVisualContextMessages(compacted);
+  return await compressVisualContextMessages(compacted, compressImageDataUrlForFreeTier, signal);
 }
 function imageAttachmentFromDataUrl(dataUrl, name = "visible-region.png") {
   const text = String(dataUrl || "").trim();
@@ -102009,7 +102035,7 @@ function createOnhandBrowserRuntime(host) {
         thinkingLevel: "off"
       },
       sessionId: telemetry.sessionId || telemetry.turnId,
-      transformContext: (messages) => transformContextForModel(model2, messages),
+      transformContext: (messages, signal2) => transformContextForModel(model2, messages, signal2),
       getApiKey: (provider2) => resolveApiKey3(provider2),
       streamFn: (streamModel, streamContext, streamOptions = {}) => streamOnhandFast(streamModel, streamContext, {
         ...streamOptions,
@@ -105979,7 +106005,7 @@ Mark and answer from this text. Call browser_extract_content again only to conti
               thinkingLevel: "off"
             },
             sessionId: session.id,
-            transformContext: (messages) => transformContextForModel(model2, messages, launcherPromptParts),
+            transformContext: (messages, signal) => transformContextForModel(model2, messages, signal, launcherPromptParts),
             getApiKey: (provider2) => resolveApiKey3(provider2),
             streamFn: (streamModel, streamContext, streamOptions = {}) => {
               const callRequest = activeRequest;

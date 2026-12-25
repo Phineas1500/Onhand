@@ -653,10 +653,11 @@ const ONHAND_FREE_VISUAL_IMAGE_QUALITY_STEPS = [0.76, 0.66, 0.56];
 // The other providers get every pixel, in a smaller file. A file up to this size is not worth the work.
 const MODEL_IMAGE_SMALL_BASE64_CHARS = 600000;
 const MODEL_IMAGE_JPEG_QUALITY = 0.9;
-// A larger PNG is not kept for the sake of its colours: some routes to Claude refuse one of over 5 MB.
-const MODEL_IMAGE_EXACT_BASE64_CHARS = 5000000;
-// Claude scales a picture to 2,576 px or less itself, and refuses one of over 10 MB.
+// Claude scales a picture to 2,576 px or less itself, and refuses one of over 10 MB. OpenRouter
+// may send it by way of Bedrock, which refuses one of over 5 MB.
 const CLAUDE_IMAGE_MAX_EDGE_PX = 3000;
+const CLAUDE_IMAGE_MAX_BASE64_CHARS = 10000000;
+const CLAUDE_ROUTED_IMAGE_MAX_BASE64_CHARS = 5000000;
 // The hosted workers/free-tier proxy is injected only into packaged store builds
 // (npm run package:chrome), so tracked source and the tracked bundle never carry
 // it. Other builds leave Onhand Free unconfigured unless a profile sets the
@@ -10363,25 +10364,32 @@ async function compressImageDataUrlForFreeTier(dataUrl: string) {
 	}
 }
 
-// JPEG stores colours at half the resolution, which turns the thin red line of a chart brown.
-// True when that shows. Photos, scans, black print and links stay well below these numbers.
-// The context holds the picture; the comparison is drawn over it.
-async function jpegDullsColors(context: any, width: number, height: number, blob: Blob) {
+// JPEG stores colours at half the resolution. Thin coloured lines and small coloured text lose
+// theirs that way, and the text also its shape. True when that shows: when in one tile of 64 x 16
+// pixels, about a word, 12 pixels are off by more than 96 in red, green and blue together.
+// In photos, scans and black print hardly any is. The context holds the picture without a ground, so
+// that see-through pixels, which the JPEG shows white, count as well.
+async function jpegLosesColors(context: any, width: number, height: number, blob: Blob) {
 	const jpeg = await createImageBitmap(blob);
 	context.globalCompositeOperation = "difference";
 	context.drawImage(jpeg, 0, 0);
+	context.globalCompositeOperation = "source-over";
 	jpeg.close();
 	const { data } = context.getImageData(0, 0, width, height);
-	let dulled = 0;
-	for (let index = 0; index < data.length; index += 4) {
-		if (data[index] > 80 || data[index + 1] > 80 || data[index + 2] > 80) dulled += 1;
+	const columns = Math.ceil(width / 64);
+	const changed = new Uint16Array(columns * Math.ceil(height / 16));
+	for (let pixel = 0; pixel < width * height; pixel += 1) {
+		if (data[pixel * 4] + data[pixel * 4 + 1] + data[pixel * 4 + 2] <= 96) continue;
+		const tile = Math.floor(pixel / width / 16) * columns + Math.floor((pixel % width) / 64);
+		changed[tile] += 1;
+		if (changed[tile] === 12) return true;
 	}
-	return dulled > 100;
+	return false;
 }
 
 // The same picture in a smaller file: a large PNG as a JPEG with every pixel. A picture that is a
-// JPEG already changes only when it has more pixels than maxEdge. Everything else stays as it is.
-async function shrinkImageDataUrl(dataUrl: string, maxEdge = Infinity) {
+// JPEG already changes only when it is over the provider's limits. Everything else stays as it is.
+async function shrinkImageDataUrl(dataUrl: string, maxEdge = Infinity, maxChars = Infinity) {
 	const png = /^data:image\/png;/i.test(dataUrl);
 	if (!png && !(Number.isFinite(maxEdge) && /^data:image\/jpe?g;/i.test(dataUrl))) return dataUrl;
 	const size = dataUrlBase64Length(dataUrl);
@@ -10389,16 +10397,34 @@ async function shrinkImageDataUrl(dataUrl: string, maxEdge = Infinity) {
 	const image = await loadImageForFreeTierCompression(dataUrl);
 	try {
 		const dimensions = scaledImageDimensions(image?.width, image?.height, maxEdge);
-		if (!dimensions || (!png && dimensions.width === image.width)) return dataUrl;
+		if (!dimensions || (!png && dimensions.width === image.width && size <= maxChars)) return dataUrl;
 		const { width, height } = dimensions;
 		const canvas = new OffscreenCanvas(width, height);
 		const context: any = canvas.getContext("2d", { willReadFrequently: true });
-		context.fillStyle = "#fff";
-		context.fillRect(0, 0, width, height);
-		context.drawImage(image, 0, 0, width, height);
-		const jpeg = await canvas.convertToBlob({ type: "image/jpeg", quality: MODEL_IMAGE_JPEG_QUALITY });
-		if ((jpeg.size * 4) / 3 > (png ? size / 2 : size)) return dataUrl;
-		if (png && size <= MODEL_IMAGE_EXACT_BASE64_CHARS && (await jpegDullsColors(context, width, height, jpeg))) return dataUrl;
+		const draw = (ground: boolean) => {
+			context.clearRect(0, 0, width, height);
+			context.fillStyle = "#fff";
+			if (ground) context.fillRect(0, 0, width, height);
+			context.drawImage(image, 0, 0, width, height);
+		};
+		const encode = (type: string, quality: number) => {
+			draw(type === "image/jpeg");
+			return canvas.convertToBlob({ type, quality });
+		};
+		const chars = (blob: Blob) => (blob.size * 4) / 3;
+		const jpeg = await encode("image/jpeg", MODEL_IMAGE_JPEG_QUALITY);
+		if (size <= maxChars && chars(jpeg) > (png ? size / 2 : size)) return dataUrl;
+		if (png) {
+			draw(false);
+			if (await jpegLosesColors(context, width, height, jpeg)) {
+				if (size <= maxChars) return dataUrl;
+				// Too large for the provider. A PNG of fewer pixels keeps the colours, and so does a JPEG of quality 1.
+				for (const type of ["image/png", "image/jpeg"]) {
+					const exact = await encode(type, 1);
+					if (chars(exact) <= maxChars) return await blobToDataUrl(exact, type);
+				}
+			}
+		}
 		return await blobToDataUrl(jpeg);
 	} finally {
 		image?.close?.();
@@ -10427,20 +10453,23 @@ async function compressVisualImageBlockOnce(block: any, compressDataUrl: (dataUr
 	}
 }
 
-async function compressVisualContextMessages(messages: any[] = [], compressDataUrl = compressImageDataUrlForFreeTier) {
+// One picture after the other: each takes tens of megabytes while it is open, and after a Stop
+// the rest are left as they are.
+async function compressVisualContextMessages(messages: any[] = [], compressDataUrl = compressImageDataUrlForFreeTier, signal?: AbortSignal) {
 	if (!messagesContainImage(messages)) return messages;
-	return await Promise.all(
-		messages.map(async (message) => {
-			const content = message?.content;
-			if (!Array.isArray(content)) return message;
-			const nextContent = await Promise.all(
-				content.map((block: any) =>
-					contentBlockIsImage(block) ? compressVisualImageBlock(block, compressDataUrl) : block,
-				),
-			);
-			return { ...message, content: nextContent };
-		}),
-	);
+	const next: any[] = [];
+	for (const message of messages) {
+		if (!Array.isArray(message?.content)) {
+			next.push(message);
+			continue;
+		}
+		const content: any[] = [];
+		for (const block of message.content) {
+			content.push(contentBlockIsImage(block) && !signal?.aborted ? await compressVisualImageBlock(block, compressDataUrl) : block);
+		}
+		next.push({ ...message, content });
+	}
+	return next;
 }
 
 function contextContainsImage(context: any) {
@@ -10641,13 +10670,15 @@ function compactFreeTierVisualContextMessages(messages: AgentMessage[] = [], lau
 	return enforceFreeTierVisualTextBudget(compacted, latestImageIndex, settled) as AgentMessage[];
 }
 
-async function transformContextForModel(model: any, messages: AgentMessage[], launcherParts: LauncherPromptPart[] | null = null) {
+async function transformContextForModel(model: any, messages: AgentMessage[], signal?: AbortSignal, launcherParts: LauncherPromptPart[] | null = null) {
 	if (model?.provider !== ONHAND_FREE_PROVIDER) {
-		const maxEdge = /claude/i.test(String(model?.id || "")) ? CLAUDE_IMAGE_MAX_EDGE_PX : Infinity;
-		return (await compressVisualContextMessages(messages, (dataUrl) => shrinkImageDataUrl(dataUrl, maxEdge))) as AgentMessage[];
+		const claude = /claude/i.test(String(model?.id || ""));
+		const maxEdge = claude ? CLAUDE_IMAGE_MAX_EDGE_PX : Infinity;
+		const maxChars = !claude ? Infinity : model.provider === ANTHROPIC_API_PROVIDER ? CLAUDE_IMAGE_MAX_BASE64_CHARS : CLAUDE_ROUTED_IMAGE_MAX_BASE64_CHARS;
+		return (await compressVisualContextMessages(messages, (dataUrl) => shrinkImageDataUrl(dataUrl, maxEdge, maxChars), signal)) as AgentMessage[];
 	}
 	const compacted = compactFreeTierVisualContextMessages(messages, launcherParts);
-	return (await compressVisualContextMessages(compacted)) as AgentMessage[];
+	return (await compressVisualContextMessages(compacted, compressImageDataUrlForFreeTier, signal)) as AgentMessage[];
 }
 
 function imageAttachmentFromDataUrl(dataUrl: unknown, name = "visible-region.png") {
@@ -19337,7 +19368,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				thinkingLevel: "off",
 			},
 			sessionId: telemetry.sessionId || telemetry.turnId,
-			transformContext: (messages) => transformContextForModel(model, messages),
+			transformContext: (messages, signal) => transformContextForModel(model, messages, signal),
 			getApiKey: (provider) => resolveApiKey(provider),
 			streamFn: (streamModel: any, streamContext: any, streamOptions: any = {}) =>
 				streamOnhandFast(streamModel, streamContext, {
@@ -23978,7 +24009,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 							thinkingLevel: "off",
 						},
 						sessionId: session.id,
-						transformContext: (messages) => transformContextForModel(model, messages, launcherPromptParts),
+						transformContext: (messages, signal) => transformContextForModel(model, messages, signal, launcherPromptParts),
 						getApiKey: (provider) => resolveApiKey(provider),
 						streamFn: (streamModel: any, streamContext: any, streamOptions: any = {}) => {
 							// The turn this call belongs to, for when it ends: a call the
