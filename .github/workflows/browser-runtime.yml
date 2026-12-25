@@ -7,9 +7,43 @@ on:
       - main
 
 jobs:
+  # A merge usually puts exactly the files on main that the pull request was
+  # tested with. Testing them a second time says nothing new. Whenever this
+  # cannot tell, everything runs.
+  already-tested:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      skip: ${{ steps.look.outputs.skip }}
+    steps:
+      - name: Look for a pull request run that passed with the same files
+        id: look
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          api() { gh api "repos/$GITHUB_REPOSITORY/$1" --jq "$2"; }
+          skip=false
+          tree=$(api "git/commits/$GITHUB_SHA" .tree.sha)
+          for head in $(api "commits/$GITHUB_SHA/pulls" ".[] | select(.merge_commit_sha == \"$GITHUB_SHA\") | .head.sha"); do
+            [ "$(api "git/commits/$head" .tree.sha)" = "$tree" ] || continue
+            passed=$(api "actions/workflows/browser-runtime.yml/runs?event=pull_request&status=success&head_sha=$head" .total_count)
+            if [ "$passed" -gt 0 ]; then
+              skip=true
+              echo "Pull request commit $head has the same files and passed."
+            fi
+          done
+          echo "skip=$skip" | tee -a "$GITHUB_OUTPUT"
+
   # The offline suites, in two jobs that take about as long as each other.
   browser-runtime:
     name: browser-runtime (${{ matrix.suites }})
+    needs: already-tested
+    if: ${{ !cancelled() && needs.already-tested.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -96,6 +130,8 @@ jobs:
   # lightest of the four also runs the side panel workflows.
   browser-workflows:
     name: browser-workflows (${{ matrix.document }} x${{ matrix.density }})
+    needs: already-tested
+    if: ${{ !cancelled() && needs.already-tested.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
