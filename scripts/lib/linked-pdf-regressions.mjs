@@ -194,6 +194,11 @@ export async function runLinkedPdfRegressions() {
 			assert.equal(full.count, 1, `${round}: the four books that fit stay, and only the fifth is read again`);
 			assert.equal(full.result.readableSourceCount, 5);
 		}
+		// Old text makes room by itself, also when nobody asks for it again.
+		await wait(10 * 60 * 1000);
+		const others = books.map((book, index) => serve(`other${index}`, files.get(book.url)));
+		await search(others, "chapter7", { concurrency: 1 });
+		assert.equal((await requestsDuring(() => search(others, "chapter7", { concurrency: 1 }))).count, 1, "ten minutes later there is room for four other books");
 	} finally {
 		forgetLinkedPdfText();
 		globalThis.fetch = originalFetch;
