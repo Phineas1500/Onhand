@@ -6451,6 +6451,9 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 			const frameReady = waitForNoteFrame(frame);
 			insertNoteAtPlacement(note, insertionPlacement);
 			note.style.boxSizing = "border-box";
+			// Asks for the page to be laid out. A hidden tab does not do that
+			// by itself, and the frame cannot measure its note before then.
+			void note.offsetWidth;
 			frameLoaded = await frameReady;
 			watchNoteFrameWidth(note);
 		} else {

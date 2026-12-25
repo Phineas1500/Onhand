@@ -124,6 +124,7 @@ async function serveFixtures() {
 				body = await readFile(join(EXTENSION, path.slice("/assets/".length)));
 				type = path.endsWith(".mjs") ? "text/javascript" : "font/woff2";
 			} else if (path === "/") { body = '<!doctype html><title>Generated garden handbook</title><h1>Generated garden handbook</h1><a href="/fixture.pdf">Open generated PDF</a>'; type = "text/html"; }
+			else if (path === "/article") { body = `<!doctype html><meta charset="utf-8"><title>Generated garden article</title>${QUOTES.map((quote) => `<p>${quote}</p>`).join("")}`; type = "text/html"; }
 			else { response.writeHead(404).end(); return; }
 			response.writeHead(200, { "Content-Type": type, "Cache-Control": "no-store" }).end(body);
 		} catch { response.writeHead(500).end(); }
@@ -191,6 +192,26 @@ async function scrollGroup(ctx, base) {
 	assert.ok(g.height - g.client - g.top < 2, "scrolling back to the bottom must resume following");
 	await ctx.driverEval(`chrome.tabs.remove(${tab.id})`);
 	return { syntheticState: true, trustedWheelUpdatesPreserved: 5, keyboardPositionPreserved: true, smallScrollUpPreserved: true, jumpFocus: g.focus, followingResumed: true };
+}
+
+// A chat app writes its notes on a page the reader has left for the chat's tab.
+// A hidden tab lays nothing out by itself, so nothing here may look at the page
+// until the notes are done: a look alone would give their frames a size.
+async function hiddenNotesGroup(ctx, base) {
+	const tab = await ctx.driverEval(`chrome.tabs.create({url:${JSON.stringify(`${base}/article`)},active:true})`);
+	await waitUntil(() => ctx.driverEval(`chrome.tabs.get(${tab.id}).then(tab=>tab.status==='complete')`), "garden article");
+	const chat = await ctx.driverEval(`chrome.tabs.create({url:${JSON.stringify(base)},active:true})`);
+	const drawn = [];
+	for (const quote of QUOTES) {
+		const mark = checked(await ctx.tool("browser_highlight_text", { tabId: tab.id, text: quote, clearExisting: false, scrollIntoView: false })).result.annotation;
+		const { note } = checked(await ctx.tool("browser_show_note", { tabId: tab.id, annotationId: mark.annotationId, note: "Fixture explanation.", label: "Onhand QA", framed: true, scrollIntoView: false })).result;
+		drawn.push(note.frameLoaded);
+	}
+	const target = await attach(ctx, (t) => t.url === `${base}/article`);
+	assert.equal(await evaluate(ctx, target.sessionId, "document.visibilityState"), "hidden");
+	assert.deepEqual(drawn, QUOTES.map(() => true), "a note on a hidden tab must be drawn before its wait ends");
+	await ctx.driverEval(`chrome.tabs.remove([${tab.id},${chat.id}])`);
+	return { notesDrawnOnHiddenTab: drawn.length };
 }
 
 async function openNativePanel(ctx, windowId) {
@@ -452,6 +473,8 @@ try {
 		results.browser = await ctx.cdp.send("Browser.getVersion");
 		results.scrolling = await scrollGroup(ctx, fixtures.base);
 		console.log("Real sidebar scrolling: PASS (wheel, PageUp, streaming stability, Jump to latest)");
+		results.hiddenNotes = await hiddenNotesGroup(ctx, fixtures.base);
+		console.log("Notes on a hidden tab: PASS (each drawn before its wait ends)");
 		const native = await nativeGroup(ctx, fixtures.base); results.native = native.result;
 		console.log("Native PDF sidebar: PASS (citations, history reuse, updates, session switching)");
 		await stopBrowser();

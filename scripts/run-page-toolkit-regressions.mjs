@@ -5060,6 +5060,59 @@ async function assertFramedNoteKeepsItsWordsOutOfThePage() {
 	console.log("A framed note keeps its title and text out of the page passed");
 }
 
+// A chat app's notes are drawn while the reader is in the chat's tab. A hidden
+// tab lays nothing out until something asks where the note is or how big, and
+// until then the note's frame has no size to measure its text in. This page
+// gives a frame its size the same way: only once the note is asked about.
+async function assertFramedNoteIsLaidOutOnAHiddenTab() {
+	const origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+	const hiddenPage = async (html) => {
+		const page = await createToolkit(html);
+		const { window } = page.dom;
+		Object.defineProperty(window.document, "visibilityState", { value: "hidden" });
+		const laidOut = new Set();
+		const layOut = (element) => {
+			const token = element.closest("[data-onhand-note-kind]")?.querySelector("iframe")?.getAttribute("data-onhand-note-frame");
+			if (!token || !element.isConnected || laidOut.has(token)) return;
+			laidOut.add(token);
+			setTimeout(() => window.dispatchEvent(new window.MessageEvent("message", { origin, data: { type: "onhand-note-frame-size", token, width: 300, height: 90 } })), 5);
+		};
+		for (const name of ["offsetWidth", "offsetHeight", "getBoundingClientRect"]) {
+			const own = Object.getOwnPropertyDescriptor(window.HTMLElement.prototype, name);
+			Object.defineProperty(window.HTMLElement.prototype, name, own.get
+				? { ...own, get() { layOut(this); return own.get.call(this); } }
+				: { ...own, value() { layOut(this); return own.value.call(this); } });
+		}
+		let notes = 0;
+		const note = (annotationId) => page.toolkit.showNote(annotationId, "", { frame: { url: `${origin}/note-frame.html`, token: String(notes += 1).padStart(64, "0"), waitMs: 1000 }, scrollIntoView: false });
+		return { ...page, note };
+	};
+
+	const web = await hiddenPage("<main><p>Zest two lemons and whisk the zest into the sugar.</p><ul><li>Fold in the flour in three additions.</li></ul></main>");
+	for (const quote of ["Zest two lemons", "Fold in the flour"]) {
+		const mark = await web.toolkit.highlightText(quote, { clearExisting: false, scrollIntoView: false });
+		assert.equal((await web.note(mark.annotationId)).frameLoaded, true, `the note on "${quote}" is laid out before its frame is waited for`);
+		const again = await web.note(mark.annotationId);
+		assert.equal(again.replacedCount, 1);
+		assert.equal(again.frameLoaded, true, "so is one that takes its place");
+	}
+	web.dom.window.close();
+
+	const quote = "Plants absorb light and convert it into chemical energy.";
+	const pdf = await hiddenPage(`<main class="pdfViewer"><div class="page" data-page-number="2"><div class="canvasWrapper"></div><div class="textLayer"><span>${quote}</span></div></div></main>`);
+	const page = pdf.dom.window.document.querySelector(".page");
+	setElementRect(page, { left: 0, top: 0, width: 600, height: 800 });
+	Object.defineProperties(page, { clientWidth: { value: 600 }, clientHeight: { value: 800 } });
+	setElementRect(pdf.dom.window.document.querySelector(".textLayer span"), { left: 50, top: 100, width: 500, height: 24 });
+	const pdfMark = await pdf.toolkit.highlightText(quote, { scrollIntoView: false });
+	const pdfNote = await pdf.note(pdfMark.annotationId);
+	assert.equal(pdfNote.insertionPosition, "pdf-overlay");
+	assert.equal(pdfNote.frameLoaded, true, "a note on a PDF page is laid out before its frame is waited for");
+	pdf.dom.window.close();
+
+	console.log("A framed note is laid out on a hidden tab before its frame is waited for passed");
+}
+
 // The extension's side of a framed note: the words wait under a random name
 // that only an extension page can redeem.
 async function assertFramedNoteWordsWaitInTheExtension() {
@@ -8073,6 +8126,7 @@ async function main() {
 	await assertNotesShowTheirTitle();
 	await assertNoteTextCannotBendNoteMarkup();
 	await assertFramedNoteKeepsItsWordsOutOfThePage();
+	await assertFramedNoteIsLaidOutOnAHiddenTab();
 	await assertFramedNoteWordsWaitInTheExtension();
 
 	console.log("Page toolkit regressions: PASS");
