@@ -145,7 +145,6 @@ async function status({ quiet = false } = {}) {
 
 async function start() {
 	if (!existsSync(binaryPath)) await setup();
-	await mkdir(PILOT_DIR, { recursive: true });
 	await mkdir(HOME_DIR, { recursive: true });
 	const current = await status({ quiet: true });
 	if (current.healthy) {

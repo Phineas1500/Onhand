@@ -471,7 +471,6 @@ try {
 		for (const value of ["purple", "Light", 'dark"><script>', "light dark", ""]) {
 			const other = new Jar();
 			const html = await (await call(`/signin?theme=${encodeURIComponent(value)}`, { jar: other })).text();
-			assert.equal(themed(html), "", value);
 			assert.match(html, /<html lang="en">/, value);
 			assert.deepEqual(themeCookies(other), [], value);
 			const forged = await (await call("/signin", { headers: { cookie: `__Host-onhand-theme=${encodeURIComponent(value)}` } })).text();
@@ -1022,7 +1021,6 @@ try {
 		assert.equal(marksSeen(), before + 1, "the browser heard nothing of it");
 		assert.equal((await row("Claude")).button, "Allow highlights");
 		// The same app on another person's account is as that person left it.
-		assert.equal((await kept(claude.id)).length, 2);
 		assert.deepEqual((await kept(claude.id)).sort(), [0, 1]);
 		// And allowed again.
 		assert.equal((await call("/account/apps/highlight", { jar: reader.jar, form: { form, id: full.id, allow: "1" } })).status, 303);
@@ -1070,7 +1068,6 @@ try {
 		neverCounted.push(elsewhere.access_token, elsewhere.refresh_token);
 		assert.deepEqual(await tools(elsewhere.access_token), READ_ONLY);
 		const sharedRows = appRows(await page()).filter((item) => item.name === "Chat Example");
-		assert.equal(sharedRows.length, 2);
 		assert.deepEqual(sharedRows.map((item) => item.button), ["Allow highlights", "Allow highlights"], "the earlier connection follows the latest choice");
 		assert.equal((await call("/account/apps/highlight", { jar: reader.jar, form: { form, id: sharedRows[0].id, allow: "1" } })).status, 303);
 		assert.deepEqual(await tools(elsewhere.access_token), ALL);

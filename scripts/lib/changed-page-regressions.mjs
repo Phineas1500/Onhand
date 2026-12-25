@@ -455,65 +455,63 @@ export async function runChangedPageRegressions({ installChromeStorageStub, crea
 	// place, and the follow-up scrolls to the highlight the session remembers.
 	// The page has neither the highlight nor its words, so nothing is put back,
 	// no other page is opened, and the model is told why.
-	if (createReplayHost && waitForRuntimeCompletion) {
-		const runFollowUp = async ({ pageAnswers }) => {
-			installChromeStorageStub();
-			const tab = { id: 7, windowId: 3, active: true, title: "Replay smoke page", url: "https://example.test/replay-smoke" };
-			const page = { changed: false };
-			const host = createReplayHost({ tabs: [tab], strictTabIds: true, rejectHighlightText: () => page.changed, highlightAnnotationId: () => "smoke-highlight" });
-			const runCommand = host.runCommand.bind(host);
-			host.runCommand = async (name, args = {}) => {
-				if (page.changed && name === "scroll_to_annotation") {
-					host.calls.push({ name, args });
-					throw new Error(`No annotation found with id: ${args.annotationId}`);
-				}
-				if (name === "check_still_shown") {
-					host.calls.push({ name, args });
-					return pageAnswers(page, args);
-				}
-				if (page.changed && name === "run_js") {
-					host.calls.push({ name, args });
-					return { tab, result: { present: false } };
-				}
-				return runCommand(name, args);
-			};
-			const runtime = createOnhandBrowserRuntime(host);
-			await runtime.updateSettings({ aiProvider: "onhand-smoke", aiModel: "onhand-smoke-learning-1", aiApiKey: "test", authMode: "api-key", learningMode: true });
-			await runtime.submitPrompt({ prompt: "Teach this page concept in Learning Mode.", displayPrompt: "learning smoke", attachments: [], learningMode: true });
-			const taught = await waitForRuntimeCompletion(runtime);
-			assert.equal(taught?.activeRequestId, null, "the first turn did not finish");
-			page.changed = true;
-			const callsBefore = host.calls.length;
-			await runtime.submitPrompt({
-				prompt: "I think the Alpha smoke content plays the role of confirming extraction works.",
-				displayPrompt: "I think the Alpha smoke content plays the role of confirming extraction works.",
-				sessionId: taught.currentSession.sessionId,
-				attachments: [],
-				learningMode: true,
-			});
-			const answered = await waitForRuntimeCompletion(runtime);
-			assert.equal(answered?.activeRequestId, null, "the follow-up turn did not finish");
-			return { answered, calls: host.calls.slice(callsBefore) };
+	const runFollowUp = async ({ pageAnswers }) => {
+		installChromeStorageStub();
+		const tab = { id: 7, windowId: 3, active: true, title: "Replay smoke page", url: "https://example.test/replay-smoke" };
+		const page = { changed: false };
+		const host = createReplayHost({ tabs: [tab], strictTabIds: true, rejectHighlightText: () => page.changed, highlightAnnotationId: () => "smoke-highlight" });
+		const runCommand = host.runCommand.bind(host);
+		host.runCommand = async (name, args = {}) => {
+			if (page.changed && name === "scroll_to_annotation") {
+				host.calls.push({ name, args });
+				throw new Error(`No annotation found with id: ${args.annotationId}`);
+			}
+			if (name === "check_still_shown") {
+				host.calls.push({ name, args });
+				return pageAnswers(page, args);
+			}
+			if (page.changed && name === "run_js") {
+				host.calls.push({ name, args });
+				return { tab, result: { present: false } };
+			}
+			return runCommand(name, args);
 		};
-		const answerFrom = (found) => (_page, args) => ({ known: true, items: args.items.map((item) => ({ key: item.key, marked: false, found: found ? item.pieces.length : 0, pieces: item.pieces.length })) });
+		const runtime = createOnhandBrowserRuntime(host);
+		await runtime.updateSettings({ aiProvider: "onhand-smoke", aiModel: "onhand-smoke-learning-1", aiApiKey: "test", authMode: "api-key", learningMode: true });
+		await runtime.submitPrompt({ prompt: "Teach this page concept in Learning Mode.", displayPrompt: "learning smoke", attachments: [], learningMode: true });
+		const taught = await waitForRuntimeCompletion(runtime);
+		assert.equal(taught?.activeRequestId, null, "the first turn did not finish");
+		page.changed = true;
+		const callsBefore = host.calls.length;
+		await runtime.submitPrompt({
+			prompt: "I think the Alpha smoke content plays the role of confirming extraction works.",
+			displayPrompt: "I think the Alpha smoke content plays the role of confirming extraction works.",
+			sessionId: taught.currentSession.sessionId,
+			attachments: [],
+			learningMode: true,
+		});
+		const answered = await waitForRuntimeCompletion(runtime);
+		assert.equal(answered?.activeRequestId, null, "the follow-up turn did not finish");
+		return { answered, calls: host.calls.slice(callsBefore) };
+	};
+	const answerFrom = (found) => (_page, args) => ({ known: true, items: args.items.map((item) => ({ key: item.key, marked: false, found: found ? item.pieces.length : 0, pieces: item.pieces.length })) });
 
-		const { answered, calls } = await runFollowUp({ pageAnswers: answerFrom(false) });
-		const scrollTrace = (answered.turns.at(-1).toolTraces || []).find((trace) => trace.toolName === "browser_scroll_to_annotation");
-		assert.equal(scrollTrace.state, "error");
-		assert.match(scrollTrace.error, /^Annotation not found: smoke-highlight\. That highlight was on content this page no longer shows: the page has changed under the same address since it was made\. Do not highlight its text again/);
-		assert.equal(test.summarizeToolReliabilityForTest([], [], [{ toolName: "browser_scroll_to_annotation", state: "error", error: scrollTrace.error, duration_ms: 20 }]).tool_failure_reasons, "scroll_to_annotation:stale_mark*1");
-		assert.equal(calls.some((call) => call.name === "navigate"), false, "the page is open: nothing is reopened");
-		assert.ok(calls.some((call) => call.name === "check_still_shown" && call.args.tabId === 7), "the page was asked");
-		assert.ok(String(answered.turns.at(-1).reply || "").length > 0, "the turn still answers");
+	const { answered, calls } = await runFollowUp({ pageAnswers: answerFrom(false) });
+	const scrollTrace = (answered.turns.at(-1).toolTraces || []).find((trace) => trace.toolName === "browser_scroll_to_annotation");
+	assert.equal(scrollTrace.state, "error");
+	assert.match(scrollTrace.error, /^Annotation not found: smoke-highlight\. That highlight was on content this page no longer shows: the page has changed under the same address since it was made\. Do not highlight its text again/);
+	assert.equal(test.summarizeToolReliabilityForTest([], [], [{ toolName: "browser_scroll_to_annotation", state: "error", error: scrollTrace.error, duration_ms: 20 }]).tool_failure_reasons, "scroll_to_annotation:stale_mark*1");
+	assert.equal(calls.some((call) => call.name === "navigate"), false, "the page is open: nothing is reopened");
+	assert.ok(calls.some((call) => call.name === "check_still_shown" && call.args.tabId === 7), "the page was asked");
+	assert.ok(String(answered.turns.at(-1).reply || "").length > 0, "the turn still answers");
 
-		// The page still has the words (the restore failed for another reason),
-		// or cannot say: the page's own miss stands, as before.
-		for (const [label, pageAnswers] of [["the words are there", answerFrom(true)], ["the page cannot say", () => ({ known: false, items: [] })], ["the check fails", () => { throw new Error("Page toolkit scripting timed out: checkStillShown"); }]]) {
-			const other = await runFollowUp({ pageAnswers });
-			const trace = (other.answered.turns.at(-1).toolTraces || []).find((entry) => entry.toolName === "browser_scroll_to_annotation");
-			assert.equal(trace.state, "error", label);
-			assert.match(trace.error, /^No annotation found with id: smoke-highlight/, label);
-		}
+	// The page still has the words (the restore failed for another reason),
+	// or cannot say: the page's own miss stands, as before.
+	for (const [label, pageAnswers] of [["the words are there", answerFrom(true)], ["the page cannot say", () => ({ known: false, items: [] })], ["the check fails", () => { throw new Error("Page toolkit scripting timed out: checkStillShown"); }]]) {
+		const other = await runFollowUp({ pageAnswers });
+		const trace = (other.answered.turns.at(-1).toolTraces || []).find((entry) => entry.toolName === "browser_scroll_to_annotation");
+		assert.equal(trace.state, "error", label);
+		assert.match(trace.error, /^No annotation found with id: smoke-highlight/, label);
 	}
 
 	console.log("A page that changed under its address: earlier text and highlights are not offered passed");
