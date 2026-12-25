@@ -1,0 +1,189 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { JSDOM } from "jsdom";
+
+// "Restore pages" on a page whose text moves, comes late or has changed, with
+// the real page toolkit: what the reader has at the end. A mark counts only when
+// it is on the page then, with its note. The counterpart that counts tries and
+// scrolls is lost-marks-restore-regressions.mjs.
+export async function runLostMarksPageRegressions({ installChromeStorageStub }) {
+	const extension = new URL("../../packages/browser-extension/", import.meta.url);
+	installChromeStorageStub();
+	const { createOnhandBrowserRuntime } = await import(new URL("onhand-runtime.bundle.js", extension));
+	const background = await readFile(new URL("background.js", extension), "utf8");
+	const start = background.indexOf("const createPageToolkit = ");
+	const factory = background.slice(background.indexOf("=", start) + 1, background.indexOf("\n};\n\nasync function evaluateInTab", start) + 2);
+	const tab = { id: 7, windowId: 3, active: true, title: "A long article", url: "https://example.test/article" };
+	const WINDOW = 800;
+
+	// "rows(y, page)": the page's rows with the window at y, each with its own
+	// place ("y") and "html". They are drawn "delay" ms after a scroll, and "page"
+	// keeps what the page knows between two of them.
+	const restore = async ({ rows, marks, delay = 0, height = 8000, begins }) => {
+		installChromeStorageStub();
+		const dom = new JSDOM("<!doctype html><html><body><main></main></body></html>", { url: tab.url, pretendToBeVisual: true, runScripts: "outside-only" });
+		const { window } = dom;
+		const { document } = window;
+		const page = { y: 0, height };
+		const fixed = (target, name, get) => Object.defineProperty(target, name, { configurable: true, get });
+		fixed(window, "innerHeight", () => WINDOW);
+		fixed(window, "scrollY", () => page.y);
+		fixed(window.performance, "timeOrigin", () => 1);
+		fixed(document.documentElement, "scrollHeight", () => page.height);
+		fixed(document.documentElement, "clientHeight", () => WINDOW);
+		fixed(window.HTMLElement.prototype, "innerText", function () { return this.textContent; });
+		window.HTMLElement.prototype.scrollIntoView = () => {};
+		window.Element.prototype.getBoundingClientRect = function () {
+			const hidden = this.closest('[style*="display:none"]');
+			const row = this.closest("[data-y]");
+			const top = Number(row?.dataset.y || 0) - page.y;
+			const size = hidden ? { width: 0, height: 0 } : { width: 640, height: row ? 40 : page.height };
+			return { x: 16, y: top, top, left: 16, right: 16 + size.width, bottom: top + size.height, ...size };
+		};
+		let drawing = 0;
+		// A row that stays keeps its marks. One that is drawn again has none.
+		const draw = () => {
+			const main = document.querySelector("main");
+			const now = rows(page.y, page);
+			for (const row of [...main.children]) if (!now.some((entry) => String(entry.y) === row.dataset.y)) row.remove();
+			for (const { y, html } of now) {
+				if (main.querySelector(`[data-y="${y}"]`)) continue;
+				const row = document.createElement("div");
+				row.dataset.y = y;
+				row.innerHTML = html;
+				main.append(row);
+			}
+		};
+		window.scrollTo = (first, top) => {
+			const y = Math.max(0, Math.min(page.height - WINDOW, Number(typeof first === "object" ? first.top : top)));
+			if (y === page.y) return;
+			page.y = y;
+			clearTimeout(drawing);
+			if (delay) drawing = setTimeout(draw, delay);
+			else draw();
+		};
+		draw();
+		const toolkit = window.eval(`(${factory})`)({ theme: "light" });
+		begins?.(page, draw);
+		const commands = {
+			highlight_text: async (args) => {
+				await new Promise((resolve) => setTimeout(resolve, 30));
+				return { annotation: await toolkit.highlightText(args.text, args) };
+			},
+			check_still_shown: async (args) => ({ known: true, ...toolkit.checkStillShown(args.items, { pageMove: args.pageMove }) }),
+			show_note: async (args) => ({ note: await toolkit.showNote(args.annotationId, args.note, args) }),
+			clear_annotations: async () => toolkit.clearAnnotations(),
+			run_js: async (args) => ({ result: await window.eval(args.expression) }),
+		};
+		const runtime = createOnhandBrowserRuntime({
+			runCommand: async (name, args) => ({ tab, ...(await commands[name]?.(args)) }),
+			snapshotState: async () => ({ windows: [{ id: 3, focused: true, tabs: [tab] }], tabs: [tab], activeTab: tab }),
+			emit() {},
+			log() {},
+			isTabVisible: () => true,
+		});
+		await runtime.updateSettings({ aiProvider: "onhand-smoke", aiModel: "onhand-smoke-1", aiApiKey: "test", authMode: "api-key" });
+		const { data } = globalThis.chrome.storage.local;
+		data.onhandBrowserSessions[data.onhandBrowserRuntime.currentSessionId].pageActions = marks.flatMap(({ text, note }, index) => {
+			const saved = { tabId: 7, title: tab.title, url: tab.url, annotationId: `saved-${index}` };
+			return [
+				{ ...saved, key: `highlight:saved-${index}`, type: "annotation", label: "Highlighted text", citationText: text },
+				...(note ? [{ ...saved, key: `note:saved-${index}`, type: "note", label: "Note", citationText: note }] : []),
+			];
+		});
+		const result = (await runtime.restoreSession()).restoredPages[0];
+		await new Promise((resolve) => setTimeout(resolve, delay + 100));
+		const plain = (element) => element.textContent.replace(/\s+/g, " ").trim();
+		const shown = [...new Set([...document.querySelectorAll("[data-onhand-highlight-kind]")].map((element) => element.dataset.onhandAnnotationId))]
+			.map((id) => [...document.querySelectorAll(`[data-onhand-annotation-id="${id}"][data-onhand-highlight-kind]`)].map(plain).join(" ").trim());
+		const notes = [...document.querySelectorAll('[data-onhand-note-kind="card"]')].map(plain);
+		window.close();
+		return { result, shown, notes, y: page.y };
+	};
+
+	const TEXT = [
+		"Barnacle counts at the northern station doubled between the spring and autumn surveys.",
+		"A sheltered gully kept its limpets through the storm while the open ledge lost most of them.",
+		"Volunteers measured salinity twice a day with instruments borrowed from the harbour office.",
+		"The oldest quadrat has been photographed from the same bolt since nineteen eighty seven.",
+		"Mussels settle first where the rock is rough and only later spread across smooth faces.",
+		"Funding for the shore survey runs out in March unless the council renews its grant.",
+		"Whelks drill through younger shells and leave a neat round hole near the hinge.",
+	];
+	const LOST = "Nobody ever wrote this sentence about trams, violins and the price of copper wire.";
+	const all = TEXT.map((text, index) => ({ y: index * WINDOW, html: `<p>${text}</p>` }));
+	const near = (y) => all.filter((row) => Math.abs(row.y - y) <= 900);
+	const has = (list, text) => list.some((entry) => entry.includes(text));
+
+	// A list that draws only the rows near its window, at once or a while after it
+	// is scrolled: the mark is on the page at the end, and in the window.
+	for (const delay of [0, 200, 400]) {
+		const { result, shown, notes, y } = await restore({ rows: near, delay, marks: [{ text: LOST }, { text: TEXT[5], note: "Who pays." }] });
+		assert.equal(result.restoredAnnotations, 1);
+		assert.equal(result.failedCount, 1);
+		// (Before, the look for a mark that is lost came last here and took the row away.)
+		assert.ok(shown.length === 1 && TEXT[5].includes(shown[0].replace(/\.$/, "")), `rows drawn ${delay} ms late: ${shown}`);
+		assert.ok(has(notes, "Who pays."), "with its note");
+		assert.ok(Math.abs(y - 5 * WINDOW) <= 900, `at its place: ${y}`);
+	}
+
+	// A page that is still drawing itself when the restore begins.
+	{
+		const { result, shown, y } = await restore({
+			rows: (_y, page) => (page.drawn ? all : [{ y: 5, html: "<p>Loading</p>" }]),
+			height: WINDOW,
+			begins: (page, draw) => setTimeout(() => { Object.assign(page, { drawn: true, height: 8000 }); draw(); }, 1200),
+			marks: TEXT.slice(1, 5).map((text) => ({ text })),
+		});
+		assert.equal(result.restoredAnnotations, 4);
+		assert.equal(shown.length, 4);
+		assert.ok(y <= 7200);
+	}
+
+	// Words that stand in the page's text and that a mark skips, in a passage of
+	// which the rest was rewritten: footnote markers, hidden text, a formula's
+	// source. Accents, and text that comes when the page is scrolled.
+	const REST = "Most of them are now shrinking fast.";
+	const cases = {
+		"a footnote marker": ['Glaciers hold much fresh water,<sup><a href="#n12">[12]</a></sup> and feed large rivers.', "Glaciers hold much fresh water, and feed large rivers.", "and feed large rivers"],
+		"hidden text": ['Glaciers hold much fresh water, <span style="display:none">a tip</span>and feed large rivers.', "Glaciers hold much fresh water, and feed large rivers.", "and feed large rivers"],
+		"a formula": ['The orbital period <span class="katex"><span class="katex-mathml"><math><semantics><mi>T</mi><annotation encoding="application/x-tex">\\tau_{max}</annotation></semantics></math></span><span class="katex-html">T</span></span> grows with the cube of the distance.', "The orbital period T grows with the cube of the distance.", "the cube of the distance"],
+		"accents": ["The cafe near the Zurich quay opened early in the resume season.", "The café near the Zürich quay opened early in the résumé season.", "in the resume season"],
+	};
+	for (const [name, [html, text, end]] of Object.entries(cases)) {
+		for (const late of [false, true]) {
+			const row = { y: late ? 3 * WINDOW : 0, html: `<p>${html} ${REST}</p>` };
+			const { result, shown } = await restore({ rows: (y, page) => ((page.scrolled ||= !late || y > 0) ? [row] : [{ y: 5, html: "<p>Loading</p>" }]), marks: [{ text: `${text} Many have grown lately, it said here.` }] });
+			assert.equal(result.restoredAnnotations, 1, name);
+			assert.ok(has(shown, end), `${name}: the sentence that is left is marked to its end, not ${shown}`);
+		}
+	}
+	// The same markers in a passage that is all there, and comes late.
+	{
+		const html = '<p>Glaciers hold much fresh water<sup><a href="#n12">[12]</a></sup> and feed large rivers<sup><a href="#n13">[13]</a></sup> in summer.</p>';
+		const { shown } = await restore({ rows: (y, page) => ((page.scrolled ||= y > 0) ? [{ y: 2400, html }] : [{ y: 5, html: "<p>Loading</p>" }]), marks: [{ text: "Glaciers hold much fresh water[12] and feed large rivers[13] in summer." }] });
+		assert.deepEqual(shown, ["Glaciers hold much fresh water[12] and feed large rivers[13] in summer."]);
+	}
+	// A table row that comes late, with one cell changed: the page finds it by the others.
+	{
+		const html = "<table><tr><td>Shanghai Tower</td><td>632 m</td><td>2015</td><td>China, updated</td></tr><tr><td>Taipei 101</td><td>508 m</td><td>2004</td><td>Taiwan</td></tr></table>";
+		const { shown } = await restore({ rows: (y, page) => ((page.scrolled ||= y > 0) ? [{ y: 2400, html }] : [{ y: 5, html: "<p>Loading</p>" }]), marks: [{ text: "| Shanghai Tower | 632 m | 2015 | China |" }] });
+		assert.ok(has(shown, "China, updated"), `the whole row: ${shown}`);
+	}
+
+	// Two marks over the same sentence, the end of one of them gone. Each has its
+	// own mark and its own note, whichever was saved first, when the text is there
+	// and when it comes late.
+	for (const [late, wholeFirst] of [[false, false], [true, false], [false, true], [true, true]]) {
+		const row = { y: late ? 2400 : 0, html: `<p>${TEXT[0]} ${TEXT[1]} Everything after this was rewritten.</p>` };
+		const { result, shown, notes } = await restore({
+			rows: (y, page) => ((page.scrolled ||= !late || y > 0) ? [row] : [{ y: 5, html: "<p>Loading</p>" }]),
+			marks: [{ text: `${TEXT[1]} ${TEXT[2]}`, note: "On the edited one." }, { text: `${TEXT[0]} ${TEXT[1]}`, note: "On the whole one." }].sort((left, right) => (wholeFirst ? right.note.localeCompare(left.note) : 0)),
+		});
+		assert.equal(result.restoredAnnotations, 2);
+		assert.equal(shown.length, 2);
+		assert.ok(has(notes, "On the edited one.") && has(notes, "On the whole one."), `both notes: ${notes}`);
+	}
+
+	console.log("Restoring marks on lists, late text and edited passages passed");
+}

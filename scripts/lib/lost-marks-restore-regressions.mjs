@@ -22,7 +22,7 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 	const isPlacesRead = (call) => expressionOf(call).includes('restoreProbe = "scroll-places"');
 	const isPlacesRestore = (call) => expressionOf(call).includes('restoreProbe = "scroll-places-restore"');
 	const isWindowRead = (call) => expressionOf(call).includes("visible-replay-text-candidates");
-	const isTextRead = (call) => expressionOf(call).includes("return { opened: performance.timeOrigin, letters }") && !isScroll(call);
+	const isTextRead = (call) => expressionOf(call).includes("opened: performance.timeOrigin") && !isScroll(call);
 	const isMeasure = (call) => expressionOf(call).includes("maxY") && !isScroll(call) && !isPlacesRead(call);
 	const isTry = (call) => call.name === "highlight_text";
 	const isQuestion = (call) => call.name === "check_still_shown";
@@ -30,52 +30,24 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 	const TALL = { scrollX: 0, scrollY: START.y, innerHeight: 800, scrollHeight: 8000, maxY: 7200 };
 	const tab = { id: 7, windowId: 3, active: true, title: "A long article", url: "https://example.test/article" };
 
-	// The waits for text that comes late take no time: when nothing else is left
-	// to do, the clock moves on to the next timer.
-	const withoutWaiting = async (run) => {
-		const { setTimeout: startTimer, clearTimeout: stopTimer, Date: { now } } = globalThis;
-		let time = now();
-		let timers = [];
-		let count = 0;
-		let turn = null;
-		const next = () => {
-			const timer = timers.sort((left, right) => left.at - right.at || left.id - right.id).shift();
-			turn = timers.length ? setImmediate(next) : null;
-			if (!timer) return;
-			time = Math.max(time, timer.at);
-			timer.callback(...timer.rest);
-		};
-		Date.now = () => time;
-		globalThis.setTimeout = (callback, ms = 0, ...rest) => {
-			timers.push({ id: ++count, at: time + (Number(ms) || 0), callback, rest });
-			turn ||= setImmediate(next);
-			return count;
-		};
-		globalThis.clearTimeout = (id) => {
-			timers = timers.filter((timer) => timer.id !== id);
-			if (typeof id === "object") stopTimer(id);
-		};
-		try {
-			return await run();
-		} finally {
-			Date.now = now;
-			globalThis.setTimeout = startTimer;
-			globalThis.clearTimeout = stopTimer;
-		}
-	};
-
 	// "showsAt(y, page)": the page's text with the window at y; y is null until
 	// the page is first scrolled, "page.since" is when it came to that place, and
 	// "page.document" the document the tab shows. "markable(text, y)": false for
 	// text the page holds and cannot mark there. "answer(args, all)": the page's
 	// answer to a question, when it is not the plain one. "windowShows(y)": what
 	// the window shows that shares some words with a passage. "closed": the restore
-	// opens the page.
-	const restore = async ({ marks, showsAt, windowShows = () => [], markable = () => true, answer = null, metrics = () => TALL, artifact = false, closed = false, breaksAfter = Infinity, readersPage = false }) => {
+	// opens the page. "list": the page draws only the rows near its window. It drops
+	// the marks with the rows, so it ends where the last one was found.
+	const restore = async ({ marks, showsAt, windowShows = () => [], markable = () => true, answer = null, metrics = () => TALL, artifact = false, closed = false, list = false, breaksAfter = Infinity, readersPage = false }) => {
 		installChromeStorageStub();
-		const page = { y: null, placed: [], at: START.y, since: 0, document: 1 };
+		const page = { y: null, placed: [], marks: new Map(), at: START.y, since: 0, document: 1 };
 		const holds = (text) => compact(showsAt(page.y, page)).includes(compact(text));
-		const text = () => ({ opened: page.document, letters: showsAt(page.y, page).length });
+		const text = () => ({ opened: page.document, age: closed ? 0 : 60_000, text: [showsAt(page.y, page).length] });
+		const moveTo = (y) => {
+			page.at = page.y = y;
+			page.since = Date.now();
+			if (list) for (const [id, text] of page.marks) if (!holds(text)) page.marks.delete(id);
+		};
 		const host = createReplayHost({
 			tabs: [closed ? { ...tab, id: 5, title: "Another page", url: "https://example.test/other" } : tab],
 			navigateTabId: tab.id,
@@ -88,6 +60,7 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 			},
 			highlightAnnotationId: (text) => {
 				page.placed.push({ text, y: page.y });
+				page.marks.set(`put-back-${page.placed.length}`, text);
 				return `put-back-${page.placed.length}`;
 			},
 			runJsResult: (args) => {
@@ -95,14 +68,12 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 				if (isWindowRead(call)) return { candidates: windowShows(page.y) };
 				if (expressionOf(call).includes("replay-source-presence")) return { present: false, reason: "empty" };
 				if (isPlacesRestore(call)) {
-					page.at = JSON.parse(/const saved = (\{.*\});/.exec(expressionOf(call))[1]).y;
+					moveTo(JSON.parse(/const saved = (\{.*\});/.exec(expressionOf(call))[1]).y);
 					return { x: START.x, y: page.at };
 				}
 				if (isPlacesRead(call)) return START;
 				if (isScroll(call)) {
-					page.at = page.y = scrolledTo(call);
-					page.since = Date.now();
-					page.scrolls = (page.scrolls || 0) + 1;
+					moveTo(scrolledTo(call));
 				}
 				return isMeasure(call) ? metrics(page) : text();
 			},
@@ -125,7 +96,7 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 			if (name !== "check_still_shown") return await runCommand(name, args);
 			host.calls.push({ name, args });
 			assert.ok(args.items.length <= 60, "a page answers 60 items at once");
-			const all = () => ({ known: true, items: args.items.map((item) => ({ key: item.key, marked: false, found: item.pieces.filter(holds).length, pieces: item.pieces.length })) });
+			const all = () => ({ known: true, items: args.items.map((item) => ({ key: item.key, marked: page.marks.has(item.annotationId), found: item.pieces.filter(holds).length, pieces: item.pieces.length })) });
 			return answer ? await answer(args, all, page) : all();
 		};
 		const runtime = createOnhandBrowserRuntime(host);
@@ -147,14 +118,14 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 		}
 		const run = async () => {
 			const from = host.calls.length;
-			const result = await withoutWaiting(() => runtime.restoreSession());
+			const result = await runtime.restoreSession();
 			const calls = host.calls.slice(from);
 			for (const call of calls.filter((entry) => isTry(entry) || entry.name === "show_note")) assert.equal(call.args.scrollIntoView, false, `${call.name} must not move the page`);
-			return { page: result.restoredPages[0], restored: result.restored[0], placed: page.placed, calls, endedAt: page.at };
+			return { page: result.restoredPages[0], restored: result.restored[0], placed: page.placed, calls, endedAt: page.at, left: [...page.marks.values()] };
 		};
 		const first = await run();
-		if (!readersPage && breaksAfter === Infinity) assert.equal(first.endedAt, START.y, "the page ends where it was");
-		return { ...first, again: async () => { page.y = null; page.placed = []; answer = null; return await run(); } };
+		if (!readersPage && !list && breaksAfter === Infinity) assert.equal(first.endedAt, START.y, "the page ends where it was");
+		return { ...first, again: async () => { page.y = null; page.placed = []; page.marks.clear(); answer = null; return await run(); } };
 	};
 	const count = (calls, is) => calls.filter(is).length;
 
@@ -200,8 +171,8 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 		assert.equal(count(calls, isScroll), count(one.calls, isScroll), "three lost marks scroll the page as often as one");
 		const scrolls = count(calls, isScroll);
 		assert.ok(scrolls >= 10 && scrolls <= 21, `the page is looked through: ${scrolls} places`);
-		assert.equal(count(calls, isQuestion), scrolls + 1, "one question on the page as it is and one at each place");
-		assert.equal(count(calls, isTextRead), 1, "its text stays the same, so it is not waited for");
+		assert.equal(count(calls, isQuestion), 3 + scrolls + 1, "one question for each on the page as it is, then one for all at each place and after a wait at the last one");
+		assert.ok(count(calls, isTextRead) <= 12, "its text stays the same, so it is waited for only there");
 		assert.equal(count(calls, isPlacesRead), 1);
 		assert.equal(count(calls, isPlacesRestore), 1, "and the page is put back");
 		assert.ok(calls.findLastIndex(isPlacesRestore) > calls.findLastIndex(isScroll), "after the last scroll");
@@ -226,7 +197,7 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 		const { page, calls, placed } = await restore({ marks: marksOf(SENTENCES), showsAt: () => edited });
 		assert.equal(page.restoredAnnotations, SENTENCES.length);
 		assert.equal(count(calls, isScroll), 0, "without scrolling");
-		assert.ok(SENTENCES[0].includes(placed.at(-1).text) && placed.at(-1).text !== SENTENCES[0], "a part of the changed sentence is marked");
+		assert.ok(SENTENCES[0].includes(placed[0].text) && placed[0].text !== SENTENCES[0], "a part of the changed sentence is marked, in its turn");
 		assert.equal(count(calls, isQuestion), 1);
 		assert.equal(count(calls, isTry), SENTENCES.length + 1, "the first part the page holds is the one tried");
 	}
@@ -257,6 +228,24 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 		assert.ok(count(calls, isScroll) <= 2 * 21);
 		assert.equal(count(calls, isPlacesRestore), 1);
 	}
+	// A list that also drops the marks with the rows it no longer draws. The page
+	// stays at the last one found, as before, and that mark is there with its note.
+	{
+		const { page, calls, endedAt, left } = await restore({ marks: marksOf([LOST[0], SENTENCES[1], SENTENCES[6]], { note: "Why it matters." }), showsAt: near, list: true });
+		assert.equal(page.restoredAnnotations, 2, "a mark put back twice is counted once");
+		assert.equal(page.restoredNotes, 2);
+		assert.equal(page.failedCount, 1);
+		assert.ok(Math.abs(endedAt - 4800) <= 500, `the page stays at the last one: ${endedAt}`);
+		assert.deepEqual(left, [SENTENCES[6]]);
+		assert.equal(calls.findLast(isTry).args.text, SENTENCES[6]);
+		assert.ok(calls.findLastIndex((call) => call.name === "show_note") > calls.findLastIndex(isTry), "its note comes back with it");
+		// Marks that stood in the window at the start are back there after a look
+		// for one that is lost.
+		const start = await restore({ marks: marksOf([SENTENCES[1], LOST[0]], { note: "Why it matters." }), showsAt: near, list: true });
+		assert.equal(start.endedAt, START.y);
+		assert.deepEqual(start.left, [SENTENCES[1]]);
+		assert.equal(start.page.restoredAnnotations, 1);
+	}
 	// The same page, when its text comes half a second after it is scrolled to.
 	{
 		const late = (y, page) => (y === null || Date.now() - page.since > 500 ? near(y) : "");
@@ -280,18 +269,17 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 		assert.equal(count(calls, isPlacesRestore), 1);
 		const endless = await restore({ marks: marksOf(LOST), ...feed(partsUpTo(Infinity)) });
 		assert.equal(endless.page.failedCount, 3, "one without an end is left after a while");
-		assert.ok(count(endless.calls, isTextRead) <= 201, `${count(endless.calls, isTextRead)} looks for late text`);
+		assert.ok(count(endless.calls, isTextRead) <= 202, `${count(endless.calls, isTextRead)} looks for late text`);
 		assert.equal(count(endless.calls, isPlacesRestore), 1);
 	}
 	// A page the restore has just opened gets its text after five seconds.
 	{
-		const slow = (_y, page) => (Date.now() - page.since > 5000 || page.scrolls ? article : "Loading");
-		const { page, calls } = await restore({ marks: marksOf(SENTENCES), showsAt: slow, closed: true, readersPage: true });
+		const opened = Date.now();
+		const loaded = () => Date.now() - opened > 5000;
+		const { page, calls } = await restore({ marks: marksOf(SENTENCES), showsAt: () => (loaded() ? article : "Loading"), metrics: () => (loaded() ? TALL : { ...TALL, scrollY: 0, maxY: 0 }), closed: true, readersPage: true });
 		assert.equal(page.restoredAnnotations, SENTENCES.length);
-		assert.equal(count(calls, isScroll), 0, "it is waited for, not searched");
+		assert.deepEqual(calls.filter(isScroll).map(scrolledTo), [0], "it is waited for, not scrolled about");
 		assert.equal(count(calls, isTry), 2 * SENTENCES.length, "each mark is tried again once its text is there");
-		const open = await restore({ marks: marksOf(LOST), showsAt: () => article });
-		assert.ok(count(open.calls, isQuestion) <= 22, "a page that was open already is not waited for");
 	}
 	// The tab goes to another page: that one is not scrolled.
 	{
@@ -367,6 +355,17 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 		const second = await again();
 		assert.equal(second.page.restoredAnnotations, 2);
 		assert.equal(second.page.failedCount, 0);
+		// Text that is still on its way to that place is waited for.
+		const late = (y, page) => (y === null || Date.now() - page.since > 700 ? near(y) : "");
+		const there = await restore({ marks: marksOf([SENTENCES[3], SENTENCES[9]]), showsAt: late, answer, readersPage: true });
+		assert.deepEqual(there.placed.map((entry) => entry.text), [SENTENCES[9]]);
+		assert.equal(there.page.failedCount, 1);
+		assert.equal(there.endedAt, 7200, "where the reader took over");
+		// The reader takes over once the page is back at its place: it is not
+		// scrolled to a mark that a list has dropped.
+		const back = (args, all) => ({ ...all(), pageMove: args.items.every((item) => item.annotationId) ? { pageMoved: false, pageHeld: "reader" } : { pageMoved: true } });
+		const kept = await restore({ marks: marksOf([SENTENCES[6]]), showsAt: near, answer: back, list: true });
+		assert.equal(kept.endedAt, START.y);
 	}
 
 	// A PDF's mark goes by its own anchor, and is not asked about.

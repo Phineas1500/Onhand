@@ -10681,6 +10681,10 @@ const createPageToolkit = (options = {}) => {
 	// for that answer could move this page (decidePageMove). A search that
 	// would scroll the page to find a quote asks first: where a mark may not
 	// move the page, looking for one may not either.
+	//
+	// "markable" asks for more: whether highlightText could find each piece. It
+	// reads past footnote markers, hidden text and the copies of a formula, which
+	// all stand in the page's text in the middle of a sentence.
 	const STILL_SHOWN_ITEM_LIMIT = 60;
 	const STILL_SHOWN_PIECE_LIMIT = 8;
 	const checkStillShown = (items = [], checkOptions = {}) => {
@@ -10704,16 +10708,29 @@ const createPageToolkit = (options = {}) => {
 			pageText = compactForPresence(parts.join(""));
 			return pageText;
 		};
+		let markableText = null;
+		const couldBeMarked = ({ text, compact }) => {
+			// This reading is slower: only for a piece of which some letters stand here.
+			const last = Math.max(0, compact.length - 10);
+			if (![0, 0.25, 0.5, 0.75, 1].some((part) => readPageText().includes(compact.slice(Math.round(last * part), Math.round(last * part) + 10)))) return false;
+			if (!markableText) {
+				const shown = collectHighlightTextNodes(document.body || document.documentElement).map((node) => node.nodeValue).join(" ");
+				markableText = { ascii: compactHighlightSearchText(shown), wide: wideCompactHighlightSearchText(shown) };
+			}
+			const ascii = compactHighlightSearchText(text);
+			const wide = wideCompactHighlightSearchText(text);
+			return (ascii.length >= (isMathLikeHighlightQuery(text) ? 3 : 12) && markableText.ascii.includes(ascii)) || (wide !== "" && markableText.wide.includes(wide));
+		};
 		const pageMove = checkOptions?.pageMove?.turn ? decidePageMove({ pageMove: checkOptions.pageMove }) : null;
 		return {
 			url: location.href,
 			items: (Array.isArray(items) ? items : []).slice(0, STILL_SHOWN_ITEM_LIMIT).map((item) => {
 				const annotationId = String(item?.annotationId || "").trim();
-				const pieces = (Array.isArray(item?.pieces) ? item.pieces : []).map(compactForPresence).filter(Boolean).slice(0, STILL_SHOWN_PIECE_LIMIT);
+				const pieces = (Array.isArray(item?.pieces) ? item.pieces : []).map((text) => ({ text, compact: compactForPresence(text) })).filter((piece) => piece.compact).slice(0, STILL_SHOWN_PIECE_LIMIT);
 				return {
 					key: String(item?.key ?? ""),
 					marked: Boolean(annotationId && findAnnotationElementOrNull(annotationId)),
-					found: pieces.filter((piece) => readPageText().includes(piece)).length,
+					found: pieces.filter((piece) => readPageText().includes(piece.compact) || (item.markable === true && couldBeMarked(piece))).length,
 					pieces: pieces.length,
 				};
 			}),
@@ -17684,6 +17701,7 @@ async function handleCommandInner(name, args = {}) {
 				annotationId: String(item?.annotationId || "").trim(),
 				pieces: (Array.isArray(item?.pieces) ? item.pieces : []).map((piece) => String(piece || "").slice(0, 400)).filter(Boolean).slice(0, 8),
 				frame: item?.frame === true,
+				...(item?.markable === true ? { markable: true } : {}),
 			}));
 			const tab = await resolveReadTargetTab(args);
 			const unknown = { tab: simplifyTab(tab), known: false, items: [] };

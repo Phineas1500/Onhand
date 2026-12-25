@@ -22,6 +22,7 @@ import { runStaleHighlightRegressions } from "./lib/stale-highlight-regressions.
 import { runChangedPageRegressions } from "./lib/changed-page-regressions.mjs";
 import { runMissedQuoteRegressions } from "./lib/missed-quote-regressions.mjs";
 import { runMissingMarkRegressions } from "./lib/missing-mark-regressions.mjs";
+import { runLostMarksPageRegressions } from "./lib/lost-marks-page-regressions.mjs";
 import { runLostMarksRestoreRegressions } from "./lib/lost-marks-restore-regressions.mjs";
 import assert from "node:assert/strict";
 import { getModels } from "@earendil-works/pi-ai/compat";
@@ -15989,6 +15990,7 @@ async function main() {
 	await runMissedQuoteRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
 	await runMissingMarkRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
 	await runLostMarksRestoreRegressions({ installChromeStorageStub, createReplayHost });
+	await runLostMarksPageRegressions({ installChromeStorageStub });
 	await assertPreparationCanBeStoppedWithoutLateContinuation();
 	await assertColdSubmissionAndSessionTransitionsAreExclusive();
 	await assertStorageFailuresDoNotWedgeRequests();
