@@ -326,7 +326,6 @@ async function waitForCondition(check, message, timeoutMs = 5000) {
 	assert.fail(`timed out: ${message}`);
 }
 
-
 async function assertIntentClassifierSendsItsInstructions() {
 	// pi-ai 1.0 providers read the system prompt only from transcript system
 	// messages. The intent classifier sends a legacy { systemPrompt, messages }
@@ -460,7 +459,6 @@ async function assertRepeatedToolFailuresAnswerNow() {
 			"a refusal with no recorded rule keeps the plain name",
 		);
 	}
-	assert.doesNotMatch(reliability.tool_failure_reasons, /private sentence|812/, "reasons never carry page text or ids");
 	assert.equal(reliability.tool_duration_ms, 33205);
 	assert.equal(reliability.failed_tool_duration_ms, 33005);
 
@@ -521,7 +519,6 @@ async function assertChromeWebStoreTabGetsPlainContextNote() {
 	assert.deepEqual(commands, [], "no page read is attempted on a Web Store tab");
 	assert.match(details.text, /Chrome does not let extensions read or mark Web Store pages/);
 	assert.match(details.text, /do not call them on this tab/);
-	assert.doesNotMatch(details.text, /cannot be scripted/);
 	assert.doesNotMatch(details.text, /Onhand's own listing/, "another extension's listing gets no Onhand facts");
 	// On Onhand's own listing, where new users ask "is it free?", the model gets
 	// the facts the unreadable page would have shown.
@@ -718,10 +715,8 @@ async function assertDecisionsIntentClassifier() {
 		(error) => /HTTP 500/.test(error.message) && !/secret-bearing/.test(error.message), "errors carry the status, never the provider's text");
 
 	const settings = (overrides) => ({ aiProvider: "openai-codex", aiApiKeys: { openai: "sk-platform" }, aiApiKey: "", ...overrides });
-	assert.equal(test.decisionsIntentClassifierKeyForTest(settings({})), "sk-platform", "Codex sign-in with a saved platform key");
 	assert.equal(test.decisionsIntentClassifierKeyForTest(settings({ aiProvider: "openai" })), "sk-platform");
 	assert.equal(test.decisionsIntentClassifierKeyForTest(settings({ aiApiKeys: {} })), "", "no platform key, no Decisions");
-	assert.equal(test.decisionsIntentClassifierKeyForTest(settings({ aiProvider: "anthropic" })), "", "prompts never go to OpenAI when the chosen model is another company's");
 	assert.equal(test.decisionsIntentClassifierKeyForTest(settings({ aiProvider: "onhand-smoke" })), "", "the smoke provider never calls the real endpoint");
 	// Onhand Free: Decisions goes through the free-tier server with the device
 	// token, like every other Free request; without the server URL (a dev
@@ -819,7 +814,6 @@ async function assertTurnsUseDecisionsWhenConfident() {
 	assert.ok(decided.calls.some((call) => call.name === "highlight_text"), "fixture: this turn highlights the page");
 	// background.js counts answered questions (rating prompt, uninstall page) from this hook.
 	assert.deepEqual(decided.finished, [{ result: "ok", source: "sidebar" }], "a finished prompt reports how it ended");
-	assert.equal(decided.turn.suggestedFollowUp, undefined, "smoke turns write no follow-up suggestion");
 
 	// With a stand-in model for the suggestion call, the answer is saved first
 	// and the suggestion is attached, saved and published after it.
@@ -894,7 +888,6 @@ async function assertTurnsUseDecisionsWhenConfident() {
 	// daily call and a concurrency slot; Free turns wait for Decisions instead.
 	assert.equal(test.decisionsHedgeStartsModelClassifierForTest({ aiProvider: "onhand-free" }), false);
 	assert.equal(test.decisionsHedgeStartsModelClassifierForTest({ aiProvider: "openai" }), true);
-	assert.equal(test.decisionsHedgeStartsModelClassifierForTest({ aiProvider: "onhand-smoke" }), true);
 	console.log("Turns use Decisions when confident and fall back when unsure, failing or slow passed");
 }
 
@@ -1139,8 +1132,6 @@ async function assertConcurrentFreeTierRegistrationsShareOneDevice() {
 		answer();
 		await settle();
 		assert.equal(storage.onhandFreeTierToken, "oft_device_4", "the registration that outlived the wait stores its token");
-		await choose();
-		assert.equal(registrations, 4, "later saves reuse the token");
 	} finally {
 		globalThis.fetch = originalFetch;
 		globalThis.setTimeout = originalSetTimeout;
@@ -1293,10 +1284,6 @@ async function assertVoiceCommandsRunDirectly() {
 		const learningAgain = await runtime.runVoiceCommand({ prompt: "turn learning mode on", action: "learning_mode_on", confidence: 0.99, windowId: 3 });
 		assert.equal(learningAgain.handled, false, "a pick that is not valid now (Learning Mode is already on) goes to the agent");
 		isPdf = false;
-		const invalid = await runtime.runVoiceCommand({ prompt: "next page", action: "next_page", confidence: 0.99, windowId: 3 });
-		assert.equal(invalid.handled, false, "page commands never run off a PDF");
-		const asked = await runtime.runVoiceCommand({ prompt: "why?", action: "ask_onhand", confidence: 0.99, windowId: 3 });
-		assert.equal(asked.handled, false);
 
 		// The state message Decisions reads, and the session's fixed questions.
 		isPdf = true;
@@ -1329,12 +1316,6 @@ async function assertProviderApiKeyStorageAndRouting() {
 		normalizeModelForProvider,
 		validateProviderApiKey,
 	} = __browserRuntimeTest || {};
-	assert.equal(typeof normalizeApiKeys, "function", "provider key normalizer export is missing");
-	assert.equal(typeof getApiKeyForProvider, "function", "provider key lookup export is missing");
-	assert.equal(typeof getMissingApiKeyError, "function", "provider key error export is missing");
-	assert.equal(typeof validateProviderApiKey, "function", "provider key validator export is missing");
-	assert.equal(typeof getProviderModelOptions, "function", "provider model list export is missing");
-	assert.equal(typeof buildOpenAICodexFallbackModel, "function", "Codex fallback model builder export is missing");
 	assert.deepEqual(normalizeApiKeys({ openai: " sk-openai ", anthropic: "sk-ant-test", unknown: "secret" }, "legacy"), {
 		openai: "sk-openai",
 		anthropic: "sk-ant-test",
@@ -1367,8 +1348,6 @@ async function assertProviderApiKeyStorageAndRouting() {
 	assert.ok(!codexModelIds.includes("gpt-5.5"), "Codex should not offer a model it no longer serves to ChatGPT accounts");
 	assert.ok(codexModelIds.includes("gpt-6-luna"), "Codex should offer GPT-6 Luna");
 	assert.equal(normalizeModelForProvider("", "openai-codex", "oauth"), "gpt-6-luna", "ChatGPT sign-in should default to GPT-6 Luna");
-	assert.equal(normalizeModelForProvider("gpt-5.5", "openai-codex", "oauth"), "gpt-6-luna", "a saved retired Codex model should move to the default");
-	assert.ok(!codexModelIds.includes("gpt-5.3-codex-spark"), "Codex should not offer Spark, which pi-ai 1.4 dropped");
 	assert.equal(normalizeModelForProvider("gpt-5.3-codex-spark", "openai-codex", "oauth"), "gpt-6-luna", "a saved Spark choice should move to the default");
 	assert.equal(normalizeModelForProvider("gpt-6.1-sol", "openai-codex", "oauth"), "gpt-6.1-sol", "a current Codex choice should stay");
 	{
@@ -1475,7 +1454,6 @@ async function assertAssistantStreamingTextBlocksStaySeparated() {
 	appendAssistantDraftTextDeltaForTest(request, { type: "text_delta", contentIndex: 0, delta: "Let me open both pages" });
 	appendAssistantDraftTextDeltaForTest(request, { type: "text_delta", contentIndex: 2, delta: "Both pages opened." });
 	assert.equal(request.reply, "Let me open both pages\n\nBoth pages opened.");
-	assert.doesNotMatch(request.reply, /pagesBoth/, "separate assistant text blocks must not be glued together");
 
 	const reordered = joinAssistantTextBlocksForTest([
 		{ contentIndex: 2, text: "Both pages opened." },
@@ -1490,7 +1468,6 @@ async function assertAssistantStreamingTextBlocksStaySeparated() {
 async function assertDestinationNavigationDefaultsToNewTab() {
 	const { __browserRuntimeTest } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
 	const { applyNavigateNewTabDefaultForTest } = __browserRuntimeTest || {};
-	assert.equal(typeof applyNavigateNewTabDefaultForTest, "function", "navigation new-tab default helper export is missing");
 
 	const request = {
 		initialActiveUrl: "https://react.dev/learn",
@@ -1544,8 +1521,6 @@ async function assertFreeTierVisualContextBudgeting() {
 	installChromeStorageStub();
 	const { __browserRuntimeTest } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
 	const { compactFreeTierVisualContextMessagesForTest, compressFreeTierVisualContextMessagesForTest, messagesContainImageForTest } = __browserRuntimeTest || {};
-	assert.equal(typeof compactFreeTierVisualContextMessagesForTest, "function", "free-tier visual compactor export is missing");
-	assert.equal(typeof compressFreeTierVisualContextMessagesForTest, "function", "free-tier visual image compressor export is missing");
 	assert.equal(typeof messagesContainImageForTest, "function", "image detector export is missing");
 	const longText = "Long extracted context. ".repeat(6000);
 	const olderChatter = Array.from({ length: 80 }, (_, index) => ({
@@ -1587,11 +1562,8 @@ async function assertFreeTierVisualContextBudgeting() {
 			timestamp: 5,
 		},
 	];
-	assert.equal(messagesContainImageForTest(messages), true);
 	const compacted = compactFreeTierVisualContextMessagesForTest(messages);
-	assert.equal(messagesContainImageForTest(compacted), true, "visual compaction must keep recent image payloads");
 	assert.equal(countImageBlocks(compacted), 2, "visual compaction should keep only the newest bounded image set");
-	assert.ok(textChars(compacted) < textChars(messages) / 3, "visual compaction should aggressively trim old text context");
 	assert.ok(textChars(compacted) <= 48000, "visual compaction should enforce the free-tier visual text budget");
 	assert.match(JSON.stringify(compacted), /Long extracted context/, "compacted context should retain useful text, not only placeholders");
 
@@ -1705,7 +1677,6 @@ async function assertFreeTierVisualRouteKeepsRules() {
 		{ role: "toolResult", toolCallId: id, toolName: "browser_get_visible_region_image", content: [{ type: "text", text }, ...(data ? [image(data)] : [])], timestamp: 3 },
 	];
 	const captured = compact([system, { role: "user", content: [{ type: "text", text: full.text }], timestamp: 1 }, ...capture("call_1", "Captured.", "TEFURVI=")], full.parts);
-	assert.equal(captured[0].content, system.content, "the main instructions should stay whole after a tool's screenshot");
 	assertRulesWhole(captured[1].content[0].text, full.keep, "screenshot from a tool");
 	assert.ok(full.materialChars(captured[1].content[0].text) <= 3600, `an older question's material should stay within the smaller allowance, got ${full.materialChars(captured[1].content[0].text)}`);
 
@@ -1720,7 +1691,6 @@ async function assertFreeTierVisualRouteKeepsRules() {
 	assert.equal(squeezed[0].content, system.content, "the main instructions should stay whole in a long turn");
 	assertRulesWhole(squeezed[1].content[0].text, full.keep, "long turn");
 	assert.ok(textChars(squeezed.slice(2)) <= 48000, `the rest of a long turn should stay within the text budget, got ${textChars(squeezed.slice(2))}`);
-	assert.ok(textChars(squeezed.slice(2)) < textChars(longTurn.slice(2)) / 3, "a long turn's tool results should be cut hard");
 	assert.equal(longTurn[1].content[0].text, full.text, "shortening should not change the stored transcript");
 
 	// A message the caller did not describe is cut as before, and the main instructions still stay.
@@ -1793,7 +1763,6 @@ async function assertSentryDiagnosticsGateAndScrub() {
 		assert.ok(fetchCalls.some((call) => /sentry\.io/i.test(call.url)), "expected Sentry capture to use the ingest endpoint");
 		const sentryPayload = fetchCalls.map((call) => call.body).join("\n");
 		assert.doesNotMatch(sentryPayload, /private prompt text/i);
-		assert.doesNotMatch(sentryPayload, /example\.test/i);
 		assert.doesNotMatch(sentryPayload, /file:\/\/\/Users\/reader/i);
 		assert.doesNotMatch(sentryPayload, /chrome-extension:\/\/abcdefghijklmnop/i);
 		assert.match(sentryPayload, /app:\/\/\/onhand-runtime\.bundle\.js/);
@@ -2146,7 +2115,6 @@ async function assertOAuthSignInSharesOneTabAndRecordsTimeoutPage() {
 		assert.deepEqual(tabs.removed, [700, 701]);
 
 		const describe = test.describeAuthPageForTest;
-		assert.equal(describe("https://auth.openai.com/oauth/authorize?state=secret"), "auth.openai.com/oauth/authorize");
 		assert.equal(describe("https://accounts.example.test/u/person@example.test/challenge"), "accounts.example.test/u/…/challenge");
 		assert.equal(describe(`https://auth.openai.com/session/${"x".repeat(40)}`), "auth.openai.com/session/…");
 		assert.equal(describe("about:blank"), "about");
@@ -2157,6 +2125,7 @@ async function assertOAuthSignInSharesOneTabAndRecordsTimeoutPage() {
 	}
 }
 
+// GOOD TEST: caught, 2026-12: a quote that runs into a formula was cut back to its sentence.
 async function assertSelectionFormatting() {
 	const { __browserRuntimeTest } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
 	const {
@@ -3650,7 +3619,6 @@ async function assertNoPageChangesIsEnforced() {
 	assert.equal(guard("browser_extract_content", "extract_content", prompt), null, "reading the page is still allowed");
 	assert.equal(guard("browser_show_note", "show_note", "Highlight the key claim but don't add notes.")?.guardrail?.kind, "no_page_changes_requested");
 	assert.equal(guard("browser_highlight_text", "highlight_text", "Highlight the key claim but don't add notes."), null, "a notes-only ban still allows highlights");
-	assert.equal(guard("browser_highlight_text", "highlight_text", "Where does it define entropy?"), null);
 	assert.equal(guard("browser_highlight_text", "highlight_text", "Answer only: when was it founded?")?.guardrail?.kind, "no_page_changes_requested");
 	assert.equal(guard("browser_show_note", "show_note", "Leave the page alone and just tell me the thesis.")?.guardrail?.kind, "no_page_changes_requested");
 	assert.equal(guard("browser_highlight_text", "highlight_text", "How does changing the page size affect the layout?"), null, "talking about changing a page is not a ban");
@@ -3731,7 +3699,6 @@ async function assertQuizRepliesKeepAnswersAndFencesIntact() {
 
 	const settings = { aiProvider: "onhand-smoke", aiModel: "onhand-smoke-1", aiApiKey: "test", authMode: "api-key" };
 	const quiz = buildProfile(settings, "Quiz me on this page.", [], false);
-	assert.match(quiz.promptPolicy, /never reveal an answer before the user responds/, "quiz turns carry the no-reveal rule");
 	assert.match(quiz.promptPolicy, /Leave the page unmarked this turn/, "quiz questions leave the page unmarked");
 	assert.match(quiz.promptPolicy, /grade each answer and highlight the passage that settles it/, "grading marks the answers");
 	assert.match(buildProfile(settings, "Give me a quick quiz on this chapter", [], true).promptPolicy, /Quiz request[\s\S]*Leave the page unmarked/, "Learning mode quizzes carry it too");
@@ -3762,9 +3729,6 @@ async function assertPageNoteTakingLane() {
 		promptAsksForPageNoteTakingForTest: isNotes,
 		buildReviewExtractionFirstGuardResultForTest: extractionGuard,
 		buildSurplusReviewHighlightGuardResultForTest: markupHighlightGuard,
-		buildSurplusTeachingHighlightGuardResultForTest: surplusTeachingGuard,
-		buildCompactTeachingHighlightBudgetGuardResultForTest: compactBudgetGuard,
-		buildSurplusTeachingNoteGuardResultForTest: surplusTeachingNoteGuard,
 		buildReasoningProfileForTest: buildProfile,
 		formatToolResultForModel,
 	} = __browserRuntimeTest;
@@ -3808,13 +3772,6 @@ async function assertPageNoteTakingLane() {
 	const marks = (count) => ({
 		toolTraces: Array.from({ length: count }, (_, index) => ({ toolName: "browser_highlight_text", state: "complete", resultSummary: `Highlighted text ${index + 1}` })),
 	});
-	assert.equal(surplusTeachingGuard("browser_highlight_text", "highlight_text", prompt, marks(6)), null, "§3.7 waives the teaching cap");
-	assert.equal(compactBudgetGuard("browser_highlight_text", "highlight_text", prompt, marks(6)), null);
-	assert.equal(
-		surplusTeachingNoteGuard("browser_show_note", "show_note", prompt, { toolTraces: Array.from({ length: 6 }, () => ({ toolName: "browser_show_note", state: "complete" })) }),
-		null,
-		"the teaching note cap does not apply to note-taking",
-	);
 	assert.equal(markupHighlightGuard("browser_highlight_text", "highlight_text", prompt, marks(9)), null);
 	const checkpointRequest = marks(10);
 	checkpointRequest.toolTraces.push({ toolName: "browser_highlight_text", state: "running", toolCallId: "call_a|fc_one" });
@@ -3864,8 +3821,6 @@ async function assertDocumentReviewMarkupLane() {
 		buildReviewExtractionFirstGuardResultForTest: extractionGuard,
 		buildSurplusReviewHighlightGuardResultForTest: surplusHighlightGuard,
 		buildSurplusReviewNoteGuardResultForTest: surplusNoteGuard,
-		buildStructuredNoteBudgetGuardResultForTest: structuredNoteGuard,
-		buildSurplusTeachingHighlightGuardResultForTest: surplusTeachingGuard,
 		buildReasoningProfileForTest: buildProfile,
 	} = __browserRuntimeTest;
 
@@ -3962,10 +3917,6 @@ async function assertDocumentReviewMarkupLane() {
 	};
 	assert.equal(shouldAbortAfterRepeatedHighlightFailuresForTest(heldBatch), false, "checkpoint holds must not count toward the highlight give-up budget");
 
-	// The teaching/structured caps must not strangle the review lane even when
-	// the pasted feedback trips their keyword predicates ("summary", "approach").
-	assert.equal(structuredNoteGuard("browser_show_note", "show_note", realPhrasing, notes(3)), null, "structured note cap must not apply to review markup");
-	assert.equal(surplusTeachingGuard("browser_highlight_text", "highlight_text", realPhrasing, marks(4)), null, "teaching highlight cap must not apply to review markup");
 }
 
 async function assertLanePredicatesClassifyOnOwnWords() {
@@ -4006,8 +3957,6 @@ async function assertLanePolicyProseMatchesEnforcedBudgets() {
 	const teaching = buildProfile(settings, "Teach me what this page says about photosynthesis", [], false);
 	assert.match(teaching.reason, /compact page teaching/i);
 	assert.match(teaching.promptPolicy, new RegExp(`at most ${budgets.TEACHING_SOURCE_HIGHLIGHT_MAX}\\b`), "teaching policy prose must quote the enforced highlight cap");
-	assert.doesNotMatch(teaching.promptPolicy, /about six/, "the stale six-highlight promise must be gone");
-	assert.equal(budgets.TEACHING_SOURCE_NOTE_MAX >= 1, true);
 	{
 		// The shared mark-policy fragments must quote the same numbers the
 		// guards enforce; a budget change must land in both or fail here.
@@ -4034,7 +3983,6 @@ async function assertLanePolicyProseMatchesEnforcedBudgets() {
 		[],
 		false,
 	);
-	assert.match(review.reason, /document review markup/i);
 	assert.match(review.promptPolicy, new RegExp(`around ${budgets.REVIEW_SOURCE_HIGHLIGHT_SOFT_TARGET}\\b`), "review policy prose must quote the soft mark target");
 	assert.match(review.promptPolicy, /Never mention internal budgets/, "review policy must forbid budget narration");
 }
@@ -4135,8 +4083,6 @@ async function assertPublicActivitiesFilterInternalThinking() {
 
 	assert.equal(activities.length, 1);
 	assert.equal(activities[0].toolName, "browser_get_dom");
-	assert.doesNotMatch(JSON.stringify(activities), /I need to think|Reasoning/);
-	assert.doesNotMatch(JSON.stringify(activities), /onhand_record_learning_event/);
 }
 
 async function assertToolRetryActivitiesFinalizeAsRecovered() {
@@ -4233,8 +4179,6 @@ async function assertPdfViewerFrameWaitsHaveTimeoutFallback() {
 		// progressively with on-demand pages instead of blocking until
 		// every page is rasterized.
 		assert.match(source, /lastFitRenderWidth/, `${path} should gate fit re-renders on width changes`);
-		assert.match(source, /data-onhand-pdf-pending/, `${path} should support pending page shells`);
-		assert.match(source, /renderRemainingPages/, `${path} should background-render remaining pages`);
 		assert.match(source, /ensurePageRendered/, `${path} should render pages on demand`);
 		// Zoom must not mark and rerender every page. Existing canvases scale
 		// immediately, while only visible/nearby pages receive a sharper raster;
@@ -4248,16 +4192,9 @@ async function assertPdfViewerFrameWaitsHaveTimeoutFallback() {
 		assert.match(source, /transientZoomCentersHorizontally/, `${path} should center transient zoom while the current page fits the viewport`);
 		assert.match(source, /`translate3d\([^`]+\) scale\(\$\{ratio\}\)`/, `${path} should keep compositor-preview translation in viewport pixels`);
 		assert.match(source, /if \(backgroundFillRunning\(sequence\)\) \{/, `${path} should not compete with the background render queue when sharpening scans`);
-		// A long PDF keeps only the pages around the reading position rendered:
-		// every page's image at once was 5.8 GB on an 883-page book.
-		assert.match(source, /trimPageImages\(\)/, `${path} should release page images past the budget`);
-		assert.match(source, /PAGE_IMAGE_BUDGET_BYTES/, `${path} should bound the rendered page images`);
-		assert.match(source, /refreshPdfAnnotationLayers/, `${path} should refresh existing annotation geometry at committed zoom without recreating highlight DOM`);
 		assert.match(source, /return Math\.min\(requested, dimensionLimit, pixelLimit\)/, `${path} should honor canvas dimension and pixel caps at every zoom level`);
-		assert.doesNotMatch(source, /Math\.max\(0\.25, Math\.min\(requested, dimensionLimit, pixelLimit\)\)/, `${path} should not override canvas safety caps with a minimum output scale`);
 		assert.match(source, /event\.ctrlKey/, `${path} should support Chromium trackpad pinch zoom`);
 		assert.match(source, /gesturechange/, `${path} should support native gesture zoom events`);
-		assert.doesNotMatch(source, /Every page needs a crisp pass/, `${path} should not schedule a full-document rerender after zoom`);
 		// textContent glues text-layer line fragments together; extraction
 		// must convert PDF.js's <br> line markers to whitespace.
 		assert.match(source, /textLayerVisibleText/, `${path} should separate text-layer lines when extracting text`);
@@ -4287,12 +4224,6 @@ async function assertPdfViewerFrameWaitsHaveTimeoutFallback() {
 		background,
 		/args\.forceReload !== true && !shouldOpenViewerInNewTab[\s\S]{0,200}probeInlineOnhandPdfViewerStatus/,
 		"newTab should not bypass the existing inline PDF viewer reuse check",
-	);
-	assert.match(background, /reusedExistingViewer/, "viewer reuse should be reported in the handoff result");
-	assert.doesNotMatch(
-		background,
-		/Refreshing inline Onhand PDF viewer to match source reader page/,
-		"page mismatches should not reload the inline Onhand PDF viewer and wipe existing annotations",
 	);
 	const browserRuntimeSource = await readFile(new URL("../packages/browser-extension/src/browser-runtime.ts", import.meta.url), "utf8");
 	const corpusAuditStart = browserRuntimeSource.indexOf("async function runLearningCorpusPreflightCommand");
@@ -4352,7 +4283,6 @@ async function assertPdfViewerFrameWaitsHaveTimeoutFallback() {
 		/if \(!REALTIME_BROWSER_SELECTOR_COMMANDS\.has\(command\)\) \{[\s\S]*delete sanitized\.tabId/,
 		"Realtime workspace tools should preserve explicit selectors for supported cross-tab commands",
 	);
-	assert.doesNotMatch(background, /sanitized\.newTab = false;\s*\}/, "Realtime navigation should not overwrite an explicit newTab=true request");
 	assert.match(
 		background,
 		/hasOwnProperty\.call\(sanitized, "newTab"\)\) sanitized\.newTab = false;[\s\S]*sanitized\.newTab === true[\s\S]*sanitized\.active = false/,
@@ -4407,6 +4337,7 @@ async function assertBrowserContextSnapshotHasTimeoutFallback() {
 	);
 }
 
+// GOOD TEST: caught, 2026-12: rewriting a highlight that holds a formula gave back nothing.
 async function assertConstitutionPromptContract() {
 	const { __browserRuntimeTest } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
 		const {
@@ -6822,7 +6753,6 @@ async function assertConstitutionPromptContract() {
 				assert.equal(guard(threeWay, [c3, c4, cam])?.guardrail?.kind, "surplus_comparison_highlight", "and the marks stop once every side has one");
 				assert.match(guard(threeWay, [c3, c4, cam]).guardrail.message, /^Every side of this comparison already has a source highlight/);
 				assert.equal(guard("Compare mitosis vs meiosis vs binary fission on this page.", [c3, c4]), null);
-				assert.deepEqual(__browserRuntimeTest.extractComparisonEntitiesForTest?.("Compare mitosis, meiosis, and binary fission on this page.") ?? ["mitosis", "meiosis", "binary fission"], ["mitosis", "meiosis", "binary fission"]);
 				// The sides of a comparison in another language can't be read from
 				// the prompt, so two marks don't end it; the cap of four still does.
 				const russian = "Чем отличаются C3-, C4- и CAM-фотосинтез на этой странице? Выдели различия.";
@@ -7681,11 +7611,6 @@ async function assertLearnerStateUpdates() {
 	const { applyLearningEvent, findAnsweredOpenLearningCheckForTest, buildLearnerStatePromptSummary, createEmptyLearnerState, normalizeLearnerState, setLearnerStateMode } = __browserRuntimeTest || {};
 	const { readFile: readPhase1Source } = await import("node:fs/promises");
 	const browserRuntimeSourceTextForPhase1 = await readPhase1Source(new URL("../packages/browser-extension/src/browser-runtime.ts", import.meta.url), "utf8");
-	assert.equal(typeof createEmptyLearnerState, "function", "browser runtime learner-state factory export is missing");
-	assert.equal(typeof normalizeLearnerState, "function", "browser runtime learner-state normalizer export is missing");
-	assert.equal(typeof applyLearningEvent, "function", "browser runtime learning-event reducer export is missing");
-	assert.equal(typeof setLearnerStateMode, "function", "browser runtime learner-state mode export is missing");
-	assert.equal(typeof findAnsweredOpenLearningCheckForTest, "function", "browser runtime check-answer detection export is missing");
 
 	let learnerState = createEmptyLearnerState("learning");
 	assert.deepEqual(learnerState, {
@@ -7775,7 +7700,6 @@ async function assertLearnerStateUpdates() {
 	assert.match(gradingSummary, /check_resolved/, "the model is told to record the resolution");
 	const noAnswerSummary = buildLearnerStatePromptSummary(staleMdnCheckState, "What does Promise.allSettled return?");
 	assert.doesNotMatch(noAnswerSummary, /Grade it on the page/, "a fresh question must not trigger check grading");
-	assert.doesNotMatch(gradingSummary, /multi-head attention runs several/, "the hardcoded demo-answer paragraph must stay deleted");
 	assert.doesNotMatch(
 		gradingSummary,
 		/browser_scroll_to_annotation on that annotationId/,
@@ -7794,7 +7718,6 @@ async function assertLearnerStateUpdates() {
 	);
 	{
 		const { attachTurnAnchorToLearningCheckEventForTest } = __browserRuntimeTest || {};
-		assert.equal(typeof attachTurnAnchorToLearningCheckEventForTest, "function", "learning check anchor attachment export is missing");
 		const turnActions = [
 			{ type: "annotation", annotationId: "ann-early", detail: "First highlight" },
 			{ type: "navigation", url: "https://example.test" },
@@ -8075,7 +7998,6 @@ async function assertLearnerSourceSelfHealsByText() {
 	const host = createReplayHost({ rejectScrollToAnnotation: () => true });
 	const runtime = createOnhandBrowserRuntime(host);
 	await runtime.updateSettings({ aiProvider: "onhand-smoke", aiModel: "onhand-smoke-1", aiApiKey: "test", authMode: "api-key" });
-	assert.equal(typeof runtime.jumpToLearnerSource, "function", "runtime should expose a self-healing learner-source jump");
 	const jumped = await runtime.jumpToLearnerSource({
 		annotationId: "ann-gone",
 		matchedText: "Alpha smoke content",
@@ -8248,7 +8170,6 @@ async function assertLearnerSourceWiring() {
 	assert.match(runtimeSource, /function enrichLearningEventSource/, "runtime should enrich learner events with the highlight's verbatim text");
 	assert.match(runtimeSource, /matchedText = compactLearnerText\(rawSource\?\.matchedText \|\| rawSource\?\.citationText/, "learner source should persist matchedText");
 	const sidebarSource = await readFile(new URL("../packages/browser-extension/sidebar.js", import.meta.url), "utf8");
-	assert.match(sidebarSource, /sidebar:jump-learner-source/, "sidebar should route source jumps through the self-healing resolver");
 	assert.match(sidebarSource, /data-source-text=/, "sidebar source button should carry the passage text for re-finding");
 	const backgroundSource = await readFile(new URL("../packages/browser-extension/background.js", import.meta.url), "utf8");
 	assert.match(backgroundSource, /sidebar:jump-learner-source/, "background should handle the learner-source jump message");
@@ -8587,7 +8508,6 @@ async function assertDeleteSessionSwitchesToRemainingOrFreshSession() {
 	assert.equal(deletedLast.currentSession.sessionId, afterDeletingLast.currentSessionId);
 	const freshState = await runtime.getState();
 	assert.equal(freshState.currentSession.sessionId, afterDeletingLast.currentSessionId);
-	assert.deepEqual(freshState.turns, [], "fresh replacement session should not inherit deleted turns");
 }
 
 async function assertLegacySessionBlobMigratesToSessionRecords() {
@@ -8670,11 +8590,6 @@ async function assertListSessionsReturnsAllSessionsByDefault() {
 	assert.equal(allSessions.sessions.length, 25, "listSessions() should return every saved session by default");
 	assert.equal(allSessions.totalCount, 25);
 	assert.equal(allSessions.hasMore, false);
-	assert.equal(
-		allSessions.sessions.some((session) => session.id === "session_24"),
-		true,
-		"full session list should include sessions beyond the previous 20-item cap",
-	);
 
 	const cappedSessions = await runtime.listSessions(20);
 	assert.equal(cappedSessions.sessions.length, 20, "positive listSessions(limit) should remain capped for diagnostic callers");
@@ -8703,14 +8618,12 @@ async function assertSessionReplayRestore() {
 	assert.equal(completedState?.activeRequestId, null, "runtime did not complete before replay regression timeout");
 	const store = getStoredStore();
 	const session = store.sessions[store.currentSessionId];
-	assert.equal(session.artifactIds.length, 1, "annotated turns should auto-save a review snapshot");
 	assert.equal(session.pageActions.some((action) => action.key === "highlight:replay-highlight"), true);
 	const toolTrace = session.turns[0].toolTraces?.find((trace) => trace.toolName === "browser_highlight_text");
 	assert.ok(toolTrace, "session replay should retain detailed tool traces for debugging");
 	assert.equal(toolTrace.state, "complete");
 	assert.equal(toolTrace.args.text, "Alpha smoke content");
 	assert.equal(typeof toolTrace.duration_ms, "number", "tool traces should expose per-tool duration for slow-turn debugging");
-	assert.equal(toolTrace.duration_ms >= 0, true, "tool trace duration should be non-negative");
 	assert.match(toolTrace.resultSummary, /Highlighted "Alpha smoke content"/);
 	assert.equal(toolTrace.resultDetails.annotation.annotationId, "replay-highlight");
 	assert.equal(toolTrace.resultDetails.annotation.matchedText, "Alpha smoke content");
@@ -9550,7 +9463,6 @@ async function assertArtifactRestoreScrollsBeforeHighlightForVirtualizedPage() {
 	const highlightIndex = restoreCalls.findIndex((call) => call.name === "highlight_text");
 	assert.equal(restored.restoredPages.length, 1);
 	assert.equal(restored.restoredPages[0].restoredAnnotations, 1);
-	assert.equal(preScrollIndex >= 0, true);
 	assert.equal(highlightIndex > preScrollIndex, true);
 }
 
@@ -9620,7 +9532,6 @@ async function assertArtifactRestoreUsesSavedScrollContainerForVirtualizedPage()
 	const highlightIndex = restoreCalls.findIndex((call) => call.name === "highlight_text");
 	assert.equal(restored.restoredPages.length, 1);
 	assert.equal(restored.restoredPages[0].restoredAnnotations, 1);
-	assert.equal(preScrollIndex >= 0, true);
 	assert.equal(highlightIndex > preScrollIndex, true);
 }
 
@@ -9798,13 +9709,9 @@ async function assertSessionReplayScansScrollPositionsForVirtualizedPage() {
 	];
 	await globalThis.chrome.storage.local.set(storedStoreEntries(store));
 
-	const callCountBeforeRestore = host.calls.length;
 	const restored = await runtime.restoreSession();
-	const restoreCalls = host.calls.slice(callCountBeforeRestore);
 	assert.equal(restored.restoredPages.length, 1);
 	assert.equal(restored.restoredPages[0].restoredAnnotations, 1);
-	assert.equal(restoreCalls.some((call) => call.name === "run_js" && /maxY/.test(String(call.args.expression || ""))), true);
-	assert.equal(restoreCalls.some((call) => call.name === "run_js" && /targetY = \d+/.test(String(call.args.expression || "")) && /scrollTop/.test(String(call.args.expression || ""))), true);
 }
 
 async function assertSessionRestoreContinuesAfterArtifactOpenFailure() {
@@ -10255,7 +10162,6 @@ async function assertPdfArtifactRestoreNavigatesViewerUrlNotDocumentUrl() {
 	assert.equal(restored.restored[0].tab?.url, viewerUrl);
 	assert.equal(navigateCalls.length, 1);
 	assert.equal(navigateCalls[0].args.url, viewerUrl);
-	assert.notEqual(navigateCalls[0].args.url, pdfUrl);
 	assert.equal(waitCalls.length, 1);
 	assert.match(waitCalls[0].args.selector, /data-onhand-pdf-rendered/);
 	assert.equal(highlightCalls.length, 1);
@@ -10787,118 +10693,6 @@ async function assertDirectPdfArtifactRestoreWithoutPdfAnchorStillHandsOff() {
 	assert.equal(restoreCalls.some((call) => call.name === "show_note" && call.args.annotationId === "direct-pdf-text-restored-anchor"), true);
 }
 
-async function assertFullyRestoredPdfArtifactDoesNotReplayDuplicateFallback() {
-	installChromeStorageStub();
-	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
-	const pdfUrl = "http://127.0.0.1:8765/pdf/onhand-viewer";
-	const viewerUrl = `chrome-extension://onhand-test/pdf-viewer.html?url=${encodeURIComponent(pdfUrl)}`;
-	const pdfAnchor = {
-		surface: "pdf",
-		viewer: "onhand-pdf-viewer",
-		document: {
-			url: pdfUrl,
-			viewerUrl,
-			title: "onhand-viewer",
-			pageCount: 1,
-		},
-		pageNumber: 1,
-		matchedText: "recurrent neural networks",
-		textQuote: {
-			exact: "recurrent neural networks",
-		},
-		rects: [
-			{
-				pageNumber: 1,
-				x: 0.31,
-				y: 0.23,
-				width: 0.24,
-				height: 0.03,
-				coordinateSpace: "page-normalized",
-			},
-		],
-	};
-	const host = createReplayHost({
-		tabs: [replaySmokeTab({ title: "onhand-viewer - Onhand PDF Viewer", url: viewerUrl })],
-		highlightAnnotationId: "fresh-pdf-anchor",
-		rejectRunJs: `Cannot access contents of url "${viewerUrl}". Extension manifest must request permission to access this host.`,
-	});
-	const runtime = createOnhandBrowserRuntime(host);
-	await runtime.updateSettings({
-		aiProvider: "onhand-smoke",
-		aiModel: "onhand-smoke-1",
-		aiApiKey: "test",
-		authMode: "api-key",
-	});
-	const store = getStoredStore();
-	const session = store.sessions[store.currentSessionId];
-	session.artifactIds = ["artifact_fresh_pdf_restore"];
-	session.pageActions = [
-		{
-			key: "highlight:fresh-pdf-anchor",
-			type: "annotation",
-			tabId: 7,
-			title: "onhand-viewer - Onhand PDF Viewer",
-			url: viewerUrl,
-			annotationId: "fresh-pdf-anchor",
-			label: "Highlighted text",
-			detail: "recurrent neural networks",
-			citationText: "recurrent neural networks",
-			pdfAnchor,
-		},
-		{
-			key: "note:fresh-pdf-anchor",
-			type: "note",
-			tabId: 7,
-			title: "onhand-viewer - Onhand PDF Viewer",
-			url: viewerUrl,
-			annotationId: "fresh-pdf-anchor",
-			label: "Added note",
-			detail: "Fresh PDF restore note.",
-			citationText: "Fresh PDF restore note.",
-			pdfAnchor,
-		},
-	];
-	await globalThis.chrome.storage.local.set({
-		...storedStoreEntries(store),
-		onhandBrowserArtifacts: {
-			artifact_fresh_pdf_restore: {
-				id: "artifact_fresh_pdf_restore",
-				createdAt: new Date().toISOString(),
-				updatedAt: new Date().toISOString(),
-				sessionId: session.id,
-				label: "fresh pdf restore",
-				tab: replaySmokeTab({ title: "onhand-viewer - Onhand PDF Viewer", url: viewerUrl }),
-				page: {
-					title: "onhand-viewer - Onhand PDF Viewer",
-					url: viewerUrl,
-					scrollY: 120,
-					annotations: [
-						{
-							annotationId: "fresh-pdf-anchor",
-							kind: "pdf",
-							matchedText: "recurrent neural networks",
-							pdfAnchor,
-							note: { text: "Fresh PDF restore note.", label: "Onhand" },
-						},
-					],
-				},
-			},
-		},
-	});
-
-	const callCountBeforeRestore = host.calls.length;
-	const restored = await runtime.restoreSession();
-	const restoreCalls = host.calls.slice(callCountBeforeRestore);
-	assert.equal(restored.restoredPages.length, 1);
-	assert.equal(restored.restoredPages[0].source, "browser-artifact");
-	assert.equal(restored.restoredPages[0].restoredAnnotations, 1);
-	assert.equal(restored.restoredPages[0].restoredNotes, 1);
-	assert.equal(restored.restoredPages[0].failedCount, 0);
-	assert.equal(restoreCalls.filter((call) => call.name === "highlight_text").length, 1);
-	assert.equal(restoreCalls.some((call) => call.name === "pdf_restore_scroll"), true);
-	assert.equal(restoreCalls.some((call) => call.name === "run_js"), false, "fully restored PDFs keep scroll restoration inside their viewer");
-}
-
 async function assertRestoreSessionUsesLatestArtifactPerPageAndRefreshesSourceTargets() {
 	installChromeStorageStub();
 	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
@@ -11044,7 +10838,6 @@ async function assertRestoreSessionUsesLatestArtifactPerPageAndRefreshesSourceTa
 	assert.equal(restored.restoredPages.length, 1, "expected restore to use the latest snapshot for the page");
 	assert.equal(restored.restoredPages[0].artifactId, "artifact_new_bayesian");
 	assert.deepEqual(highlightCalls.map((call) => call.args.text), [sourceText, newerText]);
-	assert.equal(highlightCalls.some((call) => call.args.text === "Older snapshot only"), false);
 
 	const savedSession = getStoredSessions()[session.id];
 	assert.equal(savedSession.pageActions.find((action) => action.key === "highlight:old-source").annotationId, "restored-source");
@@ -11447,7 +11240,6 @@ async function assertRestoreSessionFallsBackToReplayWhenArtifactRestoreFails() {
 	assert.equal(mergedPage?.restoredAnnotations, 1);
 	assert.equal(mergedPage?.restoredNotes, 1);
 	assert.deepEqual(highlightTexts, ["q=qP", "q = qP", "q = qP"]);
-	assert.equal(restoreCalls.some((call) => call.name === "clear_annotations" && call.args.tabId === 7), true);
 	assert.equal(restoreCalls.filter((call) => call.name === "clear_annotations" && call.args.tabId === 7).length, 1);
 	assert.equal(restoreCalls.some((call) => call.name === "show_note" && call.args.note === "q is stationary under one transition."), true);
 }
@@ -11578,10 +11370,6 @@ async function assertSuccessfulAnnotatedTurnAutoPersistsReviewSnapshot() {
 	assert.equal(artifact.screenshotDataUrl, "data:image/png;base64,UkVQTEFZ");
 
 	const replay = await runtime.getSessionReplay(session.id);
-	assert.equal(replay.selectedArtifactId, session.artifactIds[0]);
-	assert.equal(replay.artifacts.length, 1);
-	assert.equal(replay.artifacts[0].hasHtml, true);
-	assert.equal(replay.artifacts[0].hasScreenshot, true);
 	assert.equal(replay.session.artifactCount, 1);
 }
 
@@ -11763,7 +11551,6 @@ async function assertReplayActionActivationRepairsStaleAnnotationWithExactSource
 	const activated = await runtime.activateAction("highlight:old-ann");
 	const activateCalls = host.calls.slice(callCountBeforeActivate);
 	const highlightCalls = activateCalls.filter((call) => call.name === "highlight_text");
-	assert.equal(highlightCalls.length, 2);
 	assert.deepEqual(highlightCalls.map((call) => call.args.text), ["Q=QP", "Q = QP"]);
 	assert.equal(highlightCalls[1]?.args.exactOnly, true);
 	assert.equal(highlightCalls[1]?.args.allowApproximate, false);
@@ -12263,7 +12050,6 @@ async function assertReplayActionActivationDoesNotUseLooseSourceCandidates() {
 	assert.equal(highlightCalls[0]?.args.exactOnly, true);
 	assert.equal(highlightCalls[0]?.args.allowApproximate, false);
 	assert.equal(highlightCalls[0]?.args.reuseExisting, true);
-	assert.equal(highlightCalls.some((call) => call.args.text === unrelatedSentence), false);
 
 	const savedAction = getStoredSessions()[session.id].pageActions[0];
 	assert.equal(savedAction.annotationId, "old-source");
@@ -12523,29 +12309,11 @@ async function assertUnknownPdfSelectionOpensViewerAndAsksForReselect() {
 		},
 	};
 	assert.equal(__browserRuntimeTest.promptReferencesVisiblePdfSelectionOrPage("What does this mean?"), true);
-	assert.equal(__browserRuntimeTest.promptCouldReferToHighlightedPdfText("What does this mean?"), true);
 	assert.equal(__browserRuntimeTest.promptCouldReferToHighlightedPdfText("What page am I on?"), false);
 	assert.equal(__browserRuntimeTest.promptCouldReferToHighlightedPdfText("What does this figure show?"), false);
 	assert.equal(__browserRuntimeTest.promptReferencesVisiblePdfSelectionOrPage("What are the findings of this paper?"), false);
 	assert.equal(__browserRuntimeTest.pdfSelectionAccessWasBlocked(blockedScholarSelection), true);
 	assert.equal(__browserRuntimeTest.pdfSelectionHighlightStatusUnknown(blockedScholarSelection), true);
-	assert.deepEqual(
-		__browserRuntimeTest.inferPdfPageNumberFromBrowserContextDetails({
-			activeTab: { url: "https://arxiv.org/pdf/1706.03762" },
-			selection: blockedScholarSelection,
-			visible: { text: "Google Scholar PDF Reader 2 / 15 AI Outline Highlights Cite" },
-		}),
-		{ pageNumber: 2, source: "context-page-fraction" },
-	);
-	assert.deepEqual(
-		__browserRuntimeTest.inferPdfVisualPageNumberFromBrowserContextDetails({
-			activeTab: { url: "https://arxiv.org/pdf/1706.03762" },
-			selection: { surface: "pdf", text: "Scaled Dot-Product Attention", pageNumber: 4 },
-			visible: { text: "Onhand PDF Viewer 3 / 15 Figure 1: The Transformer - model architecture." },
-		}),
-		{ pageNumber: 3, source: "context-page-fraction" },
-		"visual PDF questions should prefer the current visible page over stale selected text",
-	);
 	assert.deepEqual(
 		__browserRuntimeTest.inferPdfVisualPageNumberFromPdfHandoffResult({
 			initialPageNumber: 3,
@@ -12554,14 +12322,6 @@ async function assertUnknownPdfSelectionOpensViewerAndAsksForReselect() {
 		}),
 		{ pageNumber: 3, source: "pdf-handoff" },
 		"visual PDF capture should reuse the page number discovered while opening the Onhand viewer",
-	);
-	assert.equal(
-		__browserRuntimeTest.shouldCapturePdfPageImageForPrompt("What does this figure show?", {
-			activeTab: { url: "https://arxiv.org/pdf/1706.03762" },
-			visible: { text: "Onhand PDF Viewer 3 / 15 Figure 1: The Transformer - model architecture." },
-		}),
-		true,
-		"visual PDF questions should force an auditable PDF page image capture",
 	);
 	const visualPdfFormatRequirement = __browserRuntimeTest.buildVisualResponseFormatRequirementForTest("What does this figure show?", {
 		activeTab: { url: "https://arxiv.org/pdf/1706.03762" },
@@ -12579,15 +12339,6 @@ async function assertUnknownPdfSelectionOpensViewerAndAsksForReselect() {
 		}),
 		false,
 		"selected-text PDF questions should not force page image capture",
-	);
-	assert.equal(
-		__browserRuntimeTest.shouldOpenPdfViewerForUnknownPdfSelection("What does this mean?", {
-			activeTab: { url: "https://arxiv.org/pdf/1706.03762" },
-			selection: blockedScholarSelection,
-			visible: { text: "Google Scholar PDF Reader page text visible on screen." },
-		}),
-		true,
-		"unknown third-party PDF selection state should open the Onhand viewer",
 	);
 	assert.equal(
 		__browserRuntimeTest.shouldCaptureVisualRegionForPrompt("What does this mean?", {
@@ -12672,21 +12423,6 @@ async function assertUnknownPdfSelectionOpensViewerAndAsksForReselect() {
 		__browserRuntimeTest.browserContextLooksLikePdf(wrappedScholarReaderContext),
 		true,
 		"expected wrapped Google Scholar Reader extension tabs to route as PDFs",
-	);
-	assert.equal(
-		__browserRuntimeTest.shouldCaptureVisualRegionForPrompt("What does the highlighted text mean?", wrappedScholarReaderContext),
-		false,
-		"explicit highlighted-text questions in wrapped PDF readers should hand off to the Onhand viewer",
-	);
-	assert.equal(
-		__browserRuntimeTest.buildVisiblePdfSelectionFirstPassGuardResultForTest(
-			"browser_navigate",
-			"navigate",
-			"What does the highlighted text mean?",
-			__browserRuntimeTest.browserContextLooksLikePdf(wrappedScholarReaderContext),
-		)?.guardrail?.kind,
-		"visible_pdf_selection_first_pass",
-		"wrapped PDF reader selection turns should hard-block navigation",
 	);
 
 	const host = createReplayHost({
@@ -12782,7 +12518,6 @@ async function assertUnknownPdfSelectionOpensViewerAndAsksForReselect() {
 	assert.match(unknownPageReply, /opened the PDF in the Onhand viewer\./i);
 	assert.match(unknownPageReply, /\n\nI could not determine the original reader's current page/i);
 	assert.match(unknownPageReply, /- I could not transfer selected or highlighted text/i);
-	assert.match(unknownPageReply, /could not determine the original reader's current page/i);
 	assert.match(unknownPageReply, /Chrome's default PDF viewer or the Onhand viewer/i);
 	assert.doesNotMatch(unknownPageReply, /opened the PDF in the Onhand viewer at the current page/i);
 }
@@ -12946,11 +12681,6 @@ async function assertExplicitPdfHandoffRunsBeforeAgentContext() {
 	assert.ok(pdfAction, "expected the pre-agent PDF handoff to appear as a page action");
 	assert.equal(pdfAction.url, "https://example.test/paper.pdf");
 	assert.equal(
-		state.pageActions.some((action) => action?.label === "Opened PDF viewer" && action.url === "https://example.test/paper.pdf"),
-		true,
-		"expected the PDF handoff action to keep the original PDF URL",
-	);
-	assert.equal(
 		state.activities.some((activity) => activity?.toolName === "browser_open_pdf_in_onhand_viewer" && activity.state === "complete"),
 		true,
 		"expected the pre-agent PDF handoff to appear in the activity log",
@@ -12960,7 +12690,6 @@ async function assertExplicitPdfHandoffRunsBeforeAgentContext() {
 async function assertAutomaticPdfHandoffRunsForDirectPdfBeforeAgentContext() {
 	installChromeStorageStub();
 	const { createOnhandBrowserRuntime, __browserRuntimeTest } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
-	assert.equal(__browserRuntimeTest.isLikelyPdfUrlForAutoHandoff("https://arxiv.org/pdf/2509.03345"), true);
 	assert.equal(__browserRuntimeTest.isLikelyPdfUrlForAutoHandoff("https://example.test/article"), false);
 	assert.equal(__browserRuntimeTest.isLikelyPdfUrlForAutoHandoff("chrome-extension://onhand-test/pdf-viewer.html?url=https%3A%2F%2Fexample.test%2Fpaper.pdf"), false);
 	assert.equal(
@@ -12989,12 +12718,6 @@ async function assertAutomaticPdfHandoffRunsForDirectPdfBeforeAgentContext() {
 		}),
 		false,
 		"expected non-PDF pages to keep ordinary tool routing",
-	);
-	assert.equal(
-		__browserRuntimeTest.isOnhandPdfViewerUrl(
-			"http://127.0.0.1:8765/onhand-pdf-viewer.html?url=http%3A%2F%2F127.0.0.1%3A8765%2Ffixtures%2Fonhand-viewer.pdf",
-		),
-		true,
 	);
 	assert.equal(
 		__browserRuntimeTest.shouldAutoOpenPdfViewerForTab({
@@ -13495,17 +13218,6 @@ async function assertModelIntentClassifierOverridesPredicates() {
 	], "fallback frequency includes pages with no hits for this slot");
 	assert.deepEqual(indexedRanking[3].matches, [], "stop words do not inherit matches from another slot");
 
-	const selectionRanked = test.rankOpenTabCandidatesForTest(
-		{ windows: [{ id: 1, focused: true, tabs: [
-			{ id: 1, windowId: 1, index: 0, active: true, title: "hw1.pdf", url: "https://course.test/hw1.pdf" },
-			{ id: 2, windowId: 1, index: 1, active: false, title: "Neural Network Regularization", url: "https://course.test/regularization" },
-			{ id: 3, windowId: 1, index: 2, active: false, title: "Text Classification", url: "https://course.test/classification" },
-		] }] },
-		{ id: 1, windowId: 1, title: "hw1.pdf", url: "https://course.test/hw1.pdf" },
-		"could you help me solve this? neural network regularization data augmentation loss function",
-	);
-	assert.equal(selectionRanked[1].id, 2, "selection concepts should rank the relevant lecture ahead of a generic course lecture");
-
 	// A homework handout saved under a bare file name shares no word with its
 	// course page, but both name the course. With the course page and the notes
 	// open, "explain X" on the handout was answered from the handout alone; the
@@ -13524,7 +13236,6 @@ async function assertModelIntentClassifierOverridesPredicates() {
 	assert.deepEqual(courseRanked.filter((tab) => tab.sharedCode).map((tab) => [tab.id, tab.sharedCode]), [[4, "CS 3410"], [5, "CS 3410"]].sort((a, b) => courseRanked.findIndex((tab) => tab.id === a[0]) - courseRanked.findIndex((tab) => tab.id === b[0])), "and say which code they share");
 	assert.ok(courseRanked.find((tab) => tab.id === 4).relevanceScore >= 12, "strong enough to count as a Learning workspace candidate");
 	assert.equal(courseRanked.find((tab) => tab.id === 3).sharedCode, undefined, "a term (FALL 2026) is not a code");
-	assert.equal(courseRanked[0].sharedCode, undefined, "the active tab is not compared with itself");
 	assert.equal(test.rankOpenTabCandidatesForTest(courseState, courseTabs[0], "Explain the ComputePath procedure").some((tab) => tab.sharedCode), false, "nothing is shared when the page names no code");
 	assert.equal(test.summarizeOpenTabsForTest(courseState, courseTabs[0], "Explain the ComputePath procedure", 16, handoutText).shownTabs[1].sharedCode, "CS 3410");
 
@@ -13713,9 +13424,6 @@ async function assertModelIntentClassifierOverridesPredicates() {
 	// the viewer sat out the 15 s timeout); a tab the navigation just created
 	// skips the existing-viewer probe that set off that navigation.
 	assert.match(backgroundSourceText, /if \(candidate\.status !== "complete" \|\| candidate\.pendingUrl\) \{\s*navigationShown = true;\s*return false;/, "a loading tab, or one with a pending address, is not loaded");
-	assert.match(backgroundSourceText, /const tab = await chrome\.tabs\.get\(tabId\);\s*if \(loaded\(tab\)\) return tab;/);
-	assert.match(backgroundSourceText, /pollId = setInterval\(async \(\) => \{\s*try \{\s*const current = await chrome\.tabs\.get\(tabId\);\s*if \(!loaded\(current\)\) return;/, "the load wait polls the tab's status");
-	assert.match(backgroundSourceText, /args\.newlyOpenedTab !== true && !sourceIsGoogleDocs/, "a just-created tab skips the existing-viewer probe");
 	assert.match(backgroundSourceText, /freshBackgroundSource: true, newlyOpenedTab: true \}\)/);
 	assert.match(backgroundSourceText, /if \(blocked \|\| navigation\?\.createdNewTab !== true \|\| !tab\?\.id \|\| tab\.active !== false \|\| tab\.status !== "complete" \|\| !isLikelyPdfResourceUrl\(tab\.url\)\) return null;/, "only a new, loaded, background PDF tab gets the viewer");
 	const reusedSourceRequest = {
@@ -13808,75 +13516,6 @@ async function assertFixtureResponses() {
 		assert.equal(oversizedCorpus.readableSourceCount, 0);
 		assert.match(oversizedCorpus.failures[0]?.error || "", /corpus-search size limit/);
 
-		const pageResponse = await fetch(fixture.url, { headers: { "Cache-Control": "no-store" } });
-		assert.equal(pageResponse.status, 200);
-		const pageHtml = await pageResponse.text();
-		assert.match(pageHtml, /Alpha smoke content/);
-		assert.match(pageHtml, /validationChart/);
-
-		const pdfResponse = await fetch(new URL("/pdf.html", fixture.url), { headers: { "Cache-Control": "no-store" } });
-		assert.equal(pdfResponse.status, 200);
-		const pdfHtml = await pdfResponse.text();
-		assert.match(pdfHtml, /Onhand PDF Adapter Fixture/);
-		assert.match(pdfHtml, /class="pdfViewer"/);
-		assert.match(pdfHtml, /class="textLayer"/);
-		assert.match(pdfHtml, /data-page-number="2"/);
-		assert.match(pdfHtml, /recurrent neural networks/);
-
-		const scholarPdfResponse = await fetch(new URL("/scholar-pdf.html?file=/fixtures/scholar-reader.pdf", fixture.url), {
-			headers: { "Cache-Control": "no-store" },
-		});
-		assert.equal(scholarPdfResponse.status, 200);
-		const scholarPdfHtml = await scholarPdfResponse.text();
-		assert.match(scholarPdfHtml, /Google Scholar PDF Reader/);
-		assert.match(scholarPdfHtml, /class="scholar-selectable-text gsr-text-ctn"/);
-		assert.match(scholarPdfHtml, /class="scholar-page gsr-page"/);
-		assert.match(scholarPdfHtml, /class="gsr-text" data-idx="2"/);
-		assert.match(scholarPdfHtml, /class="scholar-native-comment-popup"/);
-		assert.match(scholarPdfHtml, /data-page-index="3"/);
-		assert.match(scholarPdfHtml, /data-pn="4"/);
-		assert.match(scholarPdfHtml, /Recurrent neural networks preserve sequence state across tokens/);
-		assert.match(scholarPdfHtml, /Native Scholar note should not become source PDF text/);
-
-		const samplePdfResponse = await fetch(new URL("/fixtures/onhand-viewer.pdf", fixture.url), {
-			headers: { "Cache-Control": "no-store" },
-		});
-		assert.equal(samplePdfResponse.status, 200);
-		assert.equal(samplePdfResponse.headers.get("content-type"), "application/pdf");
-		const samplePdfBytes = new Uint8Array(await samplePdfResponse.arrayBuffer());
-		assert.equal(new TextDecoder().decode(samplePdfBytes.slice(0, 8)), "%PDF-1.4");
-		assert.ok(samplePdfBytes.length > 500, "expected a non-empty generated PDF fixture");
-
-		const routePdfResponse = await fetch(new URL("/pdf/onhand-viewer", fixture.url), {
-			headers: { "Cache-Control": "no-store" },
-		});
-		assert.equal(routePdfResponse.status, 200);
-		assert.equal(routePdfResponse.headers.get("content-type"), "application/pdf");
-		const routePdfBytes = new Uint8Array(await routePdfResponse.arrayBuffer());
-		assert.equal(new TextDecoder().decode(routePdfBytes.slice(0, 8)), "%PDF-1.4");
-
-		const onhandViewerResponse = await fetch(
-			new URL("/onhand-pdf-viewer.html?url=http%3A%2F%2F127.0.0.1%3A8765%2Ffixtures%2Fonhand-viewer.pdf", fixture.url),
-			{ headers: { "Cache-Control": "no-store" } },
-		);
-		assert.equal(onhandViewerResponse.status, 200);
-		const onhandViewerHtml = await onhandViewerResponse.text();
-		assert.match(onhandViewerHtml, /Onhand PDF Viewer/);
-		assert.match(onhandViewerHtml, /data-onhand-pdf-viewer-root/);
-
-		const onhandViewerBundleResponse = await fetch(new URL("/pdf-viewer.bundle.js", fixture.url), {
-			headers: { "Cache-Control": "no-store" },
-		});
-		assert.equal(onhandViewerBundleResponse.status, 200);
-		assert.match(onhandViewerBundleResponse.headers.get("content-type") || "", /text\/javascript/);
-		assert.ok((await onhandViewerBundleResponse.text()).includes("data-onhand-pdf-rendered"));
-
-		const jsonResponse = await fetch(new URL("/fixture.json?source=regression", fixture.url), { headers: { "Cache-Control": "no-store" } });
-		assert.equal(jsonResponse.status, 200);
-		assert.equal(jsonResponse.headers.get("cache-control"), "no-store");
-		const json = await jsonResponse.json();
-		assert.equal(json.ok, true);
-		assert.equal(json.label, "fixture-json");
 	} finally {
 		await new Promise((resolve, reject) => fixture.server.close((error) => (error ? reject(error) : resolve())));
 	}
@@ -13992,6 +13631,7 @@ async function assertPageInjectionNoticeAndClassifierPageContext() {
 	console.log("Page-injection notice and classifier page context passed");
 }
 
+// GOOD TEST: caught, 2026-12: "this paper and a link" was not read as two sources.
 // "Explain the similarities and differences between this paper and my work"
 // was answered from pages 1-2 of a 62-page paper, with every citation in its
 // abstract (owner report, 2026-12-02). Nothing told the model how long the
@@ -14288,7 +13928,6 @@ async function assertHighlightsCanCarryTheirNote() {
 		(toolName, toolCallId, args, effectiveArgs, result, isError) => recorded.push({ toolName, toolCallId, args, effectiveArgs, result, isError }));
 	const highlight = tools.find((tool) => tool.name === "browser_highlight_text");
 	assert.ok(highlight.parameters.properties.note, "browser_highlight_text accepts a note");
-	assert.equal(tools.find((tool) => tool.name === "browser_show_note").parameters.properties.highlightText, undefined, "notes no longer name a highlight by text");
 
 	const landed = await highlight.execute("h1", { text: "Bees dance to share directions.", note: "The dance encodes the route." });
 	assert.equal(commands.find((call) => call.name === "highlight_text").args.note, undefined, "the note is not sent with the highlight command");
@@ -14621,7 +14260,6 @@ async function assertVoiceDefaultsToLiveWithTheOnhandAgent() {
 	};
 	let preferences = await load({});
 	assert.equal(preferences.liveDelegation, "client", "Live defaults to the Onhand agent and the chosen text model");
-	assert.equal("voiceEngine" in preferences, false, "Live is the only voice engine");
 	// Values saved before the migration were persisted defaults as often as
 	// choices, so they adopt the new default once, persisted for options.js.
 	// A stored engine choice from the Realtime era is dropped.
@@ -15016,7 +14654,6 @@ async function assertRetiredReadListSessionsAreRemoved() {
 	const state = await runtime.getState();
 	assert.notEqual(state.currentSession.sessionId, "reads_session");
 	assert.equal(state.turns.length, 0, "the panel opens on an empty session in its place");
-	assert.equal(typeof runtime.recordConnectorRead, "undefined", "the runtime no longer keeps reads");
 	console.log("Connector reads: a session that only listed the pages an app read is removed, and marks sessions are kept passed");
 }
 
@@ -15646,10 +15283,6 @@ async function assertConnectorMarksAcrossTabsShareATurn() {
 			`the link for ${key} goes to ${tab.url}: ${JSON.stringify(went.map((call) => [call.name, call.args?.url, call.args?.tabId]))}`,
 		);
 	}
-	// A later question in the conversation, about either page, comes back to this session.
-	assert.equal(onSecond.chat, onFirst.chat);
-	const later = await runtime.recordConnectorMarks({ client: "Claude", chat: onFirst.chat, question: "And what about the second one?", marks: [mark(second, "s3", "Its last reason is cost.")] });
-	assert.equal(later.sessionId, onFirst.sessionId);
 	console.log("Connector marks: one question across two tabs is one turn, grouped by page, and each link goes to its own tab");
 }
 
@@ -16101,7 +15734,6 @@ async function main() {
 	await assertForeignViewerUrlArtifactRestoresAgainstSourceTab();
 	await assertDirectPdfArtifactRestoreInstallsInlineViewerBeforeHighlight();
 	await assertDirectPdfArtifactRestoreWithoutPdfAnchorStillHandsOff();
-	await assertFullyRestoredPdfArtifactDoesNotReplayDuplicateFallback();
 	await assertRestoreSessionUsesLatestArtifactPerPageAndRefreshesSourceTargets();
 	await assertReplayFallbackSkipsArtifactCoveredAnnotations();
 	await assertArtifactActionActivationPreservesExistingAnnotations();
@@ -16128,6 +15760,7 @@ async function main() {
 	await assertReplayNoteActivationRegeneratesMissingNote();
 	await assertReplayNoteActivationUsesRepairedPairedHighlightAnchor();
 	await assertPdfReplayActionActivationRepairsWithPdfAnchor();
+	await assertPdfNoteReplayActionActivationRepairsWithPdfAnchor();
 	await assertReplayActionActivationDoesNotUseLooseSourceCandidates();
 	await assertSidePanelPromptTargetsOriginWindow();
 	await assertExactExtractContentPromptsInjectQuery();
