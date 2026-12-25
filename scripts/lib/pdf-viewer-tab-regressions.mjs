@@ -300,6 +300,10 @@ export async function runPdfViewerTabRegressions() {
 			const h = harness([{ ...native, url: index }], { isFirefox });
 			await h.open({ tabId: 1, pdfUrl: pdf, newTab: false });
 			assert.deepEqual(h.tabWaits.map((wait) => wait.navigatingFrom), [isFirefox ? index : undefined]);
+			// The same for a PDF that gets a tab of its own beside the page it was named on.
+			const beside = harness([{ ...native, url: index }], { isFirefox });
+			await beside.open({ tabId: 1, pdfUrl: pdf, newTab: true, active: false });
+			assert.deepEqual(beside.tabWaits.map(({ id, navigatingFrom }) => [id, navigatingFrom]), [[100, isFirefox ? "about:blank" : undefined]]);
 		}
 	}
 	{
@@ -463,8 +467,9 @@ export async function runPdfViewerTabRegressions() {
 		assert.equal(h.created.length, 0);
 	}
 	await assertTabWaitsFollowTheNavigation(source);
+	await assertLinksOpenInNewTabsInFirefox(source);
 	await assertViewerTabReadinessUsesTheViewerPort(source);
-	console.log("PDF tab handoff: native/inline/standalone reuse, page preservation, distinct URLs, window isolation, Docs and file gates, Firefox viewer fallbacks, web pages at PDF-looking addresses, download links, tab waits that follow the navigation, viewer readiness over its port passed");
+	console.log("PDF tab handoff: native/inline/standalone reuse, page preservation, distinct URLs, window isolation, Docs and file gates, Firefox viewer fallbacks, web pages at PDF-looking addresses, download links, tab waits that follow the navigation, links in new tabs in Firefox, viewer readiness over its port passed");
 }
 
 function productionFunctions(source, names) {
@@ -559,6 +564,110 @@ async function assertTabWaitsFollowTheNavigation(source) {
 		assert.deepEqual(firefox.tabNavigationWait({ url: old }, `${old}#section`), {});
 		assert.deepEqual(firefox.tabNavigationWait({ url: "" }, next), {});
 		assert.deepEqual(build([atOld], { isFirefox: false }).tabNavigationWait({ url: old }, next), {});
+	}
+}
+
+// Firefox shows a new tab as a loaded empty page before it sets off for its
+// address. That was taken for the end of the load, and the empty page for an
+// address the browser saves as a file: links opened behind the page never
+// opened, and the model was told that the file was in the reader's Downloads.
+// The events below are those of Gecko 158, recorded for each kind of address.
+async function assertLinksOpenInNewTabsInFirefox(source) {
+	const functions = productionFunctions(source, ["stripUrlHash", "isHttpLikeUrl", "tabNavigationWait", "waitForTabComplete", "watchMainFrameCommits", "tabWasHandedAFile", "isMissingTabError", "classifyBlockedNavigation", "navigateBrowser"]);
+	const constants = ["FIREFOX_NAVIGATION_DROPPED", "FIREFOX_ERROR_PAGE_WAIT_MS"].map((name) => {
+		const found = new RegExp(`const ${name} = [^;]+;`).exec(source)?.[0];
+		assert.ok(found, `Missing production constant ${name}`);
+		return found;
+	}).join("\n");
+	const page = "https://example.test/page", link = "https://example.test/next";
+	const loading = (at) => [at, (tab) => ({ status: "loading", url: tab.url })];
+	const lands = (at, url = link) => [[at, () => ({ commit: url, status: "loading", url })], [at + 25, () => ({ status: "complete", url })]];
+	const finished = (at) => [at, (tab) => ({ status: "complete", url: tab.url })];
+	const refused = (at, error) => [at, () => ({ error })];
+	const kinds = {
+		page: [loading(4), ...lands(14)],
+		"slow page": [loading(4), ...lands(6000)],
+		"page asked for late": [loading(400), ...lands(420)],
+		"moved page": [loading(4), ...lands(14, `${link}?moved`)],
+		"page cut off while it loads": [loading(4), [14, () => ({ commit: link, status: "loading", url: link })], refused(40, "Error code 2152398924"), [42, () => ({ status: "complete", url: link })]],
+		file: [loading(100), finished(150)],
+		"empty reply": [loading(6), refused(14, "Error code 2152398850"), finished(16)],
+		"no answer": [loading(90), refused(238, "Error code 2152398861"), finished(240), [259, () => ({ commit: link })], [262, () => ({ status: "complete", url: link })]],
+		"another add-on blocks it": [loading(5), refused(8, "Error code 2147500036"), finished(9)],
+	};
+	const run = async (kind, args, isFirefox = true) => {
+		const tabs = new Map([[1, { id: 1, windowId: 1, active: true, status: "complete", url: page }]]);
+		const listeners = { updated: new Set(), committed: new Set(), errors: new Set() };
+		const event = (set) => ({ addListener: (fn) => set.add(fn), removeListener: (fn) => set.delete(fn) });
+		const removed = [];
+		let watchedErrors = false;
+		const setOff = (tabId) => {
+			for (const [at, step] of kinds[kind]) setTimeout(() => {
+				const tab = tabs.get(tabId);
+				if (!tab) return;
+				const { commit, error, ...changed } = step(tab);
+				if (error) for (const fn of [...listeners.errors]) fn({ tabId, frameId: 0, error });
+				if (commit) for (const fn of [...listeners.committed]) fn({ tabId, frameId: 0 });
+				Object.assign(tab, changed);
+				if (changed.status) for (const fn of [...listeners.updated]) fn(tabId, { status: changed.status }, { ...tab });
+			}, at);
+		};
+		const chrome = {
+			tabs: {
+				get: async (id) => ({ ...tabs.get(id) }),
+				query: async () => [{ ...tabs.get(1) }],
+				create: async ({ active }) => {
+					// Firefox: loaded and empty. Chromium: loading, with the address it is waiting for.
+					tabs.set(2, { id: 2, windowId: 1, active, ...(isFirefox ? { status: "complete", url: "about:blank" } : { status: "loading", url: "" }) });
+					const created = { ...tabs.get(2) };
+					setOff(2);
+					return created;
+				},
+				update: async (id) => { const before = { ...tabs.get(id) }; setOff(id); return before; },
+				remove: async (id) => { removed.push(id); tabs.delete(id); },
+				onUpdated: event(listeners.updated),
+			},
+			webNavigation: { onCommitted: event(listeners.committed), onErrorOccurred: { ...event(listeners.errors), addListener: (fn) => { watchedErrors = true; listeners.errors.add(fn); } } },
+		};
+		const deps = {
+			chrome, IS_FIREFOX: isFirefox, TAB_COMPLETE_POLL_MS: 200, TAB_NAVIGATION_START_GRACE_MS: 3000,
+			assertSafeBrowserNavigationUrl: () => {}, clampNumber: (value, fallback) => value ?? fallback, findExistingNavigationTab: async () => null,
+			resolveTargetTab: async () => ({ ...tabs.get(1) }), focusTab: async (id) => ({ ...tabs.get(id) }),
+		};
+		const { navigateBrowser, classifyBlockedNavigation } = new Function(...Object.keys(deps), `${constants}\n${functions}\nreturn { navigateBrowser, classifyBlockedNavigation };`)(...Object.values(deps));
+		const startedAt = Date.now();
+		const result = await navigateBrowser({ url: link, ...args });
+		assert.deepEqual(Object.values(listeners).map((set) => set.size), [0, 0, 0], "every listener is removed");
+		return { ...result, removed, watchedErrors, ms: Date.now() - startedAt, blocked: (error) => classifyBlockedNavigation(result.tab, error && new Error(error), result.addressFailed)?.kind };
+	};
+	const refusal = "Missing host permission for the tab";
+	for (const args of [{ newTab: true, active: false }, { newTab: true, active: true }, { tabId: 1 }]) {
+		const where = JSON.stringify(args);
+		for (const [kind, url] of [["page", link], ["slow page", link], ["page asked for late", link], ["moved page", `${link}?moved`]]) {
+			const opened = await run(kind, args);
+			assert.deepEqual([opened.tab?.url, opened.tab?.status, opened.savedAddress, opened.removed], [url, "complete", undefined, []], `${kind} ${where}`);
+			assert.equal(opened.blocked(null), undefined);
+		}
+		assert.equal((await run("page cut off while it loads", args)).addressFailed, false, `half a page is not an error page ${where}`);
+		for (const kind of ["file", "empty reply", "another add-on blocks it"]) {
+			const saved = await run(kind, args);
+			assert.equal(saved.savedAddress, true, `${kind} ${where}`);
+			assert.deepEqual(saved.removed, args.newTab ? [2] : [], "only a tab Onhand opened is closed");
+			assert.ok(saved.ms < 1500, `${kind}: told without waiting (${saved.ms} ms)`);
+		}
+		// An address that cannot be opened is not a file in the reader's Downloads.
+		const failed = await run("no answer", args);
+		assert.deepEqual([failed.tab?.url, failed.savedAddress, failed.removed], [link, undefined, []], `no answer ${where}`);
+		assert.equal(failed.blocked(refusal), "browser-interstitial", "the model is told that the browser shows its error page");
+		assert.equal(failed.blocked(null), undefined, "a page that opened after all is a page");
+		assert.ok(failed.ms < 500);
+	}
+	assert.equal((await run("page", { newTab: true, active: false })).blocked(refusal), undefined, "a page scripts may not touch is not an error page");
+	{
+		// Chromium takes the path it took: no wait for the start, no listener for errors.
+		const opened = await run("page", { newTab: true, active: false }, false);
+		assert.deepEqual([opened.tab?.url, opened.savedAddress, opened.addressFailed], [link, undefined, false]);
+		assert.equal(opened.watchedErrors, false);
 	}
 }
 
