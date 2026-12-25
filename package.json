@@ -46,6 +46,7 @@
     "usage:dashboard": "node ./scripts/run-usage-dashboard.mjs",
     "ops:free-tier:check": "node ./scripts/run-free-tier-ops-report.mjs --days=1 --check --fail-on-critical --test-device-hashes=auto",
     "free-tier:bypass": "node ./scripts/free-tier-bypass.mjs",
+    "free-tier:fixed-texts": "npm run build:extension && node ./scripts/update-free-tier-fixed-texts.mjs",
     "debug:sessions": "node ./scripts/dump-onhand-sessions.mjs",
     "debug:reload-extension": "node ./scripts/reload-onhand-extension.mjs",
     "test": "node ./scripts/run-suites.mjs",

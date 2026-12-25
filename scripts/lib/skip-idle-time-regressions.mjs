@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -33,6 +34,8 @@ export async function runSkipIdleTimeRegressions() {
 	}
 	const digested = await Promise.race([crypto.subtle.digest("SHA-256", new Uint8Array(1 << 22)).then(() => "digest"), wait(5000).then(() => "limit")]);
 	assert.equal(digested, "digest", "nor while a digest is being worked out");
+	const packed = new Response(new Blob([randomBytes(1 << 22)]).stream().pipeThrough(new CompressionStream("gzip")).pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+	assert.equal(await Promise.race([packed.then((bytes) => bytes.byteLength), wait(5000).then(() => "limit")]), 1 << 22, "nor while a body is being packed or unpacked");
 
 	await assert.rejects(
 		new Promise((_, reject) => { const signal = AbortSignal.timeout(30); signal.addEventListener("abort", () => reject(signal.reason)); setTimeout(() => {}, 60); }),

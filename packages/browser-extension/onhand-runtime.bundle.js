@@ -87885,6 +87885,9 @@ var RUNTIME_DB_NAME = "onhandBrowserRuntime";
 var RUNTIME_DB_VERSION = 2;
 var ARTIFACT_STORE_NAME = "browserArtifacts";
 var SESSION_STORE_NAME = "runtimeSessions";
+var SESSION_SUMMARY_KEY_PREFIX = "session-summary:";
+var SESSION_SUMMARY_VERSION = 1;
+var SESSION_SUMMARY_GROUP = 50;
 var OPENAI_API_PROVIDER = "openai";
 var OPENAI_API_MODEL = "gpt-6-luna";
 var OPENAI_CODEX_PROVIDER = "openai-codex";
@@ -88937,6 +88940,9 @@ function formatVisibleTextForModel(visible, maxChars = VISIBLE_TEXT_TOOL_MAX_CHA
   const text = String(visible?.text || "").trim();
   const primaryText = text || unsupportedDiagnostic;
   return truncateStructuredText([primaryText, ...diagnostics.filter((diagnostic) => diagnostic !== primaryText)].filter(Boolean).join("\n"), maxChars);
+}
+function unfinishedPageNote(read, lead = "") {
+  return read?.unfinished === true ? `${lead}(Note: this page had not finished loading when it was read, so text may be missing from it. If you need what is not here, read the page again; if it is still missing, tell the user that the page has not loaded in full.)` : "";
 }
 function formatControlsForModel(controls, heading = "Buttons and choices in view (not text to highlight; click one only if the reader asked you to click, and a question about the page does not ask that)") {
   const labels = (Array.isArray(controls) ? controls : []).map((control) => {
@@ -90261,6 +90267,76 @@ async function buildFreeTierModel() {
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
   };
 }
+var FREE_TIER_PACK_MIN_CHARS = 2e3;
+var freeTierPacking = "untried";
+async function refusedPackedBody(response) {
+  if (response.status === 415) return true;
+  if (response.status !== 400) return false;
+  const data = await response.clone().json().catch(() => null);
+  return data?.error?.message === "Request body must be JSON.";
+}
+var FIXED_TEXTS_HEADER = "X-Onhand-Fixed-Texts";
+var freeTierFixedTexts = /* @__PURE__ */ new Set();
+var fixedTextIds = /* @__PURE__ */ new Map();
+async function fixedTextId(value) {
+  const text = JSON.stringify(value);
+  const known = fixedTextIds.get(text);
+  if (known) return known;
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
+  const id = [...digest.subarray(0, 8)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  fixedTextIds.set(text, id);
+  return id;
+}
+async function withFixedTextsNamed(json2) {
+  if (!freeTierFixedTexts.size) return "";
+  const body = JSON.parse(json2);
+  let named = 0;
+  const name = async (value) => {
+    const id = await fixedTextId(value);
+    if (!freeTierFixedTexts.has(id)) return value;
+    named += 1;
+    return { id };
+  };
+  const first = body.messages?.[0];
+  if (first?.role === "system") first.content = await name(first.content);
+  if (Array.isArray(body.tools)) body.tools = await Promise.all(body.tools.map(name));
+  return named ? JSON.stringify({ fixed: body }) : "";
+}
+async function refusedFixedTexts(response) {
+  if (response.status !== 409 && response.status !== 400) return false;
+  const error2 = (await response.clone().json().catch(() => null))?.error;
+  return error2?.code === "unknown_fixed_text" || String(error2?.message || "").startsWith("The free tier serves ");
+}
+async function fetchFreeTierPacked(input, init2 = {}, send = fetch) {
+  const json2 = init2.body;
+  if (freeTierPacking === "no" || typeof json2 !== "string" || json2.length < FREE_TIER_PACK_MIN_CHARS) return await send(input, init2);
+  if (freeTierPacking === "doubtful") {
+    freeTierPacking = "untried";
+    const response2 = await send(input, init2);
+    freeTierPacking = "no";
+    return response2;
+  }
+  const sendPacked = async (text) => {
+    const packed = await new Response(new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer();
+    const headers = new Headers(init2.headers);
+    headers.set("Content-Encoding", "gzip");
+    return await send(input, { ...init2, headers, body: packed }).catch((error2) => {
+      if (freeTierPacking === "untried" && !init2.signal?.aborted) freeTierPacking = "doubtful";
+      throw error2;
+    });
+  };
+  const named = await withFixedTextsNamed(json2);
+  let response = await sendPacked(named || json2);
+  if (named && await refusedFixedTexts(response)) {
+    freeTierFixedTexts = /* @__PURE__ */ new Set();
+    response = await sendPacked(json2);
+  }
+  const offered = response.headers.get(FIXED_TEXTS_HEADER);
+  if (offered) freeTierFixedTexts = new Set(offered.split(","));
+  const refused = await refusedPackedBody(response);
+  freeTierPacking = refused ? "no" : "yes";
+  return refused ? await send(input, init2) : response;
+}
 async function readReviewSnoozes() {
   const stored = await chrome.storage.local.get({ [REVIEW_SNOOZE_STORAGE_KEY]: {} });
   const snoozes = stored[REVIEW_SNOOZE_STORAGE_KEY];
@@ -90503,6 +90579,47 @@ function requiresDiagnostics(authMode, provider2) {
 }
 function normalizeDiagnosticsEnabled(value, authMode, provider2) {
   return requiresDiagnostics(authMode, provider2) || Boolean(value);
+}
+function readStoredSettings(rawSettings) {
+  const authMode = normalizeAuthMode(rawSettings.authMode ?? DEFAULT_SETTINGS.authMode);
+  const rawProvider = String(rawSettings.aiProvider || DEFAULT_SETTINGS.aiProvider).trim();
+  const aiProvider = normalizeProviderForAuthMode(
+    rawProvider,
+    authMode
+  );
+  const rawModel = authMode === "api-key" && aiProvider === OPENAI_API_PROVIDER && rawProvider !== OPENAI_API_PROVIDER ? OPENAI_API_MODEL : String(rawSettings.aiModel || DEFAULT_SETTINGS.aiModel);
+  const classifierPreviouslyMigrated = rawSettings.modelLaneClassifierDefaultMigrated === true;
+  const voicePreviouslyMigrated = rawSettings.voiceDefaultsMigrated === true;
+  const settings2 = {
+    ...DEFAULT_SETTINGS,
+    ...rawSettings,
+    learningMode: Boolean(rawSettings.learningMode),
+    realtimeVoiceEnabled: Boolean(rawSettings.realtimeVoiceEnabled),
+    liveDelegation: voicePreviouslyMigrated && rawSettings.liveDelegation === "responses" ? "responses" : "client",
+    liveInterruptionEnabled: Boolean(rawSettings.liveInterruptionEnabled),
+    liveNativeDecisions: rawSettings.liveNativeDecisions !== false,
+    liveResponsesModel: rawSettings.liveResponsesModel === "gpt-5.6-luna" ? "gpt-5.6-luna" : "gpt-5.6-terra",
+    aiProvider,
+    aiModel: normalizeModelForProvider(rawModel, aiProvider, authMode),
+    aiApiKey: typeof rawSettings.aiApiKey === "string" ? rawSettings.aiApiKey : "",
+    aiApiKeys: normalizeApiKeys(rawSettings.aiApiKeys, rawSettings.aiApiKey),
+    authMode,
+    oauthCredentials: normalizeOAuthCredentials(rawSettings.oauthCredentials),
+    diagnosticsEnabled: normalizeDiagnosticsEnabled(rawSettings.diagnosticsEnabled, authMode, aiProvider),
+    diagnosticsClientId: typeof rawSettings.diagnosticsClientId === "string" ? rawSettings.diagnosticsClientId : "",
+    advancedRuntimeInspectionEnabled: RUNTIME_JS_ALLOWED && rawSettings.advancedRuntimeInspectionEnabled !== false,
+    // On by default (see DEFAULT_SETTINGS). Once migrated, a stored false
+    // is an authoritative opt-out (`!== false`); before migration, a
+    // stored false is a legacy artifact of the old default, so adopt the
+    // new default. The marker is always set so the next load is settled.
+    experimentalModelLaneClassifier: classifierPreviouslyMigrated ? rawSettings.experimentalModelLaneClassifier !== false : DEFAULT_SETTINGS.experimentalModelLaneClassifier,
+    modelLaneClassifierDefaultMigrated: true,
+    voiceDefaultsMigrated: true,
+    codexSpeed: normalizeCodexSpeed(rawSettings.codexSpeed, rawSettings.codexFastModeEnabled),
+    followUpSuggestionsEnabled: rawSettings.followUpSuggestionsEnabled !== false
+  };
+  delete settings2.voiceEngine;
+  return settings2;
 }
 function buildPublicSettings(settings2) {
   const signedInProviders = summarizeOAuthCredentials(settings2.oauthCredentials);
@@ -90907,19 +91024,139 @@ async function readFallbackSessions() {
 async function writeFallbackSessions(sessions) {
   await chrome.storage.local.set({ [SESSIONS_FALLBACK_STORAGE_KEY]: sessions });
 }
-async function getAllSessionRecords() {
-  if (canUseIndexedDb()) {
-    const all = await withRuntimeStore(SESSION_STORE_NAME, "readonly", async (store2) => await requestToPromise(store2.getAll()));
-    return Array.isArray(all) ? all : [];
+function summarizeSession(session) {
+  let listItem;
+  let actions = [];
+  try {
+    listItem = buildSessionListItem(session, "");
+    actions = collectSessionPageActions(session);
+  } catch {
+    listItem = buildSessionListItem({ ...session, messages: [], turns: [], pageActions: [] }, "");
   }
-  return Object.values(await readFallbackSessions());
+  const markIds = /* @__PURE__ */ new Set();
+  const markUrls = /* @__PURE__ */ new Set();
+  for (const action of actions) {
+    if (!action) continue;
+    if (action.type === "annotation" || action.type === "note") markUrls.add(compactActionText(action.url).split("#")[0]);
+    const madeWith = compactActionText(action.key).match(/^(?:highlight|note):(.+)$/)?.[1];
+    for (const id of [compactActionText(action.annotationId), madeWith]) if (id) markIds.add(id);
+  }
+  return {
+    id: session.id,
+    updatedAt: session.updatedAt,
+    ...session.connector ? { connector: session.connector } : {},
+    ...session.learnerState?.conceptsIntroduced?.length ? { learnerState: session.learnerState } : {},
+    listItem,
+    artifactIds: sessionArtifactReferences(session),
+    markIds: Array.from(markIds),
+    markUrls: Array.from(markUrls)
+  };
+}
+function putSessionSummary(artifacts, summary) {
+  return requestToPromise(
+    artifacts.put({ id: `${SESSION_SUMMARY_KEY_PREFIX}${summary.id}`, sessionId: summary.id, version: SESSION_SUMMARY_VERSION, summary })
+  );
+}
+async function readUpdatedAt(sessions) {
+  const updatedAt = /* @__PURE__ */ new Map();
+  await new Promise((resolve, reject) => {
+    const request2 = sessions.index("updatedAt").openKeyCursor();
+    request2.onerror = () => reject(request2.error);
+    request2.onsuccess = () => {
+      const cursor = request2.result;
+      if (!cursor) {
+        resolve();
+        return;
+      }
+      updatedAt.set(cursor.primaryKey, cursor.key);
+      cursor.continue();
+    };
+  });
+  return updatedAt;
+}
+async function readSessionSummaries(sessions, artifacts) {
+  const [ids, stored, updatedAt] = await Promise.all([
+    requestToPromise(sessions.getAllKeys()),
+    requestToPromise(artifacts.getAll(IDBKeyRange.bound(SESSION_SUMMARY_KEY_PREFIX, `${SESSION_SUMMARY_KEY_PREFIX}\uFFFF`))),
+    readUpdatedAt(sessions)
+  ]);
+  const summaries = /* @__PURE__ */ new Map();
+  const known = new Set(ids);
+  const orphans = [];
+  for (const { id, sessionId, version, summary } of stored) {
+    if (!known.has(sessionId)) orphans.push(id);
+    else if (version === SESSION_SUMMARY_VERSION && summary?.updatedAt === updatedAt.get(sessionId)) summaries.set(sessionId, summary);
+  }
+  return { ids, summaries, orphans };
+}
+async function repairSessionSummaries(ids, log2) {
+  const made = /* @__PURE__ */ new Map();
+  let mode = "readwrite";
+  const repair = (group) => withRuntimeStore([SESSION_STORE_NAME, ARTIFACT_STORE_NAME], mode, async (store2, transaction) => {
+    const artifacts = transaction.objectStore(ARTIFACT_STORE_NAME);
+    await Promise.all(group.map(async (id) => {
+      const record = await requestToPromise(store2.get(id));
+      if (!record) return;
+      const summary = summarizeSession({ ...normalizeSession(record), learnerState: record.learnerState });
+      made.set(id, summary);
+      if (mode === "readwrite") await putSessionSummary(artifacts, summary);
+    }));
+  });
+  for (let start = 0; start < ids.length; start += SESSION_SUMMARY_GROUP) {
+    const group = ids.slice(start, start + SESSION_SUMMARY_GROUP);
+    try {
+      await repair(group);
+    } catch (error2) {
+      if (group.every((id) => made.has(id))) {
+        log2?.("onhand could not save session summaries", error2);
+        mode = "readonly";
+        continue;
+      }
+      for (const id of group) await repair([id]).catch((failure) => log2?.(`onhand could not read session ${id}`, failure));
+    }
+  }
+  return made;
+}
+async function readStoredSessions(currentSessionId, log2) {
+  if (!canUseIndexedDb()) {
+    const records = await readFallbackSessions();
+    return { ids: Object.keys(records), records: Object.values(records), summaries: [] };
+  }
+  const { ids, summaries, orphans, current } = await withRuntimeStore([SESSION_STORE_NAME, ARTIFACT_STORE_NAME], "readonly", async (store2, transaction) => {
+    const [known, current2] = await Promise.all([
+      readSessionSummaries(store2, transaction.objectStore(ARTIFACT_STORE_NAME)),
+      currentSessionId ? requestToPromise(store2.get(currentSessionId)) : void 0
+    ]);
+    return { ...known, current: current2 };
+  });
+  const made = await repairSessionSummaries(ids.filter((id) => !summaries.has(id)), log2);
+  if (orphans.length) {
+    await withArtifactStore("readwrite", async (store2) => {
+      await Promise.all(orphans.map((id) => requestToPromise(store2.delete(id))));
+    }).catch((error2) => log2?.("onhand could not remove summaries of deleted sessions", error2));
+  }
+  return {
+    ids,
+    records: current ? [current] : [],
+    summaries: ids.map((id) => summaries.get(id) || made.get(id)).filter((summary) => Boolean(summary))
+  };
+}
+async function getSessionRecord(sessionId) {
+  if (canUseIndexedDb()) {
+    return await withRuntimeStore(SESSION_STORE_NAME, "readonly", async (store2) => await requestToPromise(store2.get(sessionId)));
+  }
+  return (await readFallbackSessions())[sessionId];
 }
 async function putSessionRecords(sessions) {
   const records = (Array.isArray(sessions) ? sessions : []).filter((session) => session && typeof session.id === "string" && session.id);
   if (!records.length) return;
+  if (records.some((session) => ![session.turns, session.messages, session.pageActions].every(Array.isArray))) {
+    throw new Error("A conversation without its questions and answers was not saved.");
+  }
   if (canUseIndexedDb()) {
-    await withRuntimeStore(SESSION_STORE_NAME, "readwrite", async (store2) => {
-      await Promise.all(records.map((session) => requestToPromise(store2.put(session))));
+    await withRuntimeStore([SESSION_STORE_NAME, ARTIFACT_STORE_NAME], "readwrite", async (store2, transaction) => {
+      const artifacts = transaction.objectStore(ARTIFACT_STORE_NAME);
+      await Promise.all(records.flatMap((session) => [requestToPromise(store2.put(session)), putSessionSummary(artifacts, summarizeSession(session))]));
     });
     return;
   }
@@ -90934,7 +91171,7 @@ function sessionArtifactReferences(session) {
     ...(Array.isArray(session?.turns) ? session.turns : []).flatMap((turn) => (Array.isArray(turn?.pageActions) ? turn.pageActions : []).map((action) => action?.artifactId))
   ].filter((id) => typeof id === "string" && Boolean(id))));
 }
-async function deleteSessionRecords(sessionIds) {
+async function deleteSessionRecords(sessionIds, inMemory = {}) {
   const ids = new Set((Array.isArray(sessionIds) ? sessionIds : []).map((id) => String(id || "").trim()).filter(Boolean));
   if (!ids.size) return;
   const deletionContext = (sessions) => {
@@ -90947,28 +91184,29 @@ async function deleteSessionRecords(sessionIds) {
   };
   if (canUseIndexedDb()) {
     await withRuntimeStore([SESSION_STORE_NAME, ARTIFACT_STORE_NAME], "readwrite", async (store2, transaction) => {
-      const sessions = await requestToPromise(store2.getAll());
-      const { survivingIds: survivingIds2, retainedArtifacts: retainedArtifacts2, candidateArtifacts: candidateArtifacts2 } = deletionContext(sessions);
       const artifacts2 = transaction.objectStore(ARTIFACT_STORE_NAME);
+      const read = (id) => requestToPromise(store2.get(id));
+      const own = /* @__PURE__ */ new Set();
       for (const sessionId of ids) {
-        await new Promise((resolve, reject) => {
-          const request2 = artifacts2.index("sessionId").openKeyCursor(IDBKeyRange.only(sessionId));
-          request2.onerror = () => reject(request2.error);
-          request2.onsuccess = () => {
-            const cursor = request2.result;
-            if (!cursor) {
-              resolve();
-              return;
-            }
-            candidateArtifacts2.add(String(cursor.primaryKey));
-            cursor.continue();
-          };
-        });
+        for (const key of await requestToPromise(artifacts2.index("sessionId").getAllKeys(IDBKeyRange.only(sessionId)))) {
+          if (key.startsWith(SESSION_SUMMARY_KEY_PREFIX)) await requestToPromise(artifacts2.delete(key));
+          else own.add(key);
+        }
       }
-      await Promise.all([...candidateArtifacts2].filter((id) => !retainedArtifacts2.has(id)).map(async (id) => {
-        const artifact = await requestToPromise(artifacts2.get(id));
-        if (artifact && !survivingIds2.has(artifact.sessionId)) await requestToPromise(artifacts2.delete(id));
-      }));
+      const deleted = (await Promise.all([...ids].map(read))).filter(Boolean);
+      if (own.size || deleted.some((session) => sessionArtifactReferences(session).length)) {
+        const [storedIds, updatedAt] = await Promise.all([requestToPromise(store2.getAllKeys()), readUpdatedAt(store2)]);
+        const others = storedIds.filter((id) => !ids.has(id));
+        const sessions = await Promise.all(others.map((id) => inMemory[id]?.updatedAt && inMemory[id].updatedAt === updatedAt.get(id) ? inMemory[id] : read(id)));
+        const { survivingIds: survivingIds2, retainedArtifacts: retainedArtifacts2, candidateArtifacts: candidateArtifacts2 } = deletionContext([...sessions, ...deleted]);
+        await Promise.all([.../* @__PURE__ */ new Set([...own, ...candidateArtifacts2])].filter((id) => !retainedArtifacts2.has(id)).map(async (id) => {
+          if (!own.has(id)) {
+            const artifact = await requestToPromise(artifacts2.get(id));
+            if (!artifact || survivingIds2.has(artifact.sessionId)) return;
+          }
+          await requestToPromise(artifacts2.delete(id));
+        }));
+      }
       await Promise.all([...ids].map((id) => requestToPromise(store2.delete(id))));
     });
     return;
@@ -94231,12 +94469,13 @@ function openAIDecisionsEndpoint(apiKey) {
 async function postDecisions(endpoint, body, timeoutMs, signal, fetcher = decisionsFetchForTest || fetch) {
   const target = typeof endpoint === "string" ? openAIDecisionsEndpoint(endpoint) : endpoint;
   const timeout = AbortSignal.timeout(timeoutMs);
-  const response = await fetcher(target.url, {
+  const request2 = {
     method: "POST",
     headers: { ...target.headers, "Content-Type": "application/json" },
     body: JSON.stringify(body),
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout
-  });
+  };
+  const response = target.freeTier ? await fetchFreeTierPacked(target.url, request2, fetcher) : await fetcher(target.url, request2);
   if (!response.ok) throw new Error(`Decisions request failed (HTTP ${response.status})`);
   return await response.json();
 }
@@ -94302,7 +94541,7 @@ async function resolveDecisionsEndpoint(settings2) {
   if (settings2.aiProvider === ONHAND_FREE_PROVIDER) {
     try {
       const [baseUrl, token, quotaBypassSecret] = await Promise.all([getFreeTierBaseUrl(), getOrRegisterFreeTierToken(), getFreeTierQuotaBypassSecret()]);
-      return { url: `${baseUrl}/decisions`, headers: { Authorization: `Bearer ${token}`, ...quotaBypassSecret ? { [ONHAND_FREE_QUOTA_BYPASS_HEADER]: quotaBypassSecret } : {} } };
+      return { url: `${baseUrl}/decisions`, headers: { Authorization: `Bearer ${token}`, ...quotaBypassSecret ? { [ONHAND_FREE_QUOTA_BYPASS_HEADER]: quotaBypassSecret } : {} }, freeTier: true };
     } catch {
       return null;
     }
@@ -95260,6 +95499,8 @@ async function renderBrowserContextDetails(host, options = {}) {
       lines.push("Visible text snapshot:");
       lines.push(visibleText);
     }
+    const unfinishedNote = unfinishedPageNote(extracted?.content || visible?.visible);
+    if (unfinishedNote) lines.push(unfinishedNote);
     const visibleControls = formatControlsForModel((visible?.visible || visible)?.controls);
     if (visibleControls) lines.push(visibleControls);
     const readableText = extractReadableContentText(extracted);
@@ -96466,7 +96707,7 @@ ${candidates.join("\n\n") || "No evidence slots were supplied."}`;
       const heading = `Visible text from ${formatCompactTab(tab || visible)}:`;
       const links = `${formatSearchResultLinksForModel(visible.searchResults)}${formatCollapsedSectionLinksForModel(visible.collapsedLinks)}`;
       const controls = formatControlsForModel(visible.controls);
-      return [heading, text || "(No visible text returned.)", controls].filter(Boolean).join("\n") + links;
+      return [heading, text || "(No visible text returned.)", unfinishedPageNote(visible), controls].filter(Boolean).join("\n") + links;
     }
     case "browser_get_visible_region_image": {
       const region = details.region || {};
@@ -96508,15 +96749,16 @@ ${truncateStructuredText(outlineText, 12e3)}
       const frameSource = content.source === "debugger-frame-readable-content" ? `Source frame: ${[content.frameTitle || content.title, content.contextOrigin || content.frameUrl].filter(Boolean).join(" \xB7 ")}.
 ` : "";
       const page = pageReadableExcerptForModel(content, text, startBlock);
+      const unfinished = unfinishedPageNote(content, "\n\n");
       const links = startBlock > 0 ? "" : `${formatSearchResultLinksForModel(content.searchResults)}${formatCollapsedSectionLinksForModel(content.collapsedLinks)}`;
       if (!page.text) {
         return startBlock > 0 && content.pagingSupported ? `${heading}
-${frameSource}(No readable content after block ${startBlock}: this is the end of the page.)` : `${heading}
-${frameSource}${outline || "(No readable content returned.)"}${links}`;
+${frameSource}(No readable content after block ${startBlock}: this is the end of the page.)${unfinished}` : `${heading}
+${frameSource}${outline || "(No readable content returned.)"}${unfinished}${links}`;
       }
       return `${heading}
 ${frameSource}${outline}${startBlock > 0 ? `Readable body excerpt (continuing from block ${startBlock}):` : "Readable body excerpt:"}
-${page.text}${page.note}${links}`;
+${page.text}${page.note}${unfinished}${links}`;
     }
     case "browser_textbook_search": {
       const search = details.search || details || {};
@@ -97992,7 +98234,9 @@ var __browserRuntimeTest = {
   buildCitedSourceRetryPrompt,
   buildRecentConversationContextForTest: buildRecentConversationContext,
   withRuntimeStoreForTest: withRuntimeStore,
+  putSessionRecordsForTest: putSessionRecords,
   deleteSessionRecordsForTest: deleteSessionRecords,
+  summarizeSessionForTest: summarizeSession,
   listBrowserArtifactsForTest: listBrowserArtifacts,
   onhandPdfViewerSourceUrlForTest: onhandPdfViewerSourceUrl,
   buildSessionNotesMarkdownForTest: buildSessionNotesMarkdown,
@@ -98408,6 +98652,8 @@ var __browserRuntimeTest = {
     };
     return selectToolsForPrompt(createTools(host, artifactHooks), prompt, [], learningMode, learnerState, options).map((tool) => tool.name);
   },
+  // Every tool of this version, whatever the prompt and settings (scripts/lib/free-tier-fixed-texts.mjs).
+  allToolsForTest: () => createTools({}, {}),
   missingToolRetryToolNamesForTest: missingToolRetryToolNamesForPrompt,
   findMissingKnownBrowserToolTraceForTest: findMissingKnownBrowserToolTrace,
   findAnsweredOpenLearningCheckForTest(learnerState, prompt) {
@@ -98621,6 +98867,7 @@ function streamOnhandProvider(model2, context, options = {}) {
   const baseOptions = {
     ...telemetryOptions,
     identity: ONHAND_CLIENT_IDENTITY,
+    ...effectiveModel?.provider === ONHAND_FREE_PROVIDER ? { fetch: fetchFreeTierPacked } : {},
     // "short" lets pi-ai pass the session id as the prompt cache key so
     // providers route the loop's repeated prefixes to the same cache
     // shard; tool loops are mostly cache hits.
@@ -99886,6 +100133,7 @@ function redactedEmailAddresses(addresses) {
 function createOnhandBrowserRuntime(host) {
   freeTierAccountHeaderSource = typeof host.getFreeTierAccountHeader === "function" ? host.getFreeTierAccountHeader : null;
   let storePromise = null;
+  const deletedSessions = /* @__PURE__ */ new Set();
   let uiState = null;
   const sidebarHistoryEpoch = crypto.randomUUID();
   let sidebarHistoryRevision = 0;
@@ -100074,47 +100322,21 @@ function createOnhandBrowserRuntime(host) {
       const stored = await chrome.storage.local.get({ [STORAGE_KEY]: null });
       const raw = stored[STORAGE_KEY] || {};
       const rawSettings = raw.settings && typeof raw.settings === "object" ? raw.settings : {};
-      const authMode = normalizeAuthMode(rawSettings.authMode ?? DEFAULT_SETTINGS.authMode);
-      const rawProvider = String(rawSettings.aiProvider || DEFAULT_SETTINGS.aiProvider).trim();
-      const aiProvider = normalizeProviderForAuthMode(
-        rawProvider,
-        authMode
-      );
-      const rawModel = authMode === "api-key" && aiProvider === OPENAI_API_PROVIDER && rawProvider !== OPENAI_API_PROVIDER ? OPENAI_API_MODEL : String(rawSettings.aiModel || DEFAULT_SETTINGS.aiModel);
-      const classifierPreviouslyMigrated = rawSettings.modelLaneClassifierDefaultMigrated === true;
-      const voicePreviouslyMigrated = rawSettings.voiceDefaultsMigrated === true;
-      const settings2 = {
-        ...DEFAULT_SETTINGS,
-        ...rawSettings,
-        learningMode: Boolean(rawSettings.learningMode),
-        realtimeVoiceEnabled: Boolean(rawSettings.realtimeVoiceEnabled),
-        liveDelegation: voicePreviouslyMigrated && rawSettings.liveDelegation === "responses" ? "responses" : "client",
-        liveInterruptionEnabled: Boolean(rawSettings.liveInterruptionEnabled),
-        liveNativeDecisions: rawSettings.liveNativeDecisions !== false,
-        liveResponsesModel: rawSettings.liveResponsesModel === "gpt-5.6-luna" ? "gpt-5.6-luna" : "gpt-5.6-terra",
-        aiProvider,
-        aiModel: normalizeModelForProvider(rawModel, aiProvider, authMode),
-        aiApiKey: typeof rawSettings.aiApiKey === "string" ? rawSettings.aiApiKey : "",
-        aiApiKeys: normalizeApiKeys(rawSettings.aiApiKeys, rawSettings.aiApiKey),
-        authMode,
-        oauthCredentials: normalizeOAuthCredentials(rawSettings.oauthCredentials),
-        diagnosticsEnabled: normalizeDiagnosticsEnabled(rawSettings.diagnosticsEnabled, authMode, aiProvider),
-        diagnosticsClientId: typeof rawSettings.diagnosticsClientId === "string" ? rawSettings.diagnosticsClientId : "",
-        advancedRuntimeInspectionEnabled: RUNTIME_JS_ALLOWED && rawSettings.advancedRuntimeInspectionEnabled !== false,
-        // On by default (see DEFAULT_SETTINGS). Once migrated, a stored false
-        // is an authoritative opt-out (`!== false`); before migration, a
-        // stored false is a legacy artifact of the old default, so adopt the
-        // new default. The marker is always set so the next load is settled.
-        experimentalModelLaneClassifier: classifierPreviouslyMigrated ? rawSettings.experimentalModelLaneClassifier !== false : DEFAULT_SETTINGS.experimentalModelLaneClassifier,
-        modelLaneClassifierDefaultMigrated: true,
-        voiceDefaultsMigrated: true,
-        codexSpeed: normalizeCodexSpeed(rawSettings.codexSpeed, rawSettings.codexFastModeEnabled),
-        followUpSuggestionsEnabled: rawSettings.followUpSuggestionsEnabled !== false
-      };
-      delete settings2.voiceEngine;
+      const settings2 = readStoredSettings(rawSettings);
       const sessions = {};
+      const summaries = {};
       const retiredReadSessionIds = [];
-      for (const record of await getAllSessionRecords()) {
+      let currentSessionId = typeof raw.currentSessionId === "string" ? raw.currentSessionId : "";
+      const { ids: storedIds, records, summaries: storedSummaries } = await readStoredSessions(currentSessionId, (message, error2) => host.log?.(message, error2));
+      for (const summary of storedSummaries) {
+        if (summary.connector?.reads === true) {
+          retiredReadSessionIds.push(summary.id);
+          continue;
+        }
+        if (summary.learnerState) summary.learnerState = normalizeLearnerState(summary.learnerState);
+        summaries[summary.id] = summary;
+      }
+      for (const record of records) {
         if (record?.connector?.reads === true) {
           retiredReadSessionIds.push(String(record.id || ""));
           continue;
@@ -100123,20 +100345,19 @@ function createOnhandBrowserRuntime(host) {
         sessions[session.id] = session;
       }
       if (retiredReadSessionIds.length) {
-        await deleteSessionRecords(retiredReadSessionIds).catch((error2) => host.log?.("onhand could not remove a retired read list", error2));
+        await deleteSessionRecords(retiredReadSessionIds, { ...summaries, ...sessions }).catch((error2) => host.log?.("onhand could not remove a retired read list", error2));
       }
       const legacySessions = raw.sessions && typeof raw.sessions === "object" ? raw.sessions : null;
       const migratedSessions = [];
       if (legacySessions) {
         for (const legacy of Object.values(legacySessions)) {
           const session = normalizeSession(legacy);
-          if (!sessions[session.id]) {
+          if (!storedIds.includes(session.id) && !sessions[session.id]) {
             sessions[session.id] = session;
             migratedSessions.push(session);
           }
         }
       }
-      let currentSessionId = typeof raw.currentSessionId === "string" ? raw.currentSessionId : "";
       let createdSession = null;
       if (!currentSessionId || !sessions[currentSessionId]) {
         const session = createSession();
@@ -100153,7 +100374,7 @@ function createOnhandBrowserRuntime(host) {
       } catch (error2) {
         host.log?.("onhand session storage migration failed", error2);
       }
-      if (!classifierPreviouslyMigrated || !voicePreviouslyMigrated) {
+      if (rawSettings.modelLaneClassifierDefaultMigrated !== true || rawSettings.voiceDefaultsMigrated !== true) {
         try {
           const currentStored = (await chrome.storage.local.get({ [STORAGE_KEY]: {} }))[STORAGE_KEY] || {};
           await chrome.storage.local.set({ [STORAGE_KEY]: { ...currentStored, settings: settings2, currentSessionId } });
@@ -100161,7 +100382,7 @@ function createOnhandBrowserRuntime(host) {
           host.log?.("onhand classifier default migration failed", error2);
         }
       }
-      return { settings: settings2, sessions, currentSessionId };
+      return { settings: settings2, sessions, summaries, currentSessionId };
     })();
     const loading = storePromise;
     try {
@@ -100171,13 +100392,18 @@ function createOnhandBrowserRuntime(host) {
       throw error2;
     }
   }
+  async function loadSettings() {
+    if (storePromise) return await storePromise;
+    const raw = (await chrome.storage.local.get({ [STORAGE_KEY]: null }))[STORAGE_KEY];
+    if (raw?.sessions || raw?.settings?.modelLaneClassifierDefaultMigrated !== true || raw.settings.voiceDefaultsMigrated !== true) return await loadStore();
+    return { settings: readStoredSettings(raw.settings), currentSessionId: String(raw.currentSessionId || "") };
+  }
   async function saveStore(store2, changed) {
     persistedStateRevision += 1;
     invalidateDueReviewCache();
-    storePromise = Promise.resolve(store2);
     try {
       await putSessionRecords(changed?.sessions || []);
-      await deleteSessionRecords(changed?.deletedSessionIds || []);
+      await deleteSessionRecords(changed?.deletedSessionIds || [], { ...store2.summaries, ...store2.sessions });
       await chrome.storage.local.set({ [STORAGE_KEY]: { settings: store2.settings, currentSessionId: store2.currentSessionId } });
     } catch (error2) {
       host.log?.("onhand store save failed", error2);
@@ -100636,8 +100862,7 @@ function createOnhandBrowserRuntime(host) {
       const queue = await readDiagnosticsQueue();
       if (!queue.events.length) return { sent: 0, waiting: 0 };
       await firefoxTechnicalDataConsentReady;
-      const store2 = await loadStore();
-      if (!diagnosticsSharingAllowed(store2.settings)) {
+      if (!diagnosticsSharingAllowed((await loadSettings()).settings)) {
         await writeDiagnosticsQueue({ events: [], failures: 0, retryAt: 0 });
         return { sent: 0, waiting: 0 };
       }
@@ -100675,15 +100900,14 @@ function createOnhandBrowserRuntime(host) {
     if (!ONHAND_DIAGNOSTICS_EVENT_NAMES.has(name)) return false;
     if (name === "feature_used" && !ONHAND_FEATURE_NAMES.has(String(data.result || ""))) return false;
     await firefoxTechnicalDataConsentReady;
-    const store2 = await loadStore();
-    const settings2 = store2.settings;
+    const { settings: settings2, currentSessionId: openSessionId } = await loadSettings();
     if (!diagnosticsSharingAllowed(settings2)) return false;
-    const clientId = await ensureDiagnosticsClientId(store2);
+    const clientId = settings2.diagnosticsClientId || await ensureDiagnosticsClientId(await loadStore());
     const baseUrl = await getFreeTierBaseUrl();
     const manifest = chrome.runtime?.getManifest?.() || {};
     const freeTierBypassActive = settings2.aiProvider === ONHAND_FREE_PROVIDER && Boolean(await getFreeTierQuotaBypassSecret().catch(() => ""));
     const currentTurnId = data.turn_id ?? data.turnId ?? activeRequest?.id ?? "";
-    const currentSessionId = data.session_id ?? data.sessionId ?? store2.currentSessionId ?? "";
+    const currentSessionId = data.session_id ?? data.sessionId ?? openSessionId;
     const requestSource = compactTelemetryValue(activeRequest?.source || "", 32);
     const telemetrySource = data.source || (requestSource && requestSource !== "sidebar" ? `extension-${requestSource}` : freeTierBypassActive ? "extension-free-tier-bypass" : "extension");
     const payload = {
@@ -100711,16 +100935,35 @@ function createOnhandBrowserRuntime(host) {
     const store2 = await loadStore();
     return store2.sessions[store2.currentSessionId];
   }
+  function knownSessions(store2) {
+    return Object.keys({ ...store2.summaries, ...store2.sessions }).map((id) => store2.sessions[id] || store2.summaries[id]);
+  }
+  const isSessionSummary = (session) => "listItem" in session;
+  async function readWholeSession(store2, sessionId) {
+    if (!sessionId || store2.sessions[sessionId]) return store2.sessions[sessionId] || null;
+    const record = await getSessionRecord(sessionId);
+    return record && record.connector?.reads !== true ? normalizeSession(record) : null;
+  }
   async function ensureSessionLoaded(store2, sessionId) {
     if (!sessionId || store2.sessions[sessionId]) return;
     try {
-      for (const record of await getAllSessionRecords()) {
-        if (record?.connector?.reads === true) continue;
-        const session = normalizeSession(record);
-        if (!store2.sessions[session.id]) store2.sessions[session.id] = session;
-      }
+      const session = await readWholeSession(store2, sessionId);
+      if (store2.sessions[sessionId] || deletedSessions.has(sessionId)) return;
+      if (session) store2.sessions[sessionId] = session;
+      else delete store2.summaries[sessionId];
     } catch (error2) {
       host.log?.("onhand session reload failed", error2);
+      if (store2.summaries[sessionId]) throw error2;
+    }
+  }
+  async function* readMatchingSessions(store2, matches) {
+    for (const known of knownSessions(store2)) {
+      if (!isSessionSummary(known)) {
+        yield known;
+      } else if (matches(known)) {
+        const session = await readWholeSession(store2, known.id).catch((error2) => host.log?.("onhand session read failed", error2));
+        if (session) yield session;
+      }
     }
   }
   async function replaceCurrentSession(session) {
@@ -101049,10 +101292,15 @@ function createOnhandBrowserRuntime(host) {
     return CONNECTOR_CHAT_CODE_PATTERN.test(code) ? code : "";
   };
   const newConnectorChatCode = () => Array.from(crypto.getRandomValues(new Uint8Array(8)), (value) => CONNECTOR_CHAT_CODE_ALPHABET[value % CONNECTOR_CHAT_CODE_ALPHABET.length]).join("");
-  function findConnectorSession(store2, call) {
-    const sessions = Object.values(store2.sessions).filter((candidate) => candidate?.connector);
-    if (call.chat) return sessions.find((candidate) => candidate.connector.chat === call.chat) || null;
-    const latest = sessions.filter((candidate) => candidate.connector.client === call.client).sort((left, right) => String(right.updatedAt || "").localeCompare(String(left.updatedAt || "")))[0];
+  async function findConnectorSession(store2, call) {
+    const sessions = knownSessions(store2).filter((candidate) => candidate.connector);
+    const known = call.chat ? sessions.find((candidate) => candidate.connector.chat === call.chat) : sessions.filter((candidate) => candidate.connector.client === call.client).sort((left, right) => String(right.updatedAt || "").localeCompare(String(left.updatedAt || "")))[0];
+    if (known && isSessionSummary(known)) {
+      await ensureSessionLoaded(store2, known.id);
+      return await findConnectorSession(store2, call);
+    }
+    const latest = known || null;
+    if (call.chat) return latest;
     const last = latest?.turns[latest.turns.length - 1];
     const sameAnswer = last && typeof last.connectorOrigin === "string" && Date.now() - (Date.parse(last.createdAt) || 0) < CONNECTOR_TURN_WINDOW_MS && (!call.question || !last.userPrompt || last.userPrompt === call.question);
     return sameAnswer ? latest : null;
@@ -101150,7 +101398,7 @@ function createOnhandBrowserRuntime(host) {
       const client = compactActionText(input.client).slice(0, 40) || CONNECTOR_GENERIC_CLIENT;
       const question = truncate2(compactActionText(input.question), 200);
       const given = cleanConnectorChatCode(input.chat);
-      const session = findConnectorSession(await loadStore(), { client, chat: given, question });
+      const session = await findConnectorSession(await loadStore(), { client, chat: given, question });
       let chat = session?.connector?.chat || given;
       if (!chat) {
         const opening = connectorOpeningCode;
@@ -101485,7 +101733,7 @@ function createOnhandBrowserRuntime(host) {
       const store2 = await loadStore();
       const now = Date.now();
       const age = (iso) => now - (Date.parse(iso) || 0);
-      let session = findConnectorSession(store2, { client, chat: given, question });
+      let session = await findConnectorSession(store2, { client, chat: given, question });
       const chat = session?.connector?.chat || given || newConnectorChatCode();
       const firstPage = compactActionText(placed[0].highlight.title) || compactActionText(placed[0].highlight.url);
       if (!session) {
@@ -101682,6 +101930,7 @@ function createOnhandBrowserRuntime(host) {
       const suggestion = parseFollowUpSuggestion(raw, turn.userPrompt);
       if (!suggestion) return;
       const store2 = await loadStore();
+      await ensureSessionLoaded(store2, sessionId);
       const session = store2.sessions[sessionId];
       if (!session?.turns?.some((entry) => entry.id === turn.id)) return;
       session.turns = session.turns.map((entry) => entry.id === turn.id ? { ...entry, suggestedFollowUp: suggestion } : entry);
@@ -103125,8 +103374,7 @@ ${notice}` : text;
     }
   }
   async function getPublicSettings() {
-    const store2 = await loadStore();
-    return buildPublicSettings(store2.settings);
+    return buildPublicSettings((await loadSettings()).settings);
   }
   async function getDueReviews(params = {}, useCache = false) {
     const store2 = await loadStore();
@@ -103139,7 +103387,7 @@ ${notice}` : text;
       } catch {
       }
     }
-    const compute = async () => computeDueReviews(Object.values(store2.sessions), {
+    const compute = async () => computeDueReviews(knownSessions(store2), {
       now: params?.now,
       limit: params?.limit,
       activeUrl,
@@ -105110,10 +105358,14 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
     async sendQueuedDiagnostics() {
       return await sendQueuedDiagnostics();
     },
+    // The panel's messages and its list of sessions wait for this. Read when
+    // the background starts, it is there before the panel is opened.
+    async prepareSessions() {
+      await loadStore();
+    },
     async startErrorReporting() {
       await firefoxTechnicalDataConsentReady;
-      const store2 = await loadStore();
-      syncSentryDiagnostics(store2.settings);
+      syncSentryDiagnostics((await loadSettings()).settings);
       return { enabled: sentryEventsAllowed() };
     },
     async captureRuntimeException(request2 = {}) {
@@ -105429,12 +105681,12 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
     },
     async listSessions(limit3) {
       const store2 = await loadStore();
-      const sortedSessions = Object.values(store2.sessions).sort(
-        (left, right) => String(right.updatedAt || "").localeCompare(String(left.updatedAt || ""))
-      );
+      const sortedSessions = knownSessions(store2).sort((left, right) => String(right.updatedAt || "").localeCompare(String(left.updatedAt || "")));
       const normalizedLimit = typeof limit3 === "number" && Number.isFinite(limit3) && limit3 > 0 ? Math.floor(limit3) : 0;
       const listedSessions = normalizedLimit ? sortedSessions.slice(0, normalizedLimit) : sortedSessions;
-      const sessions = listedSessions.map((session) => buildSessionListItem(session, store2.currentSessionId));
+      const sessions = listedSessions.map(
+        (session) => isSessionSummary(session) ? { ...session.listItem, isCurrent: session.id === store2.currentSessionId } : buildSessionListItem(session, store2.currentSessionId)
+      );
       return {
         currentSession: buildSessionState(store2.sessions[store2.currentSessionId]),
         sessions,
@@ -105445,8 +105697,7 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
     async getSessionReplay(sessionId) {
       const store2 = await loadStore();
       const targetSessionId = String(sessionId || store2.currentSessionId || "").trim();
-      await ensureSessionLoaded(store2, targetSessionId);
-      const session = store2.sessions[targetSessionId];
+      const session = await readWholeSession(store2, targetSessionId);
       if (!session) throw new Error("Session not found.");
       const artifactIds = Array.isArray(session.artifactIds) ? session.artifactIds : [];
       const artifacts = [];
@@ -105469,8 +105720,7 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
     async exportSessionNotes(sessionId) {
       const store2 = await loadStore();
       const targetSessionId = String(sessionId || store2.currentSessionId || "").trim();
-      await ensureSessionLoaded(store2, targetSessionId);
-      const session = store2.sessions[targetSessionId];
+      const session = await readWholeSession(store2, targetSessionId);
       if (!session) throw new Error("Session not found.");
       return buildSessionNotesMarkdown(session);
     },
@@ -105525,25 +105775,33 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
     async deleteSession(sessionId, options = {}) {
       return await runSessionTransition(async () => {
         if (activeRequest) throw new Error("Wait for the current Onhand reply to finish before deleting a session.");
-        const loadedStore = await loadStore();
-        const store2 = { ...loadedStore, sessions: { ...loadedStore.sessions } };
+        const store2 = await loadStore();
         const targetSessionId = String(sessionId || store2.currentSessionId || "").trim();
-        await ensureSessionLoaded(store2, targetSessionId);
-        const targetSession = store2.sessions[targetSessionId];
-        if (!targetSession) throw new Error("Session not found.");
+        if (!store2.summaries[targetSessionId]) await ensureSessionLoaded(store2, targetSessionId);
+        if (!store2.sessions[targetSessionId] && !store2.summaries[targetSessionId]) throw new Error("Session not found.");
         const wasCurrentSession = targetSessionId === store2.currentSessionId;
         if (wasCurrentSession) {
           const targetWindowId = typeof options?.targetWindowId === "number" && Number.isFinite(options.targetWindowId) ? options.targetWindowId : void 0;
           await clearActivePageAnnotations(targetWindowId);
         }
-        delete store2.sessions[targetSessionId];
-        let currentSession = store2.sessions[store2.currentSessionId];
-        if (wasCurrentSession || !currentSession) {
-          currentSession = Object.values(store2.sessions).sort((left, right) => String(right.updatedAt || "").localeCompare(String(left.updatedAt || "")))[0];
-          if (!currentSession) {
-            currentSession = createSession();
-            store2.sessions[currentSession.id] = currentSession;
+        let currentSession = wasCurrentSession ? void 0 : store2.sessions[store2.currentSessionId];
+        const openNext = !currentSession;
+        let created;
+        if (openNext) {
+          const others = knownSessions(store2).filter((session) => session.id !== targetSessionId).sort((left, right) => String(right.updatedAt || "").localeCompare(String(left.updatedAt || "")));
+          for (const { id } of others) {
+            await ensureSessionLoaded(store2, id).catch(() => {
+            });
+            currentSession = store2.sessions[id];
+            if (currentSession) break;
           }
+          if (!currentSession) currentSession = created = createSession();
+        }
+        const before = { session: store2.sessions[targetSessionId], summary: store2.summaries[targetSessionId], currentSessionId: store2.currentSessionId };
+        deletedSessions.add(targetSessionId);
+        delete store2.sessions[targetSessionId];
+        delete store2.summaries[targetSessionId];
+        if (openNext && currentSession) {
           currentSession.learnerState = setLearnerStateMode(currentSession.learnerState, store2.settings.learningMode ? "learning" : "answer");
           store2.sessions[currentSession.id] = currentSession;
           store2.currentSessionId = currentSession.id;
@@ -105551,7 +105809,15 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
         try {
           await saveStore(store2, { sessions: currentSession ? [currentSession] : [], deletedSessionIds: [targetSessionId] });
         } catch (error2) {
-          storePromise = null;
+          const isStored = await getSessionRecord(targetSessionId).then(Boolean, () => true);
+          const createdIsStored = created && await getSessionRecord(created.id).then(Boolean, () => false);
+          if (isStored) {
+            deletedSessions.delete(targetSessionId);
+            if (before.session) store2.sessions[targetSessionId] ||= before.session;
+            if (before.summary) store2.summaries[targetSessionId] = before.summary;
+            if (openNext && store2.currentSessionId === currentSession?.id) store2.currentSessionId = before.currentSessionId;
+            if (created && !createdIsStored) delete store2.sessions[created.id];
+          }
           uiState = null;
           throw error2;
         }
@@ -106264,7 +106530,7 @@ Mark and answer from this text. Call browser_extract_content again only to conti
       let recoveredPdfAnchor = null;
       if (!matchedText && annotationId) {
         const store2 = await loadStore();
-        for (const session of Object.values(store2.sessions)) {
+        for await (const session of readMatchingSessions(store2, (summary) => summary.markIds.includes(annotationId))) {
           const action = collectSessionPageActions(session).find(
             (candidate) => compactActionText(candidate?.annotationId) === annotationId || actionKeySuffix(candidate, "highlight:") === annotationId || actionKeySuffix(candidate, "note:") === annotationId
           );
@@ -106285,7 +106551,7 @@ Mark and answer from this text. Call browser_extract_content again only to conti
           const store2 = await loadStore();
           let best = null;
           const sameUrl = url.split("#")[0];
-          for (const session of Object.values(store2.sessions)) {
+          for await (const session of readMatchingSessions(store2, (summary) => summary.markUrls.includes(sameUrl))) {
             const actions = collectSessionPageActions(session);
             for (const action of actions) {
               if (compactActionText(action.url).split("#")[0] !== sameUrl) continue;
