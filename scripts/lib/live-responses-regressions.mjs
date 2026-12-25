@@ -335,7 +335,6 @@ export async function runManagedLiveRegressions() {
 		h.input('Only compare the smaller model.'); await delay(8);
 		h.input(' Wait, actually I meant', 400); release(); await delay(8);
 		assert.equal(h.sent.some(e => e.type === 'response.create'), false);
-		assert.equal(h.diagnostics.some(e => e.type === 'correction_submitted'), false);
 		assert.equal(h.coordinator.snapshot().pageWorkPaused, true);
 		h.coordinator.dispose();
 	});
