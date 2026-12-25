@@ -4540,11 +4540,11 @@ async function evaluateExpressionViaScripting(executeScript, tabId, expression, 
 
 // The browser holds an injected script back until the page has fired
 // DOMContentLoaded. A page whose HTML is still arriving has not, nor has one
-// waiting for a script of its own that no server answers, and one that was
-// stopped or whose connection broke off never will, though its tab reads
-// "complete". The reader sees such a page and asks about it, and every command
-// waited out its own limit, one after another: the model was first asked after
-// 37 s. Scripts go into such a page at once, when it has had
+// waiting for a script of its own that no server answers, and one whose
+// connection broke off in the middle of the HTML never will, though its tab
+// reads "complete". The reader sees such a page and asks about it, and every
+// command waited out its own limit, one after another: the model was first
+// asked after 37 s. Scripts go into such a page at once, when it has had
 // PAGE_ARRIVAL_PATIENCE_MS to finish and has text to read. Any other page gets
 // them when it always did.
 const PAGE_ARRIVAL_PATIENCE_MS = 2000;

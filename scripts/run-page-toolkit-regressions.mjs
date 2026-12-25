@@ -7144,7 +7144,7 @@ async function assertPagesStillArrivingCanBeRead() {
 
 	// HTML that never ends, a connection that broke off in the middle of it
 	// (the tab then reads "complete"), a deferred script no server answers, and a
-	// page that was stopped or is being left half way.
+	// page that is being left half way.
 	for (const shape of [{ age: 5000 }, { age: 5000, status: "complete" }, { age: 5000, readyState: "interactive" }, { age: 5000, readyState: "complete" }]) {
 		const tab = makeTab(shape);
 		const { ms } = await took(() => sixCommands(tab));
