@@ -348,7 +348,6 @@ function quietCard(model) {
 
 function uninstallCard(model) {
 	if (!model.uninstallFeedback.length) return card("Uninstall survey", empty("No answers in this range."));
-	// The last column is the address someone left to be written back to.
 	return card("Uninstall survey", table([
 		{ label: "When" }, { label: "Reason" }, { label: "About them" }, { label: "Comment" }, { label: "Write back to" },
 	], model.uninstallFeedback.map((answer) => [

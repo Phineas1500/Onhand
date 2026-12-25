@@ -58,7 +58,6 @@ const DEFAULT_NEW_DEVICE_COST_SHARE = 1;
 const DEFAULT_REGISTRATIONS_OTHER_CLIENTS_PER_DAY = 3;
 const DEFAULT_TURN_MODEL_CALL_CAP = 50;
 const DEFAULT_HEAVY_TURN_MODEL_CALLS = 10;
-// Warning threshold remains independently configurable from model pricing.
 const DEFAULT_HEAVY_TURN_COST_USD = 0.01;
 const DEFAULT_HEAVY_TURN_TOKENS = 100_000;
 const ERROR_REPORT_TTL_SECONDS = 60 * 60 * 24 * 90;
@@ -1411,9 +1410,7 @@ function telemetryData(payload) {
 		errorCode: compactString(data.error_kind || data.error_code, 80),
 		turnId: compactIdentifier(data.turn_id || data.turnId, 80),
 		sessionId: compactIdentifier(data.session_id || data.sessionId, 80),
-		status: finiteNumber(data.status),
 		durationMs: finiteNumber(data.duration_ms),
-		bodyBytes: finiteNumber(data.body_bytes),
 		actionCount: finiteNumber(data.action_count),
 		artifactCount: finiteNumber(data.artifact_count),
 		toolStepCount: telemetryToolStepCount(data),

@@ -46,9 +46,7 @@
         --rm-love: #b4637a;
         --rm-pine: #286983;
         --rm-foam: #56949f;
-        --rm-iris: #907aa9;
         --rm-gold: #ea9d34;
-        --rm-rose: #d6817d;
         --rm-font-serif: "New York", "Iowan Old Style", Charter, Georgia, serif;
         --rm-font-mono: "Ioskeley Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
       }
@@ -67,9 +65,7 @@
           --rm-love: #eb6f92;
           --rm-pine: #31748f;
           --rm-foam: #9ccfd8;
-          --rm-iris: #c4a7e7;
           --rm-gold: #f6c177;
-          --rm-rose: #ebbcba;
         }
       }
 
@@ -86,9 +82,7 @@
         --rm-love: #eb6f92;
         --rm-pine: #31748f;
         --rm-foam: #9ccfd8;
-        --rm-iris: #c4a7e7;
         --rm-gold: #f6c177;
-        --rm-rose: #ebbcba;
       }
 
       * {
@@ -210,19 +204,6 @@
         margin-top: 6px;
       }
 
-      .inline-grid {
-        display: grid;
-        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-        gap: 12px;
-      }
-
-      .row {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 8px;
-        margin-top: 16px;
-      }
-
       .toggle-row {
         display: flex;
         align-items: center;
@@ -337,17 +318,9 @@
         font: 11px/1.5 var(--rm-font-mono);
       }
 
-      .ok {
-        color: var(--rm-foam);
-      }
-
       .warn,
       p.help.warn {
         color: var(--rm-gold);
-      }
-
-      .error {
-        color: var(--rm-love);
       }
 
       #capabilityStatus {
@@ -406,10 +379,6 @@
 
       .panel {
         margin-top: 12px;
-      }
-
-      .panel > p.help:first-child {
-        margin-top: 0;
       }
 
       .account-row {
@@ -529,11 +498,6 @@
         background: var(--rm-love);
       }
 
-      @media (max-width: 640px) {
-        .inline-grid {
-          grid-template-columns: 1fr;
-        }
-      }
     </style>
   </head>
   <body>
