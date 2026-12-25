@@ -57,7 +57,7 @@ export async function runSlowPdfRegressions({ installChromeStorageStub, createRe
 	try {
 		const [first, second] = await run({ viewerReady: { ok: false, error: ARRIVING }, questions: 2 });
 		assert.match(first.told, /Onhand already tried to open the PDF the user is on, before this step\. The PDF has not finished downloading \(8\.1 of 25\.0 MB so far\)\. It goes on loading in tabId 11\./, "the model hears it before its first step");
-		assert.match(first.told, /It has not failed, it has only not arrived yet\.[\s\S]*Tell the user how much has arrived/);
+		assert.match(first.told, /It has not failed, it has only not arrived yet\.[\s\S]*Tell the user that it is still downloading, and how much has arrived/);
 		assert.doesNotMatch(first.told, /Onhand already opened this PDF/, "and is not told the opposite as well");
 		assert.ok(first.labels.includes("PDF still downloading"), `the reader sees the step for what it is: ${first.labels}`);
 		assert.ok(!first.labels.includes("PDF viewer failed"));

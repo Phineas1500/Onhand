@@ -9834,7 +9834,7 @@ const PDF_NOT_ARRIVING_PATTERN = /PDF has not finished downloading \([^)]*\bnoth
 
 function pdfStillDownloadingText(message: string, tabId: unknown, pdfUrl: unknown = "") {
 	const arriving = !PDF_NOT_ARRIVING_PATTERN.test(message);
-	return `${message}${tabId ? ` It ${arriving ? "goes on loading" : "is being loaded"} in tabId ${tabId}.` : ""}${pdfUrl ? `\nPDF source: ${pdfUrl}` : ""}\n${arriving ? "It has not failed, it has only not arrived yet." : "It may still arrive, or the viewer may soon give up on it."} Nothing in it can be read, searched or marked until then: do not call PDF tools on it or open it again this turn. Tell the user ${arriving ? "how much has arrived" : "that it is not arriving"}, and to ask again once the viewer shows it.`;
+	return `${message}${tabId ? ` It ${arriving ? "goes on loading" : "is being loaded"} in tabId ${tabId}.` : ""}${pdfUrl ? `\nPDF source: ${pdfUrl}` : ""}\n${arriving ? "It has not failed, it has only not arrived yet." : "It may still arrive, or the viewer may soon give up on it."} Nothing in it can be read, searched or marked until then: do not call PDF tools on it or open it again this turn. Tell the user ${arriving ? "that it is still downloading, and how much has arrived if that is known" : "that it is not arriving"}, and to ask again once the viewer shows it.`;
 }
 
 // Onhand's own open step put the viewer up, but the PDF is not in it: still

@@ -89,11 +89,11 @@ export async function runHighlightRefusalRegressions({ installChromeStorageStub 
 	assert.equal(test.buildUnloadedPdfTabContextForTest(undefined), "");
 	// The viewer is up but the PDF is not in it. The words are the ones the
 	// open step and the viewer's own tools use.
-	const arriving = `The PDF ${/function unfinishedPdfDownloadMessage[\s\S]{0,400}`The PDF ([a-z ]+)\(/.exec(backgroundSource)?.[1]}(8.1 of 25.0 MB so far).`;
+	const arriving = `The PDF ${/function unfinishedPdfDownloadMessage[\s\S]{0,800}`The PDF ([a-z ]+)\(/.exec(backgroundSource)?.[1]}(8.1 of 25.0 MB so far).`;
 	const handoff = (viewerReady) => ({ tab: { id: 41, title: "slow.pdf", url: "https://papers.example/slow.pdf" }, pdfUrl: "https://papers.example/slow.pdf", viewerReady });
 	const stillArriving = test.buildUnloadedPdfViewerContextForTest(handoff({ ok: false, error: arriving }));
 	assert.match(stillArriving, /The PDF has not finished downloading \(8\.1 of 25\.0 MB so far\)\. It goes on loading in tabId 41\./, "the model is told how much of the PDF is here");
-	assert.match(stillArriving, /It has not failed[\s\S]*do not call PDF tools on it or open it again this turn\. Tell the user how much has arrived/);
+	assert.match(stillArriving, /It has not failed[\s\S]*do not call PDF tools on it or open it again this turn\. Tell the user that it is still downloading, and how much has arrived/);
 	assert.doesNotMatch(stillArriving, /failed to load|could not be loaded|scan/, "and not that it failed");
 	const didNotLoad = test.buildUnloadedPdfViewerContextForTest(handoff({ ok: false, error: "Onhand PDF viewer failed to load the PDF: Timed out loading the PDF." }));
 	assert.match(didNotLoad, /failed to load the PDF: Onhand PDF viewer failed to load the PDF: Timed out loading the PDF\.[\s\S]*Do not claim the viewer opened successfully/);

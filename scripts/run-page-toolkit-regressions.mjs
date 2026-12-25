@@ -7901,7 +7901,8 @@ async function assertViewerWaitsForASlowSite() {
 		const silent = build((now) => ({ ready: false, download: { progress: "", quietMs: now, restMs: null } }));
 		await assert.rejects(() => silent.wait(7, 15000, pdf), /^Error: The PDF has not finished downloading \(nothing of it has arrived yet\)\.$/);
 		assert.equal(silent.elapsed(), 15000, "a PDF of which nothing comes gets the usual wait");
-		await assert.rejects(() => build(() => ({ ready: false, fetchingFromSite: true })).wait(7, 15000, pdf), /\(nothing of it has arrived yet\)/);
+		const throughTheTab = () => ({ ready: false, fetchingFromSite: true });
+		await assert.rejects(() => build(throughTheTab).wait(7, 15000, pdf), /^Error: The PDF has not finished downloading \(its site is slow to send it\)\.$/);
 
 		// One answer, several PDFs: what it waits for those that don't come adds up.
 		const unknown = arriving(1, { sized: false });
@@ -7915,6 +7916,8 @@ async function assertViewerWaitsForASlowSite() {
 		assert.deepEqual(await answer.next(arriving(3), pdfWait), [8, false], "70 s in all");
 		assert.deepEqual(await answer.next(arriving(3), pdfWait), [5, false], "and after that a moment each");
 		assert.deepEqual(await answer.next(arriving(6), pdfWait), [14, true], "but a PDF that the usual wait is enough for still gets it");
+		assert.deepEqual(await answer.next(throughTheTab, { spentMs: 40000 }), [30, false], "a PDF that comes through its tab counts as well");
+		assert.deepEqual(await answer.next(throughTheTab, pdfWait), [15, false]);
 		assert.deepEqual(await answer.next(unknown, { spentMs: 0 }), [30, false], "the next answer starts anew");
 		assert.deepEqual([await answer.next(unknown), await answer.next(unknown)], [[30, false], [30, false]], "opened outside an answer, nothing is counted");
 		const stop = new AbortController();

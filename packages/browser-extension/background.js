@@ -13478,7 +13478,7 @@ async function readOnhandPdfViewerTabStatus(tabId, pdfUrl = "") {
 // spentMs: what the answer has already waited for PDFs that did not arrive.
 function onhandPdfViewerDeadline(deadline, startedAt, timeoutMs, status, spentMs = 0) {
 	// The file is still coming from a site that is slow to send it.
-	if (status?.fetchingFromSite) return Math.max(deadline, startedAt + ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS);
+	if (status?.fetchingFromSite) return Math.max(deadline, startedAt + ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS - spentMs);
 	const download = status?.download;
 	if (!download?.progress) return deadline;
 	const sizeKnown = typeof download.restMs === "number";
@@ -13491,8 +13491,10 @@ function onhandPdfViewerDeadline(deadline, startedAt, timeoutMs, status, spentMs
 
 function unfinishedPdfDownloadMessage(status) {
 	const download = status?.download;
-	if (!download && !status?.fetchingFromSite) return "";
-	if (!download?.progress) return "The PDF has not finished downloading (nothing of it has arrived yet).";
+	// How much of it the tab has, the viewer can't tell.
+	if (status?.fetchingFromSite) return "The PDF has not finished downloading (its site is slow to send it).";
+	if (!download) return "";
+	if (!download.progress) return "The PDF has not finished downloading (nothing of it has arrived yet).";
 	const stalled = download.quietMs >= ONHAND_PDF_VIEWER_QUIET_DOWNLOAD_MS / 2 ? `, and nothing more for ${Math.round(download.quietMs / 1000)} seconds` : "";
 	return `The PDF has not finished downloading (${download.progress} so far${stalled}).`;
 }
