@@ -29,12 +29,24 @@ jobs:
           api() { gh api "repos/$GITHUB_REPOSITORY/$1" --jq "$2"; }
           skip=false
           tree=$(api "git/commits/$GITHUB_SHA" .tree.sha)
-          for head in $(api "commits/$GITHUB_SHA/pulls" ".[] | select(.merge_commit_sha == \"$GITHUB_SHA\") | .head.sha"); do
+          for pull in $(api "commits/$GITHUB_SHA/pulls" ".[] | select(.merge_commit_sha == \"$GITHUB_SHA\") | \"\(.number):\(.head.sha)\""); do
+            number=${pull%%:*} head=${pull#*:}
             [ "$(api "git/commits/$head" .tree.sha)" = "$tree" ] || continue
+            # The checks run on the pull request merged into its base. With
+            # another base than main, those were not these files.
+            moved=$(gh api graphql -F number="$number" -f owner="${GITHUB_REPOSITORY%/*}" -f name="${GITHUB_REPOSITORY#*/}" --jq '.data.repository.pullRequest.timelineItems.nodes | length' -f query='
+              query($owner: String!, $name: String!, $number: Int!) {
+                repository(owner: $owner, name: $name) {
+                  pullRequest(number: $number) {
+                    timelineItems(first: 1, itemTypes: [BASE_REF_CHANGED_EVENT, AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT]) { nodes { __typename } }
+                  }
+                }
+              }')
+            [ "$moved" = 0 ] || continue
             passed=$(api "actions/workflows/browser-runtime.yml/runs?event=pull_request&status=success&head_sha=$head" .total_count)
             if [ "$passed" -gt 0 ]; then
               skip=true
-              echo "Pull request commit $head has the same files and passed."
+              echo "Pull request $number has the same files and passed."
             fi
           done
           echo "skip=$skip" | tee -a "$GITHUB_OUTPUT"
