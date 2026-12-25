@@ -49,7 +49,7 @@ let sequence = 0;
 let looking = false;
 let pause = null;
 let restingLooks = 0;
-let digestsUnderWay = 0;
+let offThreadWork = 0;
 const waiting = new Map();
 
 const time = () => (realSince === null ? clock : clock + realPerformanceNow() - realSince);
@@ -86,7 +86,7 @@ function nextTimer() {
 	return next;
 }
 
-const isResting = () => digestsUnderWay === 0 && process.getActiveResourcesInfo().every((kind) => RESTING.has(kind));
+const isResting = () => offThreadWork === 0 && process.getActiveResourcesInfo().every((kind) => RESTING.has(kind));
 
 function endPause() {
 	if (!pause) return;
@@ -163,6 +163,13 @@ export async function inRealTime(run) {
 	}
 }
 
+// Moves the clock on by itself, for a check that has to tell apart what happened
+// before this moment and after it: running code takes no time on this clock.
+export function passTime(ms) {
+	if (enabled) { clock += ms; return; }
+	for (const until = realNow() + ms; realNow() < until;);
+}
+
 if (enabled) {
 	globalThis.__onhandIdleTimeSkipped = true;
 	const setTimer = (repeats) => (callback, delay, ...args) => {
@@ -188,15 +195,31 @@ if (enabled) {
 		return controller.signal;
 	};
 	// Digests and the like run on another thread, which Node does not list as open work.
+	const offThread = (result) => {
+		if (typeof result?.finally !== "function") return result;
+		offThreadWork += 1;
+		return result.finally(() => { offThreadWork -= 1; });
+	};
 	const subtle = globalThis.crypto?.subtle;
 	for (const name of subtle ? Object.getOwnPropertyNames(Object.getPrototypeOf(subtle)) : []) {
 		if (name === "constructor" || typeof subtle[name] !== "function") continue;
 		const run = subtle[name].bind(subtle);
-		Object.defineProperty(subtle, name, { configurable: true, writable: true, value: (...args) => {
-			const result = run(...args);
-			if (typeof result?.finally !== "function") return result;
-			digestsUnderWay += 1;
-			return result.finally(() => { digestsUnderWay -= 1; });
-		} });
+		Object.defineProperty(subtle, name, { configurable: true, writable: true, value: (...args) => offThread(run(...args)) });
+	}
+	// So does packing and unpacking: each piece written is work until it is taken.
+	for (const name of ["CompressionStream", "DecompressionStream"]) {
+		const Packer = globalThis[name];
+		globalThis[name] = class {
+			constructor(format) {
+				const packer = new Packer(format);
+				const writer = packer.writable.getWriter();
+				this.readable = packer.readable;
+				this.writable = new WritableStream({
+					write: (chunk) => offThread(writer.write(chunk)),
+					close: () => offThread(writer.close()),
+					abort: (reason) => writer.abort(reason),
+				});
+			}
+		};
 	}
 }

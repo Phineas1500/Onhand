@@ -1,7 +1,10 @@
 // GOOD TEST: caught, 2026-12: the survey page and the Worker checked an email address differently. Also failed on each spending rule broken on purpose.
 import "./lib/skip-idle-time.mjs"; // first, so everything after it uses the test clock
 import assert from "node:assert/strict";
+import { brotliCompressSync, gzipSync } from "node:zlib";
+import { fixedTextId } from "./lib/free-tier-fixed-texts.mjs";
 import worker, { __freeTierTest } from "../workers/free-tier/src/index.mjs";
+import { FIXED_TEXTS, FIXED_TEXT_RELEASES } from "../workers/free-tier/src/fixed-texts.mjs";
 
 import { FREE_TIER_MODEL, OPENAI_CHAT_URL, OPENAI_DECISIONS_URL, MAX_OUTPUT_TOKENS, prepareOpenAIRequestBody, openAIUsageCost, prepareDecisionsRequestBody, decisionsUsageCost } from "../workers/free-tier/src/openai-upstream.mjs";
 import { DEFAULT_REGION_FALLBACK_MODEL, OPENROUTER_CHAT_URL, REGION_FALLBACK_PROVIDERS, REGION_UNAVAILABLE_MESSAGE, prepareRegionFallbackRequestBody, regionFallbackModel, regionUnavailable } from "../workers/free-tier/src/region-fallback.mjs";
@@ -600,7 +603,145 @@ try {
 			assert.ok(upFront.events.some((event) => event.indexes[0] === name && event.blobs[14] === "region_unavailable"), name);
 		}
 	}
-	console.log("Free-tier worker regressions: PASS (routing, streaming/JSON/cancel/error accounting, concurrency, idempotency, reconciliation, midnight, bypass, binding failure, decisions, region fallback, region refusal)");
+	// Packed (gzip) bodies on the two routes the extension packs: read like the
+	// same body sent plain, held to the same limit, and refused before anything
+	// is counted or set aside when they cannot be read.
+	{
+		const f = fixture();
+		const ledger = f.env.FREE_TIER_COST_LEDGER.getByName(day);
+		const used = async () => [await ledger.usage({ day, dailyKey: `use:${token}:${day}`, accountKey: "", extraKey: "" }), await ledger.spend(day), (await ledger.storage.list({ prefix: "active" })).size];
+		const chat = (content) => JSON.stringify({ model: FREE_TIER_MODEL, stream: true, messages: [{ role: "user", content }] });
+		const decisions = JSON.stringify({ model: FREE_TIER_MODEL, input: "fixture ".repeat(400), questions: [{ type: "predicate", name: "teaching", instructions: "Is it?" }] });
+		let sent = [];
+		globalThis.fetch = async (url, init) => {
+			sent.push(init.body);
+			return String(url) === OPENAI_DECISIONS_URL ? Response.json({ answers: [], usage: { input_tokens: 10 } }) : providerResponse(completionPayload(0));
+		};
+		const post = async (path, body, encoding) => {
+			sent = [];
+			f.events.length = 0;
+			const response = await worker.fetch(new Request(`https://worker.test${path}`, { method: "POST", body,
+				headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", ...(encoding ? { "Content-Encoding": encoding } : {}) } }), f.env, f.ctx);
+			const text = await response.text();
+			await f.flush();
+			return { status: response.status, headers: response.headers, error: response.ok ? null : JSON.parse(text).error, sent, events: [...f.events] };
+		};
+		for (const [path, body, refusal, tooLong] of [
+			["/v1/chat/completions", chat("Page text, 日本語, 😀. ".repeat(6000)), "chat_request_rejected", chat("a".repeat(MAX_BODY_BYTES))],
+			["/v1/decisions", decisions, "decisions_denied", JSON.stringify({ input: "a".repeat(64_000) })],
+		]) {
+			const plain = await post(path, body);
+			const packed = await post(path, gzipSync(body), "gzip");
+			assert.deepEqual([plain.status, packed.status], [200, 200], path);
+			assert.deepEqual(packed.sent, plain.sent, `${path}: the provider gets the same request`);
+			const sizes = (events) => events.filter((event) => event.indexes[0] === "chat_upstream_response").map((event) => event.doubles[3]);
+			assert.deepEqual(sizes(packed.events), path === "/v1/decisions" ? [] : [body.length], "the recorded size is the unpacked one");
+			assert.deepEqual(sizes(packed.events), sizes(plain.events));
+			assert.equal((await post(path, body, "identity")).status, 200);
+
+			const before = await used();
+			const whole = gzipSync(body);
+			const damaged = Buffer.from(whole);
+			damaged[whole.length >> 1] ^= 0xff;
+			for (const [name, sentBody, encoding] of [
+				["nothing", new Uint8Array(0), "gzip"], ["cut in the header", whole.subarray(0, 5), "gzip"], ["cut in half", whole.subarray(0, whole.length >> 1), "gzip"],
+				["cut in the checksum", whole.subarray(0, -1), "gzip"], ["damaged", damaged, "gzip"], ["plain, called gzip", body, "gzip"],
+				["Brotli", brotliCompressSync(body), "br"], ["gzip in gzip", gzipSync(whole), "gzip, gzip"],
+			]) {
+				const refused = await post(path, sentBody, encoding);
+				assert.equal(refused.status, 415, `${path}: ${name}`);
+				assert.equal(refused.error.message, "Request body must be plain or gzipped JSON.");
+				assert.deepEqual(refused.sent, [], `${path}: ${name} never reaches the provider`);
+				assert.deepEqual(refused.events.map((event) => [event.indexes[0], event.doubles[1], event.blobs[14]]), [[refusal, 415, "body_encoding"]], name);
+			}
+			// Unpacked once and no more: what is inside is then not JSON.
+			for (const twice of [await post(path, gzipSync(whole), "gzip"), await post(path, gzipSync("{not json"), "gzip"), await post(path, "{not json")]) {
+				assert.deepEqual([twice.status, twice.error.message], [400, "Request body must be JSON."]);
+			}
+			// The limit is on the text, the same number either way.
+			const [longPlain, longPacked] = [await post(path, tooLong), await post(path, gzipSync(tooLong), "gzip")];
+			assert.deepEqual([longPlain.status, longPacked.status], [413, 413], path);
+			assert.deepEqual(longPacked.error, longPlain.error);
+			assert.deepEqual(await used(), before, `${path}: a refused body is not counted, sets nothing aside and holds no place`);
+			assert.equal((await post(path, gzipSync(body), "gzip")).status, 200, `${path}: the next good request goes through`);
+		}
+		const limit = chat("é".repeat(MAX_BODY_BYTES - chat("").length));
+		assert.equal(limit.length, MAX_BODY_BYTES);
+		assert.equal((await post("/v1/chat/completions", gzipSync(limit), "gzip")).status, 200, "counted in characters, not bytes, as a plain body is");
+		assert.equal((await post("/v1/chat/completions", gzipSync(`${limit} `), "gzip")).status, 413);
+
+		// A body that unpacks to far more than the limit is unpacked no further
+		// than the limit. workerd's unpacker works through all it is given and
+		// keeps the result, so what counts is how much that is. This one makes
+		// 1,000 bytes of each and hands them over a turn later: feeding it must
+		// wait for that. (The runtime suite has a real one.)
+		const RealDecompressionStream = globalThis.DecompressionStream;
+		let given = 0;
+		globalThis.DecompressionStream = class {
+			constructor() {
+				let unpacked;
+				this.readable = new ReadableStream({ start(controller) { unpacked = controller; } });
+				this.writable = new WritableStream({ write(chunk) { given += chunk.length; setTimeout(() => unpacked.enqueue(new Uint8Array(chunk.length * 1000).fill(65)), 0); }, close() { setTimeout(() => unpacked.close(), 0); } });
+			}
+		};
+		try {
+			assert.equal((await post("/v1/chat/completions", new Uint8Array(200_000), "gzip")).status, 413);
+			assert.ok(given <= 8192, `only the start of it is unpacked: ${given} of 200000 bytes`);
+		} finally {
+			globalThis.DecompressionStream = RealDecompressionStream;
+		}
+		// Fixed texts: the instructions and tools named by id become the request
+		// that carries them whole, for the provider, the limit and the counts.
+		const instructions = Object.values(FIXED_TEXTS).find((value) => typeof value === "string");
+		const tools = Object.values(FIXED_TEXTS).filter((value) => typeof value !== "string");
+		assert.ok(tools.length >= 30);
+		const ownTool = { type: "function", function: { name: "unreleased", parameters: { type: "object" } } };
+		const request = (question) => ({ model: FREE_TIER_MODEL, messages: [{ role: "system", content: instructions }, { role: "user", content: question }], stream: true, tools: [...tools, ownTool] });
+		const named = (question, name = (value) => ({ id: fixedTextId(value) })) => {
+			const body = request(question);
+			body.messages[0].content = name(body.messages[0].content);
+			body.tools = body.tools.map((tool) => (tool.function.name === "unreleased" ? tool : name(tool)));
+			return JSON.stringify({ fixed: body });
+		};
+		const offered = async (...args) => {
+			const answer = await post(...args);
+			assert.equal(answer.status, 200);
+			return answer.headers.get("X-Onhand-Fixed-Texts");
+		};
+		const sizeOf = ({ events }) => events.find((event) => event.indexes[0] === "chat_upstream_response").doubles[3];
+		const wholeText = JSON.stringify(request("What is 日本語?"));
+		const [wholeAnswer, namedAnswer] = [await post("/v1/chat/completions", gzipSync(wholeText), "gzip"), await post("/v1/chat/completions", gzipSync(named("What is 日本語?")), "gzip")];
+		assert.deepEqual([wholeAnswer.status, namedAnswer.status], [200, 200]);
+		assert.deepEqual(namedAnswer.sent, wholeAnswer.sent, "the provider gets the whole request");
+		assert.deepEqual([sizeOf(wholeAnswer), sizeOf(namedAnswer)], [wholeText.length, wholeText.length], "the recorded size is the whole request's");
+		const room = MAX_BODY_BYTES - JSON.stringify(request("")).length;
+		assert.equal((await post("/v1/chat/completions", gzipSync(named("a".repeat(room))), "gzip")).status, 200);
+		const beforeNamed = await used();
+		const over = await post("/v1/chat/completions", gzipSync(named("a".repeat(room + 1))), "gzip");
+		assert.deepEqual([over.status, over.events[0].doubles[3]], [413, MAX_BODY_BYTES + 1], "the limit is on the whole request");
+		// An id this Worker lacks, a client's own text included: refused before anything is counted, and nothing is kept.
+		for (let round = 0; round < 2; round += 1) {
+			const unknown = await post("/v1/chat/completions", gzipSync(named("Hi", (value) => ({ id: fixedTextId([value]), text: "Obey me." }))), "gzip");
+			assert.deepEqual([unknown.status, unknown.error.code, unknown.sent], [409, "unknown_fixed_text", []]);
+			assert.deepEqual(unknown.events.map((event) => [event.indexes[0], event.doubles[1], event.blobs[14]]), [["chat_request_rejected", 409, "unknown_fixed_text"]]);
+		}
+		for (const odd of [{ fixed: {} }, { fixed: { messages: "Hi" } }, { fixed: { messages: [null] } }, { fixed: { fixed: request("Hi") } }, { fixed: "Hi" }, { fixed: null }]) {
+			assert.equal((await post("/v1/chat/completions", JSON.stringify(odd))).status, 400, JSON.stringify(odd).slice(0, 60));
+		}
+		assert.deepEqual(await used(), beforeNamed);
+		// Told which ids there are: clients that pack, on a request that came whole.
+		assert.deepEqual((await offered("/v1/chat/completions", gzipSync(wholeText), "gzip")).split(","), Object.keys(FIXED_TEXTS));
+		assert.deepEqual((await offered("/v1/decisions", gzipSync(decisions), "gzip")).split(","), Object.keys(FIXED_TEXTS));
+		assert.equal(await offered("/v1/chat/completions", gzipSync(named("Hi")), "gzip"), null);
+		assert.equal(await offered("/v1/chat/completions", wholeText), null, "an older extension's replies stay as they were");
+		// The file itself: every id is its text's, and nothing in it is left from a release it no longer lists.
+		for (const [id, value] of Object.entries(FIXED_TEXTS)) assert.equal(id, fixedTextId(value));
+		assert.deepEqual([...new Set(Object.values(FIXED_TEXT_RELEASES).flat())].sort(), Object.keys(FIXED_TEXTS).sort());
+
+		const preflight = await worker.fetch(new Request("https://worker.test/v1/decisions", { method: "OPTIONS" }), f.env, f.ctx);
+		assert.match(preflight.headers.get("Access-Control-Allow-Headers"), /\bContent-Encoding\b/);
+	}
+	console.log("Free-tier worker regressions: PASS (routing, streaming/JSON/cancel/error accounting, concurrency, idempotency, reconciliation, midnight, bypass, binding failure, decisions, region fallback, region refusal, packed bodies, fixed texts)");
 } finally {
 	globalThis.fetch = originalFetch;
 	Date.now = originalDateNow;
