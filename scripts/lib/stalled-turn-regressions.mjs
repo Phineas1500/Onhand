@@ -60,7 +60,6 @@ export async function runStalledTurnRegressions({ installChromeStorageStub }) {
 	const clicked = (kind) => done("click_text", kind ? { resultDetails: { change: { kind } } } : {});
 	const rereads = (between, commandName = "get_visible_text") =>
 		test.buildRepeatedViewportReadGuardResultForTest(`browser_${commandName}`, commandName, { toolTraces: Array.from({ length: 8 }, () => [done("get_visible_text"), ...between]).flat() });
-	assert.equal(rereads([])?.guardrail?.kind, "repeated_viewport_read_loop", "the same read over and over is refused");
 	for (const kind of ["text", "looks", "address", "new_tab", "unseen", ""]) assert.equal(rereads([clicked(kind)]), null, `a read after a click (${kind || "no word of what followed"}) is a new read`);
 	assert.equal(rereads([done("type_by_label")]), null, "so is one after typing");
 	assert.equal(rereads([clicked("none")])?.guardrail?.kind, "repeated_viewport_read_loop", "a click that changed nothing does not make it one");

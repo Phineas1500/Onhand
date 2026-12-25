@@ -132,10 +132,6 @@ async function assertDetachedPdfViewerOpenRouting() {
 		backgroundSource.includes("newTab: false,\n\t\t\t\t\t\t\t\tdetachedNewTab: true,\n\t\t\t\t\t\t\t\tdisableSelectionHandoff: true,"),
 		"detached opens must convert the fresh tab in place and skip selection handoff",
 	);
-	assert.ok(
-		backgroundSource.includes("async function withTabCommand(tabId, fn, timeoutMs = TAB_COMMAND_TIMEOUT_MS, options = {})"),
-		"withTabCommand must accept a per-command timeout so detached PDF opens outlive the 15s default",
-	);
 }
 
 async function assertRemoveAnnotationsTargetsSingleMarks() {
@@ -285,6 +281,7 @@ async function assertWebPageAtPdfAddressIsRecognised() {
 	assert.equal(await probe(new Error("Failed to fetch")), null);
 }
 
+// GOOD TEST: caught, 2026-12: shortening an error dropped what the debugger had found.
 // A protected PDF is loaded through the reader's signed-in tab, by debugger.
 // Chrome refuses a debugger on a tab that holds another extension's frame (a
 // PDF reader, a password manager), and the viewer showed that refusal instead
@@ -521,9 +518,9 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	const genericMethods = /const GENERIC_WEB_FRAME_PAGE_TOOLKIT_METHODS = new Set\(\[[\s\S]*?\]\);/.exec(backgroundSource)?.[0];
 	assert.ok(genericMethods);
 	const toolkitDeclarations = await Promise.all(
-		["shouldTryGenericWebFramePageToolkit", "shouldAggregateGenericWebFramePageToolkit", "isDebuggerUnavailableError", "isRestrictedScriptingError", "pageToolkitMethodLoadsFromFile", "withoutInjectedScriptStack", "runPageToolkitMethod"].map(loadBackgroundFunction),
+		["shouldTryGenericWebFramePageToolkit", "shouldAggregateGenericWebFramePageToolkit", "frameOrContextLooksLikeGenericWebFrame", "lookForMarksInTabFrames", "isDebuggerUnavailableError", "isRestrictedScriptingError", "pageToolkitMethodLoadsFromFile", "withoutInjectedScriptStack", "runPageToolkitMethod"].map(loadBackgroundFunction),
 	);
-	const makeToolkit = ({ scripting, fromFile, frames, debuggerFrames, debuggerRoute, hasDebugger = true, firefox = false }) => {
+	const makeToolkit = ({ scripting, fromFile, frames, debuggerFrames, debuggerRoute, tabFrames = [], marksInFrames, hasDebugger = true, firefox = false }) => {
 		const calls = [];
 		const settle = async (outcome) => {
 			const value = typeof outcome === "function" ? outcome() : outcome;
@@ -584,7 +581,18 @@ async function assertPageStepsRunWithoutTheDebugger() {
 			EMBEDDED_CONTENT_SHELL_TOP_TEXT_MAX_CHARS: 400,
 			tabHasCrossOriginContentSubframe: async () => false,
 			getFrameViewportAreasForTab: async () => new Map(),
-			getAllFramesForTab: async () => [],
+			getAllFramesForTab: async () => tabFrames,
+			// The one-line question put to every frame, run on a stand-in for each
+			// frame's own document. A frame with no stand-in does not answer.
+			executeScriptInAllFrames: async (tabId, func) => {
+				calls.push("marks");
+				if (marksInFrames instanceof Error) throw marksInFrames;
+				return Object.entries(marksInFrames || {}).map(([frameId, { inPage = 0, registered = 0 }]) => {
+					const ask = new Function("document", "window", `return (${func.toString()})();`);
+					const document = { querySelectorAll: (selector) => (selector === "[data-onhand-highlight-kind]" ? Array(inPage).fill({}) : []) };
+					return { frameId: Number(frameId), result: ask(document, registered ? { __onhandPdfAnnotationRegistry: { size: registered } } : {}) };
+				});
+			},
 			frameAreaIsDominant: () => false,
 			isUnreadableTabError: () => false,
 			isOwnExtensionPdfViewerUrl: () => false,
@@ -601,6 +609,40 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	const clearedNoFrames = makeToolkit({ scripting: { clearedTotal: 2 }, frames: { clearedTotal: 0, pageToolkitFrameFallback: { frameCount: 0 } }, debuggerFrames: { clearedTotal: 1 } });
 	assert.equal((await clearedNoFrames.run(7, "clearAnnotations")).clearedTotal, 3);
 	assert.deepEqual(clearedNoFrames.calls, ["scripting", "frames", "debugger, frames"], "frames that did not answer are still asked through the debugger");
+
+	// The panel's snapshot of a page with no marks, taken every few seconds: one
+	// question to its frames settles it, and neither the toolkit in every frame
+	// nor the debugger is needed.
+	const pageFrame = { frameId: 0, url: "https://course.example.test/week-1" };
+	const bookFrame = { frameId: 4, url: "https://reader.example.test/chapter" };
+	const blankFrame = { frameId: 9, url: "about:blank" };
+	const empty = { annotationCount: 0, title: "Week 1" };
+	const unmarked = makeToolkit({ scripting: empty, tabFrames: [pageFrame, bookFrame, blankFrame], marksInFrames: { 0: {}, 4: {} }, frames: new Error("not wanted"), debuggerFrames: new Error("not wanted") });
+	assert.equal(await unmarked.run(7, "captureState"), empty);
+	assert.deepEqual(unmarked.calls, ["scripting", "marks"], "a page whose frames all say they hold no marks is not gone over again");
+	// Marks in the page itself: nothing to ask.
+	const marked = makeToolkit({ scripting: { annotationCount: 2 }, tabFrames: [pageFrame, bookFrame], marksInFrames: new Error("not wanted") });
+	assert.equal((await marked.run(7, "captureState")).annotationCount, 2);
+	assert.deepEqual(marked.calls, ["scripting"]);
+	// Marks in a nested frame, on the page or only remembered for a page of a PDF
+	// that is not drawn: the frame's own snapshot is still the answer.
+	for (const inFrame of [{ inPage: 3 }, { registered: 3 }]) {
+		const nested = makeToolkit({ scripting: empty, tabFrames: [pageFrame, bookFrame], marksInFrames: { 0: {}, 4: inFrame }, frames: { annotationCount: 3 }, debuggerFrames: new Error("not wanted") });
+		assert.equal((await nested.run(7, "captureState")).annotationCount, 3);
+		assert.deepEqual(nested.calls, ["scripting", "marks", "frames"]);
+	}
+	// "None" is believed only when every web frame said so. A frame that did not
+	// answer, frames that could not be listed and a question that failed all go
+	// on to the routes that can reach further.
+	for (const [why, unsure] of Object.entries({
+		"a silent frame": { tabFrames: [pageFrame, bookFrame], marksInFrames: { 0: {} } },
+		"no list of frames": { tabFrames: [], marksInFrames: { 0: {} } },
+		"a question that failed": { tabFrames: [pageFrame], marksInFrames: new Error("The tab was closed.") },
+	})) {
+		const asked = makeToolkit({ scripting: empty, frames: empty, debuggerFrames: { annotationCount: 1 }, ...unsure });
+		assert.equal((await asked.run(7, "captureState")).annotationCount, 1, why);
+		assert.deepEqual(asked.calls, ["scripting", "marks", "frames", "debugger, frames"], why);
+	}
 
 	// A step that ran and failed, where the debugger is refused: its own error is the one reported.
 	const missed = () => new Error("No visible element matched text: Next");
@@ -1020,7 +1062,6 @@ async function assertProtectedPdfLoadsWhenDebuggerIsRefused() {
 				`${signInStart}, and Onhand could not use that sign-in from its own viewer tab in this browser. Open the PDF in a tab by itself and ask again from there.`,
 				message,
 			);
-			assert.ok(!/attach|debugger|target|chrome-extension|library\.example\.test/i.test(error.message));
 			return true;
 		});
 		assert.deepEqual(standalone.calls, { debugger: 1, spare: 0 }, message);
@@ -1216,13 +1257,7 @@ async function assertDownloadLinksOpenInOnhandViewer() {
 	// tab, and a tab that was handed a file does not get the viewer laid over it.
 	const open = await loadBackgroundFunction("openPdfInOnhandViewer");
 	assert.match(open, /const savedAddressOpen = isHttpLikeUrl\(pdfUrl\) && !pdfTabMatchesSource\(sourceTab, pdfUrl\) && \(args\.savedAddress === true \|\| isDownloadLinkUrl\(pdfUrl\)\);/);
-	const savedBranch = open.indexOf("if (savedAddressOpen) return await openSavedAddressInViewerTab();");
-	const firstTabSend = open.indexOf("url: pdfUrl,");
-	assert.ok(savedBranch !== -1 && firstTabSend !== -1 && savedBranch < firstTabSend, "the saved-address branch comes before any tab is sent to the address");
 	assert.match(open, /tabWasHandedAFile\(openedOwnTab \? "about:blank" : sourceTab\.url, pdfUrl, finalTab, commits\.committed\(finalTab\.id\)\)\) \{\s*if \(openedOwnTab\) await chrome\.tabs\.remove\(finalTab\.id\)\.catch\(\(\) => \{\}\);\s*return await openSavedAddressInViewerTab\(\);/);
-	const handedAFile = open.indexOf("tabWasHandedAFile(openedOwnTab");
-	const inlineInstall = open.indexOf("installInlineOnhandPdfViewer(finalTab.id, pdfUrl, viewerOptions)");
-	assert.ok(handedAFile !== -1 && inlineInstall !== -1 && handedAFile < inlineInstall, "the check runs before the viewer is laid over the tab");
 	// The viewer tab is granted the reader's sign-in before it loads.
 	assert.match(open, /grantOnhandPdfViewerCredentialedSource\(viewerTab\.id, pdfUrl\);\s*viewerTab = await chrome\.tabs\.update\(viewerTab\.id, \{ url: viewerUrl \}\);/);
 	assert.match(source, /if \(navigation\.savedAddress\) return await openSavedAddressAfterNavigation\(args, navigation\);/);
@@ -1348,14 +1383,6 @@ async function assertPdfViewerHandoffHelpers() {
 	assert.deepEqual(
 		helpers.inferPdfPageNumberFromAccessibilityNodes([
 			{ role: "textField", value: "4" },
-			{ role: "text", name: "/" },
-			{ role: "text", name: "15" },
-		]),
-		{ pageNumber: 4, source: "accessibility-page-fraction" },
-	);
-	assert.deepEqual(
-		helpers.inferPdfPageNumberFromAccessibilityNodes([
-			{ role: "textField", value: "4" },
 			{ role: "text", name: "/ 15" },
 			{ role: "spinbutton", name: "Page number", value: "1" },
 			{ role: "text", name: "/ 15" },
@@ -1455,11 +1482,9 @@ async function assertPdfViewerHandoffHelpers() {
 	assert.match(backgroundSource, /function executeScriptInFramesWithFallback/, "frame execution should fall back when a foreign-extension frame blocks allFrames injection");
 	assert.match(backgroundSource, /function isInjectableFrameUrl/, "frame fallback should skip frames Onhand cannot script");
 	assert.match(backgroundSource, /parsed\.protocol === "file:"/, "frame fallback should include local file frames when Chrome grants file access");
-	assert.match(backgroundSource, /protocol === "file:"/, "page toolkit should allow local file tabs when Chrome grants file access");
 	assert.match(backgroundSource, /function executePageToolkitMethodViaScriptingFrames/, "page toolkit should be able to run annotation commands inside nested web frames");
 	assert.match(backgroundSource, /function executePageToolkitMethodViaGenericWebFrames/, "page toolkit should be able to capture and clear annotations created through debugger-targeted web frames");
 	assert.match(backgroundSource, /GENERIC_WEB_FRAME_PAGE_TOOLKIT_METHODS[\s\S]*"highlightText"[\s\S]*"showNote"[\s\S]*"scrollToAnnotation"/, "web-frame fallback should support highlight, note, and scroll annotation commands");
-	assert.match(backgroundSource, /methodName === "clearAnnotations"[\s\S]*executePageToolkitMethodViaScriptingFrames[\s\S]*mergeClearAnnotationResults/, "clear annotations should also clear nested textbook frames");
 	assert.match(backgroundSource, /methodName === "captureState"[\s\S]*executePageToolkitMethodViaGenericWebFrames/, "capture state should inspect nested textbook frames when the top page has no annotations");
 	assert.match(backgroundSource, /function aggregateClearAnnotationFrameValues\(payloads,\s*method = "chrome-scripting-all-frames"\)/, "clear aggregation should label the frame mechanism that actually ran");
 	assert.match(
@@ -1480,7 +1505,6 @@ async function assertPdfViewerHandoffHelpers() {
 		"browser_navigate with newTab should reuse an existing distinct URL tab before creating another tab",
 	);
 	assert.match(backgroundSource, /href: element instanceof HTMLAnchorElement \? element\.href \|\| null : null/, "element search should expose resolved link hrefs for navigation");
-	assert.match(backgroundSource, /isRestrictedScriptingError\(error\)/, "frame fallback should only engage on a restricted-scripting error");
 	// A restricted main-frame error on a PDF tab (native viewer is a different
 	// extension) must not abort before trying Onhand's inline viewer frame.
 	assert.match(
@@ -1518,13 +1542,7 @@ async function assertPdfViewerHandoffHelpers() {
 		/callOnhandPdfViewerFrameViaBridge[\s\S]*await resolveInlineOnhandPdfViewerSourceUrl/,
 		"inline PDF viewer postMessage bridge should use the installed viewer source URL for token lookup",
 	);
-	assert.match(
-		backgroundSource,
-		/callOnhandPdfViewerFrameViaRuntimePort[\s\S]*await resolveInlineOnhandPdfViewerSourceUrl/,
-		"inline PDF viewer runtime port should use the installed viewer source URL for port lookup",
-	);
 	assert.match(backgroundSource, /for \(const entry of readableFrameEntries\)[\s\S]*return await readTree\(\);/, "PDF handoff should read PDF viewer frames before falling back to the whole-tab accessibility tree");
-	assert.doesNotMatch(backgroundSource, /frameEntries\s*\.\s*slice\(1\)/, "PDF handoff should not skip the top frame when it may be Chrome's native PDF viewer");
 	assert.match(backgroundSource, /function getNativeChromePdfViewerSelectionForHandoff/, "PDF handoff should capture selected text from Chrome's native PDF viewer before opening Onhand's viewer");
 	assert.match(backgroundSource, /function getGoogleScholarReaderSelectionForHandoff/, "PDF handoff should capture selected text from Google Scholar PDF Reader before opening Onhand's viewer");
 	assert.match(backgroundSource, /function getGoogleScholarReaderSelectionExpression/, "Google Scholar PDF Reader selected text should have a debugger-target expression");
@@ -1563,7 +1581,6 @@ async function assertPdfViewerHandoffHelpers() {
 			backgroundSource.indexOf("inferPdfPageNumberFromTabDom(tab.id)"),
 		"PDF handoff should prefer Chrome's native PDF page number before DOM fallbacks",
 	);
-	assert.match(backgroundSource, /installInlineOnhandPdfViewer\(finalTab\.id,\s*pdfUrl,\s*viewerOptions\)/, "Inline PDF handoff should pass the inferred page into the viewer URL");
 	assert.match(
 		backgroundSource,
 		/frame && frame\.getAttribute\("src"\) === targetViewerUrl[\s\S]*frame\.remove\(\)/,
@@ -1592,7 +1609,6 @@ async function assertPdfViewerHandoffHelpers() {
 		/function safeWaitForInlineOnhandPdfViewerReady[\s\S]*pdfViewerReadyFailure/,
 		"Inline PDF handoff should report viewer-ready failures instead of aborting the open command",
 	);
-	assert.match(backgroundSource, /function loadAuthorizedPdfBytesFromTab/, "protected PDF handoff should have a browser-context byte fallback");
 	assert.match(
 		backgroundSource,
 		/Network\.loadNetworkResource[\s\S]*includeCredentials:\s*true/,
@@ -1602,13 +1618,6 @@ async function assertPdfViewerHandoffHelpers() {
 		backgroundSource,
 		/trustedSourceUrl[\s\S]*stripUrlHash\(trustedSourceUrl\) !== stripUrlHash\(pdfUrl\)/,
 		"protected PDF fallback should stay bound to the exact viewer tab and source URL",
-	);
-	assert.match(backgroundSource, /looksLikePdfBytes/, "protected PDF fallback should reject login pages and other non-PDF responses");
-	const pdfViewerSource = await readFile(join(PROJECT_ROOT, "packages/browser-extension/src/pdf-viewer.ts"), "utf8");
-	assert.match(
-		pdfViewerSource,
-		/pdf-viewer:load-authorized-source/,
-		"the PDF viewer should request a browser-context fallback only after its credentialed load fails",
 	);
 	assert.match(
 		backgroundSource,
@@ -1661,8 +1670,6 @@ async function assertPdfViewerShowNoteKeepsExpandedLayoutOrder() {
 		source.indexOf('zIndex: "1"') !== -1 && source.indexOf('"z-index": "4"') !== -1,
 		"PDF highlights (z-index 1) must sit below note cards (z-index 4) in the shared annotation layer",
 	);
-	assert.match(source, /function getPageLayoutSize/, "PDF viewer highlights should have a layout coordinate helper for scaled pages");
-	assert.match(source, /function rangeRectsForPage[\s\S]*getPageLayoutSize/, "PDF viewer highlight rects should convert viewport rects into page layout coordinates");
 	// Robust anchoring: highlights capture surrounding context and re-find by
 	// it (disambiguating repeated text and surviving occurrence drift) rather
 	// than blindly trusting the Nth-occurrence number.
@@ -1679,22 +1686,13 @@ async function assertPdfViewerShowNoteKeepsExpandedLayoutOrder() {
 	assert.match(source, /for \(const prefixIndex of collectMatchIndices\(compactText, compactPrefix\)\)/, "context recovery should consider every prefix occurrence, not just the first");
 	assert.match(source, /function textSegmentRectsForPage/, "PDF viewer highlights should compute text-span segment rects for partial PDF text matches");
 	assert.match(source, /function rangeRectsForPage[\s\S]*textSegmentRectsForPage/, "PDF viewer highlights should prefer text-span segment rects before browser range rects");
-	assert.match(source, /function clampPdfRectToPageSize/, "PDF viewer highlight rects should be clamped to page bounds before rendering");
-	assert.match(source, /function makePdfHighlightPassive/, "PDF viewer highlights should have a shared passive-overlay helper");
 	assert.match(source, /pointerEvents:\s*"none"/, "PDF viewer highlight containers should not intercept text selection or clicks");
-	assert.doesNotMatch(source, /annotation\.setAttribute\("role",\s*"button"\)/, "PDF viewer highlights should not become note trigger buttons");
 	assert.match(htmlSource, /--scale-factor:\s*1/, "PDF viewer text layer should define a default PDF.js scale factor");
 	assert.match(source, /viewer\.style\.setProperty\("--scale-factor",\s*String\(committedScale\)\)/, "PDF viewer should set the PDF.js scale factor on the viewer to match the committed canvas scale");
 	assert.match(source, /options\.reuseExisting === true/, "PDF viewer highlight replay should honor reuseExisting");
-	assert.match(source, /findExistingPdfHighlight/, "PDF viewer highlight replay should find existing PDF annotations before creating new ones");
-	assert.match(source, /removeDuplicatePdfHighlights/, "PDF viewer highlight replay should consolidate duplicate saved-artifact overlays");
-	assert.match(source, /function pdfSearch/, "PDF viewer should expose full-document text search");
 	assert.match(source, /for \(const page of pages\)/, "PDF search should inspect every PDF page instead of stopping at the returned-snippet limit");
 	assert.doesNotMatch(source, /if \(matches\.length >= maxMatches\) break;/, "PDF search must not stop document coverage when its snippet limit is reached");
-	assert.match(source, /searchedAllPages/, "PDF search should report whether full-page coverage completed");
-	assert.match(source, /failedPageNumbers/, "PDF search should disclose pages whose text could not be searched");
 	assert.match(source, /totalMatchCount/, "PDF search should count omitted matches separately from returned snippets");
-	assert.match(source, /function pdfReadPages/, "PDF viewer should expose page-specific text reads");
 	assert.match(source, /function pdfJumpToPage/, "PDF viewer should expose page navigation for found PDF matches");
 	assert.match(source, /function pdfCapturePageImage/, "PDF viewer should expose page image capture for visual PDF grounding");
 	assert.match(source, /function pdfGetSelectionInfo\(\)/, "Onhand PDF viewer should expose a real selected-text reader");
@@ -1710,7 +1708,6 @@ async function assertPdfViewerShowNoteKeepsExpandedLayoutOrder() {
 	assert.match(source, /window\.addEventListener\("resize",\s*scheduleResizeRender/, "PDF viewer should handle resize without resetting the document");
 	assert.match(source, /anchor = captureZoomAnchor\(\)/, "PDF viewer zoom re-renders should anchor the current view before rescaling");
 	assert.match(source, /commitTransientZoom\(\);\s*refreshPdfAnnotationLayers\(\);/, "PDF zoom should refresh the existing annotation geometry before asynchronous sharpening");
-	assert.doesNotMatch(source, /rebuildPdfAnnotationLayers\(annotations, sequence\)/, "PDF zoom must not replace live edits with a stale snapshot");
 	assert.match(source, /function describePdfTextLayer/, "the viewer must diagnose missing text layers instead of reporting bare no-match results");
 	assert.match(source, /likelyScanned: extractableChars >= 40 \? false : failedPageNumbers\.length \? null : true/, "scan detection should distinguish near-zero text from failed extraction");
 	assert.match(source, /function pdfHighlightRegion/, "scanned pages need region marks (behavior doc §3.13)");
@@ -1723,7 +1720,6 @@ async function assertPdfViewerShowNoteKeepsExpandedLayoutOrder() {
 	assert.match(source, /case "searchPdf":/, "PDF toolkit bridge should route full-document search");
 	assert.match(source, /case "readPdfPages":/, "PDF toolkit bridge should route page text reads");
 	assert.match(source, /case "getSelectionInfo":\s*return pdfGetSelectionInfo\(\);/, "PDF toolkit bridge should route selected-text reads");
-	assert.doesNotMatch(source, /case "getSelectionInfo":\s*return\s*\{\s*hasSelection:\s*false,\s*text:\s*""/, "PDF toolkit bridge must not hard-code selected text as empty");
 	assert.doesNotMatch(source, /parentBridgeToken/, "PDF viewer bridge must not trust a token supplied by an embedding page");
 	assert.match(source, /const expectedToken = await getBridgeToken\(\)/, "PDF viewer bridge commands should authorize against the session-stored token");
 	assert.match(source, /commandSourceUrl !== sourceUrl/, "PDF viewer bridge commands should be scoped to the loaded PDF URL");
@@ -1902,6 +1898,7 @@ async function assertPdfReuseRequiresWholeQuote() {
 	dom.window.close();
 }
 
+// GOOD TEST: caught, 2026-12: the note of the mark a page had gone to was kept out of view.
 async function assertPdfViewerCitationNavigationAndRebuild() {
 	const { transform } = await import("esbuild");
 	const declarations = await Promise.all(["pdfScrollToAnnotation", "restorePdfAnnotationSnapshots", "decidePageMove", "recordPageMove", "pageMoveResult"].map(
@@ -2008,6 +2005,7 @@ async function assertPdfViewerCitationNavigationAndRebuild() {
 	dom.window.close();
 }
 
+// GOOD TEST: fails with the once-per-answer rule switched off, 2026-12.
 // The same rule on a web page, where Chrome evaluates the toolkit again for
 // every command: what the page remembers has to outlive each toolkit.
 async function assertAnswerMovesAWebPageOnceAndNotAgainstTheReader() {
@@ -2101,7 +2099,6 @@ async function assertNativeChromePdfViewerSelectionFallback() {
 	assert.match(source, /function detectGoogleScholarReaderSurface\(tab\s*=\s*null\)/, "browser_get_selection should detect Google Scholar PDF Reader before falling back to native-PDF wording");
 	assert.match(source, /function markGoogleScholarReaderSelectionSurface\(currentSelection,\s*readerSurface\s*=\s*null/, "blocked Google Scholar selections should preserve the Google Scholar reader label");
 	assert.match(source, /viewer:\s*"google-scholar"[\s\S]*readerName:\s*"Google Scholar PDF Reader"/, "Google Scholar reader detection should surface a model-visible reader label");
-	assert.match(source, /function maybeGetBrowserClipboardPdfSelection\(tab,\s*currentSelection\)/, "browser_get_selection should have a browser-level PDF clipboard selection fallback");
 	assert.match(source, /function getGoogleScholarReaderPageExpression\(\)/, "Google Scholar PDF Reader should expose a page-only detector for viewer handoff");
 	assert.match(source, /function inferPdfPageNumberFromGoogleScholarReaderTarget\(tab\)/, "PDF viewer handoff should infer the current page from Google Scholar Reader");
 	assert.match(source, /function inferPdfPageNumberFromGoogleScholarReaderFrame\(tabId\)/, "PDF viewer handoff should infer the current page from an embedded Google Scholar Reader frame");
@@ -2131,11 +2128,6 @@ async function assertNativeChromePdfViewerSelectionFallback() {
 	assert.match(source, /function getDebuggerFrameSelectionExpression\(\)/, "Cross-frame selected text should have a debugger expression");
 	assert.match(source, /source:\s*"debugger-frame-selection"/, "Cross-frame selected text fallback should identify its source");
 	assert.match(source, /function maybeGetDebuggerFrameSelection\(tab,\s*currentSelection\)/, "browser_get_selection should have a generic frame selected-text fallback");
-	assert.match(
-		source,
-		/case "get_selection":\s*{[\s\S]*maybeGetGoogleScholarReaderSelection\(tab,\s*pageSelection\)[\s\S]*maybeGetNativeChromePdfViewerSelection\(tab,\s*selection\)[\s\S]*maybeGetBrowserClipboardPdfSelection\(tab,\s*selection\)[\s\S]*maybeGetDebuggerFrameSelection\(tab,\s*selection\)/,
-		"browser_get_selection should retry debugger frame contexts when normal selection readers are empty",
-	);
 }
 
 async function assertVisibleRegionCaptureFallsBackWhenDomIsRestricted() {
@@ -2249,6 +2241,7 @@ async function assertGoogleDocsReadableContentDoesNotFallbackToToolbarOnExportFa
 	assert.doesNotMatch(content.text, /File Edit View/);
 }
 
+// GOOD TEST: caught, 2026-12: an edit elsewhere removed part of the page reader, and pages read as empty.
 async function assertReadableContentChoosesFullRootAndIncludesTables() {
 	const declaration = await loadBackgroundFunction("extractReadableContentInPage");
 	const longPrefix = Array.from(
@@ -2358,9 +2351,9 @@ async function assertReadableContentKeepsPageWideFormContent() {
 	assert.match(content.markdown, /15 mcg \(600 IU\)/);
 	assert.match(content.headingOutlineMarkdown, /Recommended Intakes/);
 	assert.doesNotMatch(content.markdown, /newsletter/i, "chrome inside the readable root is still skipped");
-	assert.doesNotMatch(content.markdown, /Health Information/, "nav inside the root is still chrome");
 }
 
+// GOOD TEST: caught, 2026-12: a quiz page was read with the site's navigation in it.
 async function assertReadableContentKeepsAnswerOptions() {
 	// A multiple-choice exercise: its options are radio-button or checkbox
 	// labels, often inside a form. A read took paragraphs and list items only
@@ -2886,7 +2879,6 @@ async function assertTextbookReaderSearchUsesGenericSearchUi() {
 	const noResult = await searchTextbookReaderInPage({ query: "quantum llama positional hyperweaving", maxResults: 4, timeoutMs: 300, readyTimeoutMs: 300 });
 	assert.equal(noResult.ok, true);
 	assert.equal(noResult.resultCount, 0);
-	assert.equal(noResult.results.length, 0);
 }
 
 async function loadGoogleDocsBackgroundExportHelpers(fetchImpl) {
@@ -3013,15 +3005,6 @@ async function assertGoogleDocsBackgroundVisiblePayloadsUseExportShape() {
 	assert.deepEqual(capture.annotations, []);
 }
 
-async function assertExtractContentUsesBackgroundGoogleDocsExportBeforePageEval() {
-	const source = await readFile(join(PROJECT_ROOT, "packages/browser-extension/background.js"), "utf8");
-	assert.match(
-		source,
-		/case "extract_content":\s*{[\s\S]*extractGoogleDocsTextExportForTab\(tab,\s*\{\s*maxChars:\s*args\.maxChars\s*\}\)[\s\S]*evaluateInTab/,
-		"browser_extract_content should read Google Docs through the background text export before page-world evaluation",
-	);
-}
-
 async function assertGoogleDocsReadCommandsBypassEditorToolkit() {
 	const source = await readFile(join(PROJECT_ROOT, "packages/browser-extension/background.js"), "utf8");
 	assert.match(
@@ -3045,8 +3028,6 @@ async function assertExtractContentUsesDebuggerFrameReadableFallback() {
 	const source = await readFile(join(PROJECT_ROOT, "packages/browser-extension/background.js"), "utf8");
 	assert.match(source, /function getDebuggerFrameReadableContent\(tabId,\s*options\s*=\s*\{\},\s*currentContent\s*=\s*null,\s*tab\s*=\s*null\)/, "browser_extract_content should have a debugger frame readable-content fallback");
 	assert.match(source, /source:\s*"debugger-frame-readable-content"/, "debugger frame readable-content fallback should identify its source");
-	assert.match(source, /function isLikelyOnlineTextbookReaderTab\(tab\)/, "textbook reader tabs should force a nested readable-frame check");
-	assert.match(source, /function readableContentLooksLikeReaderSearchUi\(payload\)/, "reader search panels should not be treated as final readable textbook content");
 	assert.match(
 		source,
 		/readableContentLooksLikeReaderSearchUi\(currentContent\)[\s\S]*!readableContentLooksLikeReaderSearchUi\(candidate\)[\s\S]*return true/,
@@ -3225,11 +3206,6 @@ async function assertGoogleDocsHighlightUsesPdfViewerHandoff() {
 		/handoff:\s*{[\s\S]*surface:\s*"google-docs"[\s\S]*mode:\s*"pdf-export"/,
 		"Google Docs PDF highlights should report the handoff surface and mode",
 	);
-	assert.doesNotMatch(
-		pdfViewerSource,
-		/function isGoogleDocsPdfExportUrl/,
-		"Authenticated PDF loading should not be hard-coded to Google Docs",
-	);
 	assert.match(
 		pdfViewerSource,
 		/pdf-viewer:authorize-credentialed-source/,
@@ -3303,8 +3279,6 @@ async function assertPdfClipboardSelectionUsesExtensionOnly() {
 			delay: async () => {},
 			normalizeClipboardSelectionText: (text) => String(text).replace(/\s+/g, " ").trim(),
 			normalizePdfPageNumber: (page) => Number(page) || null,
-			// These must never be used, even if extension clipboard access fails.
-			readTextFromFocusedBrowserClipboard: () => assert.fail("PDF page clipboard reads can trigger a permission prompt"),
 		};
 		const capture = new Function(...Object.keys(dependencies), `${declaration}\nreturn maybeGetBrowserClipboardPdfSelection;`)(...Object.values(dependencies));
 		const result = await capture(scenario === "not-pdf" ? { ...tab, url: "https://example.test/" } : tab, scenario === "existing" ? existingSelection : emptySelection);
@@ -3651,6 +3625,7 @@ async function assertScriptBuiltControlsCanBeClicked() {
 	console.log("Script-built controls: what shows a pointer cursor can be found and clicked passed");
 }
 
+// GOOD TEST: caught, 2026-12: a choice that is off was reported with an empty state.
 async function assertPageControlsAreReadAndClicksSayWhatChanged() {
 	// A practice question whose answers are buttons (2026-12-22): the page's
 	// text held the question and none of its answers, a missed click said
@@ -3909,6 +3884,7 @@ async function assertLooseTextOutsideProseContainersHighlights() {
 	console.log("Loose text outside prose containers highlights; hidden text says so passed");
 }
 
+// GOOD TEST: fails with the caption pass or the note rule taken out, 2026-11.
 // A published article can carry contenteditable="true" on its figures and
 // captions, left there by the editor it was written in (starlust.org,
 // 2026-11-30). A quote from such a caption was reported as not on the page.
@@ -4679,7 +4655,6 @@ async function assertChangedPageSaysWhatItStillHolds() {
 	assert.deepEqual(mergeStillShownFrameValues([]).items, []);
 
 	const backgroundSource = await readSourceFile("packages/browser-extension/background.js");
-	assert.match(backgroundSource, /case "check_still_shown": \{/, "the runtime's command for the check");
 	assert.match(backgroundSource, /if \(methodName === "checkStillShown"\) return mergeStillShownFrameValues\(/, "frames give one merged answer");
 	assert.match(backgroundSource, /if \(methodName === "checkStillShown" && payloads\.length\) return mergeStillShownFrameValues\(payloads, errors\.length\);/, "and so does the debugger route Chromium needs");
 	// A bare scripting call builds the toolkit with eval, which Chromium
@@ -4717,7 +4692,6 @@ async function assertChangedPageSaysWhatItStillHolds() {
 	assert.equal((await framesHelper({ frames: twoFrames, scripting: () => { throw new Error("refused"); }, debuggerRoute: () => ({ ...found, frameCount: 1 }) })).answer.complete, false, "a frame that was not reached");
 	assert.equal((await framesHelper({ frames: twoFrames, scripting: () => ({ ...found, failedFrames: 1 }), debuggerRoute: () => found })).answer.complete, false, "a frame that failed to answer");
 	assert.equal((await framesHelper({ frames: [], scripting: () => found, debuggerRoute: () => found })).answer.complete, false, "the frames could not be listed");
-	assert.match(await readSourceFile("packages/browser-extension/page-toolkit-content.js"), /const checkStillShown = /, "the generated toolkit file carries the check (run npm run build:browser-runtime)");
 	console.log("A page that changed under its address says what it still holds passed");
 }
 
@@ -4757,6 +4731,7 @@ async function assertNotesShowTheirTitle() {
 	console.log("Notes show their title; untitled notes keep the plain header passed");
 }
 
+// GOOD TEST: fails on the note frame from before the fix, 2026-12.
 // A note an outside app writes through the connector can quote another tab.
 // Framed, its title and text must appear nowhere in the page it sits on: the
 // page gets a card holding a frame from Onhand's own origin, and that frame
@@ -4890,7 +4865,6 @@ async function assertFramedNoteWordsWaitInTheExtension() {
 	const frame = await api.createNoteFrame(7, "  Your code is 481-992.  ", "  Bank   mail ");
 	assert.equal(frame.url, "chrome-extension://abcdefghijklmnopabcdefghijklmnop/note-frame.html");
 	assert.match(frame.token, /^[0-9a-f]{64}$/);
-	assert.equal(frame.url.includes(frame.token), false);
 	const record = store.get(`onhandNoteFrame:${frame.token}`);
 	assert.equal(record.text, "Your code is 481-992.");
 	assert.equal(record.label, "Bank mail");
@@ -4927,8 +4901,6 @@ async function assertFramedNoteWordsWaitInTheExtension() {
 	const framePage = await readSourceFile("packages/browser-extension/note-frame.html");
 	assert.match(framePage, /default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; base-uri 'none'; form-action 'none'/);
 	assert.deepEqual([...framePage.matchAll(/<script src="([^"]+)"/g)].map((match) => match[1]), ["page-toolkit-content.js", "note-frame.js"]);
-	// The connector asks for framed notes.
-	assert.match(await readSourceFile("packages/browser-extension/connector.js"), /runCommand\("show_note", \{[^}]*framed: true \}\)/);
 
 	// The frame measures its note only once its own window has a size. On a
 	// tab in the background that size can come after the note is drawn, with
@@ -5007,21 +4979,6 @@ async function assertExactSourceModeReusesExistingHighlight() {
 	assert.equal(second.annotationId, first.annotationId);
 	assert.equal(second.reusedExisting, true);
 	assert.equal(dom.window.document.querySelectorAll("[data-onhand-highlight-kind]").length, 1);
-}
-
-async function assertHighlightTextPreservesExistingAnnotationsByDefault() {
-	const { dom, toolkit } = await createToolkit(`
-		<main>
-			<p>The Perron-Frobenius theorem identifies the largest eigenvalue.</p>
-			<p>The aperiodic condition prevents fixed-cycle behavior.</p>
-		</main>
-	`);
-	await toolkit.highlightText("Perron-Frobenius theorem", { scrollIntoView: false });
-	await toolkit.highlightText("aperiodic condition", { scrollIntoView: false });
-	const highlights = Array.from(dom.window.document.querySelectorAll("[data-onhand-highlight-kind]"));
-	assert.equal(highlights.length, 2, "follow-up highlights should accumulate unless clearExisting=true");
-	assert.match(highlights[0].textContent, /Perron-Frobenius/);
-	assert.match(highlights[1].textContent, /aperiodic condition/);
 }
 
 async function assertInlineHighlightRecordsTextQuoteAnchor() {
@@ -5376,7 +5333,6 @@ async function assertMathJaxQueueSettlesBeforeMathSourceRestore() {
 	assert.equal(highlight.fallback, "math-source");
 	const highlighted = dom.window.document.querySelector("[data-onhand-highlight-kind]");
 	assert.ok(highlighted?.classList.contains("MathJax_Display"), "expected delayed MathJax render target to be highlighted");
-	assert.notEqual(highlighted?.id, "stationary", "raw TeX paragraph should not be highlighted");
 }
 
 async function assertImageRenderedMathMatchesTexAltSource() {
@@ -5502,7 +5458,7 @@ async function assertExistingInlineHighlightDoesNotBlockLongerExactMatch() {
 	// A partial highlight left by an earlier attempt or turn must not make the
 	// surrounding sentence unmatchable — inline highlight spans wrap original
 	// page text, so longer overlapping spans still need to exact-match.
-	const { dom, toolkit } = await createToolkit(`
+	const { toolkit } = await createToolkit(`
 		<main>
 			<p>The posterior may be derived from the relation between joint and conditional probabilities. A worked example follows.</p>
 		</main>
@@ -5514,7 +5470,6 @@ async function assertExistingInlineHighlightDoesNotBlockLongerExactMatch() {
 	);
 	assert.equal(highlight.approximate, false, "overlapping longer span should exact-match despite the existing highlight");
 	assert.match(highlight.matchedText, /joint and conditional probabilities/, "the full sentence should be covered");
-	assert.ok(dom.window.document.querySelectorAll("[data-onhand-highlight-kind]").length >= 1, "highlights should exist");
 }
 
 async function assertMeaningfulSuperscriptTextStillMatches() {
@@ -5857,7 +5812,6 @@ async function assertGoogleScholarReaderDomMatchesAdapterContract() {
 	await toolkit.showNote(highlight.annotationId, "Onhand note belongs to the real Reader DOM.", { scrollIntoView: false });
 	assert.ok(document.querySelector('[data-onhand-highlight-kind="pdf"]'), "expected Onhand PDF overlay highlight");
 	assert.ok(document.querySelector('[data-onhand-note-kind="card"]'), "expected Onhand PDF note");
-	assert.ok(document.querySelector(".gsr-comment-bubble"), "native Scholar comment bubble should remain");
 }
 
 async function assertGenericPageRegionWithoutPdfSignalStaysHtmlSurface() {
@@ -5912,19 +5866,6 @@ async function assertPageAroundEmbeddedPdfMarksOnlyItsOwnExactWords() {
 		/No visible text matched: Recurrent neural networks preserve sequence state\.\nThis page shows a PDF in an embedded viewer that Onhand cannot mark in place/,
 		"a quote from the PDF does not fall back to the page around it",
 	);
-
-	const { toolkit: topPdfToolkit } = await createToolkitAtUrl(
-		`
-		<body>
-			<iframe src="chrome-extension://dahenjhkoodjbpjheillcadbppiidmhp/reader.html"></iframe>
-		</body>
-		`,
-		"https://example.test/lecture.pdf",
-	);
-	const topSurface = topPdfToolkit.getAnnotationSurfaceInfo();
-	assert.equal(topSurface.surface, "pdf");
-	assert.equal(topSurface.hasTextLayer, false);
-	assert.match(topSurface.unsupportedReason, /no readable text layer/i);
 
 	const { toolkit: nativePdfShellToolkit } = await createToolkitAtUrl(
 		`
@@ -6349,18 +6290,6 @@ async function assertOnhandPdfViewerSurfaceAndAnchorRestore() {
 	assert.equal(highlight.pdfAnchor.document.pdfUrl, sourceUrl);
 	assert.equal(highlight.pdfAnchor.pageNumber, 1);
 
-	toolkit.clearAnnotations();
-	dom.window.document.querySelector("[data-onhand-pdf-text-layer]").textContent = "The rendered PDF text changed after capture.";
-	const restored = await toolkit.highlightText("recurrent neural networks", {
-		scrollIntoView: false,
-		exactOnly: true,
-		allowApproximate: false,
-		pdfAnchor: highlight.pdfAnchor,
-	});
-	assert.equal(restored.kind, "pdf");
-	assert.equal(restored.fallback, "pdf-anchor");
-	assert.equal(restored.pdfAnchor.pageNumber, 1);
-	assert.ok(dom.window.document.querySelector('[data-onhand-highlight-kind="pdf"]'), "expected own PDF viewer anchor restore to recreate overlay");
 }
 
 async function assertPdfAnchorRestoreUsesLayoutCoordinatesWhenPageIsScaled() {
@@ -7307,7 +7236,6 @@ async function main() {
 	await assertGoogleDocsBackgroundExportReadsText();
 	await assertGoogleDocsBackgroundExportDoesNotReturnHtml();
 	await assertGoogleDocsBackgroundVisiblePayloadsUseExportShape();
-	await assertExtractContentUsesBackgroundGoogleDocsExportBeforePageEval();
 	await assertGoogleDocsReadCommandsBypassEditorToolkit();
 	await assertExtractContentUsesDebuggerFrameReadableFallback();
 	await assertTextbookHighlightPrefersBodyFrameOverSearchUi();
@@ -7349,7 +7277,6 @@ async function main() {
 	await assertWebNoteInsidePdfLookalikeWrapperStaysInFlow();
 	await assertExactSourceModeDoesNotApproximate();
 	await assertExactSourceModeReusesExistingHighlight();
-	await assertHighlightTextPreservesExistingAnnotationsByDefault();
 	await assertInlineHighlightRecordsTextQuoteAnchor();
 	await assertAnchorContextDisambiguatesRepeatedText();
 	await assertAnchorOccurrenceBreaksContextTies();

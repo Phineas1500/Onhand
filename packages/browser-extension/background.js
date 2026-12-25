@@ -12591,6 +12591,24 @@ async function executePageToolkitMethodViaGenericWebFrame(tabId, methodName, arg
 	return annotatePageToolkitFrameValue(value, { frameUrl: value?.url || "", frameTitle: value?.title || "" }, "debugger-frame");
 }
 
+// Whether any web frame of a tab holds one of Onhand's marks, asked with one line
+// of script per frame instead of the whole toolkit. Counts what captureState
+// counts. `complete` is true when every web frame answered; only then does "none"
+// mean none, since a frame that could not be asked may still hold marks.
+async function lookForMarksInTabFrames(tabId) {
+	const webFrames = (await getAllFramesForTab(tabId)).filter((frame) => frameOrContextLooksLikeGenericWebFrame(frame, null));
+	const results = await executeScriptInAllFrames(tabId, () => ({
+		marks: document.querySelectorAll("[data-onhand-highlight-kind]").length + Number(window.__onhandPdfAnnotationRegistry?.size || 0),
+	}));
+	const marksByFrame = new Map(
+		results.filter((entry) => typeof entry?.result?.marks === "number").map((entry) => [entry.frameId, entry.result.marks]),
+	);
+	return {
+		found: [...marksByFrame.values()].some((marks) => marks > 0),
+		complete: webFrames.length > 0 && webFrames.every((frame) => marksByFrame.has(frame.frameId)),
+	};
+}
+
 async function executePageToolkitMethodViaGenericWebFrames(tabId, methodName, args = [], toolkitOptions = {}) {
 	const serializedArgs = args.map((arg) => JSON.stringify(arg === undefined ? null : arg)).join(", ");
 	const serializedOptions = JSON.stringify(toolkitOptions);
@@ -12888,6 +12906,18 @@ async function runPageToolkitMethod(tabId, methodName, ...args) {
 			} catch {}
 		}
 		if (methodName === "captureState" && Number(payload?.annotationCount || 0) === 0) {
+			// The open panel takes this snapshot every few seconds, mostly of
+			// pages with no marks at all. Building the toolkit in every frame,
+			// and then attaching the debugger to do it again, is only worth it
+			// when a frame has marks or could not say.
+			try {
+				const marks = await withOperationTimeout(
+					lookForMarksInTabFrames(tabId),
+					pageToolkitFrameTimeoutMs,
+					"Looking for marks in the page's frames timed out",
+				);
+				if (marks.complete && !marks.found) return payload;
+			} catch {}
 			try {
 				const framePayload = await withOperationTimeout(
 					executePageToolkitMethodViaScriptingFrames(tabId, methodName, args, toolkitOptions),
