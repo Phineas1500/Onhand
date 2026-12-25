@@ -1719,14 +1719,15 @@ function pageReadableExcerptForModel(content: any, text: string, startBlock: num
 	// resume at that block rather than skipping the rest of it.
 	const lastShownWasCut = shown === blocks.length && shown > 1 && Boolean(content?.truncated) && /…$/.test(String(blocks[shown - 1]?.text || ""));
 	const nextBlock = startBlock + shown - (lastShownWasCut ? 1 : 0);
+	const total = Number(content?.totalBlocks) > 0 ? ` of ${content.totalBlocks}` : "";
 	return {
 		// Blocks are already normalized by extraction; collapsing spaces again
 		// would flatten the indentation of extracted code.
 		text: body.length <= READABLE_EXCERPT_MODEL_CHARS ? body.trim() : truncateStructuredText(body, READABLE_EXCERPT_MODEL_CHARS),
 		note: more
-			? `\n\n(Showing blocks ${startBlock}-${lastBlock}; the page continues. To read on, call browser_extract_content again with startBlock ${nextBlock}.)`
+			? `\n\n(Showing blocks ${startBlock}-${lastBlock}${total}; the page continues. To read on, call browser_extract_content again with startBlock ${nextBlock}.)`
 			: startBlock > 0
-				? `\n\n(Showing blocks ${startBlock}-${lastBlock}: this is the end of the page.)`
+				? `\n\n(Showing blocks ${startBlock}-${lastBlock}${total}: this is the end of the page.)`
 				: "",
 	};
 }
