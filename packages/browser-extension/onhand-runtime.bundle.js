@@ -99842,6 +99842,7 @@ function createOnhandBrowserRuntime(host) {
   let sidebarHistoryInputs = null;
   let persistedStateRevision = 0;
   let assistantDraftRevision = 0;
+  let sidebarToldOfChange = false;
   let dueReviewRevision = 0;
   const DUE_REVIEW_CACHE_TTL_MS = 6e4;
   let dueReviewCache = null;
@@ -100689,6 +100690,11 @@ function createOnhandBrowserRuntime(host) {
     uiState.messages = buildConversationMessages(session.messages);
     return uiState;
   }
+  function tellSidebarOfChange(now = false) {
+    if (sidebarToldOfChange && !now) return;
+    sidebarToldOfChange = true;
+    host.onSidebarStateChanged?.({ now });
+  }
   async function publishState(partial = {}) {
     const state2 = await ensureUiState();
     uiState = {
@@ -100696,6 +100702,9 @@ function createOnhandBrowserRuntime(host) {
       ...partial,
       updatedAt: Date.now()
     };
+    if (Object.keys(partial).some((key) => key !== "status" || partial.status !== state2.status)) {
+      tellSidebarOfChange("activeRequestId" in partial && partial.activeRequestId !== state2.activeRequestId);
+    }
     return uiState;
   }
   function enrichLearningEventSource(session, event) {
@@ -101847,6 +101856,7 @@ function createOnhandBrowserRuntime(host) {
     Object.assign(message, extra);
     assistantDraftRevision += 1;
     uiState.updatedAt = Date.now();
+    tellSidebarOfChange(extra.pending === false);
   }
   function blankSupersededAssistantDraft(requestId) {
     const message = uiState?.messages?.find((entry) => entry.id === `assistant:${requestId}`);
@@ -101864,6 +101874,7 @@ function createOnhandBrowserRuntime(host) {
       uiState.activities.push(activity);
     }
     uiState.updatedAt = Date.now();
+    tellSidebarOfChange();
   }
   function toolTraceKey(toolCallId, toolName2) {
     return `${toolCallId || toolName2 || "tool"}:${toolName2 || "tool"}`;
@@ -102318,6 +102329,7 @@ ${notice}` : text;
       status: "Starting Onhand...",
       activeRequestId: requestId
     };
+    tellSidebarOfChange(true);
   }
   async function finalizeRequest(session, requestId, error2 = null, messagesOverride = null) {
     if (!activeRequest || activeRequest.id !== requestId) return;
@@ -104657,6 +104669,7 @@ ${requestHeldText(request2, tab)}`);
       return await addFreeTierUsage();
     },
     async getSidebarState(params = {}) {
+      sidebarToldOfChange = false;
       await notePanelSeen(typeof params.now === "number" ? params.now : Date.now());
       const state2 = await getPublicState(params);
       const inputs = [state2.currentSession?.sessionId, state2.turns, state2.messages, persistedStateRevision, assistantDraftRevision];

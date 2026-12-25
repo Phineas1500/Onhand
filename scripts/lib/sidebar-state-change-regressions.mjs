@@ -1,0 +1,170 @@
+import assert from "node:assert/strict";
+
+// The background says when something changed, and an open panel asks for its
+// state then instead of at its next poll (900 ms). Reading and drawing a long
+// conversation is work, so the panel rests after each time: these tests count
+// how often it asks, on the test clock.
+const POLL_MS = 900;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// An answer under way. `reading` is how long the background takes to give the
+// state, which stands in for all the time a refresh costs.
+async function openPanel({ renderSidebar, createState }) {
+	const state = createState();
+	state.activeRequestId = state.currentTurnId = "streaming";
+	state.messages = [
+		{ id: "user:streaming", text: "Continue", createdAt: "2026-12-25T12:00:00.000Z" },
+		{ id: "assistant:streaming", text: "w0", pending: true, createdAt: "2026-12-25T12:00:00.000Z" },
+	];
+	const dom = await renderSidebar(state, []);
+	const { window } = dom;
+	const panel = { dom, window, state, reading: 0, asked: [], under: 0, mostUnder: 0 };
+	const send = window.chrome.runtime.sendMessage;
+	window.chrome.runtime.sendMessage = async (message) => {
+		if (message?.type !== "sidebar:fetch-state") return send(message);
+		panel.asked.push(performance.now());
+		panel.mostUnder = Math.max(panel.mostUnder, ++panel.under);
+		const answer = { ok: true, state: structuredClone(state) };
+		await sleep(panel.reading);
+		panel.under -= 1;
+		return answer;
+	};
+	const host = window.document.querySelector("#onhand-extension-sidebar-host");
+	// jsdom takes the focused element for the one being pressed.
+	panel.pressed = false;
+	const matches = host.matches.bind(host);
+	host.matches = (selector) => (selector === ":active" ? panel.pressed : matches(selector));
+	panel.shadow = host.shadowRoot;
+	panel.answer = () => panel.shadow.querySelector("[data-onhand-turn-id='streaming'] .onhand-response");
+	panel.shown = () => panel.answer()?.textContent.match(/w\d+/)?.[0];
+	panel.tell = (now = false) => { void dom.dispatchRuntimeMessage({ type: "sidebar:state-changed", now }); };
+	panel.write = (text, now) => { state.messages[1].text = text; panel.tell(now); };
+	// Settles whatever a test before left waiting: the next poll reads it.
+	panel.afterPoll = async () => {
+		const count = panel.asked.length;
+		while (panel.asked.length === count) await sleep(5);
+		await sleep(panel.reading + 5);
+	};
+	// Words arrive every 20 ms for `ms`; returns how often the panel asked.
+	panel.stream = async (ms) => {
+		panel.asked.length = 0;
+		for (let at = 0, n = 1; at < ms; at += 20, n += 1) {
+			panel.write(`w${n}`);
+			await sleep(20);
+		}
+		return panel.asked.length;
+	};
+	return panel;
+}
+
+async function assertTextFlows(helpers) {
+	const panel = await openPanel(helpers);
+	await panel.afterPoll();
+	const asked = await panel.stream(3000);
+	assert.ok(asked >= 25 && asked <= 38, `3 s of text is shown in steps of about 80 ms, not in 3 of a poll each (${asked})`);
+	assert.equal(panel.mostUnder, 1, "the panel never asks while an answer is on its way: the later request would throw the earlier answer away");
+	await sleep(100);
+	assert.equal(panel.shown(), "w150", "the last word is there without waiting for a poll");
+
+	// Nothing new: the polls alone, as before.
+	panel.asked.length = 0;
+	await sleep(POLL_MS * 10);
+	assert.ok(panel.asked.length >= 9 && panel.asked.length <= 11, `an idle panel only polls (${panel.asked.length} in 9 s)`);
+
+	// A message that got lost is made good by the next poll.
+	panel.state.messages[1].text = "w999";
+	await sleep(POLL_MS + 50);
+	assert.equal(panel.shown(), "w999");
+	panel.window.close();
+}
+
+async function assertLongConversationsRest(helpers) {
+	const panel = await openPanel(helpers);
+	// 60 ms for each refresh: it may take a fifth of the time.
+	panel.reading = 60;
+	await panel.afterPoll();
+	const some = await panel.stream(6000);
+	assert.ok(some >= 17 && some <= 21, `a refresh of 60 ms comes every 300 ms (${some} in 6 s)`);
+	// 200 ms: the rest would outlast a poll, so the polls are all there is.
+	panel.reading = 200;
+	await panel.afterPoll();
+	const slow = await panel.stream(9000);
+	assert.ok(slow >= 9 && slow <= 11, `where a refresh is slow, the panel asks no more often than it polls (${slow} in 9 s)`);
+	assert.equal(panel.mostUnder, 1);
+
+	// A question taken, an answer complete: not held up by the rest.
+	await panel.afterPoll();
+	panel.reading = 5;
+	panel.write("w5000", true);
+	await sleep(20);
+	assert.equal(panel.shown(), "w5000", "what a reader waits for is shown at once");
+	panel.window.close();
+}
+
+async function assertChangesDuringARefreshAreNotLost(helpers) {
+	const panel = await openPanel(helpers);
+	await panel.afterPoll();
+	panel.reading = 30;
+	panel.write("w1", true);
+	await sleep(10);
+	panel.write("w2", true); // the answer on its way does not have this
+	await sleep(75);
+	assert.equal(panel.shown(), "w2");
+	assert.equal(panel.mostUnder, 1);
+	panel.window.close();
+}
+
+// A changed answer is drawn as new elements, so a reader who has hold of it
+// keeps it until the next poll, as before.
+async function assertReaderKeepsHoldOfTheAnswer(helpers) {
+	const panel = await openPanel(helpers);
+	const { window, shadow } = panel;
+	const held = async (what, take, letGo) => {
+		await panel.afterPoll();
+		take();
+		const node = panel.answer();
+		const asked = await panel.stream(700);
+		assert.equal(asked, 0, `${what}: no refresh but the poll's`);
+		assert.equal(panel.answer(), node, `${what}: the answer keeps its elements`);
+		letGo();
+		await panel.afterPoll();
+		assert.ok(await panel.stream(700) >= 5, `${what}: text flows again afterwards`);
+	};
+	await held("focus in the answer", () => shadow.querySelector("[data-onhand-turn-id='streaming'] summary").focus(), () => shadow.activeElement?.blur());
+	// jsdom has no selection inside a shadow root.
+	let selected = null;
+	shadow.getSelection = () => ({ isCollapsed: !selected, anchorNode: selected, focusNode: selected });
+	await held("text selected in the answer", () => { selected = panel.answer().firstChild; }, () => { selected = null; });
+	await held("a button held down", () => { panel.pressed = true; }, () => { panel.pressed = false; });
+	// Text selected in an earlier answer, which is not drawn again, stops nothing.
+	await panel.afterPoll();
+	selected = shadow.querySelector("[data-onhand-turn-id='turn-1'] .onhand-response");
+	assert.ok(await panel.stream(700) >= 5);
+	window.close();
+}
+
+async function assertHiddenAndClosedPanelsStayQuiet(helpers) {
+	const panel = await openPanel(helpers);
+	await panel.afterPoll();
+	let hidden = true;
+	Object.defineProperty(panel.window.document, "hidden", { configurable: true, get: () => hidden });
+	const asked = await panel.stream(4500);
+	assert.ok(asked >= 4 && asked <= 6, `a panel nobody sees only polls (${asked} in 4.5 s)`);
+	hidden = false;
+	await panel.afterPoll();
+	panel.write("w7");
+	panel.shadow.getElementById("closeButton").click();
+	panel.asked.length = 0;
+	await panel.stream(2000);
+	assert.equal(panel.asked.length, 0, "a closed panel does not ask");
+	panel.window.close();
+}
+
+export async function runSidebarStateChangeRegressions(helpers) {
+	await assertTextFlows(helpers);
+	await assertLongConversationsRest(helpers);
+	await assertChangesDuringARefreshAreNotLost(helpers);
+	await assertReaderKeepsHoldOfTheAnswer(helpers);
+	await assertHiddenAndClosedPanelsStayQuiet(helpers);
+	console.log("Panel hears of changes: text in steps of about 80 ms, slow refreshes at the pace of the poll, urgent changes at once, nothing while idle");
+}
