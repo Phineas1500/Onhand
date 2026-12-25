@@ -28709,7 +28709,7 @@ function pagesOrderedFromViewport() {
     (left, right) => Math.abs((getPageNumber(left) || 0) - currentNumber) - Math.abs((getPageNumber(right) || 0) - currentNumber)
   );
 }
-function pagesNearViewport() {
+function pagesNearViewport(most = 2) {
   const ordered = pagesOrderedFromViewport();
   const toolbar = document.querySelector(".onhand-pdf-toolbar");
   const toolbarBottom = toolbar?.getBoundingClientRect().bottom || 0;
@@ -28717,11 +28717,13 @@ function pagesNearViewport() {
     const rect = pageElement.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0 && rect.bottom > toolbarBottom && rect.top < window.innerHeight;
   });
-  return (visible.length ? visible : ordered).slice(0, 2);
+  return visible.length ? visible.slice(0, most) : ordered.slice(0, 2);
+}
+function layOutTextInView() {
+  for (const pageElement of pagesNearViewport(Infinity)) layOutPageText(pageElement);
 }
 async function renderSharpPagesNearViewport(sequence = renderSequence, expectedZoomRevision = zoomRevision) {
   const nearPages = pagesNearViewport();
-  for (const pageElement of nearPages) layOutPageText(pageElement);
   for (const pageElement of nearPages) {
     if (sequence !== renderSequence || expectedZoomRevision !== zoomRevision) return;
     const pageNumber = getPageNumber(pageElement);
@@ -28739,6 +28741,7 @@ function settleZoomRender(sequence, expectedZoomRevision) {
     zoomRenderTimer = null;
     if (sequence !== renderSequence || expectedZoomRevision !== zoomRevision) return;
     commitTransientZoom();
+    layOutTextInView();
     refreshPdfAnnotationLayers();
     if (backgroundFillRunning(sequence)) {
       setStatus(`Rendered ${Number(pdfDocument?.numPages || 0) - countPendingPages()}/${pdfDocument?.numPages || 0}`);
@@ -28761,6 +28764,7 @@ function scheduleViewportRender() {
     viewportRenderTimer = null;
     const expectedZoomRevision = zoomRevision;
     if (sequence !== renderSequence || hasTransientZoom()) return;
+    layOutTextInView();
     await renderSharpPagesNearViewport(sequence, expectedZoomRevision);
   }, VIEWPORT_RENDER_DELAY_MS);
 }

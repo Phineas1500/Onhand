@@ -496,6 +496,7 @@ async function assertZoomPreservesLiveEdits(pendingPages) {
 	const blockedRender = new Promise((resolve) => { releaseRender = resolve; });
 	const startedRender = new Promise((resolve) => { reachedRender = resolve; });
 	const positioned = [];
+	const textLaidOut = [];
 	const dependencies = {
 		document, Element: dom.window.Element, CSS: { escape: (value) => value },
 		getPdfPages: () => [page], getPageLayoutSize: () => ({ width: 200, height: 300 }),
@@ -508,7 +509,7 @@ async function assertZoomPreservesLiveEdits(pendingPages) {
 		commitTransientZoom() {}, countPendingPages: () => pendingPages,
 		// "Still filling" is whether the background fill runs, not whether pages are unrendered.
 		backgroundFillRunning: () => Boolean(pendingPages), scheduleBackgroundFill() {},
-		pagesNearViewport: () => [page], pageNeedsSharperRender: () => true, setStatus() {},
+		pagesNearViewport: () => [page], pageNeedsSharperRender: () => true, setStatus() {}, layOutTextInView: () => textLaidOut.push(page),
 		pdfDocument: { numPages: 3 },
 		async renderSharpPagesNearViewport() { reachedRender(); await blockedRender; },
 	};
@@ -524,6 +525,7 @@ async function assertZoomPreservesLiveEdits(pendingPages) {
 	assert.equal(document.querySelector('[data-onhand-note-for="keep"]'), note);
 	assert.equal(note.getAttribute("data-onhand-note-collapsed"), "true");
 	assert.equal(positioned.length, 1, "zoom lays out the notes once");
+	assert.equal(textLaidOut.length, 1, "a zoom lays out the text in view, also while the rest of the PDF is still being drawn");
 	const added = addMark("created-during-sharpen");
 	viewer.pdfRemoveAnnotations(["delete-during-sharpen"]);
 	note.textContent = "Edited during sharpening";
@@ -1132,6 +1134,17 @@ function assertZoomStretchesTextLayers() {
 	assert.equal(viewer.style.getPropertyValue("--scale-factor"), "", "no scale is set for all pages at once");
 	for (const page of pages) zoom.layOutPageText(page);
 	assert.deepEqual(state(), [["1.5", "scale(1)"], ["1.5", "scale(1)"]], "a page about to be read or marked is laid out at the current scale");
+
+	// Zoomed far out, more pages are in view than get a sharper image. The text of
+	// every one is laid out again: a drag reads the letters under the pointer.
+	const column = Array.from({ length: 8 }, (_, index) => ({ index, getBoundingClientRect: () => ({ width: 150, height: 200, top: index * 200 - 200, bottom: index * 200 }) }));
+	const laidOut = [];
+	const near = loadFunctions(["pagesNearViewport", "layOutTextInView"], {
+		document: { querySelector: () => null }, window: { innerHeight: 900 }, pagesOrderedFromViewport: () => [...column].sort((a, b) => Math.abs(a.index - 2) - Math.abs(b.index - 2)), layOutPageText: (page) => laidOut.push(page.index),
+	});
+	near.layOutTextInView();
+	assert.deepEqual(laidOut.sort(), [1, 2, 3, 4, 5], "the text of every page in view, and of no other page, is laid out again");
+	assert.equal(near.pagesNearViewport().length, 2, "sharper images stay limited to two pages");
 }
 
 // PDF.js sizes the text by the --scale-factor it finds, and stretches each run by
