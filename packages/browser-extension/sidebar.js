@@ -717,14 +717,6 @@
 		let anyPhraseAnchor = false;
 
 		for (const group of citationGroups) {
-			let overlap = 0;
-			let numericOverlap = 0;
-			for (const token of group.matchTokens) {
-				if (!blockTokens.has(token)) continue;
-				overlap += 1;
-				if (/^\d+$/.test(token)) numericOverlap += 1;
-			}
-
 			let phraseBonus = 0;
 			let position = Number.POSITIVE_INFINITY;
 			for (const snippet of group.snippets) {
@@ -736,11 +728,15 @@
 					position = Math.min(position, blockIndex >= 0 ? blockIndex : 0);
 				}
 			}
-			if (!Number.isFinite(position)) {
-				for (const token of group.matchTokens) {
-					const tokenIndex = blockNormalized.indexOf(token);
-					if (tokenIndex >= 0) position = Math.min(position, tokenIndex);
-				}
+			// An earlier turn's mark is cited only for a quoted phrase.
+			if (!group.current && phraseBonus < 4) continue;
+
+			let overlap = 0;
+			let numericOverlap = 0;
+			for (const token of group.matchTokens) {
+				if (!blockTokens.has(token)) continue;
+				overlap += 1;
+				if (/^\d+$/.test(token)) numericOverlap += 1;
 			}
 
 			const score = overlap + numericOverlap * 1.5 + phraseBonus;
@@ -757,6 +753,12 @@
 			const matchedCurrentEvidence = group.current && overlap >= minimumOverlap && score >= minimumScore;
 			if (phraseBonus >= 4 || matchedCurrentEvidence) {
 				if (phraseBonus > 0) anyPhraseAnchor = true;
+				if (!Number.isFinite(position)) {
+					for (const token of group.matchTokens) {
+						const tokenIndex = blockNormalized.indexOf(token);
+						if (tokenIndex >= 0) position = Math.min(position, tokenIndex);
+					}
+				}
 				matches.push({
 					groupId: group.groupId,
 					sourceIndex: group.sourceIndex,
