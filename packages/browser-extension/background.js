@@ -15348,16 +15348,17 @@ function googleDocsTextExportUnsupportedPayload(tab, reason, exportUrl = "") {
 
 // A document's paragraphs in order: the blocks that startBlock counts. Text
 // pasted without breaks can be one paragraph longer than a read shows, so such
-// a paragraph is split between words.
+// a paragraph is split: after a space or a Chinese or Japanese sentence mark,
+// and between any two characters if it has neither.
 function googleDocsExportParagraphs(text) {
 	const paragraphs = [];
 	for (const line of normalizeGoogleDocsExportText(text).split("\n")) {
 		let rest = line.trim();
 		while (rest.length > 4000) {
-			const end = rest.lastIndexOf(" ", 4000);
-			if (end <= 0) break;
+			const head = rest.slice(0, 4000).replace(/[\uD800-\uDBFF]$/, "");
+			const end = head.search(/[\s。！？][^\s。！？]*$/) + 1 || head.length;
 			paragraphs.push(rest.slice(0, end).trimEnd());
-			rest = rest.slice(end + 1).trimStart();
+			rest = rest.slice(end).trimStart();
 		}
 		if (rest) paragraphs.push(rest);
 	}
@@ -15373,7 +15374,8 @@ function googleDocsTextExportPayloadFromText(tab, text, exportUrl, maxChars = 20
 	let lastWasCut = false;
 	for (const paragraph of paragraphs.slice(first)) {
 		if (usedChars >= limit || blocks.length >= 120) break;
-		const remaining = limit - usedChars;
+		// The first one is given whole: reading on would skip the rest of it.
+		const remaining = blocks.length ? limit - usedChars : Infinity;
 		lastWasCut = paragraph.length > remaining;
 		const output = lastWasCut ? `${paragraph.slice(0, Math.max(0, remaining - 1))}…` : paragraph;
 		blocks.push({

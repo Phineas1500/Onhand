@@ -88,6 +88,19 @@ export async function runGoogleDocsReadRegressions({ installChromeStorageStub })
 	assert.deepEqual([...new Set(pasted.join("\n").match(/word\d+\b/g))].length, 9000, "no word of it is lost");
 	assert.match(pasted.at(-1), /After it\./);
 
+	// A paragraph longer than the part asked for is not left half read, and
+	// text without spaces (Chinese, Japanese) is split too.
+	const longer = `Entry 0 begins. ${"The tide turned and the crabs came out again. ".repeat(66)}Entry 0 ends.`;
+	for (const maxChars of [1000, 2000, 2500]) {
+		assert.deepEqual([...new Set(numbers(await readToEnd(open([longer, entry(1), longer.replaceAll("Entry 0", "Entry 2"), entry(3)].join("\n")), { maxChars })))], upTo(4), `maxChars ${maxChars}`);
+	}
+	const sentences = Array.from({ length: 700 }, (_, index) => `第${index}天，潮水退去以后，螃蟹又出来了。`);
+	const chinese = await readToEnd(open(sentences.join("")));
+	assert.ok(chinese.length > 1);
+	for (const sentence of sentences) assert.ok(chinese.some((part) => part.includes(sentence)), "no sentence is lost or cut in two");
+	const unbroken = (await readToEnd(open(`x${"\u{1F980}".repeat(9001)}`))).join("");
+	assert.equal(unbroken.match(/\u{1F980}/gu).length, 9001, "text with nowhere to split is cut between characters");
+
 	// A document that fits in one part, up to the last character of it, reads as it always did.
 	const short = open("My name is made up.\n\nI count snails.");
 	assert.match((await short.read()).model, /Readable body excerpt:\nMy name is made up\.\n\nI count snails\.$/);
