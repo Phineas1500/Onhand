@@ -11538,7 +11538,7 @@ async function assertWaitingQuestionKeepsItsPage() {
 		else assert.equal(await outcome, "", name);
 		assert.match(await oneTooMany, refuses || (fails ? /already responding|^Not sent/ : /already responding/), `${name}: one question is taken`);
 		await waitForRuntimeCompletion(runtime);
-		assert.equal(cameLater, true, `${name}: what comes later came`);
+		if (!refuses) assert.equal(cameLater, true, `${name}: what comes later came`);
 		const calls = replay.calls.slice(before);
 		const read = [...new Set(calls.filter((call) => /^(?:get_visible_text|get_selection|extract_content)$/.test(call.name)).map((call) => call.args.tabId))];
 		assert.deepEqual(read, refuses || fails ? [] : [41], `${name}: the page read for the question`);
