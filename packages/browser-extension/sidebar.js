@@ -250,6 +250,7 @@
 	let learnerSourceFeedbackSequence = 0;
 	let learnerPanelCollapsed = false;
 	let learnerGridScrollTop = 0;
+	let drawnLearnerPanel = null;
 	let liveVoice = null;
 	let liveClosePromise = null;
 	let liveCloseResolve = null;
@@ -5084,57 +5085,105 @@
 		return Boolean(leftTitle && rightTitle && leftTitle === rightTitle);
 	}
 
-	function relatedLearnerActions(action, actions) {
-		const annotationId = String(action?.annotationId || "").trim();
-		const highlightSuffix = learnerActionKeySuffix(action, "highlight:");
-		const noteSuffix = learnerActionKeySuffix(action, "note:");
-		const suffix = highlightSuffix || noteSuffix;
-		return actions.filter((candidate) => {
-			if (!candidate || candidate === action || !actionSameLearnerPage(candidate, action)) return false;
-			if (annotationId && String(candidate.annotationId || "").trim() === annotationId) return true;
-			if (!suffix) return false;
-			return learnerActionKeySuffix(candidate, "highlight:") === suffix || learnerActionKeySuffix(candidate, "note:") === suffix;
-		});
-	}
-
-	function findRelatedHighlightAction(action, actions) {
-		if (isLearnerHighlightAction(action)) return action;
-		const related = relatedLearnerActions(action, actions);
-		return related.find(isLearnerHighlightAction) || null;
-	}
-
-	function turnTextForLearnerAction(action) {
-		const key = String(action?.key || "").trim();
-		return (Array.isArray(currentState?.turns) ? currentState.turns : [])
-			.filter((turn) => Array.isArray(turn?.pageActions) && turn.pageActions.some((candidate) => learnerTurnActionMatches(candidate, action, key)))
-			.map((turn) => [turn?.userPrompt, turn?.reply].filter(Boolean).join(" "))
-			.join(" ");
-	}
-
 	function learnerActionTextKey(action) {
 		return normalizeLearnerSourceText(action?.citationText || action?.detail || "");
 	}
 
-	function learnerTurnActionMatches(candidate, action, actionKey = "") {
-		if (!candidate || !action) return false;
-		if (actionKey && String(candidate?.key || "").trim() === actionKey) return true;
-		if (!actionSameLearnerPage(candidate, action)) return false;
-		const candidateText = learnerActionTextKey(candidate);
-		const actionText = learnerActionTextKey(action);
-		return Boolean(candidateText && actionText && candidateText === actionText);
+	// A highlight and its note have one of these in common.
+	function learnerActionNames(action) {
+		const annotationId = String(action?.annotationId || "").trim();
+		const suffix = learnerActionKeySuffix(action, "highlight:") || learnerActionKeySuffix(action, "note:");
+		return [annotationId && `id:${annotationId}`, suffix && `key:${suffix}`].filter(Boolean);
 	}
 
-	function actionLearnerSearchText(action, actions, options = {}) {
-		const relatedText = relatedLearnerActions(action, actions)
-			.map((candidate) => [candidate?.label, candidate?.detail, candidate?.citationText].filter(Boolean).join(" "))
-			.join(" ");
-		return [action?.label, action?.detail, action?.citationText, relatedText, options.includeTurnText === false ? "" : turnTextForLearnerAction(action)]
-			.filter(Boolean)
-			.join(" ");
+	// Every concept and open check of the session is compared with every page
+	// action of it. What a comparison reads from an action is worked out here, once
+	// for each: a long session about one page has tens of thousands of comparisons.
+	// Good for one drawing of the panel, as the next may have other turns.
+	function readLearnerActions() {
+		const currentPageActions = dedupePageActions(Array.isArray(currentState?.pageActions) ? currentState.pageActions : []);
+		const actions = collectCurrentPageActions();
+		const turns = Array.isArray(currentState?.turns) ? currentState.turns : [];
+		const once = (workOut) => {
+			const known = new Map();
+			return (action) => {
+				let found = known.get(action);
+				if (!found) known.set(action, (found = workOut(action)));
+				return found;
+			};
+		};
+		const addTo = (groups, name, entry) => {
+			if (groups.has(name)) groups.get(name).push(entry);
+			else groups.set(name, [entry]);
+		};
+
+		const positions = new Map(actions.map((action, position) => [action, position]));
+		const actionsByName = new Map();
+		for (const action of actions) for (const name of learnerActionNames(action)) addTo(actionsByName, name, action);
+		const related = once((action) => [...new Set(learnerActionNames(action).flatMap((name) => actionsByName.get(name) || []))]
+			.filter((candidate) => candidate !== action && actionSameLearnerPage(candidate, action))
+			.sort((left, right) => positions.get(left) - positions.get(right)));
+
+		// The turns that made an action, or marked the same passage again.
+		let turnsByMark = null;
+		const turnText = (action) => {
+			if (!turnsByMark) {
+				turnsByMark = new Map();
+				for (const turn of turns) {
+					for (const candidate of Array.isArray(turn?.pageActions) ? turn.pageActions : []) {
+						if (!candidate) continue;
+						addTo(turnsByMark, `key:${String(candidate.key || "").trim()}`, { turn, candidate });
+						addTo(turnsByMark, `text:${learnerActionTextKey(candidate)}`, { turn, candidate });
+					}
+				}
+			}
+			const key = String(action?.key || "").trim();
+			const text = learnerActionTextKey(action);
+			const sameKey = (key && turnsByMark.get(`key:${key}`)) || [];
+			const sameText = ((text && turnsByMark.get(`text:${text}`)) || []).filter(({ candidate }) => actionSameLearnerPage(candidate, action));
+			const matching = new Set([...sameKey, ...sameText].map(({ turn }) => turn));
+			return turns
+				.filter((turn) => matching.has(turn))
+				.map((turn) => [turn?.userPrompt, turn?.reply].filter(Boolean).join(" "))
+				.join(" ");
+		};
+
+		const wordsOf = (action, includeTurnText) => {
+			const relatedText = related(action)
+				.map((candidate) => [candidate?.label, candidate?.detail, candidate?.citationText].filter(Boolean).join(" "))
+				.join(" ");
+			const text = normalizeLearnerSourceText([action?.label, action?.detail, action?.citationText, relatedText, includeTurnText ? turnText(action) : ""]
+				.filter(Boolean)
+				.join(" "));
+			let companionScore = 0;
+			if (isLearnerHighlightAction(action) && related(action).some((candidate) => candidate?.type === "note")) companionScore += 16;
+			if (action?.type === "note" && related(action).some(isLearnerHighlightAction)) companionScore += 8;
+			return { text: text && ` ${text} `, tokens: new Set(tokenizeLearnerSourceText(text)), companionScore };
+		};
+
+		const bySourcePage = new Map();
+		const onPageOf = (source) => {
+			const page = JSON.stringify([learnerSourceUrl(source), learnerSourceTitle(source)]);
+			if (!bySourcePage.has(page)) bySourcePage.set(page, actions.filter((action) => action?.key && actionMatchesLearnerSource(action, source)));
+			return bySourcePage.get(page);
+		};
+		return {
+			currentPageActions,
+			actions,
+			onPageOf,
+			related,
+			words: once((action) => wordsOf(action, false)),
+			wordsWithTurns: once((action) => wordsOf(action, true)),
+		};
 	}
 
-	function scoreLearnerActionMatch(action, actions, source, context = {}, options = {}) {
-		const learnerText = [
+	function findRelatedHighlightAction(action, learnerActions) {
+		if (isLearnerHighlightAction(action)) return action;
+		return learnerActions.related(action).find(isLearnerHighlightAction) || null;
+	}
+
+	function learnerSourceWords(source, context = {}) {
+		const text = [
 			context?.label,
 			context?.conceptLabel,
 			context?.conceptId,
@@ -5144,51 +5193,39 @@
 		]
 			.filter(Boolean)
 			.join(" ");
-		const learnerTokens = [...new Set(tokenizeLearnerSourceText(learnerText))];
-		if (!learnerTokens.length) return 0;
-		const actionText = normalizeLearnerSourceText(actionLearnerSearchText(action, actions, { includeTurnText: options.includeTurnText }));
-		if (!actionText) return 0;
-		const actionTokens = new Set(tokenizeLearnerSourceText(actionText));
-		let score = 0;
-		for (const token of learnerTokens) {
-			if (actionTokens.has(token)) score += 4;
+		const phrase = normalizeLearnerSourceText(context?.label || context?.conceptLabel || "");
+		return { tokens: [...new Set(tokenizeLearnerSourceText(text))], phrase: phrase.length >= 5 ? ` ${phrase} ` : "" };
+	}
+
+	function scoreLearnerActionMatch(action, learnerActions, source, sourceWords, options = {}) {
+		if (!sourceWords.tokens.length) return 0;
+		const actionWords = options.includeTurnText === false ? learnerActions.words(action) : learnerActions.wordsWithTurns(action);
+		if (!actionWords.text) return 0;
+		let score = actionWords.companionScore;
+		for (const token of sourceWords.tokens) {
+			if (actionWords.tokens.has(token)) score += 4;
 		}
-		const learnerPhrase = normalizeLearnerSourceText(context?.label || context?.conceptLabel || "");
-		if (learnerPhrase && learnerPhrase.length >= 5 && ` ${actionText} `.includes(` ${learnerPhrase} `)) score += 12;
-		const relatedActions = relatedLearnerActions(action, actions);
-		if (isLearnerHighlightAction(action) && relatedActions.some((candidate) => candidate?.type === "note")) score += 16;
-		if (action?.type === "note" && relatedActions.some(isLearnerHighlightAction)) score += 8;
+		if (sourceWords.phrase && actionWords.text.includes(sourceWords.phrase)) score += 12;
 		if (options.includeAnnotationIdBonus !== false && String(source?.annotationId || "").trim() && String(action?.annotationId || "").trim() === String(source.annotationId).trim()) score += 100;
 		return score;
 	}
 
-	function learnerSourceContextHasText(source, context = {}) {
-		return tokenizeLearnerSourceText([
-			context?.label,
-			context?.conceptLabel,
-			context?.conceptId,
-			context?.promptText,
-			source?.label,
-			source?.conceptLabel,
-		].filter(Boolean).join(" ")).length > 0;
-	}
-
-	function findActionForLearnerSource(source, target = "annotation", context = {}) {
-		const currentPageActions = dedupePageActions(Array.isArray(currentState?.pageActions) ? currentState.pageActions : []);
+	function findActionForLearnerSource(source, target, context, learnerActions) {
+		const { currentPageActions, actions } = learnerActions;
 		const exactCurrentPage = findActionForAnnotation(source?.annotationId, target, currentPageActions);
-		const actions = collectCurrentPageActions();
-		const candidates = actions.filter((action) => action?.key && actionMatchesLearnerSource(action, source));
+		const candidates = learnerActions.onPageOf(source);
 		const preferredCandidates = candidates;
-		const hasContextText = learnerSourceContextHasText(source, context);
+		const sourceWords = learnerSourceWords(source, context);
+		const hasContextText = sourceWords.tokens.length > 0;
 		const semanticRanked = preferredCandidates
 			.map((action) => ({
 				action,
-				score: scoreLearnerActionMatch(action, actions, source, context, { includeAnnotationIdBonus: false, includeTurnText: false }),
+				score: scoreLearnerActionMatch(action, learnerActions, source, sourceWords, { includeAnnotationIdBonus: false, includeTurnText: false }),
 			}))
 			.filter((entry) => entry.score > 0)
 			.sort((left, right) => right.score - left.score);
 		if (exactCurrentPage) {
-			const exactSemanticScore = scoreLearnerActionMatch(exactCurrentPage, actions, source, context, { includeAnnotationIdBonus: false, includeTurnText: false });
+			const exactSemanticScore = scoreLearnerActionMatch(exactCurrentPage, learnerActions, source, sourceWords, { includeAnnotationIdBonus: false, includeTurnText: false });
 			const topSemanticScore = semanticRanked[0]?.score || 0;
 			if (!hasContextText || (exactSemanticScore > 0 && exactSemanticScore >= topSemanticScore) || topSemanticScore < 4) return exactCurrentPage;
 		}
@@ -5201,15 +5238,15 @@
 		const ranked = semanticRanked.length
 			? semanticRanked
 			: preferredCandidates
-				.map((action) => ({ action, score: scoreLearnerActionMatch(action, actions, source, context) }))
+				.map((action) => ({ action, score: scoreLearnerActionMatch(action, learnerActions, source, sourceWords) }))
 				.filter((entry) => entry.score > 0)
 				.sort((left, right) => right.score - left.score);
-		if (!ranked.length || ranked[0].score < 4) return findActionForAnnotation(source?.annotationId, target);
+		if (!ranked.length || ranked[0].score < 4) return findActionForAnnotation(source?.annotationId, target, actions);
 		if (target === "annotation") {
 			const topScore = ranked[0].score;
 			const topEntries = ranked.filter((entry) => entry.score === topScore);
 			const topActions = topEntries
-				.map((entry) => findRelatedHighlightAction(entry.action, actions) || entry.action);
+				.map((entry) => findRelatedHighlightAction(entry.action, learnerActions) || entry.action);
 			const topKeys = new Set(topActions.map((action) => String(action?.key || "")).filter(Boolean));
 			if (topKeys.size > 1) {
 				const topTextKeys = new Set(topActions.map((action) => learnerActionTextKey(action)).filter(Boolean));
@@ -5222,8 +5259,8 @@
 				}
 				const turnTextRanked = topEntries
 					.map((entry) => ({
-						action: findRelatedHighlightAction(entry.action, actions) || entry.action,
-						score: scoreLearnerActionMatch(entry.action, actions, source, context, { includeAnnotationIdBonus: false, includeTurnText: true }),
+						action: findRelatedHighlightAction(entry.action, learnerActions) || entry.action,
+						score: scoreLearnerActionMatch(entry.action, learnerActions, source, sourceWords, { includeAnnotationIdBonus: false, includeTurnText: true }),
 					}))
 					.filter((entry) => entry.score > 0)
 					.sort((left, right) => right.score - left.score);
@@ -5276,11 +5313,11 @@
 		return `<div class="onhand-learner-feedback ${escapeAttribute(kind)}" role="status">${escapeHtml(learnerSourceFeedback.message)}</div>`;
 	}
 
-	function renderLearnerConceptItem(concept) {
+	function renderLearnerConceptItem(concept, learnerActions) {
 		const source = getLatestLearnerSource(concept);
 		const sourceLabel = getLearnerSourceLabel(source);
 		const label = compactLearnerPanelText(concept?.label || concept?.conceptId || "Concept", 64);
-		const action = findActionForLearnerSource(source, "annotation", concept);
+		const action = findActionForLearnerSource(source, "annotation", concept, learnerActions);
 		return `
 			<div class="onhand-learner-item">
 				<span class="onhand-learner-main">
@@ -5292,13 +5329,13 @@
 		`;
 	}
 
-	function renderLearnerCheckItem(check, concepts) {
+	function renderLearnerCheckItem(check, concepts, learnerActions) {
 		const promptText = compactLearnerPanelText(check?.promptText || "Open learning check", 88);
 		const kind = String(check?.kind || "check").replace(/[_-]+/g, " ");
 		const conceptLabel = getLearnerConceptLabel(concepts, check?.conceptId);
 		const concept = concepts.find((item) => String(item?.conceptId || "") === String(check?.conceptId || ""));
 		const source = { ...(getLatestLearnerSource(concept) || {}), annotationId: check?.annotationId || getLatestLearnerSource(concept)?.annotationId || "" };
-		const action = findActionForLearnerSource(source, "note", { ...concept, label: conceptLabel, promptText });
+		const action = findActionForLearnerSource(source, "note", { ...concept, label: conceptLabel, promptText }, learnerActions);
 		return `
 			<div class="onhand-learner-item">
 				<span class="onhand-learner-main">
@@ -6225,6 +6262,17 @@
 		});
 	}
 
+	// Whether two lists of turns hold the same for choosing sources. An idle poll
+	// brings the same list; one during an answer brings a copy of it.
+	function sameLearnerTurns(left, right) {
+		if (left === right) return true;
+		if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+		return left.every((turn, index) => {
+			const other = right[index];
+			return turn?.userPrompt === other?.userPrompt && turn?.reply === other?.reply && JSON.stringify(turn?.pageActions) === JSON.stringify(other?.pageActions);
+		});
+	}
+
 	function renderLearnerPanel(state, hiddenByView = false) {
 		const learningMode = Boolean(state?.preferences?.learningMode);
 		const { concepts, openChecks } = normalizeLearnerStateForPanel(state);
@@ -6232,8 +6280,16 @@
 		learnerPanelEl.hidden = hiddenByView || !learningMode || !hasState;
 		if (learnerPanelEl.hidden) {
 			drawMarkup(learnerPanelEl, "");
+			drawnLearnerPanel = null;
 			learnerSourceFeedback = null;
 			learnerGridScrollTop = 0;
+			return;
+		}
+		// Most polls bring nothing the panel is drawn from: do not look for its
+		// sources again.
+		const input = JSON.stringify([concepts, openChecks, state.pageActions, learnerPanelCollapsed, learnerSourceFeedback]);
+		if (drawnLearnerPanel?.input === input && sameLearnerTurns(drawnLearnerPanel.turns, state.turns)) {
+			drawnLearnerPanel.turns = state.turns;
 			return;
 		}
 		const previousLearnerGrid = learnerPanelEl.querySelector(".onhand-learner-grid");
@@ -6243,6 +6299,7 @@
 
 		const visibleConcepts = concepts;
 		const visibleChecks = openChecks;
+		const learnerActions = readLearnerActions();
 		const summary = [concepts.length ? pluralize(concepts.length, "concept") : "", openChecks.length ? pluralize(openChecks.length, "open check") : ""]
 			.filter(Boolean)
 			.join(" · ");
@@ -6263,7 +6320,7 @@
 							<div class="onhand-learner-group">
 								<span class="onhand-learner-group-title">Concepts</span>
 								<div class="onhand-learner-items">
-									${visibleConcepts.map(renderLearnerConceptItem).join("")}
+									${visibleConcepts.map((concept) => renderLearnerConceptItem(concept, learnerActions)).join("")}
 								</div>
 							</div>
 						`
@@ -6275,7 +6332,7 @@
 							<div class="onhand-learner-group">
 								<span class="onhand-learner-group-title">To answer</span>
 								<div class="onhand-learner-items">
-									${visibleChecks.map((check) => renderLearnerCheckItem(check, concepts)).join("")}
+									${visibleChecks.map((check) => renderLearnerCheckItem(check, concepts, learnerActions)).join("")}
 								</div>
 							</div>
 						`
@@ -6284,6 +6341,7 @@
 			</div>
 			</div>
 		`);
+		drawnLearnerPanel = { turns: state.turns, input };
 		if (!drawn) return;
 		const learnerGrid = learnerPanelEl.querySelector(".onhand-learner-grid");
 		if (learnerGrid instanceof HTMLElement) {
