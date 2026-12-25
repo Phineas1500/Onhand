@@ -22,6 +22,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
+import { missingFixedTexts } from "./lib/free-tier-fixed-texts.mjs";
 import { checkStoreLocales, DEFAULT_LOCALE, readStoreLocales } from "./lib/store-locales.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -134,6 +135,13 @@ async function assertWhatsNewCoversVersion(version) {
 	}
 }
 
+// The Onhand Free Worker takes this version's instructions and tools by id only
+// if its file has them. Without them every Free call uploads 18 KB more.
+async function assertFixedTextsCoverVersion(version) {
+	const missing = await missingFixedTexts(version);
+	if (missing.length) throw new Error(`workers/free-tier/src/fixed-texts.mjs does not have ${version}'s ${missing.slice(0, 3).join(", ")}${missing.length > 3 ? ` and ${missing.length - 3} more` : ""}. Run npm run free-tier:fixed-texts, commit it and deploy the free-tier Worker before packaging.`);
+}
+
 // Moves the staged bundle's source map out of the package, next to a copy of
 // the bundle it maps, with source paths relative to the repo instead of the
 // temporary staging directory.
@@ -163,6 +171,7 @@ async function main() {
 	if ((await readFile(TRACKED_BUNDLE, "utf8")).includes(freeTierBaseUrl)) {
 		throw new Error("The tracked runtime bundle already contains the free-tier URL; rebuild it without ONHAND_BUILD_FREE_TIER_BASE_URL first.");
 	}
+	await assertFixedTextsCoverVersion(manifest.version);
 
 	const staging = await mkdtemp(join(tmpdir(), "onhand-package-"));
 	try {

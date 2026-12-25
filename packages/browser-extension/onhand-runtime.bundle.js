@@ -90269,6 +90269,38 @@ async function refusedPackedBody(response) {
   const data = await response.clone().json().catch(() => null);
   return data?.error?.message === "Request body must be JSON.";
 }
+var FIXED_TEXTS_HEADER = "X-Onhand-Fixed-Texts";
+var freeTierFixedTexts = /* @__PURE__ */ new Set();
+var fixedTextIds = /* @__PURE__ */ new Map();
+async function fixedTextId(value) {
+  const text = JSON.stringify(value);
+  const known = fixedTextIds.get(text);
+  if (known) return known;
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
+  const id = [...digest.subarray(0, 8)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  fixedTextIds.set(text, id);
+  return id;
+}
+async function withFixedTextsNamed(json2) {
+  if (!freeTierFixedTexts.size) return "";
+  const body = JSON.parse(json2);
+  let named = 0;
+  const name = async (value) => {
+    const id = await fixedTextId(value);
+    if (!freeTierFixedTexts.has(id)) return value;
+    named += 1;
+    return { id };
+  };
+  const first = body.messages?.[0];
+  if (first?.role === "system") first.content = await name(first.content);
+  if (Array.isArray(body.tools)) body.tools = await Promise.all(body.tools.map(name));
+  return named ? JSON.stringify({ fixed: body }) : "";
+}
+async function refusedFixedTexts(response) {
+  if (response.status !== 409 && response.status !== 400) return false;
+  const error2 = (await response.clone().json().catch(() => null))?.error;
+  return error2?.code === "unknown_fixed_text" || String(error2?.message || "").startsWith("The free tier serves ");
+}
 async function fetchFreeTierPacked(input, init2 = {}, send = fetch) {
   const json2 = init2.body;
   if (freeTierPacking === "no" || typeof json2 !== "string" || json2.length < FREE_TIER_PACK_MIN_CHARS) return await send(input, init2);
@@ -90278,13 +90310,23 @@ async function fetchFreeTierPacked(input, init2 = {}, send = fetch) {
     freeTierPacking = "no";
     return response2;
   }
-  const packed = await new Response(new Blob([json2]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer();
-  const headers = new Headers(init2.headers);
-  headers.set("Content-Encoding", "gzip");
-  const response = await send(input, { ...init2, headers, body: packed }).catch((error2) => {
-    if (freeTierPacking === "untried" && !init2.signal?.aborted) freeTierPacking = "doubtful";
-    throw error2;
-  });
+  const sendPacked = async (text) => {
+    const packed = await new Response(new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer();
+    const headers = new Headers(init2.headers);
+    headers.set("Content-Encoding", "gzip");
+    return await send(input, { ...init2, headers, body: packed }).catch((error2) => {
+      if (freeTierPacking === "untried" && !init2.signal?.aborted) freeTierPacking = "doubtful";
+      throw error2;
+    });
+  };
+  const named = await withFixedTextsNamed(json2);
+  let response = await sendPacked(named || json2);
+  if (named && await refusedFixedTexts(response)) {
+    freeTierFixedTexts = /* @__PURE__ */ new Set();
+    response = await sendPacked(json2);
+  }
+  const offered = response.headers.get(FIXED_TEXTS_HEADER);
+  if (offered) freeTierFixedTexts = new Set(offered.split(","));
   const refused = await refusedPackedBody(response);
   freeTierPacking = refused ? "no" : "yes";
   return refused ? await send(input, init2) : response;
@@ -98391,6 +98433,8 @@ var __browserRuntimeTest = {
     };
     return selectToolsForPrompt(createTools(host, artifactHooks), prompt, [], learningMode, learnerState, options).map((tool) => tool.name);
   },
+  // Every tool of this version, whatever the prompt and settings (scripts/lib/free-tier-fixed-texts.mjs).
+  allToolsForTest: () => createTools({}, {}),
   missingToolRetryToolNamesForTest: missingToolRetryToolNamesForPrompt,
   findMissingKnownBrowserToolTraceForTest: findMissingKnownBrowserToolTrace,
   findAnsweredOpenLearningCheckForTest(learnerState, prompt) {

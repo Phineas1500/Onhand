@@ -56,6 +56,25 @@ key's OpenAI project and draws from its applicable API credits.
   - **Order:** deploy the Worker first, then release the extension. The other
     way round still answers, with one wasted upload each time the extension's
     worker starts.
+- The instructions and tools are the same in every call: 78 KB of its JSON, 18 KB
+  gzipped. The Worker keeps those of the last eight released versions in
+  `workers/free-tier/src/fixed-texts.mjs`, each under an id (the start of its
+  SHA-256), and the extension sends `{"id": ...}` for one instead of the text.
+  - **Where the texts come from:** this repo, through
+    `npm run free-tier:fixed-texts`. Nothing a client sends is ever kept, so no
+    one can change the instructions another reader's model gets, and nothing a
+    reader wrote or read is stored.
+  - **When the extension names one:** only after the Worker has listed its ids,
+    in the `X-Onhand-Fixed-Texts` header of its reply to a gzipped request that
+    came whole (each question's Decisions call, usually). A text the Worker
+    does not have goes whole beside the named ones. So an extension released
+    before the Worker is deployed, or a Worker without its texts, costs the
+    saving and nothing else.
+  - **The request is wrapped,** `{"fixed": {the request}}`. A Worker from before
+    this finds no allowed model in it and refuses it before counting it. That,
+    and a 409 `unknown_fixed_text`, are answered with the whole request, once,
+    and names are not used again until they are offered.
+  - Limits, holds and body bytes are those of the whole request.
 - Image compression, the two-image limit, and conservative 128K visual transcript
   budget remain as client resource controls, not model context limitations.
   The budget cuts material only: page text, tool results and earlier replies.

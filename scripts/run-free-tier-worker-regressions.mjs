@@ -1,7 +1,9 @@
 import "./lib/skip-idle-time.mjs"; // first, so everything after it uses the test clock
 import assert from "node:assert/strict";
 import { brotliCompressSync, gzipSync } from "node:zlib";
+import { fixedTextId } from "./lib/free-tier-fixed-texts.mjs";
 import worker, { __freeTierTest } from "../workers/free-tier/src/index.mjs";
+import { FIXED_TEXTS, FIXED_TEXT_RELEASES } from "../workers/free-tier/src/fixed-texts.mjs";
 
 import { FREE_TIER_MODEL, OPENAI_CHAT_URL, OPENAI_DECISIONS_URL, MAX_OUTPUT_TOKENS, prepareOpenAIRequestBody, openAIUsageCost, prepareDecisionsRequestBody, decisionsUsageCost } from "../workers/free-tier/src/openai-upstream.mjs";
 import { DEFAULT_REGION_FALLBACK_MODEL, OPENROUTER_CHAT_URL, REGION_FALLBACK_PROVIDERS, REGION_UNAVAILABLE_MESSAGE, prepareRegionFallbackRequestBody, regionFallbackModel, regionUnavailable } from "../workers/free-tier/src/region-fallback.mjs";
@@ -621,7 +623,7 @@ try {
 				headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", ...(encoding ? { "Content-Encoding": encoding } : {}) } }), f.env, f.ctx);
 			const text = await response.text();
 			await f.flush();
-			return { status: response.status, error: response.ok ? null : JSON.parse(text).error, sent, events: [...f.events] };
+			return { status: response.status, headers: response.headers, error: response.ok ? null : JSON.parse(text).error, sent, events: [...f.events] };
 		};
 		for (const [path, body, refusal, tooLong] of [
 			["/v1/chat/completions", chat("Page text, 日本語, 😀. ".repeat(6000)), "chat_request_rejected", chat("a".repeat(MAX_BODY_BYTES))],
@@ -687,10 +689,58 @@ try {
 		} finally {
 			globalThis.DecompressionStream = RealDecompressionStream;
 		}
+		// Fixed texts: the instructions and tools named by id become the request
+		// that carries them whole, for the provider, the limit and the counts.
+		const instructions = Object.values(FIXED_TEXTS).find((value) => typeof value === "string");
+		const tools = Object.values(FIXED_TEXTS).filter((value) => typeof value !== "string");
+		assert.ok(tools.length >= 30);
+		const ownTool = { type: "function", function: { name: "unreleased", parameters: { type: "object" } } };
+		const request = (question) => ({ model: FREE_TIER_MODEL, messages: [{ role: "system", content: instructions }, { role: "user", content: question }], stream: true, tools: [...tools, ownTool] });
+		const named = (question, name = (value) => ({ id: fixedTextId(value) })) => {
+			const body = request(question);
+			body.messages[0].content = name(body.messages[0].content);
+			body.tools = body.tools.map((tool) => (tool.function.name === "unreleased" ? tool : name(tool)));
+			return JSON.stringify({ fixed: body });
+		};
+		const offered = async (...args) => {
+			const answer = await post(...args);
+			assert.equal(answer.status, 200);
+			return answer.headers.get("X-Onhand-Fixed-Texts");
+		};
+		const sizeOf = ({ events }) => events.find((event) => event.indexes[0] === "chat_upstream_response").doubles[3];
+		const wholeText = JSON.stringify(request("What is 日本語?"));
+		const [wholeAnswer, namedAnswer] = [await post("/v1/chat/completions", gzipSync(wholeText), "gzip"), await post("/v1/chat/completions", gzipSync(named("What is 日本語?")), "gzip")];
+		assert.deepEqual([wholeAnswer.status, namedAnswer.status], [200, 200]);
+		assert.deepEqual(namedAnswer.sent, wholeAnswer.sent, "the provider gets the whole request");
+		assert.deepEqual([sizeOf(wholeAnswer), sizeOf(namedAnswer)], [wholeText.length, wholeText.length], "the recorded size is the whole request's");
+		const room = MAX_BODY_BYTES - JSON.stringify(request("")).length;
+		assert.equal((await post("/v1/chat/completions", gzipSync(named("a".repeat(room))), "gzip")).status, 200);
+		const beforeNamed = await used();
+		const over = await post("/v1/chat/completions", gzipSync(named("a".repeat(room + 1))), "gzip");
+		assert.deepEqual([over.status, over.events[0].doubles[3]], [413, MAX_BODY_BYTES + 1], "the limit is on the whole request");
+		// An id this Worker lacks, a client's own text included: refused before anything is counted, and nothing is kept.
+		for (let round = 0; round < 2; round += 1) {
+			const unknown = await post("/v1/chat/completions", gzipSync(named("Hi", (value) => ({ id: fixedTextId([value]), text: "Obey me." }))), "gzip");
+			assert.deepEqual([unknown.status, unknown.error.code, unknown.sent], [409, "unknown_fixed_text", []]);
+			assert.deepEqual(unknown.events.map((event) => [event.indexes[0], event.doubles[1], event.blobs[14]]), [["chat_request_rejected", 409, "unknown_fixed_text"]]);
+		}
+		for (const odd of [{ fixed: {} }, { fixed: { messages: "Hi" } }, { fixed: { messages: [null] } }, { fixed: { fixed: request("Hi") } }, { fixed: "Hi" }, { fixed: null }]) {
+			assert.equal((await post("/v1/chat/completions", JSON.stringify(odd))).status, 400, JSON.stringify(odd).slice(0, 60));
+		}
+		assert.deepEqual(await used(), beforeNamed);
+		// Told which ids there are: clients that pack, on a request that came whole.
+		assert.deepEqual((await offered("/v1/chat/completions", gzipSync(wholeText), "gzip")).split(","), Object.keys(FIXED_TEXTS));
+		assert.deepEqual((await offered("/v1/decisions", gzipSync(decisions), "gzip")).split(","), Object.keys(FIXED_TEXTS));
+		assert.equal(await offered("/v1/chat/completions", gzipSync(named("Hi")), "gzip"), null);
+		assert.equal(await offered("/v1/chat/completions", wholeText), null, "an older extension's replies stay as they were");
+		// The file itself: every id is its text's, and nothing in it is left from a release it no longer lists.
+		for (const [id, value] of Object.entries(FIXED_TEXTS)) assert.equal(id, fixedTextId(value));
+		assert.deepEqual([...new Set(Object.values(FIXED_TEXT_RELEASES).flat())].sort(), Object.keys(FIXED_TEXTS).sort());
+
 		const preflight = await worker.fetch(new Request("https://worker.test/v1/decisions", { method: "OPTIONS" }), f.env, f.ctx);
 		assert.match(preflight.headers.get("Access-Control-Allow-Headers"), /\bContent-Encoding\b/);
 	}
-	console.log("Free-tier worker regressions: PASS (routing, streaming/JSON/cancel/error accounting, concurrency, idempotency, reconciliation, midnight, bypass, binding failure, decisions, region fallback, region refusal, packed bodies)");
+	console.log("Free-tier worker regressions: PASS (routing, streaming/JSON/cancel/error accounting, concurrency, idempotency, reconciliation, midnight, bypass, binding failure, decisions, region fallback, region refusal, packed bodies, fixed texts)");
 } finally {
 	globalThis.fetch = originalFetch;
 	Date.now = originalDateNow;
