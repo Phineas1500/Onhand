@@ -1,3 +1,4 @@
+import "./lib/skip-idle-time.mjs"; // first, so everything after it uses the test clock
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { JSDOM } from "jsdom";

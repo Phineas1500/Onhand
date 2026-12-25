@@ -1,4 +1,6 @@
+import "./lib/skip-idle-time.mjs"; // first, so everything after it uses the test clock
 import { runSidebarIncrementalRegressions } from "./lib/sidebar-incremental-regressions.mjs";
+import { runSidebarIdleRedrawRegressions } from "./lib/sidebar-idle-redraw-regressions.mjs";
 import { runSidebarScrollRegressions } from "./lib/sidebar-scroll-regressions.mjs";
 import { runSidebarHistoryRegressions } from "./lib/sidebar-history-regressions.mjs";
 import { runSidebarAnswerFeedbackRegressions } from "./lib/sidebar-answer-feedback-regressions.mjs";
@@ -3035,6 +3037,7 @@ async function assertCitationTokenFoldingBridgesInflection() {
 await runLiveSidebarRegressions({ renderSidebar, createState });
 await runSidebarReviewRegressions({ renderSidebar, createState });
 await runSidebarIncrementalRegressions({ renderSidebar, createState });
+await runSidebarIdleRedrawRegressions({ renderSidebar, createLearningState });
 await runSidebarScrollRegressions({ renderSidebar, createState });
 await runSidebarHistoryRegressions({ renderSidebar, createState });
 await runSidebarAnswerFeedbackRegressions({ renderSidebar, createState });

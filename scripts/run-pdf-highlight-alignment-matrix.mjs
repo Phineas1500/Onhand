@@ -34,21 +34,27 @@
 //   npm run test:pdf-highlight-alignment
 //   npm run test:pdf-highlight-alignment -- --case justified --zoom in --density 2
 //
+// Each document, density and zoom is measured in a browser of its own, up to
+// three at a time. `--jobs 1` measures everything in turn, in one browser per
+// density.
+//
 // The browser runs headless and can reach only this computer. Set
 // ONHAND_TEST_HEADFUL=1 for a window (the printed document is then skipped
 // where the browser cannot print without one).
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, writeFileSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import { createServer } from "node:net";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deflateSync, inflateSync } from "node:zlib";
 import WebSocket from "ws";
+import { removeTestProfile, startTestBrowser, stopTestBrowser } from "./lib/test-browser.mjs";
 
 // ONHAND_TEST_EXTENSION_DIR measures another build of the extension, such as a released one.
 const EXT_DIR = process.env.ONHAND_TEST_EXTENSION_DIR || fileURLToPath(new URL("../packages/browser-extension", import.meta.url));
@@ -555,9 +561,8 @@ function greySmoothing(profile) {
 }
 
 function launchBrowser(profile, port, density) {
-	return spawn(findBrowser(), [
+	return startTestBrowser(findBrowser(), profile, [
 		...(HEADLESS ? ["--headless=new"] : []),
-		`--user-data-dir=${profile}`,
 		`--load-extension=${EXT_DIR}`,
 		`--disable-extensions-except=${EXT_DIR}`,
 		`--remote-debugging-port=${port}`,
@@ -575,9 +580,8 @@ function launchBrowser(profile, port, density) {
 		"--font-render-hinting=none",
 		// Nothing here needs the network, and a new profile must not reach Onhand's servers.
 		"--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
-		...String(process.env.ONHAND_TEST_BROWSER_FLAGS || "").split(/\s+/).filter(Boolean),
 		"about:blank",
-	], { stdio: "ignore", detached: false, env: { ...process.env, ...greySmoothing(profile) } });
+	], { env: { ...process.env, ...greySmoothing(profile) } });
 }
 
 class Cdp {
@@ -902,8 +906,7 @@ async function measureCell(plainViewer, inkViewer, bareViewer, entry, sizePt, de
 	let inked;
 	let marked;
 	try {
-		inked = await highlightQuote(inkViewer, entry.quote);
-		marked = await highlightQuote(plainViewer, entry.quote);
+		[inked, marked] = await Promise.all([highlightQuote(inkViewer, entry.quote), highlightQuote(plainViewer, entry.quote)]);
 	} catch (error) {
 		return { pass: false, problems: [`the viewer could not highlight it: ${String(error?.message || error).slice(0, 140)}`] };
 	}
@@ -913,8 +916,7 @@ async function measureCell(plainViewer, inkViewer, bareViewer, entry, sizePt, de
 	// The ink and bare copies are pictured with their page where the plain
 	// copy has it, so that one picture can be taken from the other and the
 	// result compared with the highlight.
-	const inkPageBox = await lineUp(inkViewer, marked.state.pageNumber, marked.state.page);
-	const barePageBox = await lineUp(bareViewer, marked.state.pageNumber, marked.state.page);
+	const [inkPageBox, barePageBox] = await Promise.all([inkViewer, bareViewer].map((viewer) => lineUp(viewer, marked.state.pageNumber, marked.state.page)));
 	if (!inkPageBox || !barePageBox) return { pass: false, problems: ["the copies of the page could not be brought to the same place on screen"] };
 	await inkViewer.evaluate(HIDE_HIGHLIGHTS);
 	await Promise.all([inkViewer.evaluate(NEXT_FRAME), bareViewer.evaluate(NEXT_FRAME)]);
@@ -1026,7 +1028,7 @@ ${sections}
 // ---------------------------------------------------------------------------
 
 function parseArgs(argv) {
-	const options = { out: resolve(REPO_ROOT, "tmp/pdf-highlight-alignment"), cases: null, zooms: null, densities: [1, 2], documents: null };
+	const options = { out: resolve(REPO_ROOT, "tmp/pdf-highlight-alignment"), cases: null, zooms: null, densities: [1, 2], documents: null, jobs: HEADLESS ? Math.min(3, Math.max(1, Math.floor(availableParallelism() / 2))) : 1, sliceResult: "", selection: true };
 	for (let index = 0; index < argv.length; index += 1) {
 		const value = () => String(argv[++index] || "").split(",").map((item) => item.trim()).filter(Boolean);
 		if (argv[index] === "--out") options.out = resolve(String(argv[++index] || ""));
@@ -1034,17 +1036,18 @@ function parseArgs(argv) {
 		else if (argv[index] === "--zoom") options.zooms = value();
 		else if (argv[index] === "--density") options.densities = value().map(Number);
 		else if (argv[index] === "--document") options.documents = value();
+		else if (argv[index] === "--jobs") options.jobs = Math.max(1, Number(argv[++index]) || 1);
+		// Used by this script when it starts itself for one slice: where to leave
+		// the result, and that another slice covers selecting text.
+		else if (argv[index] === "--slice-result") options.sliceResult = resolve(String(argv[++index] || ""));
+		else if (argv[index] === "--no-selection") options.selection = false;
 		else throw new Error(`Unknown option: ${argv[index]}`);
 	}
 	return options;
 }
 
-async function main() {
-	const options = parseArgs(process.argv.slice(2));
-	if (!findBrowser()) {
-		console.log("PDF highlight alignment: SKIP (no Chromium/Helium binary found; set ONHAND_TEST_BROWSER)");
-		return;
-	}
+// What there is to measure under these options.
+function planned(options) {
 	const cases = CASES.filter((entry) => !options.cases || options.cases.includes(entry.id));
 	const zooms = ZOOMS.filter((zoom) => !options.zooms || options.zooms.includes(zoom.id));
 	assert.ok(cases.length && zooms.length && options.densities.length, "nothing to run");
@@ -1052,7 +1055,62 @@ async function main() {
 		{ id: "standard", label: "Standard fonts (not embedded)", cases: cases.filter((entry) => !entry.documents || entry.documents.includes("standard")), sizes: Object.fromEntries(Object.entries(standardPages()).map(([id, page]) => [id, page.sizePt])) },
 		{ id: "printed", label: "Printed from a web page (embedded fonts)", cases: cases.filter((entry) => !entry.documents || entry.documents.includes("printed")), sizes: PRINTED_SIZES },
 	].filter((item) => item.cases.length && (!options.documents || options.documents.includes(item.id)));
+	return { cases, zooms, documents };
+}
 
+// One slice in a process of its own: this script again, with one document, one
+// density and one zoom. A process each, because reading the pictures is work
+// for the processor and would otherwise queue up behind itself.
+async function measureSlice(options, slice, folder) {
+	const result = join(folder, "slice.json");
+	const args = [fileURLToPath(import.meta.url), "--jobs", "1", "--document", slice.document, "--density", String(slice.density), "--zoom", slice.zoom, "--out", folder, "--slice-result", result];
+	if (options.cases) args.push("--case", options.cases.join(","));
+	if (!slice.selection) args.push("--no-selection");
+	const child = spawn(process.execPath, args, { stdio: ["ignore", "pipe", "pipe"] });
+	const stop = () => child.kill();
+	process.once("exit", stop);
+	let output = "";
+	for (const stream of [child.stdout, child.stderr]) stream.setEncoding("utf8").on("data", (text) => { output += text; });
+	const [code] = await once(child, "close");
+	process.off("exit", stop);
+	const measured = await readFile(result, "utf8").then(JSON.parse).catch(() => null);
+	if (!measured) throw new Error(`the slice ${slice.document} x${slice.density} ${slice.zoom} did not finish (exit ${code}):\n${output.trim()}`);
+	process.stdout.write(output);
+	return measured;
+}
+
+async function measureSideBySide(options, { zooms, documents }) {
+	const slices = options.densities.flatMap((density) => documents.flatMap((item) => zooms.map((zoom, index) => ({ density, document: item.id, zoom: zoom.id, selection: index === 0 }))));
+	const parts = await mkdtemp(join(tmpdir(), "onhand-pdf-alignment-slices-"));
+	const results = [];
+	let next = 0;
+	let failure = null;
+	const worker = async () => {
+		while (next < slices.length) {
+			const index = next++;
+			const folder = join(parts, String(index));
+			try {
+				results[index] = await measureSlice(options, slices[index], folder);
+				for (const name of await readdir(folder)) if (name.endsWith(".png")) await copyFile(join(folder, name), join(options.out, name));
+			} catch (error) {
+				failure ??= error;
+				next = slices.length;
+			}
+		}
+	};
+	try {
+		await rm(options.out, { recursive: true, force: true });
+		await mkdir(options.out, { recursive: true });
+		await Promise.all(Array.from({ length: Math.min(options.jobs, slices.length) }, worker));
+		// Only now: the slices still under way at a failure write to this folder too.
+		if (failure) throw failure;
+	} finally {
+		await rm(parts, { recursive: true, force: true }).catch(() => {});
+	}
+	return { cells: results.flatMap((result) => result.cells), dragProblems: results.flatMap((result) => result.dragProblems), skippedPrinted: results.map((result) => result.skippedPrinted).find(Boolean) || "" };
+}
+
+async function measureInTurn(options, { zooms, documents }) {
 	const files = new Map();
 	// Each document three times. "plain" is all black and gets the highlight.
 	// "ink" has the quoted words in red, and "bare" is the ink copy with those
@@ -1097,14 +1155,14 @@ async function main() {
 					const viewer = await openViewer(cdp, extensionId, `${origin}/${item.id}-plain.pdf`, item.cases.length);
 					const inkViewer = await openViewer(cdp, extensionId, `${origin}/${item.id}-ink.pdf`, item.cases.length);
 					const bareViewer = await openViewer(cdp, extensionId, `${origin}/${item.id}-bare.pdf`, item.cases.length);
-					if (item.id === "standard") {
+					if (item.id === "standard" && options.selection) {
 						const drag = await selectionDragProblems(bareViewer);
 						console.log(`${drag.length ? "FAIL" : "pass"}  ${item.id.padEnd(8)} x${density}  selecting text with the mouse${drag.length ? `  — off at ${drag.length} of 40 steps, first: ${drag[0]}` : ""}`);
 						dragProblems.push(...drag);
 					}
 					for (const zoom of zooms) {
-						const zoomText = await setZoom(viewer, zoom);
-						for (const other of [inkViewer, bareViewer]) assert.equal(await setZoom(other, zoom), zoomText, "the copies should be at the same zoom");
+						const [zoomText, ...others] = await Promise.all([viewer, inkViewer, bareViewer].map((each) => setZoom(each, zoom)));
+						for (const other of others) assert.equal(other, zoomText, "the copies should be at the same zoom");
 						for (const entry of item.cases) {
 							const result = await measureCell(viewer, inkViewer, bareViewer, entry, item.sizes[entry.id], density);
 							const cell = { document: item.label, documentId: item.id, density, zoomId: zoom.id, zoomLabel: zoom.label, zoomText, caseId: entry.id, caseLabel: entry.label, quote: entry.quote, ...result };
@@ -1132,14 +1190,28 @@ async function main() {
 				}
 			} finally {
 				cdp?.close();
-				browser.kill();
-				await delay(400);
-				await rm(profile, { recursive: true, force: true }).catch(() => {});
+				await stopTestBrowser(browser);
+				await removeTestProfile(profile);
 			}
 		}
 	} finally {
 		server.closeAllConnections?.();
 		await new Promise((done) => server.close(done));
+	}
+	return { cells, dragProblems, skippedPrinted };
+}
+
+async function main() {
+	const options = parseArgs(process.argv.slice(2));
+	if (!findBrowser()) {
+		console.log("PDF highlight alignment: SKIP (no Chromium/Helium binary found; set ONHAND_TEST_BROWSER)");
+		return;
+	}
+	const plan = planned(options);
+	const { cells, dragProblems, skippedPrinted } = await (options.jobs > 1 ? measureSideBySide : measureInTurn)(options, plan);
+	if (options.sliceResult) {
+		await writeFile(options.sliceResult, JSON.stringify({ cells, dragProblems, skippedPrinted }));
+		return;
 	}
 
 	const failed = cells.filter((cell) => !cell.pass);
@@ -1167,7 +1239,8 @@ await Promise.race([
 ])
 	.catch((error) => {
 		console.error(`PDF highlight alignment: FAIL — ${error?.stack || error?.message || error}`);
-		process.exitCode = 1;
+		// main() may still be waiting on the browser after a timeout.
+		process.exit(1);
 	})
 	.finally(() => {
 		if (overallTimeout !== null) clearTimeout(overallTimeout);

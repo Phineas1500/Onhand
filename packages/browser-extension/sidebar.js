@@ -4250,6 +4250,21 @@
 		return state?.currentSession?.sessionFile || state?.currentSession?.sessionId || "";
 	}
 
+	// The panel is rendered again on every state poll, about once a second, and
+	// almost always with nothing new. A section whose markup is the one it already
+	// shows keeps its nodes, so an idle panel does not parse, lay out and paint the
+	// same thing again (a saved page and its screenshot, in Review). Returns whether
+	// it was drawn. `extra` is content the caller sets on the drawn nodes itself.
+	// Only for sections nothing else writes to.
+	const drawnMarkup = new WeakMap();
+	function drawMarkup(element, markup, extra = "") {
+		const drawn = drawnMarkup.get(element);
+		if (drawn && drawn.markup === markup && drawn.extra === extra) return false;
+		drawnMarkup.set(element, { markup, extra });
+		element.innerHTML = markup;
+		return true;
+	}
+
 	function renderMeta(state) {
 		const sessionKey = getSessionDraftKey(state);
 		const sessionName = sessionTitleDrafts.get(sessionKey) || state?.currentSession?.sessionName || "Current session";
@@ -4263,13 +4278,13 @@
 		}
 		meta.className = `onhand-status ${statusKind}`;
 		meta.title = [extensionVersion ? `Onhand ${extensionVersion}` : "", revision ? `runtime ${revision}` : ""].filter(Boolean).join(" / ");
-		meta.innerHTML = `
+		drawMarkup(meta, `
 			<div>Runtime</div>
 			<div class="onhand-status-pill">
 				<span class="onhand-status-dot"></span>
 				<span>${escapeHtml(status)}</span>
 			</div>
-		`;
+		`);
 	}
 
 	function getCurrentSessionPath(state) {
@@ -6216,7 +6231,7 @@
 		const hasState = concepts.length > 0 || openChecks.length > 0;
 		learnerPanelEl.hidden = hiddenByView || !learningMode || !hasState;
 		if (learnerPanelEl.hidden) {
-			learnerPanelEl.innerHTML = "";
+			drawMarkup(learnerPanelEl, "");
 			learnerSourceFeedback = null;
 			learnerGridScrollTop = 0;
 			return;
@@ -6231,7 +6246,7 @@
 		const summary = [concepts.length ? pluralize(concepts.length, "concept") : "", openChecks.length ? pluralize(openChecks.length, "open check") : ""]
 			.filter(Boolean)
 			.join(" · ");
-		learnerPanelEl.innerHTML = `
+		const drawn = drawMarkup(learnerPanelEl, `
 			<div class="onhand-learner-head">
 				<span class="onhand-learner-head-main">
 					<span class="onhand-label">This session</span>
@@ -6268,7 +6283,8 @@
 				}
 			</div>
 			</div>
-		`;
+		`);
+		if (!drawn) return;
 		const learnerGrid = learnerPanelEl.querySelector(".onhand-learner-grid");
 		if (learnerGrid instanceof HTMLElement) {
 			learnerGrid.scrollTop = learnerGridScrollTop;
@@ -6624,7 +6640,7 @@
 		const items = buildAnnotationIndexItems(state);
 		pageIndexEl.hidden = !items.length;
 		if (!items.length) {
-			pageIndexEl.innerHTML = "";
+			drawMarkup(pageIndexEl, "");
 			return 0;
 		}
 
@@ -6632,7 +6648,7 @@
 		const summary = [pluralize(items.length, "highlight"), noteCount ? pluralize(noteCount, "note") : ""]
 			.filter(Boolean)
 			.join(", ");
-		pageIndexEl.innerHTML = `
+		drawMarkup(pageIndexEl, `
 			<div class="onhand-index-head">
 				<span class="onhand-label">On this page</span>
 				<span class="onhand-count">· ${escapeHtml(summary)}</span>
@@ -6673,7 +6689,7 @@
 					)
 					.join("")}
 			</div>
-		`;
+		`);
 		return items.length;
 	}
 
@@ -7649,7 +7665,7 @@
 		const hasSession = Boolean(replayState.sessionPath || replayState.session || replayState.open) || Boolean(currentPath && currentTurns.length);
 		replayViewEl.hidden = !hasSession;
 		if (!hasSession) {
-			replayViewEl.innerHTML = "";
+			drawMarkup(replayViewEl, "");
 			return;
 		}
 		const previousArtifactsScroller = replayViewEl.querySelector(".onhand-replay-artifacts");
@@ -7670,7 +7686,8 @@
 		].filter(Boolean);
 		const replayNothingToRestore =
 			!replayState.loading && Boolean(replayState.session) && !artifacts.length && !(Array.isArray(annotations) && annotations.length);
-		replayViewEl.innerHTML = `
+		const savedPageHtml = String(replayState.artifact?.outerHTML || "");
+		const drawn = drawMarkup(replayViewEl, `
 			<div class="onhand-replay-head">
 				<button class="onhand-replay-toggle" data-replay-toggle type="button" aria-expanded="${replayState.open ? "true" : "false"}">
 					<span class="onhand-replay-caret" aria-hidden="true">${replayState.open ? "v" : ">"}</span>
@@ -7721,23 +7738,23 @@
 					${renderReplayAnnotations(annotations)}
 				</div>
 			</div>
-		`;
-		const frame = replayViewEl.querySelector(".onhand-replay-frame");
-		if (frame instanceof HTMLIFrameElement && replayState.artifact?.outerHTML) {
-			frame.srcdoc = replayState.artifact.outerHTML;
+		`, savedPageHtml);
+		if (drawn) {
+			const frame = replayViewEl.querySelector(".onhand-replay-frame");
+			if (frame instanceof HTMLIFrameElement && savedPageHtml) frame.srcdoc = savedPageHtml;
+			const artifactsScroller = replayViewEl.querySelector(".onhand-replay-artifacts");
+			if (artifactsScroller instanceof HTMLElement) {
+				artifactsScroller.scrollLeft = replayArtifactsScrollLeft;
+				artifactsScroller.addEventListener(
+					"scroll",
+					() => {
+						replayArtifactsScrollLeft = artifactsScroller.scrollLeft;
+					},
+					{ passive: true },
+				);
+			}
+			bindProgressToggles(replayViewEl);
 		}
-		const artifactsScroller = replayViewEl.querySelector(".onhand-replay-artifacts");
-		if (artifactsScroller instanceof HTMLElement) {
-			artifactsScroller.scrollLeft = replayArtifactsScrollLeft;
-			artifactsScroller.addEventListener(
-				"scroll",
-				() => {
-					replayArtifactsScrollLeft = artifactsScroller.scrollLeft;
-				},
-				{ passive: true },
-			);
-		}
-		bindProgressToggles(replayViewEl);
 		bindActionButtons(replayViewEl, {
 			sessionPath: () => replayState.sessionPath || replayState.session?.path || replayState.session?.id || replayState.session?.sessionId || "",
 		});
