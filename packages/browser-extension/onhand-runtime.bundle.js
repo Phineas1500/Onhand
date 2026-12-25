@@ -91291,6 +91291,7 @@ function buildSessionNotesMarkdown(session, exportedAt = /* @__PURE__ */ new Dat
 }
 var EARLIER_PAGE_CHECK_TIMEOUT_MS = 2500;
 var EARLIER_PAGE_CHECK_MARK_LIMIT = 40;
+var STILL_SHOWN_ITEMS_PER_QUESTION = 60;
 var STILL_SHOWN_PIECE_WORDS = 7;
 var STILL_SHOWN_PIECE_MIN_WORDS = 4;
 var STILL_SHOWN_PIECE_MIN_CHARS = 16;
@@ -103340,16 +103341,11 @@ ${notice}` : text;
     let restoredNotes = 0;
     const restoredTargets = [];
     const annotationResults = [];
-    for (const annotation of annotations) {
-      const text = String(annotation?.matchedText || "").trim();
-      if (!text) continue;
-      try {
-        const highlighted = await highlightTextWithReplayCandidates(tabId, text, {
-          scrollIntoView: false,
-          pdfAnchor: annotation?.pdfAnchor,
-          anchor: annotation?.anchor,
-          scanPage: true
-        });
+    await placeSavedMarks(
+      tabId,
+      annotations.filter((annotation) => String(annotation?.matchedText || "").trim()),
+      async (annotation, highlighted) => {
+        const text = String(annotation.matchedText).trim();
         restoredAnnotations += 1;
         const restoredFallback = String(highlighted?.annotation?.fallback || "");
         const recovered = restoredFallback === "context";
@@ -103381,8 +103377,10 @@ ${notice}` : text;
           });
           restoredNotes += 1;
         }
-      } catch (error2) {
-        host.log?.("artifact restore highlight failed", artifactEffectiveUrl(artifact), String(text).slice(0, 60), error2?.message || String(error2));
+      },
+      (annotation, error2) => {
+        const text = String(annotation.matchedText).trim();
+        host.log?.("artifact restore highlight failed", artifactEffectiveUrl(artifact), text.slice(0, 60), error2?.message || String(error2));
         failures.push(error2?.message || String(error2));
         annotationResults.push({
           annotationId: String(annotation?.annotationId || ""),
@@ -103391,7 +103389,7 @@ ${notice}` : text;
           error: error2?.message || String(error2)
         });
       }
-    }
+    );
     if (annotations.length > 0 && (typeof artifact.page?.scrollY === "number" || typeof artifact.page?.scrollX === "number" || artifact.page?.scrollContainer)) {
       await restoreReplayScrollPosition(tabId, artifact.page?.scrollX, artifact.page?.scrollY, artifact.page?.scrollContainer, pdfScroll).catch((error2) => {
         host.log?.("artifact scroll restore failed", error2);
@@ -103989,6 +103987,15 @@ ${notice}` : text;
     if (places) await restoreScrollPlaces(tabId, places);
     return { result: null, lastError };
   }
+  function replayWordings(text, options = {}) {
+    const candidates = [];
+    addReplayExactCandidate(candidates, compactActionText(text));
+    for (const candidate of options.wholeOnly ? [] : getReplayHighlightCandidates(text)) {
+      if (options.keepNumbers && !keepsNumbersOf(text, candidate)) continue;
+      if (!candidates.includes(candidate)) candidates.push(candidate);
+    }
+    return candidates;
+  }
   async function highlightTextWithReplayCandidates(tabId, text, options = {}) {
     let lastError = null;
     if (options.pdfAnchor) {
@@ -104008,12 +104015,7 @@ ${notice}` : text;
         lastError = error2;
       }
     }
-    const candidates = [];
-    addReplayExactCandidate(candidates, compactActionText(text));
-    for (const candidate of options.wholeOnly ? [] : getReplayHighlightCandidates(text)) {
-      if (options.keepNumbers && !keepsNumbersOf(text, candidate)) continue;
-      if (!candidates.includes(candidate)) candidates.push(candidate);
-    }
+    const candidates = replayWordings(text, options);
     if (!options.skipInitialAttempt) {
       const initialAttempt = await tryReplayHighlightCandidates(tabId, candidates, options);
       if (initialAttempt.result) return initialAttempt.result;
@@ -104032,6 +104034,92 @@ ${notice}` : text;
       if (missingSourceError) throw missingSourceError;
     }
     throw lastError || new Error(`No visible text matched: ${text}`);
+  }
+  async function placeSavedMarks(tabId, marks, place, miss) {
+    const startedAt = Date.now();
+    const put = async (mark, highlighted) => {
+      try {
+        await place(mark, highlighted);
+      } catch (error2) {
+        miss(mark, error2);
+      }
+    };
+    const optionsFor = (mark) => ({ scrollIntoView: false, pdfAnchor: mark.pdfAnchor, anchor: mark.anchor });
+    const missing = [];
+    for (const mark of marks) {
+      if (mark.pdfAnchor) {
+        try {
+          await put(mark, await highlightTextWithReplayCandidates(tabId, mark.matchedText, { ...optionsFor(mark), scanPage: true }));
+        } catch (error2) {
+          miss(mark, error2);
+        }
+        continue;
+      }
+      const wordings = replayWordings(mark.matchedText);
+      const { result, lastError } = await tryReplayHighlightCandidates(tabId, wordings.slice(0, 1), optionsFor(mark));
+      if (result) await put(mark, result);
+      else missing.push({ mark, wordings, around: savedMarkSurroundings(mark.anchor), held: /* @__PURE__ */ new Set(), error: lastError });
+    }
+    const look = async (scrolled) => {
+      const { held, readerMoved: readerMoved2 } = await textsHeldByPage(tabId, missing.flatMap((entry) => [...entry.wordings, ...entry.around]), startedAt);
+      for (const entry of [...missing]) {
+        const whole = entry.wordings[0];
+        const here = entry.wordings.filter((wording) => held.get(wording) !== false);
+        const tries = here.filter((wording) => scrolled ? !entry.held.has(wording) || !held.has(wording) : wording !== whole);
+        if (scrolled && !tries.length) {
+          if (here.length) tries.push(here[0]);
+          else if (entry.around.every((text) => held.get(text)) && !entry.around.every((text) => entry.held.has(text))) tries.push(whole);
+        }
+        entry.held = /* @__PURE__ */ new Set([...here, ...entry.around.filter((text) => held.get(text))]);
+        if (!tries.length) continue;
+        let attempt = await tryReplayHighlightCandidates(tabId, tries, optionsFor(entry.mark));
+        if (!attempt.result) attempt = await tryVisibleReplayTextCandidates(tabId, entry.mark.matchedText, optionsFor(entry.mark));
+        if (!attempt.result) continue;
+        missing.splice(missing.indexOf(entry), 1);
+        await put(entry.mark, attempt.result);
+      }
+      return readerMoved2;
+    };
+    let readerMoved = missing.length > 0 && await look(false);
+    if (missing.length && !readerMoved) {
+      const metrics = await readReplayScrollMetrics(tabId).catch(() => null);
+      const positions = metrics ? replayScrollScanPositions(metrics) : [];
+      const places = positions.length ? await readScrollPlaces(tabId) : null;
+      for (const y of positions) {
+        const scrolled = await host.runCommand("run_js", { tabId, expression: replayScrollPositionExpression(metrics?.scrollX || 0, y) }).catch(() => null);
+        if (!scrolled) continue;
+        readerMoved = await look(true);
+        if (readerMoved || !missing.length) break;
+      }
+      if (places && !readerMoved) await restoreScrollPlaces(tabId, places);
+    }
+    for (const { mark, error: error2 } of missing) miss(mark, await replayMissingSourceError(tabId, mark.matchedText) || error2);
+  }
+  function savedMarkSurroundings(anchor) {
+    const quote = anchor?.textQuote;
+    return quote?.prefix && quote?.suffix ? [String(quote.prefix), String(quote.suffix)] : [];
+  }
+  async function textsHeldByPage(tabId, texts, since) {
+    const held = /* @__PURE__ */ new Map();
+    let readerMoved = false;
+    const asked = [...new Set(texts)];
+    for (let start = 0; start < asked.length; start += STILL_SHOWN_ITEMS_PER_QUESTION) {
+      const items = asked.slice(start, start + STILL_SHOWN_ITEMS_PER_QUESTION).map((text, index) => ({ key: String(start + index), pieces: [text], frame: true }));
+      try {
+        const answer = await withToolCommandTimeout(
+          "check_still_shown",
+          EARLIER_PAGE_CHECK_TIMEOUT_MS,
+          () => host.runCommand("check_still_shown", { tabId, items, pageMove: { turn: "session-restore", since } })
+        );
+        if (answer?.known !== true) continue;
+        if (answer.pageMove?.pageHeld === "reader") readerMoved = true;
+        for (const item of answer.items) {
+          if (item?.unsure !== true && Number(item?.pieces) > 0) held.set(asked[Number(item.key)], Number(item.found) > 0);
+        }
+      } catch {
+      }
+    }
+    return { held, readerMoved };
   }
   async function highlightExactReplaySource(tabId, text, options = {}) {
     const sourceText = stripReplayCitationMarkers(compactActionText(text));
@@ -104329,14 +104417,10 @@ ${notice}` : text;
       let recoveredAnnotations = 0;
       let restoredNotes = 0;
       const restoredIds = [];
-      for (const annotation of annotations) {
-        try {
-          const highlighted = await highlightTextWithReplayCandidates(tabId, annotation.matchedText, {
-            scrollIntoView: false,
-            pdfAnchor: annotation.pdfAnchor,
-            anchor: annotation.anchor,
-            scanPage: true
-          });
+      await placeSavedMarks(
+        tabId,
+        annotations,
+        async (annotation, highlighted) => {
           restoredAnnotations += 1;
           if (String(highlighted?.annotation?.fallback || "") === "context") recoveredAnnotations += 1;
           const annotationId = highlighted?.annotation?.annotationId;
@@ -104353,10 +104437,11 @@ ${notice}` : text;
             });
             restoredNotes += 1;
           }
-        } catch (error2) {
+        },
+        (_annotation, error2) => {
           failures.push(error2?.message || String(error2));
         }
-      }
+      );
       if (openedNow) keepMarksOnTab(session.id, tab, restoredIds);
       restored.push({
         source: "browser-replay",
@@ -105978,7 +106063,7 @@ Mark and answer from this text. Call browser_extract_content again only to conti
           const highlighted = await highlightTextWithReplayCandidates(tabId, matchedText, {
             scrollIntoView: true,
             scanPage: true,
-            ...recoveredPdfAnchor ? { pdfAnchor: recoveredPdfAnchor } : {}
+            ...recoveredPdfAnchor ? { pdfAnchor: recoveredPdfAnchor } : { keepPlace: true, stayWhereFound: true, scanPieces: stillShownPieces(matchedText, 3) }
           });
           if (highlighted?.annotation) return { ok: true, mode: "text", annotation: highlighted.annotation };
         } catch (error2) {
