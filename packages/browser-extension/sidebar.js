@@ -4985,6 +4985,12 @@
 		throw new Error("Only image and text-based attachments are supported in the sidebar right now.");
 	}
 
+	// The other steps of an answer show themselves. A lost connection shows
+	// nothing, so what the runtime says about it goes where the reader looks.
+	function connectionLostStatus(state) {
+		return /^Connection lost/.test(state?.status || "") ? state.status : "";
+	}
+
 	function deriveCurrentTurn(state) {
 		const currentTurnId = state?.currentTurnId || state?.activeRequestId;
 		if (!currentTurnId) return null;
@@ -5006,6 +5012,7 @@
 			// Not in the saved turns yet: no buttons that look it up there.
 			unrecorded: true,
 			revising: Boolean(assistantMessage?.revising),
+			connectionLost: connectionLostStatus(state),
 			error: Boolean(assistantMessage?.error),
 			createdAt: userMessage?.createdAt || assistantMessage?.createdAt || new Date().toISOString(),
 		};
@@ -6860,6 +6867,7 @@
 
 	function buildProgressSummary(turn, tools, actions) {
 		const running = tools.find((activity) => activity?.state === "running");
+		if (turn?.pending && turn.connectionLost) return turn.connectionLost;
 		if (turn?.pending) return running ? `Working · ${trimProgressLabel(running.label || running.toolName)}` : "Working";
 		const parts = [turn?.interrupted ? "Interrupted" : turn?.error ? "Failed" : "Done"];
 		if (tools.length) parts.push(pluralize(tools.length, "step"));
@@ -8121,7 +8129,7 @@
 		fileInput.disabled = activeRequest || sending || changingSession;
 		refocusQuickAskComposerAfterRender();
 		helper.textContent = activeRequest
-			? liveVoice ? liveVoice.snapshot().delegation === "responses" ? "Speak or type a correction · Stop ends Voice" : "Speak or type a correction · Enter sends · Stop cancels" : "Onhand is responding · press Stop to cancel"
+			? liveVoice ? liveVoice.snapshot().delegation === "responses" ? "Speak or type a correction · Stop ends Voice" : "Speak or type a correction · Enter sends · Stop cancels" : `${connectionLostStatus(state) || "Onhand is responding"} · press Stop to cancel`
 			: realtimeConnected
 				? liveVoice ? "Live · speak naturally, or type here" : "voice is live · speak then pause, or type here"
 			: attachmentDrafts.length

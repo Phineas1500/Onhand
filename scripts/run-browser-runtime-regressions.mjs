@@ -21,6 +21,7 @@ import { runHighlightRefusalRegressions } from "./lib/highlight-refusal-regressi
 import { runStalledTurnRegressions } from "./lib/stalled-turn-regressions.mjs";
 import { runTurnLengthRegressions } from "./lib/turn-length-regressions.mjs";
 import { runModelCallTimingRegressions } from "./lib/model-call-timing-regressions.mjs";
+import { runLostConnectionRegressions } from "./lib/lost-connection-regressions.mjs";
 import { runFreeUploadRegressions } from "./lib/free-upload-regressions.mjs";
 import { runStaleHighlightRegressions } from "./lib/stale-highlight-regressions.mjs";
 import { runChangedPageRegressions } from "./lib/changed-page-regressions.mjs";
@@ -4680,7 +4681,7 @@ async function assertConstitutionPromptContract() {
 	);
 	assert.match(
 		runtimeSourceForHighlightPolicy,
-		/transientProviderRetry = true;[\s\S]{0,1200}queueBlankReplyRetry/,
+		/transientProviderRetry = true;[\s\S]{0,2200}queueBlankReplyRetry/,
 		"transient provider failures should retry once before the raw error becomes the visible reply",
 	);
 	assert.match(
@@ -5446,7 +5447,7 @@ async function assertConstitutionPromptContract() {
 			assert.equal(isConnectionErrorForTest(null), false);
 			assert.match(
 				runtimeSourceForHighlightPolicy,
-				/connectionRetries < CONNECTION_RETRY_DELAYS_MS\.length && !lastConnectionRetryHung[\s\S]{0,900}activeRequest\.connectionRetryCount = connectionRetries \+ 1;[\s\S]{0,1400}Connection lost — trying again\.\.\.[\s\S]{0,500}activeRequest\.connectionRetryStartedAt = Date\.now\(\);\s+queueBlankReplyRetry/,
+				/connectionRetries < CONNECTION_RETRY_DELAYS_MS\.length && !lastConnectionRetryHung[\s\S]{0,900}activeRequest\.connectionRetryCount = connectionRetries \+ 1;[\s\S]{0,1400}Connection lost — trying again\.\.\.[\s\S]{0,900}activeRequest\.connectionRetryStartedAt = Date\.now\(\);\s+queueBlankReplyRetry/,
 				"a dropped connection is tried again, twice at most, before the reader sees an error",
 			);
 			assert.match(
@@ -15773,6 +15774,7 @@ async function main() {
 	await runHighlightRefusalRegressions({ installChromeStorageStub });
 	await runTurnLengthRegressions({ installChromeStorageStub });
 	await runModelCallTimingRegressions({ installChromeStorageStub });
+	await runLostConnectionRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
 	await runStalledTurnRegressions({ installChromeStorageStub });
 	await runStaleHighlightRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion, getStoredStore });
 	await runChangedPageRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion, getStoredStore });
