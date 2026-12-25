@@ -17,11 +17,15 @@ export async function runSidebarIdleRedrawRegressions({ renderSidebar, createLea
 	try {
 		// Answers cross a structured clone in the browser, so no two are the same object.
 		const send = dom.window.chrome.runtime.sendMessage;
-		dom.window.chrome.runtime.sendMessage = async (message) =>
-			message?.type === "sidebar:fetch-state" ? { ok: true, state: structuredClone(state) } : send(message);
+		let connected = true;
+		dom.window.chrome.runtime.sendMessage = async (message) => {
+			if (message?.type !== "sidebar:fetch-state") return send(message);
+			if (!connected) throw new Error("Extension context is gone.");
+			return { ok: true, state: structuredClone(state) };
+		};
 		const shadow = dom.window.document.querySelector("#onhand-extension-sidebar-host").shadowRoot;
 		const refresh = async () => {
-			await dom.window.__onhandSidebarTestHooks.requestState();
+			await dom.window.__onhandSidebarTestHooks.requestState().catch(() => {});
 			await tick();
 		};
 		const sections = Object.fromEntries(["meta", "learnerPanel", "pageIndex", "replayView"].map((id) => [id, shadow.getElementById(id)]));
@@ -74,6 +78,19 @@ export async function runSidebarIdleRedrawRegressions({ renderSidebar, createLea
 		assert.equal(sections.replayView.querySelector(".onhand-replay-body").hidden, false);
 		assert.match(sections.replayView.querySelector(".onhand-replay-frame")?.srcdoc || "", /Rejection sampling rejects/);
 		observer.disconnect();
+
+		// A lost connection disables the sections' buttons in place. Once it is back
+		// they work again, though nothing about the sections has changed.
+		const buttons = () => ["learnerPanel", "pageIndex", "replayView"].flatMap((id) => [...sections[id].querySelectorAll("button[data-action-key], button[data-annotation-id], button[data-replay-restore]")]);
+		const working = buttons().map((button) => !button.disabled);
+		assert.ok(working.includes(true), "the sections have working buttons");
+		const before = buttons();
+		connected = false;
+		await refresh();
+		assert.ok(before.every((button) => button.disabled), "no button works without a connection");
+		connected = true;
+		await refresh();
+		assert.deepEqual(buttons().map((button) => !button.disabled), working, "every button is back as it was");
 	} finally {
 		dom.window.close();
 	}
