@@ -5458,7 +5458,7 @@ async function assertConstitutionPromptContract() {
 			assert.equal(isConnectionErrorForTest(null), false);
 			assert.match(
 				runtimeSourceForHighlightPolicy,
-				/connectionRetries < CONNECTION_RETRY_DELAYS_MS\.length && !lastConnectionRetryHung[\s\S]{0,900}activeRequest\.connectionRetryCount = connectionRetries \+ 1;[\s\S]{0,1400}Connection lost — trying again\.\.\.[\s\S]{0,900}activeRequest\.connectionRetryStartedAt = Date\.now\(\);\s+queueBlankReplyRetry/,
+				/connectionRetries < CONNECTION_RETRY_DELAYS_MS\.length && !lastConnectionRetryHung[\s\S]{0,900}activeRequest\.connectionRetryCount = connectionRetries \+ 1;[\s\S]{0,1400}Connection lost — trying again\.\.\.[\s\S]{0,1600}activeRequest\.connectionRetryStartedAt = Date\.now\(\);\s+queueBlankReplyRetry/,
 				"a dropped connection is tried again, twice at most, before the reader sees an error",
 			);
 			assert.match(

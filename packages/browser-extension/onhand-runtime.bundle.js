@@ -88830,6 +88830,7 @@ async function freeTierAnswers(timeoutMs, signal) {
 async function waitForConnection(signal) {
   let leftMs = CONNECTION_WAIT_MS;
   let online = browserIsOnline();
+  let wasDown = !online;
   for (let look = 0; leftMs > 0 && !signal?.aborted; look += 1) {
     let pauseMs = Math.min(leftMs, CONNECTION_CHECK_PAUSES_MS[Math.min(look, CONNECTION_CHECK_PAUSES_MS.length - 1)]);
     while (pauseMs > 0 && !signal?.aborted) {
@@ -88839,11 +88840,16 @@ async function waitForConnection(signal) {
       leftMs -= stepMs;
       const wasOnline = online;
       online = browserIsOnline();
+      wasDown ||= !online;
       if (online && !wasOnline) break;
     }
     if (signal?.aborted) break;
     const startedAt = Date.now();
-    if (await freeTierAnswers(CONNECTION_CHECK_TIMEOUT_MS, signal)) return true;
+    if (await freeTierAnswers(CONNECTION_CHECK_TIMEOUT_MS, signal)) {
+      if (wasDown) freeTierPackingDoubted = false;
+      return true;
+    }
+    wasDown = true;
     leftMs -= Math.min(Date.now() - startedAt, CONNECTION_CHECK_TIMEOUT_MS);
   }
   return false;
@@ -98924,7 +98930,7 @@ function withModelStreamIdleTimeout(model2, options, startStream, idleTimeoutMs 
     try {
       for await (const event of input) {
         if (finished) break;
-        heard = true;
+        if (event?.type !== "error") heard = true;
         resetTimer();
         const described = event?.type === "error" && event.error ? describeModelReplyFailure(event.error.errorMessage, reply) : "";
         output.push(described && described !== event.error.errorMessage ? { ...event, error: { ...event.error, errorMessage: described } } : event);
@@ -102738,13 +102744,15 @@ ${notice}` : text;
     await restoreLearningRequestFocus(activeRequest);
     const agentMessages = messagesOverride || activeAgent?.state.messages || [];
     let finalError = activeRequest.aborted ? null : error2 || extractAssistantFailure(agentMessages);
-    let assistantText = activeRequest.reply.trim() || extractAssistantText(agentMessages).trim();
+    const onLastCall = Boolean(activeRequest.connectionLastCall) && modelCallTiming(activeRequest).calls <= activeRequest.connectionLastCall;
+    let assistantText = activeRequest.reply.trim() || extractAssistantText(agentMessages).trim() || (onLastCall && (finalError || activeRequest.aborted) ? String(activeRequest.replyBeforeLastCall || "") : "");
     const toolsAreOff = turnLengthToolsAreOff(activeRequest);
     const connectionLost = Boolean(finalError) && isConnectionError2(finalError);
     const connectionRetries = Number(activeRequest.connectionRetryCount || 0);
-    const waitsForConnection = connectionLost && activeAgent?.state.model?.provider === ONHAND_FREE_PROVIDER && freeTierConnectionMayReturn();
-    const lastConnectionRetryHung = connectionRetries > 0 && Date.now() - Number(activeRequest.connectionRetryStartedAt || 0) > CONNECTION_RETRY_HUNG_MS && !(waitsForConnection && modelCallTiming(activeRequest).last?.replied);
-    const mayRetryFailure = connectionLost ? connectionRetries < CONNECTION_RETRY_DELAYS_MS.length && !lastConnectionRetryHung : !activeRequest.transientProviderRetry && isTransientProviderError(finalError);
+    const waitsForConnection = connectionLost && activeAgent?.state.model?.provider === ONHAND_FREE_PROVIDER && freeTierConnectionMayReturn() && !activeRequest.connectionLastCall;
+    const lastCall = modelCallTiming(activeRequest).last;
+    const lastConnectionRetryHung = connectionRetries > 0 && Date.now() - Number(activeRequest.connectionRetryStartedAt || 0) > CONNECTION_RETRY_HUNG_MS && !(waitsForConnection && lastCall && (lastCall.replied || lastCall.durationMs <= CONNECTION_RETRY_HUNG_MS));
+    const mayRetryFailure = onLastCall && (connectionLost || isNoModelReply(finalError)) ? false : connectionLost ? connectionRetries < CONNECTION_RETRY_DELAYS_MS.length && !lastConnectionRetryHung : !activeRequest.transientProviderRetry && isTransientProviderError(finalError);
     if (finalError && !activeRequest.aborted && activeAgent && mayRetryFailure) {
       if (connectionLost) activeRequest.connectionRetryCount = connectionRetries + 1;
       else activeRequest.transientProviderRetry = true;
@@ -102764,7 +102772,11 @@ ${notice}` : text;
         waitsForConnection ? waitForConnection(pauseSignal) : true,
         sleepUnlessAborted(retryDelayMs, pauseSignal)
       ]);
-      if (!activeRequest.aborted && connectionIsBack) {
+      if (!activeRequest.aborted) {
+        if (!connectionIsBack) {
+          activeRequest.connectionLastCall = modelCallTiming(activeRequest).calls + 1;
+          activeRequest.replyBeforeLastCall = assistantText;
+        }
         if (waitsForConnection) startOver();
         noteModelRetry(activeRequest, finalError, Date.now() - pausedAt);
         if (connectionLost) activeRequest.connectionRetryStartedAt = Date.now();
@@ -102773,7 +102785,7 @@ ${notice}` : text;
         }, activeRequest.abortController?.signal);
         return;
       }
-      if (activeRequest.aborted) finalError = null;
+      finalError = null;
     }
     if (finalError && !activeRequest.aborted && Number(activeRequest.contentFilterRetryCount || 0) < 2 && activeAgent && /content_filter/i.test(String(finalError?.message || finalError))) {
       activeRequest.contentFilterRetryCount = Number(activeRequest.contentFilterRetryCount || 0) + 1;

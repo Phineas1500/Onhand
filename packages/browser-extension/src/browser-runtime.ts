@@ -1717,6 +1717,7 @@ async function freeTierAnswers(timeoutMs: number, signal?: AbortSignal | null) {
 async function waitForConnection(signal?: AbortSignal | null) {
 	let leftMs = CONNECTION_WAIT_MS;
 	let online = browserIsOnline();
+	let wasDown = !online;
 	for (let look = 0; leftMs > 0 && !signal?.aborted; look += 1) {
 		let pauseMs = Math.min(leftMs, CONNECTION_CHECK_PAUSES_MS[Math.min(look, CONNECTION_CHECK_PAUSES_MS.length - 1)]);
 		while (pauseMs > 0 && !signal?.aborted) {
@@ -1726,11 +1727,18 @@ async function waitForConnection(signal?: AbortSignal | null) {
 			leftMs -= stepMs;
 			const wasOnline = online;
 			online = browserIsOnline();
+			wasDown ||= !online;
 			if (online && !wasOnline) break;
 		}
 		if (signal?.aborted) break;
 		const startedAt = Date.now();
-		if (await freeTierAnswers(CONNECTION_CHECK_TIMEOUT_MS, signal)) return true;
+		if (await freeTierAnswers(CONNECTION_CHECK_TIMEOUT_MS, signal)) {
+			// The line was down, so a packed request that got no reply says
+			// nothing about packing (fetchFreeTierPacked).
+			if (wasDown) freeTierPackingDoubted = false;
+			return true;
+		}
+		wasDown = true;
 		leftMs -= Math.min(Date.now() - startedAt, CONNECTION_CHECK_TIMEOUT_MS);
 	}
 	return false;
@@ -15716,7 +15724,8 @@ function withModelStreamIdleTimeout(
 		try {
 			for await (const event of input) {
 				if (finished) break;
-				heard = true;
+				// How a call that never got through ends is no reply.
+				if (event?.type !== "error") heard = true;
 				resetTimer();
 				const described = event?.type === "error" && event.error ? describeModelReplyFailure(event.error.errorMessage, reply) : "";
 				output.push(described && described !== event.error.errorMessage ? { ...event, error: { ...event.error, errorMessage: described } } : event);
@@ -20253,19 +20262,26 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		await restoreLearningRequestFocus(activeRequest);
 				const agentMessages = messagesOverride || activeAgent?.state.messages || [];
 				let finalError = activeRequest.aborted ? null : error || extractAssistantFailure(agentMessages);
-				let assistantText = activeRequest.reply.trim() || extractAssistantText(agentMessages).trim();
+				// The one call made after a wait in which nothing answered (below).
+				const onLastCall = Boolean(activeRequest.connectionLastCall) && modelCallTiming(activeRequest).calls <= activeRequest.connectionLastCall;
+				let assistantText = activeRequest.reply.trim() || extractAssistantText(agentMessages).trim()
+					|| (onLastCall && (finalError || activeRequest.aborted) ? String(activeRequest.replyBeforeLastCall || "") : "");
 				const toolsAreOff = turnLengthToolsAreOff(activeRequest);
 				// A dropped connection is tried again twice, with time for the network
 				// to come back; any other temporary provider failure once.
 				const connectionLost = Boolean(finalError) && isConnectionError(finalError);
 				const connectionRetries = Number(activeRequest.connectionRetryCount || 0);
-				const waitsForConnection = connectionLost && activeAgent?.state.model?.provider === ONHAND_FREE_PROVIDER && freeTierConnectionMayReturn();
+				const waitsForConnection = connectionLost && activeAgent?.state.model?.provider === ONHAND_FREE_PROVIDER && freeTierConnectionMayReturn() && !activeRequest.connectionLastCall;
 				// A retry that itself took long to fail means requests are hanging,
 				// not being refused: a second one would only add the same wait. But
-				// one whose reply had begun did not hang: the line was lost again.
+				// when the last call got a reply, or failed soon, nothing hung: the
+				// line was lost again.
+				const lastCall: ModelCallRecord | null = modelCallTiming(activeRequest).last;
 				const lastConnectionRetryHung = connectionRetries > 0 && Date.now() - Number(activeRequest.connectionRetryStartedAt || 0) > CONNECTION_RETRY_HUNG_MS
-					&& !(waitsForConnection && modelCallTiming(activeRequest).last?.replied);
-				const mayRetryFailure = connectionLost
+					&& !(waitsForConnection && lastCall && (lastCall.replied || lastCall.durationMs <= CONNECTION_RETRY_HUNG_MS));
+				const mayRetryFailure = onLastCall && (connectionLost || isNoModelReply(finalError))
+					? false
+					: connectionLost
 					? connectionRetries < CONNECTION_RETRY_DELAYS_MS.length && !lastConnectionRetryHung
 					: !activeRequest.transientProviderRetry && isTransientProviderError(finalError);
 				if (finalError && !activeRequest.aborted && activeAgent && mayRetryFailure) {
@@ -20278,8 +20294,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 						resetAssistantDraftText(activeRequest);
 						blankSupersededAssistantDraft(requestId);
 					};
-					// What was written so far stays to be read while Onhand waits, and
-					// for good when the connection does not come back.
+					// What was written so far stays to be read while Onhand waits.
 					if (!waitsForConnection) startOver();
 					const providerDelayMs = providerRetryDelayMs(String((finalError as any)?.message || finalError));
 					const retryDelayMs = connectionLost ? CONNECTION_RETRY_DELAYS_MS[connectionRetries] : providerDelayMs !== null ? providerDelayMs + 1000 : 1500;
@@ -20298,7 +20313,14 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 						waitsForConnection ? waitForConnection(pauseSignal) : true,
 						sleepUnlessAborted(retryDelayMs, pauseSignal),
 					]);
-					if (!activeRequest.aborted && connectionIsBack) {
+					if (!activeRequest.aborted) {
+					// No look was answered, but a model call may be: something on the
+					// way can block the looks, or take longer than they are given. So
+					// the model is asked once more, and that is not waited for again.
+					if (!connectionIsBack) {
+						activeRequest.connectionLastCall = modelCallTiming(activeRequest).calls + 1;
+						activeRequest.replyBeforeLastCall = assistantText;
+					}
 					if (waitsForConnection) startOver();
 					noteModelRetry(activeRequest, finalError, Date.now() - pausedAt);
 					if (connectionLost) activeRequest.connectionRetryStartedAt = Date.now();
@@ -20309,7 +20331,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					}, activeRequest.abortController?.signal);
 					return;
 					}
-					if (activeRequest.aborted) finalError = null;
+					finalError = null;
 				}
 				// A provider content filter can cut off benign work: on a copyrighted
 				// essay, GPT-6 Luna's note pass was stopped while writing a batch of
