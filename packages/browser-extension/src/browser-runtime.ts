@@ -16899,7 +16899,13 @@ async function withAbortSignal<T>(signal: AbortSignal | undefined, run: () => Pr
 
 export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	freeTierAccountHeaderSource = typeof host.getFreeTierAccountHeader === "function" ? host.getFreeTierAccountHeader : null;
+	// The one store. Only loadStore makes it, and nothing copies or replaces it:
+	// a session read into one of two stores would be in memory twice, and the
+	// older of the two, saved last, would undo what was added to the other.
 	let storePromise: Promise<any> | null = null;
+	// Deleted since the background started. A read that began before that must
+	// not bring one back.
+	const deletedSessions = new Set<string>();
 	let uiState: any | null = null;
 	// A worker-local epoch prevents a sidebar's cached history from matching a
 	// different runtime after MV3 suspension/restart. Only the most recent input
@@ -17221,7 +17227,6 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		// state may already have changed, even when a subsequent disk write fails.
 		persistedStateRevision += 1;
 		invalidateDueReviewCache();
-		storePromise = Promise.resolve(store);
 		try {
 			await putSessionRecords(changed?.sessions || []);
 			await deleteSessionRecords(changed?.deletedSessionIds || [], { ...store.summaries, ...store.sessions });
@@ -17925,8 +17930,9 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		if (!sessionId || store.sessions[sessionId]) return;
 		try {
 			const session = await readWholeSession(store, sessionId);
-			if (!session) delete store.summaries[sessionId];
-			else if (!store.sessions[sessionId]) store.sessions[sessionId] = session;
+			if (store.sessions[sessionId] || deletedSessions.has(sessionId)) return;
+			if (session) store.sessions[sessionId] = session;
+			else delete store.summaries[sessionId];
 		} catch (error) {
 			host.log?.("onhand session reload failed", error);
 			// It is there but could not be read, which is not "no such session".
@@ -18258,8 +18264,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	const newConnectorChatCode = () =>
 		Array.from(crypto.getRandomValues(new Uint8Array(8)), (value) => CONNECTOR_CHAT_CODE_ALPHABET[value % CONNECTOR_CHAT_CODE_ALPHABET.length]).join("");
 
-	async function findConnectorSession(call: { client: string; chat: string; question: string }): Promise<{ store: any; session: RuntimeSession | null }> {
-		const store = await loadStore();
+	async function findConnectorSession(store: any, call: { client: string; chat: string; question: string }): Promise<RuntimeSession | null> {
 		// The list of pages an app read is a session of its own and takes no marks.
 		const sessions = knownSessions(store).filter((candidate) => candidate.connector);
 		const known = call.chat
@@ -18268,12 +18273,12 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				.filter((candidate) => candidate.connector!.client === call.client)
 				.sort((left, right) => String(right.updatedAt || "").localeCompare(String(left.updatedAt || "")))[0];
 		if (known && isSessionSummary(known)) {
-			// While it was read, a deletion may have replaced the store: from the start again.
 			await ensureSessionLoaded(store, known.id);
-			return await findConnectorSession(call);
+			// It is whole now, unless it was deleted while it was read: look again.
+			return await findConnectorSession(store, call);
 		}
 		const latest = known || null;
-		if (call.chat) return { store, session: latest };
+		if (call.chat) return latest;
 		const last = latest?.turns[latest.turns.length - 1];
 		// Two questions that differ are two answers, and so two conversations.
 		const sameAnswer =
@@ -18281,7 +18286,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			typeof last.connectorOrigin === "string" &&
 			Date.now() - (Date.parse(last.createdAt) || 0) < CONNECTOR_TURN_WINDOW_MS &&
 			(!call.question || !last.userPrompt || last.userPrompt === call.question);
-		return { store, session: sameAnswer ? latest : null };
+		return sameAnswer ? latest : null;
 	}
 
 	// A tab shows one conversation's marks at a time. Which one is kept per
@@ -18407,7 +18412,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			const client = compactActionText(input.client).slice(0, 40) || CONNECTOR_GENERIC_CLIENT;
 			const question = truncate(compactActionText(input.question), 200);
 			const given = cleanConnectorChatCode(input.chat);
-			const { session } = await findConnectorSession({ client, chat: given, question });
+			const session = await findConnectorSession(await loadStore(), { client, chat: given, question });
 			let chat = session?.connector?.chat || given;
 			if (!chat) {
 				const opening = connectorOpeningCode;
@@ -18799,11 +18804,10 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			const placed = marks.filter(Boolean) as Array<{ highlight: PageAction; note: PageAction | null }>;
 			if (!placed.length) return { sessionId: "", actionKeys: marks.map(() => ""), sites: marks.map(() => ""), chat: given };
 
-			const found = await findConnectorSession({ client, chat: given, question });
-			const store = found.store;
+			const store = await loadStore();
 			const now = Date.now();
 			const age = (iso: string) => now - (Date.parse(iso) || 0);
-			let session = found.session as RuntimeSession;
+			let session = (await findConnectorSession(store, { client, chat: given, question })) as RuntimeSession;
 			const chat = session?.connector?.chat || given || newConnectorChatCode();
 			const firstPage = compactActionText(placed[0].highlight.title) || compactActionText(placed[0].highlight.url);
 			if (!session) {
@@ -23162,36 +23166,35 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		async deleteSession(sessionId?: string, options: any = {}) {
 			return await runSessionTransition(async () => {
 				if (activeRequest) throw new Error("Wait for the current Onhand reply to finish before deleting a session.");
-				const loadedStore = await loadStore();
-				const targetSessionId = String(sessionId || loadedStore.currentSessionId || "").trim();
-				if (!loadedStore.summaries[targetSessionId]) await ensureSessionLoaded(loadedStore, targetSessionId);
-				if (!loadedStore.sessions[targetSessionId] && !loadedStore.summaries[targetSessionId]) throw new Error("Session not found.");
-				const wasCurrentSession = targetSessionId === loadedStore.currentSessionId;
+				const store = await loadStore();
+				const targetSessionId = String(sessionId || store.currentSessionId || "").trim();
+				if (!store.summaries[targetSessionId]) await ensureSessionLoaded(store, targetSessionId);
+				if (!store.sessions[targetSessionId] && !store.summaries[targetSessionId]) throw new Error("Session not found.");
+				const wasCurrentSession = targetSessionId === store.currentSessionId;
 				if (wasCurrentSession) {
 					const targetWindowId = typeof options?.targetWindowId === "number" && Number.isFinite(options.targetWindowId) ? options.targetWindowId : undefined;
 					await clearActivePageAnnotations(targetWindowId);
 				}
-				let currentSession = wasCurrentSession ? undefined : (loadedStore.sessions[loadedStore.currentSessionId] as RuntimeSession | undefined);
+				let currentSession = wasCurrentSession ? undefined : (store.sessions[store.currentSessionId] as RuntimeSession | undefined);
 				const openNext = !currentSession;
+				let created: RuntimeSession | undefined;
 				if (openNext) {
-					const others = knownSessions(loadedStore)
+					const others = knownSessions(store)
 						.filter((session) => session.id !== targetSessionId)
 						.sort((left, right) => String(right.updatedAt || "").localeCompare(String(left.updatedAt || "")));
 					for (const { id } of others) {
 						// One that cannot be read is not opened, and does not stop the deletion.
-						await ensureSessionLoaded(loadedStore, id).catch(() => {});
-						currentSession = loadedStore.sessions[id];
+						await ensureSessionLoaded(store, id).catch(() => {});
+						currentSession = store.sessions[id];
 						if (currentSession) break;
 					}
+					if (!currentSession) currentSession = created = createSession();
 				}
-				const store = { ...loadedStore, sessions: { ...loadedStore.sessions }, summaries: { ...loadedStore.summaries } };
+				const before = { session: store.sessions[targetSessionId], summary: store.summaries[targetSessionId], currentSessionId: store.currentSessionId };
+				deletedSessions.add(targetSessionId);
 				delete store.sessions[targetSessionId];
 				delete store.summaries[targetSessionId];
-				if (openNext) {
-					if (!currentSession) {
-						currentSession = createSession();
-						store.sessions[currentSession.id] = currentSession;
-					}
+				if (openNext && currentSession) {
 					currentSession.learnerState = setLearnerStateMode(currentSession.learnerState, store.settings.learningMode ? "learning" : "answer");
 					store.sessions[currentSession.id] = currentSession;
 					store.currentSessionId = currentSession.id;
@@ -23199,9 +23202,17 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 				try {
 					await saveStore(store, { sessions: currentSession ? [currentSession] : [], deletedSessionIds: [targetSessionId] });
 				} catch (error) {
-					// Reload the committed records after a failed transaction, rather
-					// than keep an optimistic in-memory deletion that never committed.
-					storePromise = null;
+					// It is back in memory if it is still stored: the deletion may have
+					// been saved, and only the step after it have failed.
+					const isStored = await getSessionRecord(targetSessionId).then(Boolean, () => true);
+					const createdIsStored = created && (await getSessionRecord(created.id).then(Boolean, () => false));
+					if (isStored) {
+						deletedSessions.delete(targetSessionId);
+						if (before.session) store.sessions[targetSessionId] ||= before.session;
+						if (before.summary) store.summaries[targetSessionId] = before.summary;
+						if (openNext && store.currentSessionId === currentSession?.id) store.currentSessionId = before.currentSessionId;
+						if (created && !createdIsStored) delete store.sessions[created.id];
+					}
 					uiState = null;
 					throw error;
 				}

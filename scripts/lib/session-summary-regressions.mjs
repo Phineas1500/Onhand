@@ -388,6 +388,99 @@ export async function runSessionSummaryRegressions({ installChromeStorageStub, c
 			assert.equal(stored(memory).get("s09-chat-app").turns.length, 2);
 		}
 
+		// Every action uses the same store, so a session is one object in memory.
+		// If it were two, the older one, saved last, would undo the newer.
+		const steps = async (count) => { for (let step = 0; step < count; step += 1) await new Promise((resolve) => setImmediate(resolve)); };
+		const slowHost = (slow) => {
+			const host = createReplayHost({ tabs: openTabs(), rejectScrollToAnnotation: () => true });
+			const { runCommand } = host;
+			host.runCommand = async (name, args) => { await steps(slow(name, args)); return await runCommand(name, args); };
+			return host;
+		};
+		const quote = (id, chat = "abcdefgh") => ({ client: "Claude", chat, question: `About ${id}?`, marks: [{ highlight: { tab: { id: 7, windowId: 3, title: "Page tides", url: "https://example.test/tides" }, annotation: { annotationId: id, matchedText: `Text of ${id}.` } } }] });
+		const has = (memory, id, mark) => JSON.stringify(stored(memory).get(id)).includes(`"highlight:${mark}"`);
+		const listIsWhatIsStored = async (memory, runtime, label) => {
+			const listed = (await runtime.listSessions()).sessions.map((session) => [session.id, session.turnCount, session.modifiedAt]);
+			assert.deepEqual(listed.sort(), [...stored(memory).values()].map((session) => [session.id, session.turns.length, session.updatedAt]).sort(), label);
+		};
+		// The reader follows a chat app's link on a slow page and deletes another
+		// session; meanwhile the chat app marks more in the same conversation.
+		for (let head = 0; head < 60; head += 1) {
+			const memory = await oldDatabase(variedSessions(), variedPages());
+			const runtime = start("s14-current", slowHost((name) => (name === "highlight_text" ? 200 : 1)));
+			await runtime.listSessions();
+			const following = runtime.activateAction("highlight:cn-1", { sessionId: "s09-chat-app" });
+			await steps(head);
+			await runtime.deleteSession("s01-plain");
+			await runtime.recordConnectorMarks(quote("cn-2"));
+			assert.ok(has(memory, "s09-chat-app", "cn-2"));
+			await following;
+			assert.ok(has(memory, "s09-chat-app", "cn-2"), `the chat app's answer is kept, ${head} steps`);
+			await listIsWhatIsStored(memory, runtime, `${head} steps`);
+		}
+		// An action that began before the deletion ends between two others.
+		{
+			const memory = await oldDatabase(variedSessions(), variedPages());
+			const runtime = start("s14-current", slowHost((name, args) => (name !== "highlight_text" ? 1 : args.text.includes("Spring tides") ? 300 : 500)));
+			await runtime.listSessions();
+			const first = runtime.activateAction("highlight:ann-old", { sessionId: "s05-drifted" });
+			await steps(50);
+			await runtime.deleteSession("s01-plain");
+			const second = runtime.activateAction("highlight:cn-1", { sessionId: "s09-chat-app" });
+			await first;
+			await runtime.recordConnectorMarks(quote("cn-2"));
+			await second;
+			assert.ok(has(memory, "s09-chat-app", "cn-2"));
+			await listIsWhatIsStored(memory, runtime, "after an action that spans the deletion");
+		}
+		// Several at once beside a deletion that is saved, or fails at one of its steps.
+		for (const failing of ["", "deletion", "last step"]) for (let head = 0; head < 40; head += 1) {
+			const label = `${head} steps${failing && `, the ${failing} fails`}`;
+			const memory = await oldDatabase(variedSessions(), variedPages());
+			const runtime = start("s14-current", slowHost((name) => (name === "highlight_text" ? (head * 7) % 60 : (head * 3) % 5)));
+			await runtime.listSessions();
+			const spoken = (sessionId, callId) => runtime.recordLiveTranscriptTurns({ sessionId, callId, revision: 1, turns: [{ id: "v1", userPrompt: "Hello", reply: "Hi.", createdAt: at(0) }] });
+			const deleting = async () => {
+				await steps(head);
+				if (failing === "deletion") memory.control.fail = ({ kind, name, key }) => (kind === "delete" && name === SESSIONS && key === "s14-current" ? new Error("The deletion failed") : null);
+				const area = globalThis.chrome.storage.local;
+				const { set } = area;
+				if (failing === "last step") area.set = async () => { if (!stored(memory).has("s14-current")) { area.set = set; throw new Error("The last step failed"); } };
+				const deleted = runtime.deleteSession("s14-current");
+				await (failing ? assert.rejects(deleted, /failed/) : deleted);
+				memory.control.fail = null;
+			};
+			await Promise.all([
+				deleting(),
+				runtime.activateAction("highlight:cn-1", { sessionId: "s09-chat-app" }),
+				steps((head * 5) % 23).then(() => runtime.recordConnectorMarks(quote("cn-2"))),
+				steps((head * 11) % 37).then(() => runtime.recordConnectorMarks(quote("cn-3"))),
+				steps((head * 13) % 31).then(() => spoken("s05-drifted", "call-1")),
+				runtime.activateAction("highlight:ann-old", { sessionId: "s05-drifted" }),
+			]);
+			for (const mark of ["cn-2", "cn-3"]) assert.ok(has(memory, "s09-chat-app", mark), `${mark}, ${label}`);
+			assert.equal(stored(memory).get("s05-drifted").turns.length, 2, label);
+			assert.equal(stored(memory).has("s14-current"), failing === "deletion", label);
+			await listIsWhatIsStored(memory, runtime, label);
+			if (failing === "deletion") {
+				assert.equal((await runtime.getState()).currentSession.sessionId, "s14-current", label);
+				await runtime.deleteSession("s14-current");
+				assert.equal(stored(memory).has("s14-current"), false, label);
+				await listIsWhatIsStored(memory, runtime, label);
+			}
+			await listIsWhatIsStored(restart(memory), start(), `${label}, after a restart`);
+		}
+		// A session that is deleted while it is being read stays deleted.
+		for (let head = 0; head < 12; head += 1) {
+			const memory = await oldDatabase(variedSessions(), variedPages());
+			const runtime = start();
+			await runtime.listSessions();
+			const deleting = steps(head).then(() => runtime.deleteSession("s09-chat-app"));
+			const looking = steps(4).then(() => runtime.beginConnectorMarks({ client: "Claude", chat: "abcdefgh" }));
+			await Promise.all([deleting, looking]);
+			await listIsWhatIsStored(memory, runtime, `${head} steps`);
+		}
+
 		// A save that does not reach the disk leaves session and summary as they were.
 		for (const cut of ["fail", "kill"]) {
 			const memory = await oldDatabase(variedSessions());

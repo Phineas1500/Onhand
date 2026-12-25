@@ -100003,6 +100003,7 @@ async function withAbortSignal(signal, run) {
 function createOnhandBrowserRuntime(host) {
   freeTierAccountHeaderSource = typeof host.getFreeTierAccountHeader === "function" ? host.getFreeTierAccountHeader : null;
   let storePromise = null;
+  const deletedSessions = /* @__PURE__ */ new Set();
   let uiState = null;
   const sidebarHistoryEpoch = crypto.randomUUID();
   let sidebarHistoryRevision = 0;
@@ -100270,7 +100271,6 @@ function createOnhandBrowserRuntime(host) {
   async function saveStore(store2, changed) {
     persistedStateRevision += 1;
     invalidateDueReviewCache();
-    storePromise = Promise.resolve(store2);
     try {
       await putSessionRecords(changed?.sessions || []);
       await deleteSessionRecords(changed?.deletedSessionIds || [], { ...store2.summaries, ...store2.sessions });
@@ -100818,8 +100818,9 @@ function createOnhandBrowserRuntime(host) {
     if (!sessionId || store2.sessions[sessionId]) return;
     try {
       const session = await readWholeSession(store2, sessionId);
-      if (!session) delete store2.summaries[sessionId];
-      else if (!store2.sessions[sessionId]) store2.sessions[sessionId] = session;
+      if (store2.sessions[sessionId] || deletedSessions.has(sessionId)) return;
+      if (session) store2.sessions[sessionId] = session;
+      else delete store2.summaries[sessionId];
     } catch (error2) {
       host.log?.("onhand session reload failed", error2);
       if (store2.summaries[sessionId]) throw error2;
@@ -101161,19 +101162,18 @@ function createOnhandBrowserRuntime(host) {
     return CONNECTOR_CHAT_CODE_PATTERN.test(code) ? code : "";
   };
   const newConnectorChatCode = () => Array.from(crypto.getRandomValues(new Uint8Array(8)), (value) => CONNECTOR_CHAT_CODE_ALPHABET[value % CONNECTOR_CHAT_CODE_ALPHABET.length]).join("");
-  async function findConnectorSession(call) {
-    const store2 = await loadStore();
+  async function findConnectorSession(store2, call) {
     const sessions = knownSessions(store2).filter((candidate) => candidate.connector);
     const known = call.chat ? sessions.find((candidate) => candidate.connector.chat === call.chat) : sessions.filter((candidate) => candidate.connector.client === call.client).sort((left, right) => String(right.updatedAt || "").localeCompare(String(left.updatedAt || "")))[0];
     if (known && isSessionSummary(known)) {
       await ensureSessionLoaded(store2, known.id);
-      return await findConnectorSession(call);
+      return await findConnectorSession(store2, call);
     }
     const latest = known || null;
-    if (call.chat) return { store: store2, session: latest };
+    if (call.chat) return latest;
     const last = latest?.turns[latest.turns.length - 1];
     const sameAnswer = last && typeof last.connectorOrigin === "string" && Date.now() - (Date.parse(last.createdAt) || 0) < CONNECTOR_TURN_WINDOW_MS && (!call.question || !last.userPrompt || last.userPrompt === call.question);
-    return { store: store2, session: sameAnswer ? latest : null };
+    return sameAnswer ? latest : null;
   }
   const CONNECTOR_TAB_CHATS_STORAGE_KEY = "onhandConnectorTabChats";
   let connectorTabChats = null;
@@ -101268,7 +101268,7 @@ function createOnhandBrowserRuntime(host) {
       const client = compactActionText(input.client).slice(0, 40) || CONNECTOR_GENERIC_CLIENT;
       const question = truncate2(compactActionText(input.question), 200);
       const given = cleanConnectorChatCode(input.chat);
-      const { session } = await findConnectorSession({ client, chat: given, question });
+      const session = await findConnectorSession(await loadStore(), { client, chat: given, question });
       let chat = session?.connector?.chat || given;
       if (!chat) {
         const opening = connectorOpeningCode;
@@ -101600,11 +101600,10 @@ function createOnhandBrowserRuntime(host) {
       });
       const placed = marks.filter(Boolean);
       if (!placed.length) return { sessionId: "", actionKeys: marks.map(() => ""), sites: marks.map(() => ""), chat: given };
-      const found = await findConnectorSession({ client, chat: given, question });
-      const store2 = found.store;
+      const store2 = await loadStore();
       const now = Date.now();
       const age = (iso) => now - (Date.parse(iso) || 0);
-      let session = found.session;
+      let session = await findConnectorSession(store2, { client, chat: given, question });
       const chat = session?.connector?.chat || given || newConnectorChatCode();
       const firstPage = compactActionText(placed[0].highlight.title) || compactActionText(placed[0].highlight.url);
       if (!session) {
@@ -105336,34 +105335,33 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
     async deleteSession(sessionId, options = {}) {
       return await runSessionTransition(async () => {
         if (activeRequest) throw new Error("Wait for the current Onhand reply to finish before deleting a session.");
-        const loadedStore = await loadStore();
-        const targetSessionId = String(sessionId || loadedStore.currentSessionId || "").trim();
-        if (!loadedStore.summaries[targetSessionId]) await ensureSessionLoaded(loadedStore, targetSessionId);
-        if (!loadedStore.sessions[targetSessionId] && !loadedStore.summaries[targetSessionId]) throw new Error("Session not found.");
-        const wasCurrentSession = targetSessionId === loadedStore.currentSessionId;
+        const store2 = await loadStore();
+        const targetSessionId = String(sessionId || store2.currentSessionId || "").trim();
+        if (!store2.summaries[targetSessionId]) await ensureSessionLoaded(store2, targetSessionId);
+        if (!store2.sessions[targetSessionId] && !store2.summaries[targetSessionId]) throw new Error("Session not found.");
+        const wasCurrentSession = targetSessionId === store2.currentSessionId;
         if (wasCurrentSession) {
           const targetWindowId = typeof options?.targetWindowId === "number" && Number.isFinite(options.targetWindowId) ? options.targetWindowId : void 0;
           await clearActivePageAnnotations(targetWindowId);
         }
-        let currentSession = wasCurrentSession ? void 0 : loadedStore.sessions[loadedStore.currentSessionId];
+        let currentSession = wasCurrentSession ? void 0 : store2.sessions[store2.currentSessionId];
         const openNext = !currentSession;
+        let created;
         if (openNext) {
-          const others = knownSessions(loadedStore).filter((session) => session.id !== targetSessionId).sort((left, right) => String(right.updatedAt || "").localeCompare(String(left.updatedAt || "")));
+          const others = knownSessions(store2).filter((session) => session.id !== targetSessionId).sort((left, right) => String(right.updatedAt || "").localeCompare(String(left.updatedAt || "")));
           for (const { id } of others) {
-            await ensureSessionLoaded(loadedStore, id).catch(() => {
+            await ensureSessionLoaded(store2, id).catch(() => {
             });
-            currentSession = loadedStore.sessions[id];
+            currentSession = store2.sessions[id];
             if (currentSession) break;
           }
+          if (!currentSession) currentSession = created = createSession();
         }
-        const store2 = { ...loadedStore, sessions: { ...loadedStore.sessions }, summaries: { ...loadedStore.summaries } };
+        const before = { session: store2.sessions[targetSessionId], summary: store2.summaries[targetSessionId], currentSessionId: store2.currentSessionId };
+        deletedSessions.add(targetSessionId);
         delete store2.sessions[targetSessionId];
         delete store2.summaries[targetSessionId];
-        if (openNext) {
-          if (!currentSession) {
-            currentSession = createSession();
-            store2.sessions[currentSession.id] = currentSession;
-          }
+        if (openNext && currentSession) {
           currentSession.learnerState = setLearnerStateMode(currentSession.learnerState, store2.settings.learningMode ? "learning" : "answer");
           store2.sessions[currentSession.id] = currentSession;
           store2.currentSessionId = currentSession.id;
@@ -105371,7 +105369,15 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
         try {
           await saveStore(store2, { sessions: currentSession ? [currentSession] : [], deletedSessionIds: [targetSessionId] });
         } catch (error2) {
-          storePromise = null;
+          const isStored = await getSessionRecord(targetSessionId).then(Boolean, () => true);
+          const createdIsStored = created && await getSessionRecord(created.id).then(Boolean, () => false);
+          if (isStored) {
+            deletedSessions.delete(targetSessionId);
+            if (before.session) store2.sessions[targetSessionId] ||= before.session;
+            if (before.summary) store2.summaries[targetSessionId] = before.summary;
+            if (openNext && store2.currentSessionId === currentSession?.id) store2.currentSessionId = before.currentSessionId;
+            if (created && !createdIsStored) delete store2.sessions[created.id];
+          }
           uiState = null;
           throw error2;
         }
