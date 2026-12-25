@@ -1135,9 +1135,12 @@ function assertZoomStretchesTextLayers() {
 	// every one is laid out again: a drag reads the letters under the pointer.
 	const column = Array.from({ length: 8 }, (_, index) => ({ index, getBoundingClientRect: () => ({ width: 150, height: 200, top: index * 200 - 200, bottom: index * 200 }) }));
 	const laidOut = [];
-	const near = loadFunctions(["pagesNearViewport", "layOutTextInView"], {
-		document: { querySelector: () => null }, window: { innerHeight: 900 }, pagesOrderedFromViewport: () => [...column].sort((a, b) => Math.abs(a.index - 2) - Math.abs(b.index - 2)), layOutPageText: (page) => laidOut.push(page.index),
-	});
+	const view = {
+		selectionDrag: null, document: { querySelector: () => null }, window: { innerHeight: 900 }, pagesOrderedFromViewport: () => [...column].sort((a, b) => Math.abs(a.index - 2) - Math.abs(b.index - 2)), layOutPageText: (page) => laidOut.push(page.index),
+	};
+	loadFunctions(["pagesNearViewport", "layOutTextInView"], { ...view, selectionDrag: {} }).layOutTextInView();
+	assert.deepEqual(laidOut, [], "no text is laid out under a selection being dragged");
+	const near = loadFunctions(["pagesNearViewport", "layOutTextInView"], view);
 	near.layOutTextInView();
 	assert.deepEqual(laidOut.sort(), [1, 2, 3, 4, 5], "the text of every page in view, and of no other page, is laid out again");
 	assert.equal(near.pagesNearViewport().length, 2, "sharper images stay limited to two pages");

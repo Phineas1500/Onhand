@@ -573,6 +573,29 @@ async function assertZoomLaysOutNearPages(viewer) {
 		}
 	}
 
+	// A press right after a scroll, on text still stretched. Laid out during the
+	// drag, a line could move off the point that was pressed, and Chrome then starts
+	// the selection again where the pointer is. So it waits for the button to come up.
+	const pressedPage = TEXT_PAGES / 2;
+	const drag = JSON.parse(await viewer.evaluate(`(async () => {
+		const page = document.querySelector('.page[data-page-number="${pressedPage}"]');
+		const layer = page.querySelector('.textLayer');
+		const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+		page.scrollIntoView();
+		const stretches = [layer.style.transform];
+		const { left, top } = layer.querySelectorAll('span')[8].getBoundingClientRect();
+		const event = { bubbles: true, button: 0, buttons: 1, clientX: left + 20, clientY: top + 4 };
+		document.elementFromPoint(event.clientX, event.clientY).dispatchEvent(new MouseEvent('mousedown', event));
+		await wait(600);
+		stretches.push(layer.style.transform);
+		window.dispatchEvent(new MouseEvent('mouseup', { ...event, buttons: 0 }));
+		for (let tries = 0; tries < 100 && layer.style.transform; tries += 1) await wait(50);
+		return JSON.stringify([...stretches, layer.style.transform]);
+	})()`));
+	assert.match(drag[0], /^scale\(/, "a page not seen since the zoom should still have its text stretched");
+	assert.equal(drag[1], drag[0], "a page's text should not be laid out during a drag");
+	assert.equal(drag[2], "", "and should be laid out once the drag is over");
+
 	// A mark on the page far away is measured on text laid out at this zoom.
 	const quote = textLine(farPage, 7);
 	const mark = await pdfToolkit(viewer, "highlightText", [quote, { pdfAnchor: { pageNumber: farPage } }]);

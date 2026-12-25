@@ -28719,6 +28719,7 @@ function pagesNearViewport(most = 2) {
   return visible.length ? visible.slice(0, most) : ordered.slice(0, 2);
 }
 function layOutTextInView() {
+  if (selectionDrag) return;
   for (const pageElement of pagesNearViewport(Infinity)) layOutPageText(pageElement);
 }
 async function renderSharpPagesNearViewport(sequence = renderSequence, expectedZoomRevision = zoomRevision) {
@@ -29047,6 +29048,7 @@ function endSelectionDrag() {
   selectionDrag = null;
   document.body.classList.remove("onhand-pdf-selecting");
   for (const box of document.querySelectorAll(".onhand-pdf-selection-backdrop")) box.remove();
+  scheduleViewportRender();
 }
 viewer.addEventListener(
   "mousedown",
