@@ -386,6 +386,8 @@ async function readPdfPages(source: PdfCorpusSource, fetchTimeoutMs: number, max
 		const version = fileVersion(response);
 		const kept = key && keptTexts.get(key);
 		if (version && kept && kept.version === version) {
+			// The browser may keep the part that has arrived. When the file is read
+			// again it asks for the rest, or for all of it if the version changed.
 			controller.abort();
 			return keptPages(kept);
 		}
