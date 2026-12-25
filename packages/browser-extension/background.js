@@ -11959,13 +11959,17 @@ async function executePageToolkitMethodViaScripting(tabId, methodName, args = []
 				return {
 					ok: false,
 					error: error?.message || String(error),
+					childFrames: window.length,
+					usesMathJax: Boolean(document.querySelector('script[src*="mathjax" i], mjx-container, .MathJax')),
 				};
 			}
 		},
 		[createPageToolkit.toString(), methodName, args, toolkitOptions, useToolkitFile],
 	);
 	if (!payload?.ok) {
-		throw new Error(payload?.error || `Page toolkit method failed: ${methodName}`);
+		throw Object.assign(new Error(payload?.error || `Page toolkit method failed: ${methodName}`), {
+			missed: isHighlightMiss(payload, methodName, args) ? [{ ...payload, frameId: 0 }] : [],
+		});
 	}
 	return payload.value;
 }
@@ -12870,6 +12874,8 @@ async function executePageToolkitMethodViaScriptingFrames(tabId, methodName, arg
 				return {
 					ok: false,
 					error: error?.message || String(error),
+					childFrames: window.length,
+					usesMathJax: Boolean(document.querySelector('script[src*="mathjax" i], mjx-container, .MathJax')),
 					url: location.href,
 					title: document.title,
 				};
@@ -12883,6 +12889,7 @@ async function executePageToolkitMethodViaScriptingFrames(tabId, methodName, arg
 			return {
 				...result,
 				frameId: entry?.frameId,
+				documentId: entry?.documentId,
 				frameUrl: frameUrlById.get(entry?.frameId) || result.url || "",
 				frameTitle: result.title || "",
 			};
@@ -12902,7 +12909,27 @@ async function executePageToolkitMethodViaScriptingFrames(tabId, methodName, arg
 		.map((payload) => payload.error)
 		.filter(Boolean)
 		.filter((message, index, all) => all.indexOf(message) === index);
-	throw new Error(errors.slice(0, 3).join("; ") || `No page toolkit frame could run ${methodName}`);
+	throw Object.assign(new Error(errors.slice(0, 3).join("; ") || `No page toolkit frame could run ${methodName}`), {
+		missed: payloads.filter((payload) => isHighlightMiss(payload, methodName, args)),
+	});
+}
+
+// The page went through its text for a quote and does not hold it. A quote that
+// is there but hidden, or a page around a PDF, gives another message. How far
+// MathJax is with a page can only be seen from the page's own scripts, where the
+// last of the routes looks.
+function isHighlightMiss(answer, methodName, args) {
+	return methodName === "highlightText" && args[1]?.searchOnce === true && answer?.error === `No visible text matched: ${args[0]}` && !answer.usesMathJax;
+}
+
+// Whether the frames that missed a quote are all the frames the tab has now. One
+// that failed, gave no answer or came in the meantime may still hold it. The
+// browser's list leaves out frames at a blob: address, so the number of frames
+// the pages themselves have must agree too.
+async function everyFrameMissed(tabId, missed = []) {
+	if (!missed.length || missed.length !== missed.reduce((count, miss) => count + miss.childFrames, 1)) return false;
+	const frames = await getAllFramesForTab(tabId).catch(() => []);
+	return frames.length > 0 && frames.every((frame) => missed.some((miss) => miss.frameId === frame.frameId && (!miss.documentId || miss.documentId === frame.documentId)));
 }
 
 async function executePageToolkitMethodViaGenericWebFrame(tabId, methodName, args = [], toolkitOptions = {}) {
@@ -13346,6 +13373,10 @@ async function runPageToolkitMethod(tabId, methodName, ...args) {
 			throw scriptError;
 		}
 		if (shouldTryGenericWebFramePageToolkit(methodName)) {
+			// The routes below search the same text again: a quote that is
+			// nowhere in the tab was looked for five times. Once every frame
+			// has said that it does not hold it, that is the answer.
+			if (await everyFrameMissed(tabId, scriptError?.missed)) throw scriptError;
 			try {
 				return await withOperationTimeout(
 					executePageToolkitMethodViaScriptingFrames(tabId, methodName, args, toolkitOptions),
@@ -13353,6 +13384,7 @@ async function runPageToolkitMethod(tabId, methodName, ...args) {
 					`Page toolkit web-frame scripting timed out: ${methodName}`,
 				);
 			} catch (scriptingFrameError) {
+				if (await everyFrameMissed(tabId, scriptingFrameError?.missed)) throw scriptError;
 				try {
 					return await withOperationTimeout(
 						executePageToolkitMethodViaGenericWebFrame(tabId, methodName, args, toolkitOptions),
@@ -17645,6 +17677,7 @@ async function handleCommandInner(name, args = {}) {
 					exactOnly: args.exactOnly,
 					allowApproximate: args.allowApproximate,
 					reuseExisting: args.reuseExisting,
+					searchOnce: args.searchOnce,
 					pdfAnchor: args.pdfAnchor,
 					anchor: args.anchor,
 					...pageMoveForTab(args.pageMove, tab),
