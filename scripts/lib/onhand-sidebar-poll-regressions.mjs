@@ -69,7 +69,7 @@ export async function runSidebarPollRegressions({ createOnhandBrowserRuntime }) 
 		snoozeReads = 0;
 		snapshotCalls = 0;
 		let idle;
-		const started = performance.now();
+		const started = process.hrtime.bigint(); // the time the code takes, which the test clock does not count
 		for (let index = 0; index < 25; index += 1) {
 			idle = await runtime.getSidebarState({ activeUrl: "https://source-a.test/lesson", knownHistoryRevision: initial.historyRevision });
 			assert.equal(idle.historyUnchanged, true);
@@ -78,7 +78,7 @@ export async function runSidebarPollRegressions({ createOnhandBrowserRuntime }) 
 			assert.ok(Object.hasOwn(idle.state, "pageActions"), "live actions must remain in partial states");
 			assert.ok(Object.hasOwn(idle.state, "preferences"), "settings must remain in partial states");
 		}
-		const idleMs = performance.now() - started;
+		const idleMs = Number(process.hrtime.bigint() - started) / 1e6;
 		const idleBytes = Buffer.byteLength(JSON.stringify(idle));
 		assert.ok(idleBytes < fullBytes * 0.05, `idle response should omit history: ${idleBytes}/${fullBytes} bytes`);
 		assert.equal(snoozeReads, 0, "unchanged polls must reuse due-review computation/storage work");

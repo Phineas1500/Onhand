@@ -19,6 +19,13 @@ export async function runSkipIdleTimeRegressions() {
 	const tookMs = Date.now() - startedAt;
 	assert.ok(tookMs >= 99 && tookMs < 1000, `Date.now() moves by the wait (${tookMs} ms for 100)`);
 
+	// However long the code runs, both clocks tell the same time, so what one
+	// of them limits cannot end before what the other one waits for.
+	const [dateBefore, performanceBefore, runsUntil] = [Date.now(), performance.now(), process.hrtime.bigint() + 60_000_000n];
+	while (process.hrtime.bigint() < runsUntil);
+	const apartMs = Math.abs((performance.now() - performanceBefore) - (Date.now() - dateBefore));
+	assert.ok(apartMs <= 2, `Date.now() and performance.now() stay together (${apartMs} ms apart)`);
+
 	// Reading a file is work: a limit far longer than the read never ends first.
 	for (let round = 0; round < 20; round += 1) {
 		const first = await Promise.race([readFile(new URL(import.meta.url)).then(() => "read"), wait(5000).then(() => "limit")]);
