@@ -539,6 +539,14 @@ async function assertComposerOpensWhenTheAnswerIsComplete() {
 	input.value = "Refused question, changed";
 	input.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
 	assert.match(hint(), /enter ask/, "until the reader changes it");
+	await ask("Asked while another window's question is answered");
+	answerSubmit({ ok: false, error: "Onhand is already responding." });
+	state.answeredRequestId = "an earlier one";
+	await poll();
+	assert.match(hint(), /Onhand is responding/);
+	state.answeredRequestId = "ending";
+	await poll();
+	assert.match(hint(), /enter ask/, "a reason that is over goes with that answer");
 	// The same with a picture attached, which stays attached.
 	const files = shadow.getElementById("fileInput");
 	Object.defineProperty(files, "files", { configurable: true, value: [new dom.window.File(["png"], "chart.png", { type: "image/png" })] });

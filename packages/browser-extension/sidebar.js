@@ -8114,6 +8114,7 @@
 		renderFollowUpSuggestion(state, displayTurns);
 
 		const activeRequest = Boolean(state?.activeRequestId);
+		if (activeRequest) refusedReason = "";
 		const changingSession = creatingSession || sessionSwitching || deletingSession || restoringSession;
 		composer.hidden = false;
 		input.disabled = (activeRequest && !liveVoice) || sending || changingSession;

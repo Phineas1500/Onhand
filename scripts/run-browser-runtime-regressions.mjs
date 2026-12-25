@@ -1930,6 +1930,16 @@ async function assertSentryDiagnosticsGateAndScrub() {
 				messageType: "sidebar:restore-session",
 				message: "This session has no saved pages or highlights to restore yet.",
 			},
+			{
+				label: "question whose tab was closed while it waited",
+				messageType: "sidebar:submit-prompt",
+				message: "Not sent: the tab you asked about was closed.",
+			},
+			{
+				label: "question whose page changed while it waited",
+				messageType: "sidebar:submit-prompt",
+				message: "Not sent: the page you asked about has changed. Send again to ask about the new one.",
+			},
 		];
 		for (const entry of suppressedCases) {
 			const suppressed = await runtime.captureRuntimeException({
@@ -11457,9 +11467,10 @@ async function assertWaitingQuestionKeepsItsPage() {
 	const next = "https://example.test/next";
 	const viewer = (page) => `chrome-extension://onhand/pdf-viewer.html?url=${encodeURIComponent("https://example.test/paper.pdf")}&page=${page}`;
 	const usual = "Highlight Alpha smoke content and answer briefly.";
+	const pdf = "https://example.test/paper.pdf";
 	const changed = /^Not sent: the page you asked about has changed/;
 	// meanwhile: during the wait. later: once the question has been let through.
-	for (const { name, meanwhile = () => {}, later = () => {}, refuses, fails, prompt = usual, tab = {}, inFront = 3 } of [
+	for (const { name, meanwhile = () => {}, later = () => {}, refuses, fails, opens, prompt = usual, tab = {}, inFront = 3 } of [
 		{ name: "the reader stays" },
 		{ name: "another tab", meanwhile: (tabs) => show(tabs, 42) },
 		{ name: "another tab, and back", meanwhile: (tabs) => show(tabs, 42), later: (tabs) => show(tabs, 41) },
@@ -11480,14 +11491,19 @@ async function assertWaitingQuestionKeepsItsPage() {
 		{ name: "the tab closed", meanwhile: close, refuses: /^Not sent: the tab you asked about was closed/ },
 		{ name: "the tab moved once it is let through", later: (tabs) => { show(tabs, 42); Object.assign(tabs[0], { windowId: 9, active: false }); } },
 		{ name: "the tab closed once it is let through", later: close, fails: /tab you asked about was closed before Onhand had read it/ },
-		{ name: "another tab, and the question opens a PDF", prompt: "Use browser_open_pdf_in_onhand_viewer with pdfUrl: https://example.test/paper.pdf", meanwhile: (tabs) => show(tabs, 42) },
+		{ name: "another tab, and the question opens a PDF", prompt: "Use browser_open_pdf_in_onhand_viewer with pdfUrl: https://example.test/paper.pdf", meanwhile: (tabs) => show(tabs, 42), opens: "behind" },
+		{ name: "a PDF, and the reader stays", tab: { url: pdf }, opens: "in front" },
+		{ name: "a PDF, and another tab", tab: { url: pdf }, meanwhile: (tabs) => show(tabs, 42), opens: "behind" },
+		{ name: "a PDF, and another tab once it is let through", tab: { url: pdf }, later: (tabs) => show(tabs, 42), opens: "behind" },
+		{ name: "a PDF, and another window in front", tab: { url: pdf }, inFront: 9, opens: "behind" },
 	]) {
 		installChromeStorageStub();
 		const page = (id, windowId, active, more) => ({ id, windowId, active, title: `Page ${id}`, url: `https://example.test/${id}`, ...more });
 		const tabs = [page(41, 3, true, tab), page(42, 3, false), page(44, 3, false), page(43, 9, true)];
-		const replay = createReplayHost({ tabs });
+		const replay = createReplayHost({ tabs, pdfViewerTabId: 41 });
 		let takeScreenshot;
 		let waited = false;
+		let cameLater = false;
 		const screenshot = new Promise((resolve) => { takeScreenshot = resolve; });
 		const runtime = createOnhandBrowserRuntime({
 			...replay,
@@ -11497,7 +11513,8 @@ async function assertWaitingQuestionKeepsItsPage() {
 					entry.focused = entry.id === inFront;
 					entry.tabs = entry.tabs.filter((candidate) => !candidate.closed);
 				}
-				if (waited) later(tabs);
+				// Once the copy of the page is saved, the question can be let through.
+				if (waited && Object.keys(globalThis.chrome.storage.local.data.onhandBrowserArtifacts || {}).length) { later(tabs); cameLater = true; }
 				return state;
 			},
 			async runCommand(command, args) {
@@ -11521,11 +11538,13 @@ async function assertWaitingQuestionKeepsItsPage() {
 		else assert.equal(await outcome, "", name);
 		assert.match(await oneTooMany, refuses || (fails ? /already responding|^Not sent/ : /already responding/), `${name}: one question is taken`);
 		await waitForRuntimeCompletion(runtime);
+		assert.equal(cameLater, true, `${name}: what comes later came`);
 		const calls = replay.calls.slice(before);
 		const read = [...new Set(calls.filter((call) => /^(?:get_visible_text|get_selection|extract_content)$/.test(call.name)).map((call) => call.args.tabId))];
 		assert.deepEqual(read, refuses || fails ? [] : [41], `${name}: the page read for the question`);
 		const opened = calls.find((call) => call.name === "open_pdf_in_onhand_viewer");
-		assert.equal(opened?.args.tabId, prompt === usual ? undefined : 41, `${name}: the tab the PDF is opened from`);
+		assert.equal(opened?.args.tabId, opens && 41, `${name}: the tab the PDF is opened from`);
+		if (opens) assert.equal(opened.args.active === false ? "behind" : "in front", opens, `${name}: the reader is not taken back to it`);
 		const { turns } = await runtime.getState();
 		assert.equal(turns.length, refuses ? 1 : 2, `${name}: the answer before it is kept`);
 		if (fails) assert.match(turns[1].reply, fails, name);

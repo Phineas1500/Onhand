@@ -95042,8 +95042,10 @@ function hostAskedOnTab(host, tabId) {
   return {
     ...host,
     runCommand: async (name, args) => {
-      const result = await host.runCommand(name, { tabId, ...args });
-      if (name === "open_pdf_in_onhand_viewer") tabId = Number(result?.tab?.id) || tabId;
+      if (name !== "open_pdf_in_onhand_viewer") return await host.runCommand(name, { tabId, ...args });
+      const left = flattenTabs(await host.snapshotState()).some((tab) => tab.id === tabId ? !tab.active : tab.active && tab.windowFocused);
+      const result = await host.runCommand(name, { tabId, ...args, ...left ? { active: false } : {} });
+      tabId = Number(result?.tab?.id) || tabId;
       return result;
     },
     snapshotState: async (args) => {
@@ -100472,6 +100474,7 @@ function createOnhandBrowserRuntime(host) {
       return true;
     }
     if (/daily_request_cap|today's onhand free limit|region_unavailable|unsupported_country_region_territory|onhand free isn't available in your region|the browser is shutting down|extension context invalidated/.test(message)) return true;
+    if (/the tab you asked about was closed|the page you asked about has changed/.test(message)) return true;
     if (/voice needs an openai|runs on your own openai api key|this is a local file tab|asking the reader to choose|this tab is the chrome web store|no saved pages or highlights to restore/.test(message)) return true;
     if (kind !== "runtime_exception") return false;
     if (messageType === "sidebar:submit-prompt" && /already responding|already processing|wait for the current reply/.test(message)) return true;

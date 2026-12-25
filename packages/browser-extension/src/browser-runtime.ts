@@ -10646,13 +10646,15 @@ const ASKED_TAB_CLOSED_MESSAGE = "The tab you asked about was closed before Onha
 
 // For preparing a question on the tab it was asked on, which the reader may
 // have left: that tab stands for the active one. A PDF opened for the question
-// takes its place.
+// takes its place, behind the page the reader has gone to.
 function hostAskedOnTab(host: RuntimeHost, tabId: number): RuntimeHost {
 	return {
 		...host,
 		runCommand: async (name, args) => {
-			const result = await host.runCommand(name, { tabId, ...args });
-			if (name === "open_pdf_in_onhand_viewer") tabId = Number(result?.tab?.id) || tabId;
+			if (name !== "open_pdf_in_onhand_viewer") return await host.runCommand(name, { tabId, ...args });
+			const left = flattenTabs(await host.snapshotState()).some((tab: any) => (tab.id === tabId ? !tab.active : tab.active && tab.windowFocused));
+			const result = await host.runCommand(name, { tabId, ...args, ...(left ? { active: false } : {}) });
+			tabId = Number(result?.tab?.id) || tabId;
 			return result;
 		},
 		snapshotState: async (args) => {
@@ -17512,6 +17514,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		// doesn't serve the user's region (the Worker's usage events count both),
 		// and the browser closing mid-operation.
 		if (/daily_request_cap|today's onhand free limit|region_unavailable|unsupported_country_region_territory|onhand free isn't available in your region|the browser is shutting down|extension context invalidated/.test(message)) return true;
+		// The reader closed or changed the page while the question waited.
+		if (/the tab you asked about was closed|the page you asked about has changed/.test(message)) return true;
 		// Setup steps the message already walks the user through: Voice without an
 		// OpenAI key, a local file or Web Store tab Chrome won't let Onhand read,
 		// a local PDF the viewer asks the reader to choose, and Restore pages in a
