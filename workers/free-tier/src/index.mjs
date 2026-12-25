@@ -898,9 +898,10 @@ async function readBodyText(request, maxLength) {
 }
 
 const FIXED_TEXT_LENGTHS = new Map(Object.entries(FIXED_TEXTS).map(([id, value]) => [id, JSON.stringify(value).length]));
+const FIXED_TEXTS_LIST = { [FIXED_TEXTS_HEADER]: [...FIXED_TEXT_LENGTHS.keys()].join(",") };
 // The ids this Worker can take, for a client that packs its bodies and sent
 // this one whole. One that has never been told sends no ids.
-const fixedTextsOffer = (request) => (request.headers.has("Content-Encoding") ? { [FIXED_TEXTS_HEADER]: [...FIXED_TEXT_LENGTHS.keys()].join(",") } : {});
+const fixedTextsOffer = (request) => (request.headers.has("Content-Encoding") ? FIXED_TEXTS_LIST : {});
 
 // A chat request may come as {"fixed": request}, with the instructions and
 // tools that every call of an answer repeats given as {"id": ...} each. Puts
@@ -1797,7 +1798,8 @@ export default {
 	async fetch(request, env, ctx) {
 		const url = new URL(request.url);
 		if (request.method === "OPTIONS") {
-			return new Response(null, { status: 204, headers: CORS_HEADERS });
+			// The list is for packaging, which asks whether this Worker is ready for a release.
+			return new Response(null, { status: 204, headers: { ...CORS_HEADERS, ...FIXED_TEXTS_LIST } });
 		}
 		if (request.method === "POST" && url.pathname === "/v1/register") {
 			return await handleRegister(request, env, ctx);
