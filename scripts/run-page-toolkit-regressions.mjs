@@ -518,9 +518,9 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	const genericMethods = /const GENERIC_WEB_FRAME_PAGE_TOOLKIT_METHODS = new Set\(\[[\s\S]*?\]\);/.exec(backgroundSource)?.[0];
 	assert.ok(genericMethods);
 	const toolkitDeclarations = await Promise.all(
-		["shouldTryGenericWebFramePageToolkit", "shouldAggregateGenericWebFramePageToolkit", "isDebuggerUnavailableError", "isRestrictedScriptingError", "pageToolkitMethodLoadsFromFile", "withoutInjectedScriptStack", "runPageToolkitMethod"].map(loadBackgroundFunction),
+		["shouldTryGenericWebFramePageToolkit", "shouldAggregateGenericWebFramePageToolkit", "frameOrContextLooksLikeGenericWebFrame", "lookForMarksInTabFrames", "isDebuggerUnavailableError", "isRestrictedScriptingError", "pageToolkitMethodLoadsFromFile", "withoutInjectedScriptStack", "runPageToolkitMethod"].map(loadBackgroundFunction),
 	);
-	const makeToolkit = ({ scripting, fromFile, frames, debuggerFrames, debuggerRoute, hasDebugger = true, firefox = false }) => {
+	const makeToolkit = ({ scripting, fromFile, frames, debuggerFrames, debuggerRoute, tabFrames = [], marksInFrames, hasDebugger = true, firefox = false }) => {
 		const calls = [];
 		const settle = async (outcome) => {
 			const value = typeof outcome === "function" ? outcome() : outcome;
@@ -581,7 +581,18 @@ async function assertPageStepsRunWithoutTheDebugger() {
 			EMBEDDED_CONTENT_SHELL_TOP_TEXT_MAX_CHARS: 400,
 			tabHasCrossOriginContentSubframe: async () => false,
 			getFrameViewportAreasForTab: async () => new Map(),
-			getAllFramesForTab: async () => [],
+			getAllFramesForTab: async () => tabFrames,
+			// The one-line question put to every frame, run on a stand-in for each
+			// frame's own document. A frame with no stand-in does not answer.
+			executeScriptInAllFrames: async (tabId, func) => {
+				calls.push("marks");
+				if (marksInFrames instanceof Error) throw marksInFrames;
+				return Object.entries(marksInFrames || {}).map(([frameId, { inPage = 0, registered = 0 }]) => {
+					const ask = new Function("document", "window", `return (${func.toString()})();`);
+					const document = { querySelectorAll: (selector) => (selector === "[data-onhand-highlight-kind]" ? Array(inPage).fill({}) : []) };
+					return { frameId: Number(frameId), result: ask(document, registered ? { __onhandPdfAnnotationRegistry: { size: registered } } : {}) };
+				});
+			},
 			frameAreaIsDominant: () => false,
 			isUnreadableTabError: () => false,
 			isOwnExtensionPdfViewerUrl: () => false,
@@ -598,6 +609,40 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	const clearedNoFrames = makeToolkit({ scripting: { clearedTotal: 2 }, frames: { clearedTotal: 0, pageToolkitFrameFallback: { frameCount: 0 } }, debuggerFrames: { clearedTotal: 1 } });
 	assert.equal((await clearedNoFrames.run(7, "clearAnnotations")).clearedTotal, 3);
 	assert.deepEqual(clearedNoFrames.calls, ["scripting", "frames", "debugger, frames"], "frames that did not answer are still asked through the debugger");
+
+	// The panel's snapshot of a page with no marks, taken every few seconds: one
+	// question to its frames settles it, and neither the toolkit in every frame
+	// nor the debugger is needed.
+	const pageFrame = { frameId: 0, url: "https://course.example.test/week-1" };
+	const bookFrame = { frameId: 4, url: "https://reader.example.test/chapter" };
+	const blankFrame = { frameId: 9, url: "about:blank" };
+	const empty = { annotationCount: 0, title: "Week 1" };
+	const unmarked = makeToolkit({ scripting: empty, tabFrames: [pageFrame, bookFrame, blankFrame], marksInFrames: { 0: {}, 4: {} }, frames: new Error("not wanted"), debuggerFrames: new Error("not wanted") });
+	assert.equal(await unmarked.run(7, "captureState"), empty);
+	assert.deepEqual(unmarked.calls, ["scripting", "marks"], "a page whose frames all say they hold no marks is not gone over again");
+	// Marks in the page itself: nothing to ask.
+	const marked = makeToolkit({ scripting: { annotationCount: 2 }, tabFrames: [pageFrame, bookFrame], marksInFrames: new Error("not wanted") });
+	assert.equal((await marked.run(7, "captureState")).annotationCount, 2);
+	assert.deepEqual(marked.calls, ["scripting"]);
+	// Marks in a nested frame, on the page or only remembered for a page of a PDF
+	// that is not drawn: the frame's own snapshot is still the answer.
+	for (const inFrame of [{ inPage: 3 }, { registered: 3 }]) {
+		const nested = makeToolkit({ scripting: empty, tabFrames: [pageFrame, bookFrame], marksInFrames: { 0: {}, 4: inFrame }, frames: { annotationCount: 3 }, debuggerFrames: new Error("not wanted") });
+		assert.equal((await nested.run(7, "captureState")).annotationCount, 3);
+		assert.deepEqual(nested.calls, ["scripting", "marks", "frames"]);
+	}
+	// "None" is believed only when every web frame said so. A frame that did not
+	// answer, frames that could not be listed and a question that failed all go
+	// on to the routes that can reach further.
+	for (const [why, unsure] of Object.entries({
+		"a silent frame": { tabFrames: [pageFrame, bookFrame], marksInFrames: { 0: {} } },
+		"no list of frames": { tabFrames: [], marksInFrames: { 0: {} } },
+		"a question that failed": { tabFrames: [pageFrame], marksInFrames: new Error("The tab was closed.") },
+	})) {
+		const asked = makeToolkit({ scripting: empty, frames: empty, debuggerFrames: { annotationCount: 1 }, ...unsure });
+		assert.equal((await asked.run(7, "captureState")).annotationCount, 1, why);
+		assert.deepEqual(asked.calls, ["scripting", "marks", "frames", "debugger, frames"], why);
+	}
 
 	// A step that ran and failed, where the debugger is refused: its own error is the one reported.
 	const missed = () => new Error("No visible element matched text: Next");
