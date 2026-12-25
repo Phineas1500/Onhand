@@ -3819,6 +3819,59 @@ function normalizeDiagnosticsEnabled(value: unknown, authMode: RuntimeSettings["
 	return requiresDiagnostics(authMode, provider) || Boolean(value);
 }
 
+// The settings as they are used, from what is stored.
+function readStoredSettings(rawSettings: any): RuntimeSettings {
+	const authMode = normalizeAuthMode(rawSettings.authMode ?? DEFAULT_SETTINGS.authMode);
+	const rawProvider = String(rawSettings.aiProvider || DEFAULT_SETTINGS.aiProvider).trim();
+	const aiProvider = normalizeProviderForAuthMode(
+		rawProvider,
+		authMode,
+	);
+	const rawModel =
+		authMode === "api-key" && aiProvider === OPENAI_API_PROVIDER && rawProvider !== OPENAI_API_PROVIDER
+			? OPENAI_API_MODEL
+			: String(rawSettings.aiModel || DEFAULT_SETTINGS.aiModel);
+	// A stored experimentalModelLaneClassifier=false is a legacy artifact of
+	// the old default unless this marker confirms it is authoritative.
+	const classifierPreviouslyMigrated = rawSettings.modelLaneClassifierDefaultMigrated === true;
+	// Stored voice values from before the Live default were persisted
+	// defaults as often as choices, so they adopt the new defaults once.
+	const voicePreviouslyMigrated = rawSettings.voiceDefaultsMigrated === true;
+	const settings: RuntimeSettings = {
+		...DEFAULT_SETTINGS,
+		...rawSettings,
+		learningMode: Boolean(rawSettings.learningMode),
+		realtimeVoiceEnabled: Boolean(rawSettings.realtimeVoiceEnabled),
+		liveDelegation: voicePreviouslyMigrated && rawSettings.liveDelegation === "responses" ? "responses" : "client",
+		liveInterruptionEnabled: Boolean(rawSettings.liveInterruptionEnabled),
+		liveNativeDecisions: rawSettings.liveNativeDecisions !== false,
+		liveResponsesModel: rawSettings.liveResponsesModel === "gpt-5.6-luna" ? "gpt-5.6-luna" : "gpt-5.6-terra",
+		aiProvider,
+		aiModel: normalizeModelForProvider(rawModel, aiProvider, authMode),
+		aiApiKey: typeof rawSettings.aiApiKey === "string" ? rawSettings.aiApiKey : "",
+		aiApiKeys: normalizeApiKeys(rawSettings.aiApiKeys, rawSettings.aiApiKey),
+		authMode,
+		oauthCredentials: normalizeOAuthCredentials(rawSettings.oauthCredentials),
+		diagnosticsEnabled: normalizeDiagnosticsEnabled(rawSettings.diagnosticsEnabled, authMode, aiProvider),
+		diagnosticsClientId: typeof rawSettings.diagnosticsClientId === "string" ? rawSettings.diagnosticsClientId : "",
+		advancedRuntimeInspectionEnabled: RUNTIME_JS_ALLOWED && rawSettings.advancedRuntimeInspectionEnabled !== false,
+		// On by default (see DEFAULT_SETTINGS). Once migrated, a stored false
+		// is an authoritative opt-out (`!== false`); before migration, a
+		// stored false is a legacy artifact of the old default, so adopt the
+		// new default. The marker is always set so the next load is settled.
+		experimentalModelLaneClassifier: classifierPreviouslyMigrated
+			? rawSettings.experimentalModelLaneClassifier !== false
+			: DEFAULT_SETTINGS.experimentalModelLaneClassifier,
+		modelLaneClassifierDefaultMigrated: true,
+		voiceDefaultsMigrated: true,
+		codexSpeed: normalizeCodexSpeed(rawSettings.codexSpeed, rawSettings.codexFastModeEnabled),
+		followUpSuggestionsEnabled: rawSettings.followUpSuggestionsEnabled !== false,
+	};
+	// Retired with the Realtime engine (October 2026); Live is the only engine.
+	delete (settings as any).voiceEngine;
+	return settings;
+}
+
 function buildPublicSettings(settings: RuntimeSettings) {
 	const signedInProviders = summarizeOAuthCredentials(settings.oauthCredentials);
 	const activeOAuthProvider = signedInProviders.find((provider) => provider.id === settings.aiProvider) || null;
@@ -4283,7 +4336,25 @@ function sessionArtifactReferences(session: any): string[] {
 	].filter((id): id is string => typeof id === "string" && Boolean(id))));
 }
 
-async function deleteSessionRecords(sessionIds: string[]) {
+// When each session was last saved, from the index alone: no session is read.
+async function readUpdatedAt(sessions: any): Promise<Map<string, unknown>> {
+	const updatedAt = new Map<string, unknown>();
+	await new Promise<void>((resolve, reject) => {
+		const request = sessions.index("updatedAt").openKeyCursor();
+		request.onerror = () => reject(request.error);
+		request.onsuccess = () => {
+			const cursor = request.result;
+			if (!cursor) { resolve(); return; }
+			updatedAt.set(cursor.primaryKey, cursor.key);
+			cursor.continue();
+		};
+	});
+	return updatedAt;
+}
+
+// inMemory: sessions the caller holds. They say which saved pages the other
+// sessions use, so those need not be read.
+async function deleteSessionRecords(sessionIds: string[], inMemory: Record<string, RuntimeSession> = {}) {
 	const ids = new Set((Array.isArray(sessionIds) ? sessionIds : []).map((id) => String(id || "").trim()).filter(Boolean));
 	if (!ids.size) return;
 	const deletionContext = (sessions: any[]) => {
@@ -4298,25 +4369,30 @@ async function deleteSessionRecords(sessionIds: string[]) {
 		// Session removal and artifact cleanup commit together. A failed cleanup
 		// must leave the session available so deletion can be retried.
 		await withRuntimeStore([SESSION_STORE_NAME, ARTIFACT_STORE_NAME], "readwrite", async (store, transaction) => {
-			const sessions = await requestToPromise<any[]>(store.getAll());
-			const { survivingIds, retainedArtifacts, candidateArtifacts } = deletionContext(sessions);
 			const artifacts = transaction.objectStore(ARTIFACT_STORE_NAME);
+			const read = (id: string) => requestToPromise<any>(store.get(id));
+			// A page the deleted session made is found by its key; reading it
+			// would load its whole text and screenshot.
+			const own = new Set<string>();
 			for (const sessionId of ids) {
-				await new Promise<void>((resolve, reject) => {
-					const request = artifacts.index("sessionId").openKeyCursor(IDBKeyRange.only(sessionId));
-					request.onerror = () => reject(request.error);
-					request.onsuccess = () => {
-						const cursor = request.result;
-						if (!cursor) { resolve(); return; }
-						candidateArtifacts.add(String(cursor.primaryKey));
-						cursor.continue();
-					};
-				});
+				for (const key of await requestToPromise<string[]>(artifacts.index("sessionId").getAllKeys(IDBKeyRange.only(sessionId)))) own.add(key);
 			}
-			await Promise.all([...candidateArtifacts].filter((id) => !retainedArtifacts.has(id)).map(async (id) => {
-				const artifact: any = await requestToPromise(artifacts.get(id));
-				if (artifact && !survivingIds.has(artifact.sessionId)) await requestToPromise(artifacts.delete(id));
-			}));
+			const deleted = (await Promise.all([...ids].map(read))).filter(Boolean);
+			if (own.size || deleted.some((session) => sessionArtifactReferences(session).length)) {
+				const [storedIds, updatedAt] = await Promise.all([requestToPromise<string[]>(store.getAllKeys()), readUpdatedAt(store)]);
+				const others = storedIds.filter((id) => !ids.has(id));
+				// One that is not in memory, or not as it is stored, is read: a page it uses must stay.
+				const sessions = await Promise.all(others.map((id) =>
+					inMemory[id]?.updatedAt && inMemory[id].updatedAt === updatedAt.get(id) ? inMemory[id] : read(id)));
+				const { survivingIds, retainedArtifacts, candidateArtifacts } = deletionContext([...sessions, ...deleted]);
+				await Promise.all([...new Set([...own, ...candidateArtifacts])].filter((id) => !retainedArtifacts.has(id)).map(async (id) => {
+					if (!own.has(id)) {
+						const artifact: any = await requestToPromise(artifacts.get(id));
+						if (!artifact || survivingIds.has(artifact.sessionId)) return;
+					}
+					await requestToPromise(artifacts.delete(id));
+				}));
+			}
 			await Promise.all([...ids].map((id) => requestToPromise(store.delete(id))));
 		});
 		return;
@@ -16889,54 +16965,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			const stored = await chrome.storage.local.get({ [STORAGE_KEY]: null });
 			const raw = stored[STORAGE_KEY] || {};
 			const rawSettings = raw.settings && typeof raw.settings === "object" ? raw.settings : {};
-			const authMode = normalizeAuthMode(rawSettings.authMode ?? DEFAULT_SETTINGS.authMode);
-			const rawProvider = String(rawSettings.aiProvider || DEFAULT_SETTINGS.aiProvider).trim();
-			const aiProvider = normalizeProviderForAuthMode(
-				rawProvider,
-				authMode,
-			);
-			const rawModel =
-				authMode === "api-key" && aiProvider === OPENAI_API_PROVIDER && rawProvider !== OPENAI_API_PROVIDER
-					? OPENAI_API_MODEL
-					: String(rawSettings.aiModel || DEFAULT_SETTINGS.aiModel);
-			// A stored experimentalModelLaneClassifier=false is a legacy artifact of
-			// the old default unless this marker confirms it is authoritative.
-			const classifierPreviouslyMigrated = rawSettings.modelLaneClassifierDefaultMigrated === true;
-			// Stored voice values from before the Live default were persisted
-			// defaults as often as choices, so they adopt the new defaults once.
-			const voicePreviouslyMigrated = rawSettings.voiceDefaultsMigrated === true;
-			const settings: RuntimeSettings = {
-				...DEFAULT_SETTINGS,
-				...rawSettings,
-				learningMode: Boolean(rawSettings.learningMode),
-				realtimeVoiceEnabled: Boolean(rawSettings.realtimeVoiceEnabled),
-				liveDelegation: voicePreviouslyMigrated && rawSettings.liveDelegation === "responses" ? "responses" : "client",
-				liveInterruptionEnabled: Boolean(rawSettings.liveInterruptionEnabled),
-				liveNativeDecisions: rawSettings.liveNativeDecisions !== false,
-				liveResponsesModel: rawSettings.liveResponsesModel === "gpt-5.6-luna" ? "gpt-5.6-luna" : "gpt-5.6-terra",
-				aiProvider,
-				aiModel: normalizeModelForProvider(rawModel, aiProvider, authMode),
-				aiApiKey: typeof rawSettings.aiApiKey === "string" ? rawSettings.aiApiKey : "",
-				aiApiKeys: normalizeApiKeys(rawSettings.aiApiKeys, rawSettings.aiApiKey),
-				authMode,
-				oauthCredentials: normalizeOAuthCredentials(rawSettings.oauthCredentials),
-				diagnosticsEnabled: normalizeDiagnosticsEnabled(rawSettings.diagnosticsEnabled, authMode, aiProvider),
-				diagnosticsClientId: typeof rawSettings.diagnosticsClientId === "string" ? rawSettings.diagnosticsClientId : "",
-				advancedRuntimeInspectionEnabled: RUNTIME_JS_ALLOWED && rawSettings.advancedRuntimeInspectionEnabled !== false,
-				// On by default (see DEFAULT_SETTINGS). Once migrated, a stored false
-				// is an authoritative opt-out (`!== false`); before migration, a
-				// stored false is a legacy artifact of the old default, so adopt the
-				// new default. The marker is always set so the next load is settled.
-				experimentalModelLaneClassifier: classifierPreviouslyMigrated
-					? rawSettings.experimentalModelLaneClassifier !== false
-					: DEFAULT_SETTINGS.experimentalModelLaneClassifier,
-				modelLaneClassifierDefaultMigrated: true,
-				voiceDefaultsMigrated: true,
-				codexSpeed: normalizeCodexSpeed(rawSettings.codexSpeed, rawSettings.codexFastModeEnabled),
-				followUpSuggestionsEnabled: rawSettings.followUpSuggestionsEnabled !== false,
-			};
-			// Retired with the Realtime engine (October 2026); Live is the only engine.
-			delete (settings as any).voiceEngine;
+			const settings = readStoredSettings(rawSettings);
 			const sessions: Record<string, RuntimeSession> = {};
 			// For one day in December 2026, development builds kept the pages a
 			// chat app read as a session of its own ("<App>: pages it read").
@@ -16951,7 +16980,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				sessions[session.id] = session;
 			}
 			if (retiredReadSessionIds.length) {
-				await deleteSessionRecords(retiredReadSessionIds).catch((error) => host.log?.("onhand could not remove a retired read list", error));
+				await deleteSessionRecords(retiredReadSessionIds, sessions).catch((error) => host.log?.("onhand could not remove a retired read list", error));
 			}
 			// Migrate sessions out of the legacy single-blob layout. Existing
 			// per-session records win so a stale legacy blob cannot clobber
@@ -16990,7 +17019,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			// reader (options.js) and future loads see the adopted default. Idempotent
 			// via the marker. Merge over the current stored value so a legacy sessions blob
 			// the session migration kept for retry (putSessionRecords failure) is not lost.
-			if (!classifierPreviouslyMigrated || !voicePreviouslyMigrated) {
+			if (rawSettings.modelLaneClassifierDefaultMigrated !== true || rawSettings.voiceDefaultsMigrated !== true) {
 				try {
 					const currentStored = (await chrome.storage.local.get({ [STORAGE_KEY]: {} }))[STORAGE_KEY] || {};
 					await chrome.storage.local.set({ [STORAGE_KEY]: { ...currentStored, settings, currentSessionId } });
@@ -17007,6 +17036,17 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		}
 	}
 
+	// The settings without the conversations. What every start of the
+	// background does uses this: any page load can start it, and most often
+	// nobody is about to use Onhand.
+	async function loadSettings(): Promise<{ settings: RuntimeSettings; currentSessionId: string }> {
+		if (storePromise) return await storePromise;
+		const raw = (await chrome.storage.local.get({ [STORAGE_KEY]: null }))[STORAGE_KEY];
+		// New, or from an older version: loadStore brings it up to date, once.
+		if (raw?.sessions || raw?.settings?.modelLaneClassifierDefaultMigrated !== true || raw.settings.voiceDefaultsMigrated !== true) return await loadStore();
+		return { settings: readStoredSettings(raw.settings), currentSessionId: String(raw.currentSessionId || "") };
+	}
+
 	async function saveStore(store: any, changed: { sessions?: RuntimeSession[]; deletedSessionIds?: string[] }) {
 		// Invalidate before awaiting persistence: in-memory annotations and learner
 		// state may already have changed, even when a subsequent disk write fails.
@@ -17015,7 +17055,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		storePromise = Promise.resolve(store);
 		try {
 			await putSessionRecords(changed?.sessions || []);
-			await deleteSessionRecords(changed?.deletedSessionIds || []);
+			await deleteSessionRecords(changed?.deletedSessionIds || [], store.sessions);
 			await chrome.storage.local.set({ [STORAGE_KEY]: { settings: store.settings, currentSessionId: store.currentSessionId } });
 		} catch (error: any) {
 			host.log?.("onhand store save failed", error);
@@ -17615,9 +17655,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			const queue = await readDiagnosticsQueue();
 			if (!queue.events.length) return { sent: 0, waiting: 0 };
 			await firefoxTechnicalDataConsentReady;
-			const store = await loadStore();
 			// Events wait only while the reader still shares diagnostics.
-			if (!diagnosticsSharingAllowed(store.settings as RuntimeSettings)) {
+			if (!diagnosticsSharingAllowed((await loadSettings()).settings)) {
 				await writeDiagnosticsQueue({ events: [], failures: 0, retryAt: 0 });
 				return { sent: 0, waiting: 0 };
 			}
@@ -17659,15 +17698,14 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		// Firefox's answer on sharing technical data is read when the runtime
 		// starts; an event from the first moments (install, start) waits for it.
 		await firefoxTechnicalDataConsentReady;
-		const store = await loadStore();
-		const settings = store.settings as RuntimeSettings;
+		const { settings, currentSessionId: openSessionId } = await loadSettings();
 		if (!diagnosticsSharingAllowed(settings)) return false;
-		const clientId = await ensureDiagnosticsClientId(store);
+		const clientId = settings.diagnosticsClientId || (await ensureDiagnosticsClientId(await loadStore()));
 		const baseUrl = await getFreeTierBaseUrl();
 		const manifest = chrome.runtime?.getManifest?.() || {};
 		const freeTierBypassActive = settings.aiProvider === ONHAND_FREE_PROVIDER && Boolean(await getFreeTierQuotaBypassSecret().catch(() => ""));
 		const currentTurnId = (data as any).turn_id ?? (data as any).turnId ?? activeRequest?.id ?? "";
-		const currentSessionId = (data as any).session_id ?? (data as any).sessionId ?? store.currentSessionId ?? "";
+		const currentSessionId = (data as any).session_id ?? (data as any).sessionId ?? openSessionId;
 		const requestSource = compactTelemetryValue(activeRequest?.source || "", 32);
 		const telemetrySource =
 			(data as any).source ||
@@ -20503,8 +20541,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	}
 
 	async function getPublicSettings() {
-		const store = await loadStore();
-		return buildPublicSettings(store.settings);
+		return buildPublicSettings((await loadSettings()).settings);
 	}
 
 	async function getDueReviews(params: any = {}, useCache = false) {
@@ -22473,8 +22510,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 
 		async startErrorReporting() {
 			await firefoxTechnicalDataConsentReady;
-			const store = await loadStore();
-			syncSentryDiagnostics(store.settings as RuntimeSettings);
+			syncSentryDiagnostics((await loadSettings()).settings);
 			return { enabled: sentryEventsAllowed() };
 		},
 

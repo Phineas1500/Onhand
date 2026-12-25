@@ -90504,6 +90504,47 @@ function requiresDiagnostics(authMode, provider2) {
 function normalizeDiagnosticsEnabled(value, authMode, provider2) {
   return requiresDiagnostics(authMode, provider2) || Boolean(value);
 }
+function readStoredSettings(rawSettings) {
+  const authMode = normalizeAuthMode(rawSettings.authMode ?? DEFAULT_SETTINGS.authMode);
+  const rawProvider = String(rawSettings.aiProvider || DEFAULT_SETTINGS.aiProvider).trim();
+  const aiProvider = normalizeProviderForAuthMode(
+    rawProvider,
+    authMode
+  );
+  const rawModel = authMode === "api-key" && aiProvider === OPENAI_API_PROVIDER && rawProvider !== OPENAI_API_PROVIDER ? OPENAI_API_MODEL : String(rawSettings.aiModel || DEFAULT_SETTINGS.aiModel);
+  const classifierPreviouslyMigrated = rawSettings.modelLaneClassifierDefaultMigrated === true;
+  const voicePreviouslyMigrated = rawSettings.voiceDefaultsMigrated === true;
+  const settings2 = {
+    ...DEFAULT_SETTINGS,
+    ...rawSettings,
+    learningMode: Boolean(rawSettings.learningMode),
+    realtimeVoiceEnabled: Boolean(rawSettings.realtimeVoiceEnabled),
+    liveDelegation: voicePreviouslyMigrated && rawSettings.liveDelegation === "responses" ? "responses" : "client",
+    liveInterruptionEnabled: Boolean(rawSettings.liveInterruptionEnabled),
+    liveNativeDecisions: rawSettings.liveNativeDecisions !== false,
+    liveResponsesModel: rawSettings.liveResponsesModel === "gpt-5.6-luna" ? "gpt-5.6-luna" : "gpt-5.6-terra",
+    aiProvider,
+    aiModel: normalizeModelForProvider(rawModel, aiProvider, authMode),
+    aiApiKey: typeof rawSettings.aiApiKey === "string" ? rawSettings.aiApiKey : "",
+    aiApiKeys: normalizeApiKeys(rawSettings.aiApiKeys, rawSettings.aiApiKey),
+    authMode,
+    oauthCredentials: normalizeOAuthCredentials(rawSettings.oauthCredentials),
+    diagnosticsEnabled: normalizeDiagnosticsEnabled(rawSettings.diagnosticsEnabled, authMode, aiProvider),
+    diagnosticsClientId: typeof rawSettings.diagnosticsClientId === "string" ? rawSettings.diagnosticsClientId : "",
+    advancedRuntimeInspectionEnabled: RUNTIME_JS_ALLOWED && rawSettings.advancedRuntimeInspectionEnabled !== false,
+    // On by default (see DEFAULT_SETTINGS). Once migrated, a stored false
+    // is an authoritative opt-out (`!== false`); before migration, a
+    // stored false is a legacy artifact of the old default, so adopt the
+    // new default. The marker is always set so the next load is settled.
+    experimentalModelLaneClassifier: classifierPreviouslyMigrated ? rawSettings.experimentalModelLaneClassifier !== false : DEFAULT_SETTINGS.experimentalModelLaneClassifier,
+    modelLaneClassifierDefaultMigrated: true,
+    voiceDefaultsMigrated: true,
+    codexSpeed: normalizeCodexSpeed(rawSettings.codexSpeed, rawSettings.codexFastModeEnabled),
+    followUpSuggestionsEnabled: rawSettings.followUpSuggestionsEnabled !== false
+  };
+  delete settings2.voiceEngine;
+  return settings2;
+}
 function buildPublicSettings(settings2) {
   const signedInProviders = summarizeOAuthCredentials(settings2.oauthCredentials);
   const activeOAuthProvider = signedInProviders.find((provider2) => provider2.id === settings2.aiProvider) || null;
@@ -90934,7 +90975,24 @@ function sessionArtifactReferences(session) {
     ...(Array.isArray(session?.turns) ? session.turns : []).flatMap((turn) => (Array.isArray(turn?.pageActions) ? turn.pageActions : []).map((action) => action?.artifactId))
   ].filter((id) => typeof id === "string" && Boolean(id))));
 }
-async function deleteSessionRecords(sessionIds) {
+async function readUpdatedAt(sessions) {
+  const updatedAt = /* @__PURE__ */ new Map();
+  await new Promise((resolve, reject) => {
+    const request2 = sessions.index("updatedAt").openKeyCursor();
+    request2.onerror = () => reject(request2.error);
+    request2.onsuccess = () => {
+      const cursor = request2.result;
+      if (!cursor) {
+        resolve();
+        return;
+      }
+      updatedAt.set(cursor.primaryKey, cursor.key);
+      cursor.continue();
+    };
+  });
+  return updatedAt;
+}
+async function deleteSessionRecords(sessionIds, inMemory = {}) {
   const ids = new Set((Array.isArray(sessionIds) ? sessionIds : []).map((id) => String(id || "").trim()).filter(Boolean));
   if (!ids.size) return;
   const deletionContext = (sessions) => {
@@ -90947,28 +91005,26 @@ async function deleteSessionRecords(sessionIds) {
   };
   if (canUseIndexedDb()) {
     await withRuntimeStore([SESSION_STORE_NAME, ARTIFACT_STORE_NAME], "readwrite", async (store2, transaction) => {
-      const sessions = await requestToPromise(store2.getAll());
-      const { survivingIds: survivingIds2, retainedArtifacts: retainedArtifacts2, candidateArtifacts: candidateArtifacts2 } = deletionContext(sessions);
       const artifacts2 = transaction.objectStore(ARTIFACT_STORE_NAME);
+      const read = (id) => requestToPromise(store2.get(id));
+      const own = /* @__PURE__ */ new Set();
       for (const sessionId of ids) {
-        await new Promise((resolve, reject) => {
-          const request2 = artifacts2.index("sessionId").openKeyCursor(IDBKeyRange.only(sessionId));
-          request2.onerror = () => reject(request2.error);
-          request2.onsuccess = () => {
-            const cursor = request2.result;
-            if (!cursor) {
-              resolve();
-              return;
-            }
-            candidateArtifacts2.add(String(cursor.primaryKey));
-            cursor.continue();
-          };
-        });
+        for (const key of await requestToPromise(artifacts2.index("sessionId").getAllKeys(IDBKeyRange.only(sessionId)))) own.add(key);
       }
-      await Promise.all([...candidateArtifacts2].filter((id) => !retainedArtifacts2.has(id)).map(async (id) => {
-        const artifact = await requestToPromise(artifacts2.get(id));
-        if (artifact && !survivingIds2.has(artifact.sessionId)) await requestToPromise(artifacts2.delete(id));
-      }));
+      const deleted = (await Promise.all([...ids].map(read))).filter(Boolean);
+      if (own.size || deleted.some((session) => sessionArtifactReferences(session).length)) {
+        const [storedIds, updatedAt] = await Promise.all([requestToPromise(store2.getAllKeys()), readUpdatedAt(store2)]);
+        const others = storedIds.filter((id) => !ids.has(id));
+        const sessions = await Promise.all(others.map((id) => inMemory[id]?.updatedAt && inMemory[id].updatedAt === updatedAt.get(id) ? inMemory[id] : read(id)));
+        const { survivingIds: survivingIds2, retainedArtifacts: retainedArtifacts2, candidateArtifacts: candidateArtifacts2 } = deletionContext([...sessions, ...deleted]);
+        await Promise.all([.../* @__PURE__ */ new Set([...own, ...candidateArtifacts2])].filter((id) => !retainedArtifacts2.has(id)).map(async (id) => {
+          if (!own.has(id)) {
+            const artifact = await requestToPromise(artifacts2.get(id));
+            if (!artifact || survivingIds2.has(artifact.sessionId)) return;
+          }
+          await requestToPromise(artifacts2.delete(id));
+        }));
+      }
       await Promise.all([...ids].map((id) => requestToPromise(store2.delete(id))));
     });
     return;
@@ -100024,44 +100080,7 @@ function createOnhandBrowserRuntime(host) {
       const stored = await chrome.storage.local.get({ [STORAGE_KEY]: null });
       const raw = stored[STORAGE_KEY] || {};
       const rawSettings = raw.settings && typeof raw.settings === "object" ? raw.settings : {};
-      const authMode = normalizeAuthMode(rawSettings.authMode ?? DEFAULT_SETTINGS.authMode);
-      const rawProvider = String(rawSettings.aiProvider || DEFAULT_SETTINGS.aiProvider).trim();
-      const aiProvider = normalizeProviderForAuthMode(
-        rawProvider,
-        authMode
-      );
-      const rawModel = authMode === "api-key" && aiProvider === OPENAI_API_PROVIDER && rawProvider !== OPENAI_API_PROVIDER ? OPENAI_API_MODEL : String(rawSettings.aiModel || DEFAULT_SETTINGS.aiModel);
-      const classifierPreviouslyMigrated = rawSettings.modelLaneClassifierDefaultMigrated === true;
-      const voicePreviouslyMigrated = rawSettings.voiceDefaultsMigrated === true;
-      const settings2 = {
-        ...DEFAULT_SETTINGS,
-        ...rawSettings,
-        learningMode: Boolean(rawSettings.learningMode),
-        realtimeVoiceEnabled: Boolean(rawSettings.realtimeVoiceEnabled),
-        liveDelegation: voicePreviouslyMigrated && rawSettings.liveDelegation === "responses" ? "responses" : "client",
-        liveInterruptionEnabled: Boolean(rawSettings.liveInterruptionEnabled),
-        liveNativeDecisions: rawSettings.liveNativeDecisions !== false,
-        liveResponsesModel: rawSettings.liveResponsesModel === "gpt-5.6-luna" ? "gpt-5.6-luna" : "gpt-5.6-terra",
-        aiProvider,
-        aiModel: normalizeModelForProvider(rawModel, aiProvider, authMode),
-        aiApiKey: typeof rawSettings.aiApiKey === "string" ? rawSettings.aiApiKey : "",
-        aiApiKeys: normalizeApiKeys(rawSettings.aiApiKeys, rawSettings.aiApiKey),
-        authMode,
-        oauthCredentials: normalizeOAuthCredentials(rawSettings.oauthCredentials),
-        diagnosticsEnabled: normalizeDiagnosticsEnabled(rawSettings.diagnosticsEnabled, authMode, aiProvider),
-        diagnosticsClientId: typeof rawSettings.diagnosticsClientId === "string" ? rawSettings.diagnosticsClientId : "",
-        advancedRuntimeInspectionEnabled: RUNTIME_JS_ALLOWED && rawSettings.advancedRuntimeInspectionEnabled !== false,
-        // On by default (see DEFAULT_SETTINGS). Once migrated, a stored false
-        // is an authoritative opt-out (`!== false`); before migration, a
-        // stored false is a legacy artifact of the old default, so adopt the
-        // new default. The marker is always set so the next load is settled.
-        experimentalModelLaneClassifier: classifierPreviouslyMigrated ? rawSettings.experimentalModelLaneClassifier !== false : DEFAULT_SETTINGS.experimentalModelLaneClassifier,
-        modelLaneClassifierDefaultMigrated: true,
-        voiceDefaultsMigrated: true,
-        codexSpeed: normalizeCodexSpeed(rawSettings.codexSpeed, rawSettings.codexFastModeEnabled),
-        followUpSuggestionsEnabled: rawSettings.followUpSuggestionsEnabled !== false
-      };
-      delete settings2.voiceEngine;
+      const settings2 = readStoredSettings(rawSettings);
       const sessions = {};
       const retiredReadSessionIds = [];
       for (const record of await getAllSessionRecords()) {
@@ -100073,7 +100092,7 @@ function createOnhandBrowserRuntime(host) {
         sessions[session.id] = session;
       }
       if (retiredReadSessionIds.length) {
-        await deleteSessionRecords(retiredReadSessionIds).catch((error2) => host.log?.("onhand could not remove a retired read list", error2));
+        await deleteSessionRecords(retiredReadSessionIds, sessions).catch((error2) => host.log?.("onhand could not remove a retired read list", error2));
       }
       const legacySessions = raw.sessions && typeof raw.sessions === "object" ? raw.sessions : null;
       const migratedSessions = [];
@@ -100103,7 +100122,7 @@ function createOnhandBrowserRuntime(host) {
       } catch (error2) {
         host.log?.("onhand session storage migration failed", error2);
       }
-      if (!classifierPreviouslyMigrated || !voicePreviouslyMigrated) {
+      if (rawSettings.modelLaneClassifierDefaultMigrated !== true || rawSettings.voiceDefaultsMigrated !== true) {
         try {
           const currentStored = (await chrome.storage.local.get({ [STORAGE_KEY]: {} }))[STORAGE_KEY] || {};
           await chrome.storage.local.set({ [STORAGE_KEY]: { ...currentStored, settings: settings2, currentSessionId } });
@@ -100121,13 +100140,19 @@ function createOnhandBrowserRuntime(host) {
       throw error2;
     }
   }
+  async function loadSettings() {
+    if (storePromise) return await storePromise;
+    const raw = (await chrome.storage.local.get({ [STORAGE_KEY]: null }))[STORAGE_KEY];
+    if (raw?.sessions || raw?.settings?.modelLaneClassifierDefaultMigrated !== true || raw.settings.voiceDefaultsMigrated !== true) return await loadStore();
+    return { settings: readStoredSettings(raw.settings), currentSessionId: String(raw.currentSessionId || "") };
+  }
   async function saveStore(store2, changed) {
     persistedStateRevision += 1;
     invalidateDueReviewCache();
     storePromise = Promise.resolve(store2);
     try {
       await putSessionRecords(changed?.sessions || []);
-      await deleteSessionRecords(changed?.deletedSessionIds || []);
+      await deleteSessionRecords(changed?.deletedSessionIds || [], store2.sessions);
       await chrome.storage.local.set({ [STORAGE_KEY]: { settings: store2.settings, currentSessionId: store2.currentSessionId } });
     } catch (error2) {
       host.log?.("onhand store save failed", error2);
@@ -100586,8 +100611,7 @@ function createOnhandBrowserRuntime(host) {
       const queue = await readDiagnosticsQueue();
       if (!queue.events.length) return { sent: 0, waiting: 0 };
       await firefoxTechnicalDataConsentReady;
-      const store2 = await loadStore();
-      if (!diagnosticsSharingAllowed(store2.settings)) {
+      if (!diagnosticsSharingAllowed((await loadSettings()).settings)) {
         await writeDiagnosticsQueue({ events: [], failures: 0, retryAt: 0 });
         return { sent: 0, waiting: 0 };
       }
@@ -100625,15 +100649,14 @@ function createOnhandBrowserRuntime(host) {
     if (!ONHAND_DIAGNOSTICS_EVENT_NAMES.has(name)) return false;
     if (name === "feature_used" && !ONHAND_FEATURE_NAMES.has(String(data.result || ""))) return false;
     await firefoxTechnicalDataConsentReady;
-    const store2 = await loadStore();
-    const settings2 = store2.settings;
+    const { settings: settings2, currentSessionId: openSessionId } = await loadSettings();
     if (!diagnosticsSharingAllowed(settings2)) return false;
-    const clientId = await ensureDiagnosticsClientId(store2);
+    const clientId = settings2.diagnosticsClientId || await ensureDiagnosticsClientId(await loadStore());
     const baseUrl = await getFreeTierBaseUrl();
     const manifest = chrome.runtime?.getManifest?.() || {};
     const freeTierBypassActive = settings2.aiProvider === ONHAND_FREE_PROVIDER && Boolean(await getFreeTierQuotaBypassSecret().catch(() => ""));
     const currentTurnId = data.turn_id ?? data.turnId ?? activeRequest?.id ?? "";
-    const currentSessionId = data.session_id ?? data.sessionId ?? store2.currentSessionId ?? "";
+    const currentSessionId = data.session_id ?? data.sessionId ?? openSessionId;
     const requestSource = compactTelemetryValue(activeRequest?.source || "", 32);
     const telemetrySource = data.source || (requestSource && requestSource !== "sidebar" ? `extension-${requestSource}` : freeTierBypassActive ? "extension-free-tier-bypass" : "extension");
     const payload = {
@@ -103075,8 +103098,7 @@ ${notice}` : text;
     }
   }
   async function getPublicSettings() {
-    const store2 = await loadStore();
-    return buildPublicSettings(store2.settings);
+    return buildPublicSettings((await loadSettings()).settings);
   }
   async function getDueReviews(params = {}, useCache = false) {
     const store2 = await loadStore();
@@ -104757,8 +104779,7 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
     },
     async startErrorReporting() {
       await firefoxTechnicalDataConsentReady;
-      const store2 = await loadStore();
-      syncSentryDiagnostics(store2.settings);
+      syncSentryDiagnostics((await loadSettings()).settings);
       return { enabled: sentryEventsAllowed() };
     },
     async captureRuntimeException(request2 = {}) {
