@@ -97521,6 +97521,19 @@ function orderedSignificantWordOverlap(proposed, candidate) {
   }
   return previous[right.length] / left.length;
 }
+function readsLikePassage(passage, candidate) {
+  const longWords = (value) => new Set(value.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]{4,}/gu) || []);
+  const wanted = longWords(passage);
+  const offered = longWords(candidate);
+  const shared = [...wanted].filter((word) => offered.has(word)).length;
+  return shared >= Math.min(3, wanted.size) && shared * 2 >= Math.min(wanted.size, offered.size) && shared > 0;
+}
+function passageWordPairs(passage) {
+  const words = passage.match(/[\p{L}\p{N}]+/gu) || [];
+  const pairs = words.slice(1).map((word, index) => `${words[index]} ${word}`).filter((pair) => pair.length >= 10);
+  const count = Math.min(8, pairs.length);
+  return Array.from({ length: count }, (_unused, index) => pairs[Math.floor(index * pairs.length / count)]);
+}
 function keepsNumbersOf(passage, wording) {
   const numbersIn = (value) => normalizeEntityText(normalizeHighlightRetryCandidate(value).replace(/\[\d{1,3}\]/g, " ")).split(" ").filter((word) => new RegExp("\\p{N}", "u").test(word));
   const wanted = numbersIn(passage);
@@ -103884,7 +103897,7 @@ ${notice}` : text;
     for (const candidate of rawCandidates) {
       addReplayExactCandidate(candidates, compactActionText(candidate));
     }
-    const usable = options.keepNumbers ? candidates.filter((candidate) => keepsNumbersOf(text, candidate)) : candidates;
+    const usable = candidates.filter((candidate) => (!options.keepNumbers || keepsNumbersOf(text, candidate)) && (!options.mustReadLike || readsLikePassage(text, candidate)));
     if (!usable.length) return { result: null, lastError: null };
     return await tryReplayHighlightCandidates(tabId, usable, options);
   }
@@ -104064,26 +104077,32 @@ ${notice}` : text;
       const wordings = replayWordings(mark.matchedText);
       const { result, lastError } = await tryReplayHighlightCandidates(tabId, wordings.slice(0, 1), optionsFor(mark));
       if (result) await put(mark, result);
-      else missing.push({ mark, wordings, around: savedMarkSurroundings(mark.anchor), held: /* @__PURE__ */ new Set(), error: lastError });
+      else missing.push({ mark, wordings, around: savedMarkSurroundings(mark.anchor), pairs: passageWordPairs(mark.matchedText), held: /* @__PURE__ */ new Set(), error: lastError });
     }
     let readerMoved = false;
     const done = () => readerMoved || !missing.length;
     const look = async (again) => {
-      const answer = await textsHeldByPage(tabId, missing.flatMap((entry) => [...entry.wordings, ...entry.around]), startedAt);
+      const asked = /* @__PURE__ */ new Map();
+      for (const { wordings, around, pairs } of missing) {
+        for (const text of [...wordings, ...around]) asked.set(text, [text]);
+        asked.set(pairs, pairs);
+      }
+      const answer = await countHeldByPage(tabId, asked, startedAt);
       const { held } = answer;
       readerMoved = answer.readerMoved;
       for (const entry of [...missing]) {
         const whole = entry.wordings[0];
-        const here = entry.wordings.filter((wording) => held.get(wording) !== false);
+        const here = entry.wordings.filter((wording) => held.get(wording) !== 0);
         const tries = here.filter((wording) => again ? !entry.held.has(wording) || !held.has(wording) : wording !== whole);
         if (again && !tries.length) {
           if (here.length) tries.push(here[0]);
           else if (entry.around.every((text) => held.get(text)) && !entry.around.every((text) => entry.held.has(text))) tries.push(whole);
         }
         entry.held = /* @__PURE__ */ new Set([...here, ...entry.around.filter((text) => held.get(text))]);
-        if (!tries.length) continue;
+        const pairsHere = held.get(entry.pairs) ?? entry.pairs.length;
+        const edited = pairsHere > 0 && pairsHere * 4 >= entry.pairs.length;
         let attempt = await tryReplayHighlightCandidates(tabId, tries, optionsFor(entry.mark));
-        if (!attempt.result) attempt = await tryVisibleReplayTextCandidates(tabId, entry.mark.matchedText, optionsFor(entry.mark));
+        if (!attempt.result && (tries.length || edited)) attempt = await tryVisibleReplayTextCandidates(tabId, entry.mark.matchedText, { ...optionsFor(entry.mark), mustReadLike: true });
         if (!attempt.result) continue;
         missing.splice(missing.indexOf(entry), 1);
         await put(entry.mark, attempt.result);
@@ -104166,12 +104185,12 @@ ${notice}` : text;
     const quote = anchor?.textQuote;
     return quote?.prefix && quote?.suffix ? [String(quote.prefix), String(quote.suffix)] : [];
   }
-  async function textsHeldByPage(tabId, texts, since) {
+  async function countHeldByPage(tabId, asked, since) {
     const held = /* @__PURE__ */ new Map();
     let readerMoved = false;
-    const asked = [...new Set(texts)];
-    for (let start = 0; start < asked.length; start += STILL_SHOWN_ITEMS_PER_QUESTION) {
-      const items = asked.slice(start, start + STILL_SHOWN_ITEMS_PER_QUESTION).map((text, index) => ({ key: String(start + index), pieces: [text], frame: true }));
+    const texts = [...asked].filter(([, pieces]) => pieces.length);
+    for (let start = 0; start < texts.length; start += STILL_SHOWN_ITEMS_PER_QUESTION) {
+      const items = texts.slice(start, start + STILL_SHOWN_ITEMS_PER_QUESTION).map(([, pieces], index) => ({ key: String(start + index), pieces, frame: true }));
       try {
         const answer = await withToolCommandTimeout(
           "check_still_shown",
@@ -104181,7 +104200,7 @@ ${notice}` : text;
         if (answer?.known !== true) continue;
         if (answer.pageMove?.pageHeld === "reader") readerMoved = true;
         for (const item of answer.items) {
-          if (item?.unsure !== true && Number(item?.pieces) > 0) held.set(asked[Number(item.key)], Number(item.found) > 0);
+          if (item?.unsure !== true && Number(item?.pieces) > 0) held.set(texts[Number(item.key)][0], Number(item.found) || 0);
         }
       } catch {
       }

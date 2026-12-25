@@ -21,6 +21,7 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 	const isScroll = (call) => Number.isFinite(scrolledTo(call));
 	const isPlacesRead = (call) => expressionOf(call).includes('restoreProbe = "scroll-places"');
 	const isPlacesRestore = (call) => expressionOf(call).includes('restoreProbe = "scroll-places-restore"');
+	const isWindowRead = (call) => expressionOf(call).includes("visible-replay-text-candidates");
 	const isTextRead = (call) => expressionOf(call).includes("return { opened: performance.timeOrigin, letters }") && !isScroll(call);
 	const isMeasure = (call) => expressionOf(call).includes("maxY") && !isScroll(call) && !isPlacesRead(call);
 	const isTry = (call) => call.name === "highlight_text";
@@ -67,9 +68,10 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 	// the page is first scrolled, "page.since" is when it came to that place, and
 	// "page.document" the document the tab shows. "markable(text, y)": false for
 	// text the page holds and cannot mark there. "answer(args, all)": the page's
-	// answer to a question, when it is not the plain one. "closed": the restore
+	// answer to a question, when it is not the plain one. "windowShows(y)": what
+	// the window shows that shares some words with a passage. "closed": the restore
 	// opens the page.
-	const restore = async ({ marks, showsAt, markable = () => true, answer = null, metrics = () => TALL, artifact = false, closed = false, breaksAfter = Infinity, readersPage = false }) => {
+	const restore = async ({ marks, showsAt, windowShows = () => [], markable = () => true, answer = null, metrics = () => TALL, artifact = false, closed = false, breaksAfter = Infinity, readersPage = false }) => {
 		installChromeStorageStub();
 		const page = { y: null, placed: [], at: START.y, since: 0, document: 1 };
 		const holds = (text) => compact(showsAt(page.y, page)).includes(compact(text));
@@ -90,7 +92,7 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 			},
 			runJsResult: (args) => {
 				const call = { name: "run_js", args };
-				if (expressionOf(call).includes("visible-replay-text-candidates")) return { candidates: [] };
+				if (isWindowRead(call)) return { candidates: windowShows(page.y) };
 				if (expressionOf(call).includes("replay-source-presence")) return { present: false, reason: "empty" };
 				if (isPlacesRestore(call)) {
 					page.at = JSON.parse(/const saved = (\{.*\});/.exec(expressionOf(call))[1]).y;
@@ -227,6 +229,20 @@ export async function runLostMarksRestoreRegressions({ installChromeStorageStub,
 		assert.ok(SENTENCES[0].includes(placed.at(-1).text) && placed.at(-1).text !== SENTENCES[0], "a part of the changed sentence is marked");
 		assert.equal(count(calls, isQuestion), 1);
 		assert.equal(count(calls, isTry), SENTENCES.length + 1, "the first part the page holds is the one tried");
+	}
+
+	// A sentence with changes all through it is found by what the window shows.
+	// Other text that shares a few words with a passage is not marked for it.
+	{
+		const changed = "The first quadrat has been sketched from the same rock since nineteen eighty nine.";
+		const edited = article.replace(SENTENCES[3], changed);
+		const other = "The council says the survey of spring storms has been moved to March.";
+		const windowShows = (y) => (y !== null && Math.abs(y - 2400) < 500 ? [other, changed] : [other, SENTENCES[5]]);
+		const { page, calls, placed } = await restore({ marks: marksOf([LOST[1], SENTENCES[3]]), showsAt: () => edited, windowShows });
+		assert.deepEqual(placed.map((entry) => entry.text), [changed]);
+		assert.equal(page.failedCount, 1, "the lost one is reported, not put on other text");
+		assert.equal(count(calls, isTry), 3);
+		assert.ok(count(calls, isWindowRead) <= 21, "only for the one whose words are still about");
 	}
 
 	// A page that holds text only near the window. Every mark is found, with its
