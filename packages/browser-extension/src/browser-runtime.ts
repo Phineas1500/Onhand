@@ -653,7 +653,7 @@ const ONHAND_FREE_VISUAL_IMAGE_QUALITY_STEPS = [0.76, 0.66, 0.56];
 // The other providers get every pixel, in a smaller file. A file up to this size is not worth the work.
 const MODEL_IMAGE_SMALL_BASE64_CHARS = 600000;
 const MODEL_IMAGE_JPEG_QUALITY = 0.9;
-// Beyond this a PNG is never kept: some routes to Claude refuse a picture of over 5 MB.
+// A larger PNG is not kept for the sake of its colours: some routes to Claude refuse one of over 5 MB.
 const MODEL_IMAGE_EXACT_BASE64_CHARS = 5000000;
 // Claude scales a picture to 2,576 px or less itself, and refuses one of over 10 MB.
 const CLAUDE_IMAGE_MAX_EDGE_PX = 3000;
