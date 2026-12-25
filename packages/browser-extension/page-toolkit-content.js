@@ -4156,6 +4156,14 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		return context;
 	};
 
+	// The words around a mark, in the text its quote was found in. The mark can hold more than the quote.
+	const readAnchorContextAround = (range, { text, positions, start, length }) => {
+		let end = start + length;
+		while (positions[start - 1]?.node === range.startContainer && positions[start - 1].offset >= range.startOffset) start -= 1;
+		while (positions[end]?.node === range.endContainer && positions[end].offset < range.endOffset) end += 1;
+		return extractHighlightAnchorContext(text, start, end - start);
+	};
+
 	const parseHtmlHighlightAnchor = (anchor) => {
 		if (!anchor || typeof anchor !== "object") return null;
 		if (anchor.surface && anchor.surface !== "html") return null;
@@ -4561,19 +4569,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 		const last = formulaAround(endContainer, endOffset);
 		if (first) range.setStart(startContainer, first.start);
 		if (last) range.setEnd(endContainer, last.end);
-		return {
-			before: first ? startContainer.data.slice(first.start, startOffset) : "",
-			after: last ? endContainer.data.slice(endOffset, last.end) : "",
-		};
-	};
-
-	// The context was read around the quote: what the mark took in is no longer beside it.
-	const trimAnchorContext = (context, takenIn) => {
-		const letters = (text) => compactHighlightSearchText(text).length;
-		return {
-			prefix: context.prefix?.replace(new RegExp(`(?:[a-z0-9][^a-z0-9]*){0,${letters(takenIn.before)}}$`, "i"), ""),
-			suffix: context.suffix?.replace(new RegExp(`^(?:[^a-z0-9]*[a-z0-9]){0,${letters(takenIn.after)}}`, "i"), ""),
-		};
+		return Boolean(first || last);
 	};
 
 	const wrapRangeInHighlight = (range, annotationId) => {
@@ -5016,12 +5012,12 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 				fallback: options.fallback || "block-range",
 			});
 		}
-		const takenIn = takeInRawFormulas(range);
-		if (options.anchorContext) options = { ...options, anchorContext: trimAnchorContext(options.anchorContext, takenIn) };
+		const grown = takeInRawFormulas(range);
+		const anchorContext = (!grown && options.anchorContext) || readAnchorContextAround(range, options.foundIn);
 		const annotationId = nextAnnotationId();
 		const highlight = wrapRangeInHighlight(range, annotationId);
 		const matchedText = getElementText(highlight).slice(0, 500) || normalizeText(options.fallbackText || rawQuery);
-		applyHighlightAnchorAttributes(highlight, matchedText, options);
+		applyHighlightAnchorAttributes(highlight, matchedText, { ...options, anchorContext });
 		if (options.scrollIntoView !== false) {
 			highlight.scrollIntoView({ behavior: "auto", block: "center", inline: "nearest" });
 		}
@@ -5387,7 +5383,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 						scrollIntoView,
 						approximate: Boolean(chosen.mode.fallback),
 						fallback: chosen.mode.fallback,
-						anchorContext: extractHighlightAnchorContext(chosen.mode.text, chosen.foundAt, chosen.mode.query.length),
+						foundIn: { ...chosen.mode, start: chosen.foundAt, length: chosen.mode.query.length },
 						anchorOccurrence: occurrence,
 					});
 				}
@@ -5429,7 +5425,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 							scrollIntoView,
 							approximate: Boolean(mode.fallback),
 							fallback: mode.fallback,
-							anchorContext: extractHighlightAnchorContext(mode.text, foundAt, mode.query.length),
+							foundIn: { ...mode, start: foundAt, length: mode.query.length },
 							anchorOccurrence: occurrence,
 						});
 					}
@@ -5483,7 +5479,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 						scrollIntoView,
 						approximate: Boolean(mode.fallback),
 						fallback: mode.fallback || "table-row",
-						anchorContext: extractHighlightAnchorContext(mode.text, foundAt, mode.query.length),
+						foundIn: { ...mode, start: foundAt, length: mode.query.length },
 						anchorOccurrence: occurrence,
 					});
 				}
@@ -5552,7 +5548,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 						scrollIntoView,
 						approximate: Boolean(mode.fallback),
 						fallback: mode.fallback,
-						anchorContext: extractHighlightAnchorContext(mode.text, foundAt, mode.query.length),
+						foundIn: { ...mode, start: foundAt, length: mode.query.length },
 						anchorOccurrence: occurrence,
 					});
 				}
@@ -5641,11 +5637,12 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 					scrollIntoView,
 					approximate: true,
 					fallbackText: bestApproximateMatch.text,
-					anchorContext: extractHighlightAnchorContext(
-						bestApproximateMatch.mappedText.text,
-						bestApproximateMatch.startIndex,
-						bestApproximateMatch.endIndex - bestApproximateMatch.startIndex,
-					),
+					foundIn: {
+						text: bestApproximateMatch.mappedText.text,
+						positions: bestApproximateMatch.mappedText.positions,
+						start: bestApproximateMatch.startIndex,
+						length: bestApproximateMatch.endIndex - bestApproximateMatch.startIndex,
+					},
 					anchorOccurrence: occurrence,
 				});
 			}
@@ -5700,6 +5697,12 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 						fallback: "context",
 						fallbackText: htmlAnchor.exact || rawQuery,
 						anchorContext: { prefix: htmlAnchor.prefix, suffix: htmlAnchor.suffix },
+						foundIn: {
+							text: bestRecovery.mappedText.compactText,
+							positions: bestRecovery.mappedText.compactPositions,
+							start: bestRecovery.spanStart,
+							length: bestRecovery.spanLength,
+						},
 						anchorOccurrence: htmlAnchor.occurrence,
 					});
 				}

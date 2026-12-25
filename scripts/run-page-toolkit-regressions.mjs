@@ -4630,13 +4630,37 @@ async function assertMarkLeavesRawFormulaWhole() {
 	}
 
 	// Saved with the words around the mark, not with those around the quote: the same
-	// formula in another row, further up by then, is not taken for it.
-	const rows = (...names) => `<main>${names.map((name) => `<p>The ${name} case gives ${lines} That is the ${name} rule.</p>`).join("")}</main>`;
-	const { result: saved } = await (await createToolkitOnPageLoaded(60000, rows("southern"))).mark("d_1 = e + f");
-	const later = await createToolkitOnPageLoaded(60000, rows("northern", "southern"));
-	const { annotationId } = await later.toolkit.highlightText(saved.matchedText, { scrollIntoView: false, exactOnly: true, anchor: saved.anchor });
-	const paragraph = later.dom.window.document.querySelector(`[data-onhand-annotation-id="${annotationId}"]`).closest("p");
-	assert.match(paragraph.textContent, /^The southern case/, "the saved mark goes back to its own row");
+	// formula in another row, further up by then, is not taken for it. The letters
+	// taken in can read as others ("²" as 2), be none of a to z, or be many.
+	const terms = (name) => Array.from({ length: 30 }, (_, index) => `${name}_${index}`).join(" + ");
+	for (const [quote, tex] of [
+		["d_1 = e + f", "\\begin{align} a_1 = b + c \\\\[2pt] d_1 = e + f \\end{align}"],
+		["k + m", "\\(x² + y² + k + m + u² + w²\\)"],
+		["k + m", "\\(ﬁ + ﬃ + k + m + ﬂ + ﬀ\\)"],
+		["k + m", "\\(αβ + γ + k + m + δ + ε\\)"],
+		["k + m", "\\(é + ü + k + m + ñ + ç\\)"],
+		["k + m", `\\(${terms("a")} + k + m + ${terms("b")}\\)`],
+	]) {
+		const rows = (...names) => `<main>${names.map((name) => `<p>The ${name} case gives ${tex} which is the ${name} rule.</p>`).join("")}</main>`;
+		const { result: saved } = await (await createToolkitOnPageLoaded(60000, rows("southern"))).mark(quote);
+		const { prefix, suffix } = saved.anchor.textQuote;
+		assert.match(prefix, /^the southern case gives$/i, `${tex}: the words before the mark`);
+		assert.match(suffix, /^which is the southern rule\.$/i, `${tex}: the words after the mark`);
+		const later = await createToolkitOnPageLoaded(60000, rows("northern", "southern"));
+		const { annotationId } = await later.toolkit.highlightText(saved.matchedText, { scrollIntoView: false, exactOnly: true, anchor: saved.anchor });
+		const paragraph = later.dom.window.document.querySelector(`[data-onhand-annotation-id="${annotationId}"]`).closest("p");
+		assert.match(paragraph.textContent, /^The southern case/, `${tex}: the saved mark goes back to its own row`);
+	}
+
+	// A mark saved inside a formula, before marks took formulas in, on a page that
+	// has changed the words since: found by the words around it, and grown then.
+	const changed = await createToolkitOnPageLoaded(60000, "<p>The southern case gives \\(a + b + k + n + c + d\\) which is the southern rule.</p>");
+	const textQuote = { exact: "k + m", prefix: "The southern case gives \\(a + b +", suffix: "+ c + d\\) which is the southern rule." };
+	const recovered = await changed.toolkit.highlightText("k + m", { scrollIntoView: false, exactOnly: true, anchor: { surface: "html", textQuote } });
+	assert.equal(recovered.fallback, "context");
+	assert.equal(recovered.matchedText, "\\(a + b + k + n + c + d\\)");
+	assert.match(recovered.anchor.textQuote.prefix, /gives$/, "the words before a mark found by its context");
+	assert.match(recovered.anchor.textQuote.suffix, /^which/, "the words after a mark found by its context");
 }
 
 async function assertHiddenTabAnnotationCommandsSkipThrottledWaits() {
