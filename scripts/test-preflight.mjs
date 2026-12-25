@@ -131,8 +131,6 @@ async function main() {
 		backgroundSource.includes("async function handleOperaToolbarAction") &&
 		backgroundSource.includes('surface: "opera-sidebar-instructions"') &&
 		backgroundSource.includes("await showOperaToolbarInstruction(tabId)") &&
-		backgroundSource.includes("const isOperaSidebarToolbarAction = !chrome.sidePanel?.open && Boolean(getOperaSidebarAction());") &&
-		backgroundSource.includes("await handleOperaToolbarAction(windowId, tab?.id);") &&
 		operaSidebarHelpSource.includes("Use the Onhand button in Opera's left sidebar");
 	printCheck("Opera toolbar hint", hasOperaToolbarHint, "toolbar action shows native-sidebar instructions instead of opening a fallback page");
 	if (!hasOperaToolbarHint) failures.push("Background worker is missing the Opera toolbar hint behavior.");

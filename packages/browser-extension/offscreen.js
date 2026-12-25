@@ -73,7 +73,6 @@ function sendHeartbeat() {
 	chrome.runtime
 		.sendMessage({
 			type: "offscreen-heartbeat",
-			sentAt: Date.now(),
 		})
 		.catch(() => {});
 }

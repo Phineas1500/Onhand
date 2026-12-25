@@ -25137,7 +25137,6 @@ var zoomRevision = 0;
 var queuedGestureScale = DEFAULT_SCALE;
 var queuedGestureClientX = 0;
 var queuedGestureClientY = 0;
-var nativeGestureStartScale = DEFAULT_SCALE;
 var transientZoomAnchor = null;
 var transientZoomGeometry = null;
 var transientZoomCentersHorizontally = false;
@@ -25204,25 +25203,11 @@ function extensionUrl(path) {
   if (typeof chrome !== "undefined" && chrome?.runtime?.getURL) return chrome.runtime.getURL(path);
   return path;
 }
-function serializeBridgeValue(value) {
-  if (value == null) return value;
-  if (["string", "number", "boolean"].includes(typeof value)) return value;
-  try {
-    return JSON.parse(JSON.stringify(value));
-  } catch {
-    return String(value);
-  }
-}
 async function getBridgeToken() {
   if (!sourceUrl || typeof chrome === "undefined" || !chrome?.storage?.session) return "";
   const key = inlinePdfViewerBridgeStorageKey(sourceUrl);
   const stored = await chrome.storage.session.get(key);
   return String(stored?.[key] || "");
-}
-async function evaluateBridgeExpression(expression) {
-  const source = String(expression || "");
-  const value = await (0, eval)(source);
-  return serializeBridgeValue(value);
 }
 function rectToObject(rect) {
   if (!rect) return null;
@@ -25989,9 +25974,6 @@ function applyHighlightStyles(highlight, rects, union) {
     top: `${union.top}px`,
     width: `${union.width}px`,
     height: `${union.height}px`,
-    pointerEvents: "none",
-    cursor: "default",
-    userSelect: "none",
     // Highlights and note cards share one annotation layer, so paint
     // order would otherwise follow DOM order — a highlight added after
     // a card would cover it. Pin highlights below cards explicitly.
@@ -26017,16 +25999,8 @@ function applyHighlightStyles(highlight, rects, union) {
   }
   highlight.style.setProperty("background", "transparent", "important");
   highlight.style.setProperty("border-radius", "0", "important");
-  highlight.style.setProperty("pointer-events", "none", "important");
-  highlight.style.setProperty("cursor", "default", "important");
-  highlight.style.setProperty("user-select", "none", "important");
-  highlight.style.setProperty("-webkit-user-select", "none", "important");
 }
 function makePdfHighlightPassive(element) {
-  element.removeAttribute("role");
-  element.removeAttribute("tabindex");
-  element.removeAttribute("title");
-  element.removeAttribute("data-onhand-note-trigger-bound");
   element.setAttribute("aria-hidden", "true");
   element.style.setProperty("pointer-events", "none", "important");
   element.style.setProperty("cursor", "default", "important");
@@ -26151,12 +26125,10 @@ async function pdfHighlightRegion(label, regionRect, options = {}) {
     textQuote: { exact: label },
     regionRect,
     rects: [rect],
-    occurrence: 1,
-    region: true
+    occurrence: 1
   };
   const highlight = document.createElement("div");
   highlight.setAttribute("data-onhand-highlight-kind", "pdf");
-  highlight.setAttribute("data-onhand-region", "true");
   highlight.setAttribute("data-onhand-annotation-id", annotationId);
   highlight.setAttribute("data-onhand-matched-text", label);
   highlight.setAttribute("data-onhand-pdf-anchor", JSON.stringify(pdfAnchor));
@@ -26784,24 +26756,6 @@ async function pdfShowNote(annotationId, noteText, options = {}) {
     textTransform: titled ? "none" : "uppercase",
     color: "#286983"
   });
-  Object.assign(header.style, {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: "10px",
-    marginBottom: "6px"
-  });
-  Object.assign(toggle.style, {
-    width: "22px",
-    height: "22px",
-    border: "1px solid #cac1b9",
-    borderRadius: "3px",
-    background: "rgba(255, 255, 255, 0.35)",
-    color: "#286983",
-    cursor: "pointer",
-    font: "700 12px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
-    padding: "0"
-  });
   setPdfNoteCollapsed(note, false);
   markPdfNoteOpened(note);
   attachPdfNoteInteractions(note, annotation);
@@ -27413,7 +27367,6 @@ async function pdfSearchOne(options = {}) {
   const matches = [];
   const searchedPageNumbers = [];
   const failedPageNumbers = [];
-  const matchedPageNumbers = /* @__PURE__ */ new Set();
   const pageTexts = [];
   let totalMatchCount = 0;
   await loadPageTexts(pages.filter((page) => isPendingPage(page)).map((page) => getPageNumber(page) || 0).filter(Boolean));
@@ -27437,7 +27390,6 @@ async function pdfSearchOne(options = {}) {
       if (index === -1) break;
       fromIndex = index + Math.max(1, normalizedQuery.length);
       totalMatchCount += 1;
-      matchedPageNumbers.add(pageNumber);
       if (matches.length >= maxMatches) continue;
       const matchedText = pageText.slice(index, index + normalizedQuery.length);
       const mappedMatch = textLayer2 ? findMappedTextRange(textLayer2, query, occurrence) : null;
@@ -27491,8 +27443,7 @@ async function pdfSearchOne(options = {}) {
       totalPageCount,
       searchedAllPages,
       searchedPageNumbers,
-      failedPageNumbers,
-      matchedPageNumbers: [...matchedPageNumbers].sort((left, right) => left - right)
+      failedPageNumbers
     },
     matches,
     ...wordMatches.length ? { wordMatches } : {},
@@ -27769,12 +27720,10 @@ async function pdfFindCitation(options = {}) {
       url: sourceUrl,
       found: false,
       reference: rawReference,
-      referencesStartPage: referencesStartPage || null,
       coverage: coverage(),
       message: failedPageNumbers.size ? `Bibliography lookup is incomplete: could not read pages ${[...failedPageNumbers].sort((a, b) => a - b).join(", ")}. No readable entry matched "${rawReference}".` : referencesStartPage ? `No bibliography entry matched "${rawReference}" from page ${referencesStartPage} onward.` : `No references section was found, and nothing matched "${rawReference}".`
     };
   }
-  const anchorQuote = entryText.slice(0, 110);
   return {
     surface: "pdf",
     viewer: "onhand-pdf-viewer",
@@ -27782,19 +27731,9 @@ async function pdfFindCitation(options = {}) {
     found: true,
     reference: rawReference,
     pageNumber: entryPageNumber,
-    referencesStartPage: referencesStartPage || null,
     coverage: coverage(),
     entryText,
-    identifiers: extractCitationIdentifiers(entryText),
-    highlightAnchor: {
-      surface: "pdf",
-      viewer: "onhand-pdf-viewer",
-      document: { url: sourceUrl, title: document.title },
-      pageNumber: entryPageNumber,
-      matchedText: anchorQuote,
-      textQuote: { exact: anchorQuote },
-      occurrence: 1
-    }
+    identifiers: extractCitationIdentifiers(entryText)
   };
 }
 async function pdfJumpToPage(options = {}) {
@@ -27855,9 +27794,7 @@ async function pdfCapturePageImage(options = {}) {
     dataUrl,
     data: dataUrl.includes(",") ? dataUrl.split(",")[1] : "",
     width: canvas.width,
-    height: canvas.height,
-    cssWidth: Number(canvas.style.width?.replace("px", "")) || page.clientWidth,
-    cssHeight: Number(canvas.style.height?.replace("px", "")) || page.clientHeight
+    height: canvas.height
   };
 }
 function pdfCaptureState() {
@@ -27943,7 +27880,6 @@ async function runPdfToolkitMethod(methodName, args = []) {
 }
 async function runViewerCommand(data) {
   const command = String(data?.command || "");
-  if (command === "evaluate") return await evaluateBridgeExpression(data?.expression);
   if (command === "status") {
     return {
       ready: document.body?.getAttribute("data-onhand-pdf-rendered") === "true",
@@ -28062,7 +27998,6 @@ async function handleBridgeCommand(data, port) {
 }
 window.addEventListener("message", (event) => {
   const data = event?.data || {};
-  if (data?.type === "onhand-pdf-viewer-bridge-init") return;
   if (data?.type !== "onhand-pdf-viewer-bridge-command") return;
   const port = event.ports?.[0];
   if (!port) return;
@@ -28981,25 +28916,6 @@ window.addEventListener(
     const baseScale = gestureAnimationFrame !== null ? queuedGestureScale : currentScale;
     queueGestureZoom(baseScale * factor, event.clientX, event.clientY);
   },
-  { passive: false }
-);
-window.addEventListener(
-  "gesturestart",
-  ((event) => {
-    if (!pdfDocument) return;
-    event.preventDefault?.();
-    scaleMode = "custom";
-    nativeGestureStartScale = currentScale;
-  }),
-  { passive: false }
-);
-window.addEventListener(
-  "gesturechange",
-  ((event) => {
-    if (!pdfDocument) return;
-    event.preventDefault?.();
-    queueGestureZoom(nativeGestureStartScale * (Number(event.scale) || 1), Number(event.clientX) || visibleViewportWidth() / 2, Number(event.clientY) || window.innerHeight / 2);
-  }),
   { passive: false }
 );
 window.addEventListener(
