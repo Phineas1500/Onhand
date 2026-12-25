@@ -11163,6 +11163,7 @@ async function assertSavedCopyIsOfAMarkedPage() {
 			async runCommand(name, args = {}) {
 				const tab = target(args);
 				if (["capture_state", "get_dom", "capture_screenshot"].includes(name)) saving.push({ name, tabId: tab.id, args });
+				if (/^chrome:/.test(tab.url)) throw new Error(`Onhand cannot read ${tab.url}`);
 				if (name === "highlight_text") {
 					if (noteOn === 14) tabs.push({ id: 14, windowId: 3, active: false, title: "Opened later", url: "https://example.test/later" });
 					if (!noteOn) await afterMark(browser);
@@ -11177,7 +11178,7 @@ async function assertSavedCopyIsOfAMarkedPage() {
 					return { tab, page: { title: tab.title, url: tab.url, annotations: (browser.marks.get(tab.id) || []).map((annotationId) => ({ annotationId, matchedText: "Alpha" })) } };
 				}
 				if (name === "get_dom") {
-					const outerHTML = `<h1>${tab.title}</h1>`;
+					const outerHTML = tab.html || `<h1>${tab.title}</h1>`;
 					beforeSave?.(browser);
 					return { tab, outerHTML };
 				}
@@ -11215,9 +11216,23 @@ async function assertSavedCopyIsOfAMarkedPage() {
 	assert.equal(elsewhere.inFront, 12, "the reader stays where they are");
 	assert.equal(elsewhere.saving.some((call) => call.tabId === 12), false, "the other tab is not even read");
 
-	const pdfBehind = await ask((browser) => { browser.front(12); browser.tab(11).url = "https://example.test/paper.pdf"; });
-	assert.deepEqual([pdfBehind.copies.length, pdfBehind.html, pdfBehind.picture], [1, null, null], "a PDF behind another tab keeps its marks, not the viewer's empty HTML");
-	assert.equal(pdfBehind.copies[0].page.annotations.length, 1);
+	const embed = '<embed width="100%" src="about:blank" type="application/pdf">';
+	const behind = (address, html) => ask((browser) => { browser.front(12); Object.assign(browser.tab(11), { url: address, html }); });
+	for (const [address, html] of [
+		["https://example.test/paper", `<html data-onhand-inline-pdf-viewer="true"><head></head><body style="margin: 0">${embed}<p>A note</p></body></html>`],
+		["https://example.test/paper", `<html><head></head><body style="margin: 0">${embed}</body></html>`],
+		["chrome-extension://onhand-test/pdf-viewer.html?url=https%3A%2F%2Fexample.test%2Fpaper.pdf", "<html><body>Loading...</body></html>"],
+	]) {
+		const pdf = await behind(address, html);
+		assert.deepEqual([pdf.copies.length, pdf.html, pdf.picture], [1, null, null], "a PDF behind another tab keeps its marks, not the viewer's empty HTML");
+		assert.equal(pdf.copies[0].page.annotations.length, 1);
+	}
+	for (const [address, html] of [
+		[`${ARTICLE}?src=paper.pdf`, "<html><body><h1>Article</h1></body></html>"],
+		["https://example.test/pdf/notes", `<html><body>${embed}<p>What the paper says</p></body></html>`],
+	]) {
+		assert.equal((await behind(address, html)).html, html, `a site's own page keeps its HTML: ${address}`);
+	}
 
 	const closed = await ask((browser) => browser.close(11));
 	assert.deepEqual([closed.copies.length, closed.saving.length], [0, 0], "the marked tab was closed: there is no copy");
@@ -11260,6 +11275,9 @@ async function assertSavedCopyIsOfAMarkedPage() {
 
 	const lastGone = await ask((browser) => { browser.front(12); browser.tab(13).url = "https://example.test/next"; browser.marks.delete(13); }, { noteOn: 13 });
 	assert.deepEqual([lastGone.copies.length, lastGone.tabId], [1, 11], "that one shows another page by now: the other marked page");
+
+	const lastUnreadable = await ask((browser) => { browser.front(12); browser.tab(13).url = "chrome://newtab/"; browser.marks.delete(13); }, { noteOn: 13 });
+	assert.deepEqual([lastUnreadable.copies.length, lastUnreadable.tabId], [1, 11], "that one shows a page Onhand cannot read: the other marked page");
 
 	const sameAddress = await ask((browser) => { browser.front(12); browser.tab(13).url = ARTICLE; browser.marks.delete(13); }, { noteOn: 13 });
 	assert.deepEqual([sameAddress.copies.length, sameAddress.tabId], [1, 11], "a tab counts by its own marks, not by those of another tab");

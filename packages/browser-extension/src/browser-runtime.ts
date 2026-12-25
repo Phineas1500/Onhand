@@ -15564,6 +15564,13 @@ function holdsMarks(page: any, marks: PageAction[]) {
 	return marks.some((mark) => mark.annotationId && markIds.has(mark.annotationId));
 }
 
+// Whether a tab's HTML is Onhand's PDF viewer or the browser's. Seen in the HTML, as a site's own page can
+// have an address like a PDF's.
+function holdsOnlyPdfViewer(tab: any, html: string | null) {
+	return Boolean(onhandPdfViewerSourceUrl(tab?.url))
+		|| /^<html\b[^>]*\sdata-onhand-inline-pdf-viewer=|<body\b[^>]*>\s*<embed\b[^>]*\stype="application\/pdf"[^>]*>\s*<\/body>/i.test(html || "");
+}
+
 // Its marks or its address: a site may change its own address under the marks, and a reload loses the marks.
 function showsMarkedPage(tab: any, page: any, marks: PageAction[]) {
 	return holdsMarks(page, marks) || marks.some((mark) => mark.url && pageAddress(mark.url) === pageAddress(tab?.url));
@@ -18249,8 +18256,11 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					tabId: tab.id,
 					windowId: tab.windowId,
 					bringToFront: false,
-				}, marks.filter((mark) => mark.tabId === tab.id));
-				if (!result.persistedArtifact) continue;
+				}, marks.filter((mark) => mark.tabId === tab.id)).catch((error) => {
+					// Closed by now, or on a page Onhand cannot read: the next marked page may still be there.
+					host.log?.("automatic review snapshot of one tab failed", error);
+				});
+				if (!result?.persistedArtifact) continue;
 				appendUniquePageAction(request.pageActions, buildPageAction("browser_capture_state", { details: result }));
 				return;
 			}
@@ -19673,7 +19683,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				screenshotDataUrl,
 			};
 			// A PDF viewer's HTML holds no page of the PDF: alone, Review would show it as a PDF that never loads.
-			if (marks && !screenshotDataUrl && artifactLooksLikePdfViewer(artifact)) artifact.outerHTML = null;
+			if (marks && !screenshotDataUrl && holdsOnlyPdfViewer(tab, outerHTML)) artifact.outerHTML = null;
 			await putBrowserArtifact(artifact);
 			if (activeRequest) {
 				activeRequest.artifactIds = Array.from(new Set([...(activeRequest.artifactIds || []), artifact.id]));

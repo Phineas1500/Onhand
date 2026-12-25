@@ -99809,6 +99809,9 @@ function holdsMarks(page, marks) {
   const markIds = new Set((page?.annotations || []).map((annotation) => annotation?.annotationId));
   return marks.some((mark) => mark.annotationId && markIds.has(mark.annotationId));
 }
+function holdsOnlyPdfViewer(tab, html) {
+  return Boolean(onhandPdfViewerSourceUrl(tab?.url)) || /^<html\b[^>]*\sdata-onhand-inline-pdf-viewer=|<body\b[^>]*>\s*<embed\b[^>]*\stype="application\/pdf"[^>]*>\s*<\/body>/i.test(html || "");
+}
 function showsMarkedPage(tab, page, marks) {
   return holdsMarks(page, marks) || marks.some((mark) => mark.url && pageAddress(mark.url) === pageAddress(tab?.url));
 }
@@ -102074,8 +102077,10 @@ function createOnhandBrowserRuntime(host) {
           tabId: tab.id,
           windowId: tab.windowId,
           bringToFront: false
-        }, marks.filter((mark) => mark.tabId === tab.id));
-        if (!result.persistedArtifact) continue;
+        }, marks.filter((mark) => mark.tabId === tab.id)).catch((error2) => {
+          host.log?.("automatic review snapshot of one tab failed", error2);
+        });
+        if (!result?.persistedArtifact) continue;
         appendUniquePageAction(request2.pageActions, buildPageAction("browser_capture_state", { details: result }));
         return;
       }
@@ -103262,7 +103267,7 @@ ${notice}` : text;
         outerHTML,
         screenshotDataUrl
       };
-      if (marks && !screenshotDataUrl && artifactLooksLikePdfViewer(artifact)) artifact.outerHTML = null;
+      if (marks && !screenshotDataUrl && holdsOnlyPdfViewer(tab, outerHTML)) artifact.outerHTML = null;
       await putBrowserArtifact(artifact);
       if (activeRequest) {
         activeRequest.artifactIds = Array.from(/* @__PURE__ */ new Set([...activeRequest.artifactIds || [], artifact.id]));
