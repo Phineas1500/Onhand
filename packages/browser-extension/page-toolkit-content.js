@@ -6020,21 +6020,23 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 			return pageText;
 		};
 		let markableText = null;
-		const couldBeMarked = ({ text, compact }) => {
-			// This reading is slower: only for a piece of which some letters stand here.
-			const last = Math.max(0, compact.length - 10);
-			if (![0, 0.25, 0.5, 0.75, 1].some((part) => readPageText().includes(compact.slice(Math.round(last * part), Math.round(last * part) + 10)))) return false;
+		const findAscii = createQuoteFinder(true);
+		const findWide = createQuoteFinder(false);
+		// A "Σ" is "σ" or "ς" by its place in the word.
+		const wideLettersOf = (value) => wideCompactHighlightSearchText(value).replace(/ς/g, "σ");
+		// A list's letter or number at the start may be missing, as in highlightText.
+		const couldBeMarked = (text) => [...new Set([text, text.replace(/^\s*(?:[-*•]\s+)?(?:\([\p{L}\p{N}]{1,2}\)|[\p{L}\p{N}]{1,2}[.)])\s+/u, "")])].some((query) => {
+			const ascii = compactHighlightSearchText(query);
+			const useAscii = ascii.length >= (isMathLikeHighlightQuery(query) ? 3 : 12);
+			// Which text a mark can stand in is slow to read, so first whether the
+			// letters are on the page at all.
+			if (!(useAscii ? findAscii : findWide)([query])?.size) return false;
 			if (!markableText) {
 				const shown = collectHighlightTextNodes(document.body || document.documentElement).map((node) => node.nodeValue).join(" ");
-				markableText = { ascii: compactHighlightSearchText(shown), wide: wideCompactHighlightSearchText(shown) };
+				markableText = { ascii: compactHighlightSearchText(shown), wide: wideLettersOf(shown) };
 			}
-			// A list's letter or number at the start may be missing, as in highlightText.
-			return [text, text.replace(/^\s*(?:[-*•]\s+)?(?:\([\p{L}\p{N}]{1,2}\)|[\p{L}\p{N}]{1,2}[.)])\s+/u, "")].some((query) => {
-				const ascii = compactHighlightSearchText(query);
-				const wide = wideCompactHighlightSearchText(query);
-				return (ascii.length >= (isMathLikeHighlightQuery(query) ? 3 : 12) && markableText.ascii.includes(ascii)) || (wide !== "" && markableText.wide.includes(wide));
-			});
-		};
+			return (useAscii && markableText.ascii.includes(ascii)) || markableText.wide.includes(wideLettersOf(query));
+		});
 		const pageMove = checkOptions?.pageMove?.turn ? decidePageMove({ pageMove: checkOptions.pageMove }) : null;
 		return {
 			url: location.href,
@@ -6044,7 +6046,7 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 				return {
 					key: String(item?.key ?? ""),
 					marked: Boolean(annotationId && findAnnotationElementOrNull(annotationId)),
-					found: pieces.filter((piece) => readPageText().includes(piece.compact) || (item.markable === true && couldBeMarked(piece))).length,
+					found: pieces.filter((piece) => readPageText().includes(piece.compact) || (item.markable === true && couldBeMarked(piece.text))).length,
 					pieces: pieces.length,
 				};
 			}),

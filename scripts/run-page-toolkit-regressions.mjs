@@ -4433,6 +4433,19 @@ async function assertChangedPageSaysWhatItStillHolds() {
 	assert.equal(many.items[0].pieces, 8);
 	assert.equal([...toolkit.checkStillShown().items].length, 0, "nothing asked, nothing answered");
 
+	// Whether a passage could be marked is asked again and again while a page
+	// loads. The page's text is measured only for one whose letters are all there.
+	document.querySelector("main").innerHTML = "<h2>Questão 2</h2><p>Um gás ideal ocupa dois litros a uma pressão de três atmosferas.</p>";
+	for (const [text, found, measured] of [
+		["Segundo a lei de Boyle, o produto da pressão pelo volume permanece constante.", 0, false],
+		["Um gás ideal ocupa dois litros a uma pressão de nove atmosferas.", 0, false],
+		["Um gas ideal ocupa dois litros a uma pressao de tres atmosferas.", 1, true],
+	]) {
+		const { counts, result } = await countPageWork(dom, async () => toolkit.checkStillShown([{ key: "passage", markable: true, pieces: [text] }]));
+		assert.equal(result.items[0].found, found, text);
+		assert.equal(counts.styles + counts.boxes > 0, measured, `${text} ${JSON.stringify(counts)}`);
+	}
+
 	// A tab's frames are asked one by one and give one answer: a highlight is
 	// there if any frame has it, and a passage is counted where most of it is.
 	const mergeStillShownFrameValues = new Function(`${await loadBackgroundFunction("mergeStillShownFrameValues")}\nreturn mergeStillShownFrameValues;`)();
