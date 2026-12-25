@@ -119,6 +119,10 @@ function getOnhandBrowserRuntime() {
 			onSidebarStateChanged: ({ now }) => {
 				chrome.runtime.sendMessage({ type: "sidebar:state-changed", now }).catch(() => {});
 			},
+			// Firefox stops a background that has made no extension call for 30 s,
+			// and one that waits for a model makes none. Chrome has the offscreen
+			// page's heartbeat instead (offscreen.js).
+			stayAwake: IS_FIREFOX ? () => void chrome.runtime.getPlatformInfo().catch(() => {}) : undefined,
 		});
 	}
 	return onhandBrowserRuntime;

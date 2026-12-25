@@ -87876,6 +87876,7 @@ function buildEmptyHighlightTextGuardResult(toolName2, commandName, params) {
 }
 
 // packages/browser-extension/src/browser-runtime.ts
+var STAY_AWAKE_MS = 2e4;
 var TOOL_TRACE_RESULT_SUMMARY_MAX_CHARS = 2e4;
 var STORAGE_KEY = "onhandBrowserRuntime";
 var ARTIFACTS_STORAGE_KEY = "onhandBrowserArtifacts";
@@ -100172,6 +100173,7 @@ function createOnhandBrowserRuntime(host) {
   let activeAgent = null;
   let activeDevelopmentAgentObserver = null;
   let activeRequest = null;
+  let stayAwakeTimer;
   let submissionInProgress = false;
   let sessionTransitionInProgress = false;
   async function endOfAnsweredRequest() {
@@ -103027,6 +103029,7 @@ ${notice}` : text;
     const followUpSettings = activeRequest.settings;
     const suggestFollowUp = !persistenceError && shouldSuggestFollowUp(reply, activeRequest, finalError);
     activeRequest = null;
+    clearInterval(stayAwakeTimer);
     if (suggestFollowUp) void suggestFollowUpForTurn(session.id, turn, followUpSettings);
   }
   function handleAgentEvent(session, requestId, event) {
@@ -105733,6 +105736,7 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
         }
         const followsEarlierTurn = (Array.isArray(session.turns) ? session.turns : []).some((turn) => !turn.pending && !turn.error && turn.id !== requestId);
         beginRequest(session, requestSettings, requestId, displayPrompt);
+        if (host.stayAwake) stayAwakeTimer = setInterval(host.stayAwake, STAY_AWAKE_MS);
         activeRequest = {
           id: requestId,
           followsEarlierTurn,
