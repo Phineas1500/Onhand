@@ -654,7 +654,10 @@ async function assertUndrawnTextIsLaidOutWhenNeeded(viewer) {
 	await waitForViewerCondition(viewer, `Boolean(document.querySelector('.page[data-page-number="${lastPage}"]:not([data-onhand-pdf-pending]) canvas'))`, "the page that was found should be drawn");
 
 	// The first page gives its image up for those around the last one. Its text
-	// stays laid out, or scrolling back would lay it out again.
+	// stays laid out, or scrolling back would lay it out again. An image is kept
+	// for three seconds after it was drawn, and the next scroll lets it go.
+	await delay(3100);
+	await viewer.evaluate("scrollBy(0, -300)");
 	await waitForViewerCondition(viewer, `Boolean(document.querySelector('.page[data-page-number="1"][data-onhand-pdf-pending]'))`, "the first page should give its image up");
 	const neverDrawn = new Set(undrawn);
 	assert.deepEqual((await runsNotLaidOut()).filter((pageNumber) => !neverDrawn.has(pageNumber)), [], "a page that was drawn once keeps its text laid out");
