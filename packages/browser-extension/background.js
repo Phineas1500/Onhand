@@ -4513,6 +4513,10 @@ const PAGE_ARRIVAL_PATIENCE_MS = 2000;
 const PAGE_ARRIVAL_POLL_MS = 500;
 // How long a quote that is not on such a page yet is waited for.
 const PAGE_REST_WAIT_MS = 4000;
+// How old a page may get while its text still grows and is waited for.
+const PAGE_GROWTH_MAX_AGE_MS = 6000;
+// As much as the model is given of one read (READABLE_EXCERPT_MODEL_CHARS).
+const PAGE_READ_MODEL_CHARS = 8000;
 // Tabs whose page has fired it, so that an ordinary page is asked once.
 const arrivedTabs = new Set();
 const injectionTimings = new Map();
@@ -4535,7 +4539,7 @@ function readArrivalInPage() {
 		const { data, parentElement } = walker.currentNode;
 		if (!parentElement?.closest("script, style, noscript, template")) chars += data.trim().length;
 	}
-	return { arrivingMs: performance.now() - (responseStart - navigationStart), hasText: chars >= 200 };
+	return { arrivingMs: performance.now() - (responseStart - navigationStart), hasText: chars >= 200, hasSelection: Boolean(String(document.getSelection()).trim()) };
 }
 
 // Null also for a page that cannot be asked: the real script then reports why.
@@ -4586,6 +4590,30 @@ async function waitForRestOfPage(tabId, puttingBack) {
 	// Nothing more comes over a connection that broke off.
 	if (waitMs <= 0 || (await chrome.tabs.get(tabId)).status !== "loading") return false;
 	return await Promise.race([pageArrived(tabId), delay(waitMs).then(() => true)]);
+}
+
+// Reads a page again while more of its text comes, so that its first part is
+// not answered from. What has not grown in one look is not waited for (HTML
+// that never ends), nor is text beyond what the model is given of a read. Nor
+// is the rest of a page with a passage selected: the question is about that.
+async function readWhilePageGrows(tabId, enoughChars, read) {
+	let found = await read();
+	let arrived = null;
+	while (found.content?.unfinished && !found.content.truncated && found.content.text.length < enoughChars) {
+		// Null: it has finished since. Nothing: it no longer answers.
+		const arrival = await Promise.race([pageArrival(tabId), delay(SCRIPT_EXECUTION_TIMEOUT_MS)]);
+		if (arrival !== null && !(arrival?.arrivingMs < PAGE_GROWTH_MAX_AGE_MS && !arrival.hasSelection && (await chrome.tabs.get(tabId).catch(() => null))?.status === "loading")) break;
+		arrived ||= pageArrived(tabId);
+		if ((await Promise.race([arrived, delay(PAGE_ARRIVAL_POLL_MS)])) === false) break;
+		const next = await read().catch(() => null);
+		// Another page is in the tab now (the text of this one can be a frame's).
+		if (!next?.content || (next.content.url !== found.content.url && (await chrome.tabs.get(tabId).catch(() => null))?.url !== found.content.url)) break;
+		// Shorter when the article has begun and what came before it is left out.
+		const grew = next.content.root !== found.content.root || next.content.text.length > found.content.text.length;
+		found = next;
+		if (!grew || !arrival) break;
+	}
+	return found;
 }
 
 async function executeScriptInTab(tabId, func, args = []) {
@@ -17605,7 +17633,7 @@ async function handleCommandInner(name, args = {}) {
 		}
 		case "extract_content": {
 			const tab = await resolveReadTargetTab(args);
-			return await withTabCommand(tab.id, async () => {
+			return await readWhilePageGrows(tab.id, args.maxChars || PAGE_READ_MODEL_CHARS, () => withTabCommand(tab.id, async () => {
 				let content;
 				try {
 					const read = pageFunctionCall(extractReadableContentInPage, { maxChars: args.maxChars, query: args.query, startBlock: args.startBlock });
@@ -17631,7 +17659,7 @@ async function handleCommandInner(name, args = {}) {
 					tab: simplifyTab(tab),
 					content: content && typeof content === "object" ? { ...content, ...found } : content,
 				};
-			});
+			}));
 		}
 		case "textbook_search": {
 			if (typeof args.query !== "string" || !args.query.trim()) {

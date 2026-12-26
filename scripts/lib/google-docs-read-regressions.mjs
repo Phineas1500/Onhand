@@ -29,6 +29,9 @@ export async function runGoogleDocsReadRegressions({ installChromeStorageStub })
 			},
 			resolveReadTargetTab: async () => tab,
 			withTabCommand: async (_id, run) => await run(),
+			// A document's export is whole at once: it is read one time.
+			readWhilePageGrows: async (_id, _enoughChars, read) => await read(),
+			PAGE_READ_MODEL_CHARS: 8000,
 			extractReadableContentInPage: () => {},
 			pageFunctionCall: () => ({ expression: "", options: {} }),
 			evaluateInTab: async () => assert.fail("the editor page is not read"),
