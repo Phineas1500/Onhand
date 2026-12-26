@@ -9724,7 +9724,7 @@ async function assertRestoreMarksTextThatComesLater() {
 			return name === "page_text_mark" ? textMark(Date.now() - page.restoredAt > 1000) : undefined;
 		},
 	});
-	assert.deepEqual([slowTries.restoredPages[0].restoredAnnotations, slowTries.restoredPages[0].snapshotFallback], [1, null], "text that came while the wordings were tried is seen");
+	assert.deepEqual([slowTries.restoredPages[0].restoredAnnotations, slowTries.restoredPages[0].failedCount], [1, 0], "text that came while the wordings were tried is seen");
 	const signIn = await restoreOntoPage({ quotes: [HERONS, SWALLOWS], height: 800, holds: () => false, answer: (name) => (name === "page_text_mark" ? textMark("sign in") : undefined) });
 	assert.ok(signIn.page.restoredIn < 2 * 800 + 2500, `but not for long (${signIn.page.restoredIn} ms)`);
 	const short = await restoreOntoPage({ quotes: [HERONS], height: 1500, holds: () => false, answer: (name) => (name === "page_text_mark" ? textMark("sign in") : undefined) });
