@@ -47,10 +47,12 @@ export async function runFirefoxSleepRegressions() {
 		};
 		let host = null;
 		const runtime = new Proxy({}, { get: () => async () => undefined });
+		// Node 20 has no navigator of its own.
+		const navigator = { userAgent: firefox ? "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:140.0) Gecko/20100101 Firefox/140.0" : "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36" };
 		const inside = new Function(
-			"chrome", "globalThis", "fetch", "console", "uploadLiveImage", "uploadLiveText", "createPanelPageCapture", "ONHAND_EXTENSION_RUNTIME_REVISION", "createOnhandBrowserRuntime", "searchPdfCorpus",
+			"chrome", "globalThis", "navigator", "fetch", "console", "uploadLiveImage", "uploadLiveText", "createPanelPageCapture", "ONHAND_EXTENSION_RUNTIME_REVISION", "createOnhandBrowserRuntime", "searchPdfCorpus",
 			`${source}\nreturn { arrivedTabs, createNoteFrame };`,
-		)(chrome, scope, fetch, { log() {}, warn() {} }, null, null, () => ({}), "test", (given) => { host = given; return runtime; }, null);
+		)(chrome, scope, navigator, fetch, { log() {}, warn() {} }, null, null, () => ({}), "test", (given) => { host = given; return runtime; }, null);
 		const tabListeners = () => added.filter(({ event }) => event.startsWith("tabs."));
 		return {
 			...inside, asked, tabListeners, connector: scope.OnhandConnector, local: known["storage.local"].data, session: known["storage.session"].data,
