@@ -8761,6 +8761,7 @@ async function assertAnswerMarksCarryPageMoveDetails() {
 			for (const call of marks) {
 				assert.equal(call.args.scrollIntoView !== false, true, "the runtime still asks for the move; the page decides");
 				assert.equal(typeof call.args.pageMove.turn, "string");
+				if (call.name === "highlight_text") assert.equal(call.args.searchOnce, true, "one clear no is enough for an answer's quote");
 				assert.ok(call.args.pageMove.turn, "every mark names the answer it belongs to");
 				assert.ok(call.args.pageMove.since >= asked - 5 && call.args.pageMove.since <= Date.now(), "and when its question was asked");
 			}
@@ -9755,6 +9756,7 @@ async function assertArtifactRestoreUsesStrictReusableMatchingForShortMath() {
 	assert.equal(highlightCalls.at(-1)?.args.exactOnly, true);
 	assert.equal(highlightCalls.at(-1)?.args.allowApproximate, false);
 	assert.equal(highlightCalls.at(-1)?.args.reuseExisting, true);
+	assert.equal(highlightCalls.at(-1)?.args.searchOnce, undefined, "a mark being put back is looked for on every route");
 	assert.equal(restoreCalls.some((call) => call.name === "show_note" && call.args.annotationId === "replay-highlight"), true);
 }
 

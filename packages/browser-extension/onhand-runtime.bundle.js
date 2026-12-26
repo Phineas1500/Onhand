@@ -103254,6 +103254,9 @@ ${notice}` : text;
     const highlightParams = {
       ...targetedParams || {},
       reuseExisting: targetedParams?.reuseExisting !== false,
+      // The answer quotes a page it has read. A mark being put back may
+      // come before its text does, and is looked for on every route.
+      searchOnce: true,
       // The model does not choose whether a source highlight moves the
       // page (its scrollIntoView:false is not honored): the page going to
       // the first mark is the reader's live sign that Onhand is working.

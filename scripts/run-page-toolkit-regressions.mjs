@@ -361,7 +361,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	const attachRefused = () => new Error("Cannot attach to this target.");
 
 	// 1. The toolkit's own call. Evaluated text is refused in Chrome's stand-in and works in Firefox's.
-	const scriptingDeclarations = await Promise.all(["pageToolkitMethodLoadsFromFile", "executePageToolkitMethodViaScripting", "injectPageToolkitFactoryFile"].map(loadBackgroundFunction));
+	const scriptingDeclarations = await Promise.all(["pageToolkitMethodLoadsFromFile", "executePageToolkitMethodViaScripting", "isHighlightMiss", "injectPageToolkitFactoryFile"].map(loadBackgroundFunction));
 	const makeScripting = ({ firefox = false, fileLoads = true } = {}) => {
 		const seen = { files: [], evaluated: 0 };
 		const page = {};
@@ -379,6 +379,8 @@ async function assertPageStepsRunWithoutTheDebugger() {
 			async (tabId, func, args) => {
 				const realEval = globalThis.eval;
 				globalThis.__onhandPageToolkitFactory = page.factory;
+				globalThis.window = { length: 0 };
+				globalThis.document = { querySelector: () => null };
 				globalThis.eval = () => {
 					seen.evaluated += 1;
 					if (!firefox) throw new EvalError(evalRefused);
@@ -388,6 +390,8 @@ async function assertPageStepsRunWithoutTheDebugger() {
 					return await func(...args);
 				} finally {
 					globalThis.eval = realEval;
+					delete globalThis.window;
+					delete globalThis.document;
 					delete globalThis.__onhandPageToolkitFactory;
 				}
 			},
@@ -566,7 +570,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	const toolkitDeclarations = await Promise.all(
 		["shouldTryGenericWebFramePageToolkit", "shouldAggregateGenericWebFramePageToolkit", "frameOrContextLooksLikeGenericWebFrame", "lookForMarksInTabFrames", "isDebuggerUnavailableError", "isRestrictedScriptingError", "pageToolkitMethodLoadsFromFile", "withoutInjectedScriptStack", "runPageToolkitMethod"].map(loadBackgroundFunction),
 	);
-	const makeToolkit = ({ scripting, fromFile, frames, debuggerFrames, debuggerRoute, tabFrames = [], marksInFrames, hasDebugger = true, firefox = false }) => {
+	const makeToolkit = ({ scripting, fromFile, frames, debuggerFrames, debuggerRoute, tabFrames = [], marksInFrames, hasDebugger = true, firefox = false, more = {}, moreDeclarations = [] }) => {
 		const calls = [];
 		const settle = async (outcome) => {
 			const value = typeof outcome === "function" ? outcome() : outcome;
@@ -643,8 +647,9 @@ async function assertPageStepsRunWithoutTheDebugger() {
 			isUnreadableTabError: () => false,
 			isOwnExtensionPdfViewerUrl: () => false,
 			createPageToolkit: () => ({}),
+			...more,
 		};
-		const run = new Function("deps", `with (deps) {\n${gestureMethods}\n${genericMethods}\n${toolkitDeclarations.join("\n")}\nreturn runPageToolkitMethod;\n}`)(deps);
+		const run = new Function("deps", `with (deps) {\n${gestureMethods}\n${genericMethods}\n${[...toolkitDeclarations, ...moreDeclarations].join("\n")}\nreturn runPageToolkitMethod;\n}`)(deps);
 		return { run, calls };
 	};
 
@@ -709,6 +714,86 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	assert.equal(trim("TypeError: x is not a function\n\tat run (<anonymous>:1:1)").message, "TypeError: x is not a function", "another kind of error keeps its name");
 	assert.equal(trim("Error: \n    at <anonymous>:1:1"), "Error: \n    at <anonymous>:1:1", "nothing is made of an empty message");
 	assert.equal(trim(null), null);
+
+	// A quote that is nowhere in the tab. The page, all its frames and three
+	// debugger routes used to search the same text for it, one after the other.
+	// Each frame here runs the script Onhand puts into it, on a page of its own,
+	// and the quote comes in as the answer sends it: as a highlight_text command.
+	const QUOTE = "the rate doubles every ten degrees";
+	const missDeclarations = await Promise.all(
+		["executePageToolkitMethodViaScripting", "executePageToolkitMethodViaScriptingFrames", "isHighlightMiss", "everyFrameMissed", "pickBestPageToolkitFramePayload", "annotatePageToolkitFrameValue"].map(loadBackgroundFunction),
+	);
+	const commandDeclarations = await Promise.all(["handleCommandInner", "runPdfViewerToolkitMethod"].map(loadBackgroundFunction));
+	const lookFor = async ({ frames, tabFrames = frames, method = "highlightText", searchOnce = true }) => {
+		const inFrame = async (frame, func, args) => {
+			toolkit.calls.push(`frame ${frame.frameId}`);
+			const answer = async (text) => {
+				if (frame.holds) return { matchedText: text };
+				throw new Error(frame.says || `No visible text matched: ${text}`);
+			};
+			const script = new Function("globalThis", "window", "document", "location", `return (${func});`)(
+				{ __onhandPageToolkitFactory: () => ({ highlightText: answer, showNote: answer }) },
+				{ length: frame.childFrames || 0 },
+				{ title: "", querySelector: (selector) => (frame.has && selector.includes(frame.has) ? {} : null) },
+				{ href: "https://course.example.test/week-1" },
+			);
+			return await script(...args);
+		};
+		const toolkit = makeToolkit({
+			tabFrames,
+			debuggerFrames: new Error("not found by the debugger"),
+			debuggerRoute: { matchedText: "found by the debugger" },
+			moreDeclarations: missDeclarations,
+			more: {
+				injectPageToolkitFactoryFile: async () => true,
+				ensurePageToolkitFactoryFileInFrames: async () => {},
+				pageToolkitFramePayloadLooksLikeReaderSearchUi: () => false,
+				executeScriptInTab: async (tabId, func, args) => await inFrame(frames[0], func, args),
+				executeScriptInAllFrames: async (tabId, func, args) =>
+					await Promise.all(frames.filter((frame) => !frame.silent).map(async (frame) => ({ frameId: frame.frameId, documentId: frame.documentId, result: await inFrame(frame, func, args) }))),
+			},
+		});
+		const command = new Function("deps", `with (deps) {\n${commandDeclarations.join("\n")}\nreturn handleCommandInner;\n}`)({
+			resolveTargetTab: async () => ({ id: 7, url: "https://course.example.test/week-1" }),
+			withTabCommand: async (tabId, steps) => await steps(),
+			isGoogleDocsDocumentUrl: () => false,
+			isLikelyPdfResourceUrl: () => false,
+			pageMoveForTab: () => ({}),
+			waitForRestOfPage: async () => false,
+			simplifyTab: (tab) => tab,
+			runPageToolkitMethod: toolkit.run,
+		});
+		const asked = method === "highlightText" ? command("highlight_text", { text: QUOTE, searchOnce }).then(({ annotation }) => annotation) : toolkit.run(7, method, QUOTE, { searchOnce });
+		const result = await asked.then((value) => value.matchedText, (error) => error.message);
+		return { result, calls: toolkit.calls };
+	};
+	const alone = { frameId: 0, documentId: "A" };
+	const top = { ...alone, childFrames: 1 };
+	const ad = { frameId: 5, documentId: "B" };
+	const MISS = `No visible text matched: ${QUOTE}`;
+	assert.deepEqual(await lookFor({ frames: [alone] }), { result: MISS, calls: ["frame 0"] }, "a page with no other frame is searched once");
+	assert.deepEqual(await lookFor({ frames: [top, ad] }), { result: MISS, calls: ["frame 0", "frame 0", "frame 5"] }, "and with frames, once more with them");
+	assert.deepEqual(await lookFor({ frames: [top, { ...ad, holds: true }] }), { result: QUOTE, calls: ["frame 0", "frame 0", "frame 5"] }, "a quote in a frame is found there");
+	assert.deepEqual(await lookFor({ frames: [top, { ...ad, holds: true }], tabFrames: [top] }), { result: QUOTE, calls: ["frame 0", "frame 0", "frame 5"] }, "and in a frame the browser does not list");
+	// Whatever is not a clear "no" from every frame of the tab goes on to the debugger, as before.
+	for (const [why, tab] of Object.entries({
+		"a frame that gave no answer": { frames: [top, { ...ad, silent: true }] },
+		"a frame where the search failed": { frames: [top, { ...ad, says: "Cannot read properties of null" }] },
+		"a frame added since": { frames: [alone], tabFrames: [alone, ad] },
+		"a frame the browser does not list, and that gave no answer": { frames: [top, { ...ad, silent: true }], tabFrames: [top] },
+		"a frame that has moved on to another page": { frames: [top, ad], tabFrames: [top, { ...ad, documentId: "C" }] },
+		"no list of frames": { frames: [alone], tabFrames: [] },
+		"a quote that is there but hidden": { frames: [{ ...alone, says: "That text is on the page but hidden (in a collapsed or inactive section), so it cannot be highlighted." }] },
+		"a page around a PDF": { frames: [{ ...alone, says: `${MISS}\nThis page shows a PDF in an embedded viewer that Onhand cannot mark in place.` }] },
+		"MathJax on the page": { frames: [{ ...alone, has: "mjx-container" }] },
+		"MathJax in a frame": { frames: [top, { ...ad, has: "mathjax" }] },
+		"another command": { frames: [alone], method: "showNote" },
+		"a mark being put back": { frames: [alone], searchOnce: false },
+	})) {
+		const { result, calls } = await lookFor(tab);
+		assert.equal(result, "found by the debugger", why);
+		assert.deepEqual(calls.slice(-2), ["debugger, a frame", "debugger"], why);
+	}
 
 	// A click by its text: through the debugger where it attaches, from the prebuilt file where it does not.
 	const refusedText = () => new Error(evalRefused);
