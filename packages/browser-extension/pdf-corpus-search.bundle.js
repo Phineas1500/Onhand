@@ -84753,6 +84753,7 @@ function forgetLinkedPdfText() {
   keptTexts = { byHash: /* @__PURE__ */ new Map(), byteLength: 0 };
 }
 function keepText(texts, hash, pages) {
+  if (!pages.length) return;
   const bytes = new TextEncoder().encode(pages.map((page) => page.text).join(PAGE_BREAK));
   if (texts !== keptTexts || texts.byHash.has(hash) || texts.byteLength + bytes.length > MAX_KEPT_TEXT_BYTES) return;
   texts.byHash.set(hash, bytes);

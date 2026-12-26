@@ -30,6 +30,8 @@ export function forgetLinkedPdfText() {
 }
 
 function keepText(texts: KeptTexts, hash: string, pages: PdfCorpusPage[]) {
+	// A file without pages would come back as one empty page.
+	if (!pages.length) return;
 	// Bytes, not strings: one for most characters, where a string takes two for
 	// all of a page with a single bullet or curly quote in it.
 	const bytes = new TextEncoder().encode(pages.map((page) => page.text).join(PAGE_BREAK));

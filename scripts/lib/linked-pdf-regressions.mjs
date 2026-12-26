@@ -36,6 +36,7 @@ function pdfWith(...pages) {
 export async function runLinkedPdfRegressions() {
 	const originalFetch = globalThis.fetch;
 	const originalDigest = crypto.subtle.digest;
+	const originalNow = Date.now;
 	const { WorkerMessageHandler } = globalThis.pdfjsWorker;
 	const originalSetup = WorkerMessageHandler.setup;
 	let parsed = 0;
@@ -82,12 +83,23 @@ export async function runLinkedPdfRegressions() {
 		const scan = serve("scan", pdfWith("", ""));
 		for (const count of [1, 0]) assert.equal(await parsedDuring([scan], "entropy"), count);
 		assert.equal((await search([scan], "entropy")).readableSourceCount, 1);
+		// One without pages does not become one with an empty page, which would
+		// count when the pages of the others are scored.
+		const besidePageless = [serve("pageless", pdfWith()), serve("beside", pdfWith("Entropy surprise one", "Entropy surprise two", "Entropy surprise three"))];
+		const beside = await search(besidePageless, "surprise beta gamma delta epsilon zeta");
+		assert.deepEqual([beside.readableSourceCount, pagesFound(beside).length], [2, 3]);
+		assert.deepEqual(await search(besidePageless, "surprise beta gamma delta epsilon zeta"), beside);
 
 		// A replaced file is read at once, whatever the site says about it: here
-		// only one letter differs. A file cut short is not taken for the whole one.
-		serve("pruning", pdfWith("Course overview of pruning", "The priming technique explained"));
-		assert.deepEqual(pagesFound(await search(lectures, "priming technique")).slice(0, 1), ["pruning#2"]);
-		assert.equal(parsed, 8);
+		// only one letter differs, deep inside a long file. A file cut short is not
+		// taken for the whole one.
+		const far = " ".repeat(100_000);
+		for (const [word, count] of [["pruning", 1], ["priming", 1], ["priming", 0]]) {
+			const replaced = serve("replaced", pdfWith(far, `The ${word} technique explained`, far));
+			const before = parsed;
+			assert.deepEqual(pagesFound(await search([replaced], word)), ["replaced#2"]);
+			assert.equal(parsed - before, count);
+		}
 		const lateWords = pdfWith("Entropy measures surprise", "Closing words on perplexity", ...Array(20).fill("")).toString("latin1");
 		const whole = Buffer.from(lateWords.replace("\n", "\ntrailer\n<< /Root 1 0 R >>\nstartxref\n0\n%%EOF\n"), "latin1");
 		const partly = serve("partly", whole.subarray(0, whole.indexOf("28 0 obj")));
@@ -95,6 +107,15 @@ export async function runLinkedPdfRegressions() {
 		assert.deepEqual([part.readableSourceCount, pagesFound(part)], [1, []], "the cut file opens without its last page's text");
 		serve("partly", whole);
 		assert.deepEqual(pagesFound(await search([partly], "closing perplexity")), ["partly#2"]);
+		// Nor are the pages parsed before a search ran out of time. Every look at
+		// the clock takes 50 ms here: a real parse would end in time.
+		const long = serve("long", pdfWith("Opening words", ...Array(60).fill(""), "Final words on entropy"));
+		let looks = 0;
+		Date.now = () => originalNow() + 50 * looks++;
+		const stopped = await search([long], "final entropy", { overallTimeoutMs: 5000 });
+		Date.now = originalNow;
+		assert.deepEqual([stopped.readableSourceCount, stopped.deadlineExceeded, looks > 90], [0, true, true]);
+		assert.deepEqual(pagesFound(await search([long], "final entropy")), ["long#62"]);
 
 		// Text goes ten minutes after it was read, used in between or not.
 		await wait(9 * 60 * 1000);
@@ -166,6 +187,7 @@ export async function runLinkedPdfRegressions() {
 	} finally {
 		forgetLinkedPdfText();
 		crypto.subtle.digest = originalDigest;
+		Date.now = originalNow;
 		WorkerMessageHandler.setup = originalSetup;
 		globalThis.fetch = originalFetch;
 	}
