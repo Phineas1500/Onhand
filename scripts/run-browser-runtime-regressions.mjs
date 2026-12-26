@@ -3,6 +3,7 @@ import { runRuntimeReviewRegressions } from "./lib/onhand-review-regressions.mjs
 import { runSidebarPollRegressions } from "./lib/onhand-sidebar-poll-regressions.mjs";
 import { runSidebarToldOfChangesRegressions } from "./lib/sidebar-told-of-changes-regressions.mjs";
 import { runStayAwakeRegressions } from "./lib/stay-awake-regressions.mjs";
+import { runFirefoxSleepRegressions } from "./lib/firefox-sleep-regressions.mjs";
 import { runVoiceTranscriptRegressions } from "./lib/voice-transcript-regressions.mjs";
 import { runSessionPageActionRestoreRegressions } from "./lib/session-page-action-restore-regressions.mjs";
 import { runPdfViewerTabRegressions } from "./lib/pdf-viewer-tab-regressions.mjs";
@@ -15982,6 +15983,7 @@ async function main() {
 	await runSidebarPollRegressions({ createOnhandBrowserRuntime: (await import("../packages/browser-extension/onhand-runtime.bundle.js")).createOnhandBrowserRuntime });
 	await runSidebarToldOfChangesRegressions({ installChromeStorageStub, configureSmokeRuntime, createReplayHost, waitForRuntimeCompletion });
 	await runStayAwakeRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
+	await runFirefoxSleepRegressions();
 	await assertPdfScrollRestoreUsesViewerCoordinates();
 	await assertMarkupWithMarginNotesBypassesOptionalNoteBudget();
 	await assertPdfMarkupRequestDoesNotRequireExistingSelection();
