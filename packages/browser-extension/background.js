@@ -707,7 +707,8 @@ const pendingOnhandPdfViewerFileGrants = new Map();
 // pdf-viewer.html is web-accessible, so never let an arbitrary page turn it
 // into an authenticated cross-origin fetcher. A retry is allowed only for the
 // exact HTTPS source + tab pair that this background explicitly handed off,
-// and the authorization is remembered only for that viewer tab's reloads.
+// and the authorization is remembered only for that viewer tab's reloads, and
+// for as long as that viewer's own download goes on.
 const ONHAND_PDF_VIEWER_CREDENTIAL_GRANT_TTL_MS = 2 * 60 * 1000;
 const ONHAND_PDF_VIEWER_CREDENTIAL_AUTH_STORAGE_KEY = "onhand:pdf-viewer-credential-auth";
 const pendingOnhandPdfViewerCredentialGrants = new Map();
@@ -720,6 +721,15 @@ const ONHAND_AUTHENTICATED_PDF_LOAD_TIMEOUT_MS = 45000;
 // While the viewer says the file is still coming from its site, whoever
 // waits for the viewer waits this long before calling it failed.
 const ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS = 70000;
+// While a PDF's bytes keep coming the wait goes on too, and ends this long
+// after the last of them.
+const ONHAND_PDF_VIEWER_QUIET_DOWNLOAD_MS = 10000;
+// One answer waits this long for PDFs that don't arrive, all of them together:
+// less when their size is unknown, as nobody can say then whether it is worth
+// it. After that each PDF gets a moment, or the usual wait if it will do.
+const ONHAND_PDF_DOWNLOADS_WAIT_MS = 70000;
+const ONHAND_PDF_DOWNLOADS_OF_UNKNOWN_SIZE_WAIT_MS = 30000;
+const ONHAND_PDF_DOWNLOAD_LEAST_WAIT_MS = 5000;
 const ONHAND_PDF_VIEWER_FETCHING_FROM_SITE_ATTRIBUTE = "data-onhand-pdf-fetching-from-site";
 const ONHAND_AUTHENTICATED_PDF_STREAM_CHUNK_BYTES = 4 * 1024 * 1024;
 const ONHAND_SAVED_PDF_COPY_STEP_TIMEOUT_MS = 4000;
@@ -749,7 +759,7 @@ function grantOnhandPdfViewerCredentialedSource(tabId, pdfUrl) {
 	}
 }
 
-async function authorizeOnhandPdfViewerCredentialedSource(sender, pdfUrl) {
+async function authorizeOnhandPdfViewerCredentialedSource(sender, pdfUrl, stillDownloading = false) {
 	const senderUrl = String(sender?.url || "");
 	if (!isOwnExtensionPdfViewerUrl(senderUrl)) return false;
 	const grantKey = onhandPdfViewerCredentialGrantKey(sender?.tab?.id, pdfUrl);
@@ -762,7 +772,15 @@ async function authorizeOnhandPdfViewerCredentialedSource(sender, pdfUrl) {
 			] || {};
 	} catch {}
 	const rememberedAt = Number(remembered[grantKey] || 0);
-	if (rememberedAt && Date.now() - rememberedAt <= ONHAND_PDF_VIEWER_CREDENTIAL_GRANT_TTL_MS) return true;
+	const allowed = rememberedAt && Date.now() - rememberedAt <= ONHAND_PDF_VIEWER_CREDENTIAL_GRANT_TTL_MS;
+	if (allowed && !stillDownloading) return true;
+	if (allowed) {
+		remembered[grantKey] = Date.now();
+		try {
+			await chrome.storage.session.set({ [ONHAND_PDF_VIEWER_CREDENTIAL_AUTH_STORAGE_KEY]: remembered });
+		} catch {}
+		return true;
+	}
 	if (rememberedAt) {
 		delete remembered[grantKey];
 		try {
@@ -841,7 +859,7 @@ async function readDebuggerStream(send, handle) {
 	return bytes;
 }
 
-async function loadAuthorizedPdfBytesFromTab(sender, pdfUrl) {
+async function loadAuthorizedPdfBytesFromTab(sender, pdfUrl, savedCopyOnly = false) {
 	if (!(await authorizeOnhandPdfViewerCredentialedSource(sender, pdfUrl))) {
 		throw new Error("The authenticated PDF retry was not authorized for this viewer tab.");
 	}
@@ -863,6 +881,7 @@ async function loadAuthorizedPdfBytesFromTab(sender, pdfUrl) {
 	// again, and once more, another way, after the file host refuses.
 	const saved = overPdfTab ? await loadSavedPdfCopyFromTabDocument(tabId, pdfUrl) : { bytes: null, documentType: "" };
 	let bytes = saved.bytes;
+	if (!bytes && savedCopyOnly) throw new Error("The browser kept no copy of this PDF.");
 	if (!bytes) {
 		try {
 			try {
@@ -13515,19 +13534,48 @@ async function readOnhandPdfViewerTabStatus(tabId, pdfUrl = "") {
 	);
 }
 
-async function waitForOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUrl = "") {
+// When a wait for the viewer ends, now that it has said how far the PDF is.
+// spentMs: what the answer has already waited for PDFs that did not arrive.
+function onhandPdfViewerDeadline(deadline, startedAt, timeoutMs, status, spentMs = 0) {
+	// The file is still coming from a site that is slow to send it.
+	if (status?.fetchingFromSite) return Math.max(deadline, startedAt + ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS - spentMs);
+	const download = status?.download;
+	if (!download?.progress) return deadline;
+	const sizeKnown = typeof download.restMs === "number";
+	const usual = startedAt + timeoutMs;
+	let latest = startedAt + Math.max(0, (sizeKnown ? ONHAND_PDF_DOWNLOADS_WAIT_MS : ONHAND_PDF_DOWNLOADS_OF_UNKNOWN_SIZE_WAIT_MS) - spentMs);
+	// Asked about once more, a download of unknown size gets no new 30 s.
+	if (!sizeKnown) latest = Math.min(latest, Date.now() - download.runningMs + ONHAND_PDF_DOWNLOADS_OF_UNKNOWN_SIZE_WAIT_MS);
+	const worthIt = sizeKnown ? Date.now() + download.restMs <= Math.max(usual, latest) : latest >= usual;
+	if (!worthIt) return Math.min(usual, Math.max(latest, startedAt + ONHAND_PDF_DOWNLOAD_LEAST_WAIT_MS));
+	return Math.max(usual, Math.min(latest, Date.now() - download.quietMs + ONHAND_PDF_VIEWER_QUIET_DOWNLOAD_MS));
+}
+
+function unfinishedPdfDownloadMessage(status) {
+	const download = status?.download;
+	// How much of it the tab has, the viewer can't tell.
+	if (status?.fetchingFromSite) return "The PDF has not finished downloading (its site is slow to send it).";
+	if (!download) return "";
+	if (!download.progress) return "The PDF has not finished downloading (nothing of it has arrived yet).";
+	const stalled = download.quietMs >= ONHAND_PDF_VIEWER_QUIET_DOWNLOAD_MS / 2 ? `, and nothing more for ${Math.round(download.quietMs / 1000)} seconds` : "";
+	return `The PDF has not finished downloading (${download.progress} so far${stalled}).`;
+}
+
+async function waitForOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUrl = "", pdfWait = null) {
 	const startedAt = Date.now();
 	let deadline = startedAt + timeoutMs;
 	let lastError = null;
-	while (Date.now() < deadline) {
+	let lastStatus = null;
+	while (Date.now() < deadline && !pdfWait?.signal?.aborted) {
+		lastStatus = null;
 		try {
 			const status = await readOnhandPdfViewerTabStatus(tabId, pdfUrl);
+			lastStatus = status;
 			if (status?.ready) return { ok: true, ...status };
 			if (status?.error) {
 				throw new Error(`Onhand PDF viewer failed to load the PDF: ${status.error}`);
 			}
-			// The file is still coming from a site that is slow to send it.
-			if (status?.fetchingFromSite) deadline = Math.max(deadline, startedAt + ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS);
+			deadline = onhandPdfViewerDeadline(deadline, startedAt, timeoutMs, status, pdfWait?.spentMs);
 		} catch (error) {
 			lastError = error;
 			// The viewer has given up on a web PDF, and waiting changes nothing:
@@ -13538,14 +13586,15 @@ async function waitForOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUrl = ""
 		}
 		await delay(150);
 	}
-	throw new Error(lastError?.message || "Timed out waiting for Onhand PDF viewer to finish rendering.");
+	throw new Error(unfinishedPdfDownloadMessage(lastStatus) || lastError?.message || "Timed out waiting for Onhand PDF viewer to finish rendering.");
 }
 
 const INLINE_VIEWER_PORT_GRACE_MS = 2000;
 
-async function waitForInlineOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUrl = "") {
+async function waitForInlineOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUrl = "", pdfWait = null) {
 	let deadline = Date.now() + timeoutMs;
 	let lastError = null;
+	let lastStatus = null;
 	const statusCommand = { command: "status" };
 	const expression = `(() => {
 		const error = document.querySelector(".onhand-pdf-error")?.textContent || "";
@@ -13564,6 +13613,7 @@ async function waitForInlineOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUr
 		const attemptStartedAt = Date.now();
 		try {
 			const value = await run();
+			lastStatus = value;
 			if (attempts.length < 24) attempts.push({ method, ms: Date.now() - attemptStartedAt, ready: Boolean(value?.ready) });
 			return value;
 		} catch (error) {
@@ -13572,15 +13622,15 @@ async function waitForInlineOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUr
 		}
 	};
 	const readyResult = (status, via) => ({ ok: true, ...status, via, waitedMs: Date.now() - startedAt, attempts });
-	while (Date.now() < deadline) {
+	while (Date.now() < deadline && !pdfWait?.signal?.aborted) {
+		lastStatus = null;
 		try {
 			const status = await timed("runtimePort", () => callOnhandPdfViewerFrameViaRuntimePort(tabId, statusCommand, "No Onhand PDF viewer runtime port found", pdfUrl));
 			if (status?.ready) return readyResult(status, "runtimePort");
 			if (status?.error) {
 				throw new Error(`Onhand PDF viewer failed to load the PDF: ${status.error}`);
 			}
-			// The file is still coming from a site that is slow to send it.
-			if (status?.fetchingFromSite) deadline = Math.max(deadline, startedAt + ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS);
+			deadline = onhandPdfViewerDeadline(deadline, startedAt, timeoutMs, status, pdfWait?.spentMs);
 			// The port answered; the viewer is still rendering. Poll it again.
 			await delay(150);
 			continue;
@@ -13600,7 +13650,7 @@ async function waitForInlineOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUr
 		try {
 			const status = await timed("bridge", () => callOnhandPdfViewerFrameViaBridge(tabId, statusCommand, "No Onhand PDF viewer frame context found", pdfUrl));
 			if (status?.ready) return readyResult(status, "bridge");
-			if (status?.fetchingFromSite) deadline = Math.max(deadline, startedAt + ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS);
+			deadline = onhandPdfViewerDeadline(deadline, startedAt, timeoutMs, status, pdfWait?.spentMs);
 			if (status?.error) {
 				throw new Error(`Onhand PDF viewer failed to load the PDF: ${status.error}`);
 			}
@@ -13608,7 +13658,7 @@ async function waitForInlineOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUr
 			try {
 				const status = await timed("scripting", () => evaluateInOnhandPdfViewerFrameViaScripting(tabId, expression, "No Onhand PDF viewer frame context found"));
 				if (status?.ready) return readyResult(status, "scripting");
-				if (status?.fetchingFromSite) deadline = Math.max(deadline, startedAt + ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS);
+				deadline = onhandPdfViewerDeadline(deadline, startedAt, timeoutMs, status, pdfWait?.spentMs);
 				if (status?.error) {
 					throw new Error(`Onhand PDF viewer failed to load the PDF: ${status.error}`);
 				}
@@ -13621,7 +13671,7 @@ async function waitForInlineOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUr
 						"No Onhand PDF viewer frame context found",
 					));
 					if (status?.ready) return readyResult(status, "matchingFrame");
-					if (status?.fetchingFromSite) deadline = Math.max(deadline, startedAt + ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS);
+					deadline = onhandPdfViewerDeadline(deadline, startedAt, timeoutMs, status, pdfWait?.spentMs);
 					if (status?.error) {
 						throw new Error(`Onhand PDF viewer failed to load the PDF: ${status.error}`);
 					}
@@ -13632,7 +13682,7 @@ async function waitForInlineOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUr
 		}
 		await delay(150);
 	}
-	throw new Error(lastError?.message || "Timed out waiting for inline Onhand PDF viewer to finish rendering.");
+	throw new Error(unfinishedPdfDownloadMessage(lastStatus) || lastError?.message || "Timed out waiting for inline Onhand PDF viewer to finish rendering.");
 }
 
 function pdfViewerReadyFailure(error) {
@@ -13642,20 +13692,22 @@ function pdfViewerReadyFailure(error) {
 	};
 }
 
-async function safeWaitForInlineOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUrl = "") {
-	try {
-		return await waitForInlineOnhandPdfViewerReady(tabId, timeoutMs, pdfUrl);
-	} catch (error) {
-		return pdfViewerReadyFailure(error);
-	}
+async function safeWaitForInlineOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUrl = "", pdfWait = null) {
+	return await countOnhandPdfViewerWait(pdfWait, timeoutMs, () => waitForInlineOnhandPdfViewerReady(tabId, timeoutMs, pdfUrl, pdfWait));
 }
 
-async function safeWaitForOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUrl = "") {
-	try {
-		return await waitForOnhandPdfViewerReady(tabId, timeoutMs, pdfUrl);
-	} catch (error) {
-		return pdfViewerReadyFailure(error);
-	}
+async function safeWaitForOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUrl = "", pdfWait = null) {
+	return await countOnhandPdfViewerWait(pdfWait, timeoutMs, () => waitForOnhandPdfViewerReady(tabId, timeoutMs, pdfUrl, pdfWait));
+}
+
+// pdfWait.spentMs adds up over one answer (see ONHAND_PDF_DOWNLOADS_WAIT_MS).
+// A PDF that opened within the usual wait costs it nothing.
+async function countOnhandPdfViewerWait(pdfWait, timeoutMs, wait) {
+	const startedAt = Date.now();
+	const result = await wait().catch(pdfViewerReadyFailure);
+	const waitedMs = Date.now() - startedAt;
+	if (pdfWait && !(result.ok && waitedMs <= timeoutMs)) pdfWait.spentMs += waitedMs;
+	return result;
 }
 
 function canRunPageToolkitOnTab(tab) {
@@ -13765,19 +13817,23 @@ async function probeTabScriptable(tabId, timeoutMs = 5000) {
 	}
 }
 
+function navigatedPdfViewerState(opened) {
+	if (opened?.viewerReady?.ok !== false) return { opened: true };
+	return { opened: false, error: String(opened.viewerReady.error || "The PDF did not finish loading.").slice(0, 300) };
+}
+
 // A PDF that research opens in a new background tab is read and marked in the
 // Onhand viewer next. Agents spent a model step per batch of sources handing
 // each tab to the viewer (and the trajectory eval counted every such PDF as
 // opened twice), so the navigation mounts the viewer itself. Reused tabs,
 // visible tabs and non-PDF pages are left alone; if mounting fails the
 // navigation still stands and browser_open_pdf_in_onhand_viewer can retry.
-async function mountOnhandPdfViewerForBackgroundPdf(navigation, blocked) {
+async function mountOnhandPdfViewerForBackgroundPdf(navigation, blocked, pdfWait = null) {
 	const tab = navigation?.tab;
 	if (blocked || navigation?.createdNewTab !== true || !tab?.id || tab.active !== false || tab.status !== "complete" || !isLikelyPdfResourceUrl(tab.url)) return null;
 	try {
-		const opened = await openPdfInOnhandViewer({ tabId: tab.id, active: false, newTab: false, disableSelectionHandoff: true, freshBackgroundSource: true, newlyOpenedTab: true });
-		if (opened?.viewerReady?.ok === false) return { opened: false, error: String(opened.viewerReady.error || "The PDF did not finish loading.").slice(0, 300) };
-		return { opened: true };
+		const opened = await openPdfInOnhandViewer({ tabId: tab.id, active: false, newTab: false, disableSelectionHandoff: true, freshBackgroundSource: true, newlyOpenedTab: true, pdfWait });
+		return navigatedPdfViewerState(opened);
 	} catch (error) {
 		log("Mounting the Onhand PDF viewer after a background navigation failed", tab.url, error?.message || String(error));
 		return { opened: false, error: String(error?.message || error).slice(0, 300) };
@@ -13886,6 +13942,7 @@ async function openSavedAddressAfterNavigation(args, navigation, knownPdf = fals
 		timeoutMs: args.timeoutMs,
 		waitForLoad: args.waitForLoad,
 		disableSelectionHandoff: true,
+		pdfWait: args.pdfWait,
 	});
 	return {
 		tab: opened.tab,
@@ -13893,7 +13950,7 @@ async function openSavedAddressAfterNavigation(args, navigation, knownPdf = fals
 			createdNewTab: opened.opened === true,
 			reusedExistingTab: opened.alreadyOpen === true,
 			savedAddress: true,
-			onhandPdfViewer: { opened: true },
+			onhandPdfViewer: navigatedPdfViewerState(opened),
 		},
 	};
 }
@@ -14245,7 +14302,7 @@ async function openPdfInOnhandViewer(args = {}) {
 		const viewerReady =
 			existingStatus.ready || args.waitForLoad === false
 				? { ok: true, ...existingStatus }
-				: await safeWaitForInlineOnhandPdfViewerReady(sourceTab.id, reuseTimeoutMs, pdfUrl);
+				: await safeWaitForInlineOnhandPdfViewerReady(sourceTab.id, reuseTimeoutMs, pdfUrl, args.pdfWait);
 		const selectionHandoff = await getReuseSelectionHandoffResult(focusedTab.id);
 		return {
 			tab: simplifyTab(focusedTab),
@@ -14371,7 +14428,7 @@ async function openPdfInOnhandViewer(args = {}) {
 			: created
 				? await waitForTabComplete(viewerTab.id, timeoutMs, viewerTabWait)
 				: await waitForOpenTab(viewerTab, timeoutMs);
-		const viewerReady = waitForLoad && isOwnExtensionPdfViewerUrl(loadedTab?.url) ? await safeWaitForOnhandPdfViewerReady(loadedTab.id, timeoutMs, pdfUrl) : null;
+		const viewerReady = waitForLoad && isOwnExtensionPdfViewerUrl(loadedTab?.url) ? await safeWaitForOnhandPdfViewerReady(loadedTab.id, timeoutMs, pdfUrl, args.pdfWait) : null;
 		if (created && viewerReady?.ok === false && /failed to load the pdf/i.test(String(viewerReady.error || ""))) {
 			// The file is not a PDF Onhand can read: don't leave a tab that
 			// holds only an error.
@@ -14476,7 +14533,7 @@ async function openPdfInOnhandViewer(args = {}) {
 			const viewerTab = await chrome.tabs.update(finalTab.id, { url: viewerUrl });
 			const loadedTab = waitForLoad ? await waitForTabComplete(viewerTab.id, timeoutMs, viewerTabWait) : await chrome.tabs.get(viewerTab.id);
 			const viewerReady =
-				waitForLoad && isOwnExtensionPdfViewerUrl(loadedTab?.url) ? await safeWaitForOnhandPdfViewerReady(loadedTab.id, timeoutMs, pdfUrl) : null;
+				waitForLoad && isOwnExtensionPdfViewerUrl(loadedTab?.url) ? await safeWaitForOnhandPdfViewerReady(loadedTab.id, timeoutMs, pdfUrl, args.pdfWait) : null;
 			return {
 				tab: simplifyTab(loadedTab),
 				sourceTab: sourceTabSnapshot,
@@ -14495,7 +14552,7 @@ async function openPdfInOnhandViewer(args = {}) {
 		}
 		markStage("viewerInstall", stepStartedAt);
 		stepStartedAt = Date.now();
-		const viewerReady = waitForLoad ? await safeWaitForInlineOnhandPdfViewerReady(finalTab.id, timeoutMs, pdfUrl) : null;
+		const viewerReady = waitForLoad ? await safeWaitForInlineOnhandPdfViewerReady(finalTab.id, timeoutMs, pdfUrl, args.pdfWait) : null;
 		markStage("viewerReady", stepStartedAt);
 		// The link has expired and no copy of the file was found, but the
 		// browser's own view of the PDF is still under the viewer, and a reload
@@ -14527,7 +14584,7 @@ async function openPdfInOnhandViewer(args = {}) {
 
 	if (args.forceReload !== true && isOnhandPdfViewerLikeUrl(sourceTab.url) && extractPdfSourceUrlFromViewerLikeUrl(sourceTab.url) === pdfUrl) {
 		const focusedTab = args.active === false ? sourceTab : await focusTab(sourceTab.id);
-		const viewerReady = waitForLoad && isOwnExtensionPdfViewerUrl(focusedTab.url) ? await safeWaitForOnhandPdfViewerReady(focusedTab.id, timeoutMs, pdfUrl) : null;
+		const viewerReady = waitForLoad && isOwnExtensionPdfViewerUrl(focusedTab.url) ? await safeWaitForOnhandPdfViewerReady(focusedTab.id, timeoutMs, pdfUrl, args.pdfWait) : null;
 		const selectionHandoff = await getReuseSelectionHandoffResult(focusedTab.id);
 		return {
 			tab: simplifyTab(focusedTab),
@@ -14568,7 +14625,7 @@ async function openPdfInOnhandViewer(args = {}) {
 	const finalTab = waitForLoad ? await waitForTabComplete(targetTab.id, timeoutMs, viewerTabWait) : await chrome.tabs.get(targetTab.id);
 	let viewerReady = null;
 	if (waitForLoad && isOwnExtensionPdfViewerUrl(finalTab?.url)) {
-		viewerReady = await safeWaitForOnhandPdfViewerReady(finalTab.id, timeoutMs, pdfUrl);
+		viewerReady = await safeWaitForOnhandPdfViewerReady(finalTab.id, timeoutMs, pdfUrl, args.pdfWait);
 	}
 	const selectionHandoff = await getSelectionHandoffResult(finalTab.id);
 	return {
@@ -17425,7 +17482,7 @@ async function handleCommandInner(name, args = {}) {
 				if (navigation.savedAddress) return await openSavedAddressAfterNavigation(args, navigation);
 				const probeError = await probeTabScriptable(navigation.tab?.id);
 				const blocked = classifyBlockedNavigation(navigation.tab, probeError, navigation.addressFailed);
-				const onhandPdfViewer = await mountOnhandPdfViewerForBackgroundPdf(navigation, blocked);
+				const onhandPdfViewer = await mountOnhandPdfViewerForBackgroundPdf(navigation, blocked, args.pdfWait);
 				return {
 					tab: simplifyTab(navigation.tab),
 					navigation: {
@@ -17454,7 +17511,10 @@ async function handleCommandInner(name, args = {}) {
 						active: args.active !== false,
 						...(typeof args.windowId === "number" ? { windowId: args.windowId } : {}),
 					});
-					const openTimeoutMs = clampNumber(args.timeoutMs, 15000, { min: 100, max: 120000 }) * 2 + 5000;
+					const openTimeoutMs = Math.max(
+						clampNumber(args.timeoutMs, 15000, { min: 100, max: 120000 }) * 2 + 5000,
+						ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS + TAB_COMMAND_TIMEOUT_MS,
+					);
 					return await withTabCommand(detachedTab.id, async () => {
 						try {
 							return await openPdfInOnhandViewer({
@@ -18672,12 +18732,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 		}
 
 		if (message?.type === "pdf-viewer:authorize-credentialed-source") {
-			sendResponse({ ok: await authorizeOnhandPdfViewerCredentialedSource(_sender, message.url) });
+			sendResponse({ ok: await authorizeOnhandPdfViewerCredentialedSource(_sender, message.url, message.stillDownloading === true) });
 			return;
 		}
 
 		if (message?.type === "pdf-viewer:load-authorized-source") {
-			sendResponse({ ok: true, ...(await loadAuthorizedPdfBytesFromTab(_sender, message.url)) });
+			sendResponse({ ok: true, ...(await loadAuthorizedPdfBytesFromTab(_sender, message.url, message.savedCopyOnly === true)) });
 			return;
 		}
 

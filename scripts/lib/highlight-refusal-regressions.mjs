@@ -87,6 +87,20 @@ export async function runHighlightRefusalRegressions({ installChromeStorageStub 
 	);
 	assert.equal(test.buildUnloadedPdfTabContextForTest({ message: "This tab is a web page, not a PDF file" }), "", "other open failures add nothing");
 	assert.equal(test.buildUnloadedPdfTabContextForTest(undefined), "");
+	// The viewer is up but the PDF is not in it. The words are the ones the
+	// open step and the viewer's own tools use.
+	const arriving = `The PDF ${/function unfinishedPdfDownloadMessage[\s\S]{0,800}`The PDF ([a-z ]+)\(/.exec(backgroundSource)?.[1]}(8.1 of 25.0 MB so far).`;
+	const handoff = (viewerReady) => ({ tab: { id: 41, title: "slow.pdf", url: "https://papers.example/slow.pdf" }, pdfUrl: "https://papers.example/slow.pdf", viewerReady });
+	const stillArriving = test.buildUnloadedPdfViewerContextForTest(handoff({ ok: false, error: arriving }));
+	assert.match(stillArriving, /The PDF has not finished downloading \(8\.1 of 25\.0 MB so far\)\. It goes on loading in tabId 41\./, "the model is told how much of the PDF is here");
+	assert.match(stillArriving, /It has not failed[\s\S]*do not call PDF tools on it or open it again this turn\. Tell the user that it is still downloading, and how much has arrived/);
+	assert.doesNotMatch(stillArriving, /failed to load|could not be loaded|scan/, "and not that it failed");
+	const didNotLoad = test.buildUnloadedPdfViewerContextForTest(handoff({ ok: false, error: "Onhand PDF viewer failed to load the PDF: Timed out loading the PDF." }));
+	assert.match(didNotLoad, /failed to load the PDF: Onhand PDF viewer failed to load the PDF: Timed out loading the PDF\.[\s\S]*Do not claim the viewer opened successfully/);
+	assert.equal(test.buildUnloadedPdfViewerContextForTest(handoff({ ok: false, error: "Timed out waiting for inline Onhand PDF viewer to finish rendering." })), "", "a viewer that is only slow to draw can be read");
+	assert.equal(test.buildUnloadedPdfViewerContextForTest(handoff({ ok: true, ready: true })), "");
+	assert.equal(test.buildUnloadedPdfViewerContextForTest(handoff(null)), "");
+	assert.equal(reasons([failed("browser_pdf_read_pages", "This PDF has not finished downloading (8.1 of 25.0 MB so far), so nothing in it can be read, searched or marked yet.")]), "pdf_read_pages:pdf_load*1");
 	// A PDF tool aimed at a web page (a course site's file page).
 	assert.equal(reasons([failed("browser_pdf_search", "That tab is a web page, not a PDF in Onhand's viewer, so the PDF tools have nothing to read there. Read it with the page tools. If it links to a PDF file, open that link with browser_open_pdf_in_onhand_viewer (pdfUrl) and use the tab id it returns.")]), "pdf_search:not_pdf*1");
 	assert.equal(reasons([failed("browser_pdf_read_pages", "No PDF page text returned.")]), "pdf_read_pages:pdf_load*1");

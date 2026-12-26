@@ -2729,7 +2729,7 @@ function classifyToolFailureTrace(trace: any, context: { pdf?: boolean } = {}) {
 	if (/failed to fetch|network|net::|\b(403|404|429|500|502|503)\b/.test(text)) return "network";
 	// The address was not a PDF after all, or the viewer could not load it.
 	if (/web page, not a pdf|could not determine a pdf url/.test(text)) return "not_pdf";
-	if (/failed to load the pdf|invalid pdf structure|no pdf page text returned|no pdf document is loaded/.test(text)) return "pdf_load";
+	if (PDF_STILL_DOWNLOADING_PATTERN.test(text) || /failed to load the pdf|invalid pdf structure|no pdf page text returned|no pdf document is loaded/.test(text)) return "pdf_load";
 	if (/invalid|expected|required|\brequires\b|must be|schema|validation/.test(text)) return "bad_args";
 	return "other";
 }
@@ -9994,6 +9994,25 @@ function askFeatureNames(input: { entry?: unknown; learningMode?: boolean; attac
 	return names;
 }
 
+// The words of a PDF whose bytes are still coming: background.js for an open
+// that stopped waiting for them, pdf-viewer.ts for a tool that needs them.
+const PDF_STILL_DOWNLOADING_PATTERN = /PDF has not finished downloading/i;
+// background.js: "nothing of it has arrived yet", "nothing more for 8 seconds".
+const PDF_NOT_ARRIVING_PATTERN = /PDF has not finished downloading \([^)]*\bnothing\b/i;
+
+function pdfStillDownloadingText(message: string, tabId: unknown, pdfUrl: unknown = "") {
+	const arriving = !PDF_NOT_ARRIVING_PATTERN.test(message);
+	return `${message}${tabId ? ` It ${arriving ? "goes on loading" : "is being loaded"} in tabId ${tabId}.` : ""}${pdfUrl ? `\nPDF source: ${pdfUrl}` : ""}\n${arriving ? "It has not failed, it has only not arrived yet." : "It may still arrive, or the viewer may soon give up on it."} Nothing in it can be read, searched or marked until then: do not call PDF tools on it or open it again this turn. Tell the user ${arriving ? "that it is still downloading, and how much has arrived if that is known" : "that it is not arriving"}, and to ask again once the viewer shows it.`;
+}
+
+// Onhand's own open step put the viewer up, but the PDF is not in it: still
+// downloading, or failed. Empty for a viewer that is only slow to draw.
+function buildUnloadedPdfViewerContext(handoff: any) {
+	const error = String(handoff?.viewerReady?.ok === false ? handoff.viewerReady.error || "" : "");
+	if (!PDF_STILL_DOWNLOADING_PATTERN.test(error) && !/viewer failed to load the pdf/i.test(error)) return "";
+	return `Onhand already tried to open the PDF the user is on, before this step. ${toolResultTextForModel("browser_open_pdf_in_onhand_viewer", handoff)}`;
+}
+
 // The PDF tab the question was asked on did not load: its site has not
 // answered, or the browser put its own error page there. Onhand's open step
 // says so, and the model is told once, up front, instead of finding out by
@@ -11720,11 +11739,17 @@ function toolResultTextForModelRaw(toolName: string, result: any) {
 				if (pdfViewer?.opened === true && tab?.id) {
 					return `Navigated to: ${formatCompactTab(tab)}\nOpened in the Onhand PDF viewer in the background. Read, search and mark it with browser_pdf_read_pages, browser_pdf_search and browser_highlight_text using tabId ${tab.id}; do not call browser_open_pdf_in_onhand_viewer for it.`;
 				}
+				if (PDF_STILL_DOWNLOADING_PATTERN.test(String(pdfViewer?.error || ""))) {
+					return `Navigated to: ${formatCompactTab(tab)}\nIt is a PDF, and Onhand is opening it in its viewer. ${pdfStillDownloadingText(String(pdfViewer.error), tab?.id)}`;
+				}
 				return `Navigated to: ${formatCompactTab(tab)}`;
 			}
 			case "browser_open_pdf_in_onhand_viewer": {
 				if (details.viewerReady?.ok === false) {
 					const failure = truncate(String(details.viewerReady.error || "The PDF did not finish loading."), 500);
+					if (PDF_STILL_DOWNLOADING_PATTERN.test(failure)) {
+						return pdfStillDownloadingText(failure, tab?.id, details.pdfUrl);
+					}
 					return `Onhand PDF viewer failed to load the PDF: ${failure}${details.pdfUrl ? `\nPDF source: ${details.pdfUrl}` : ""}\nDo not claim the viewer opened successfully or continue with viewer-only PDF tools. Tell the user the source could not be loaded and use another accessible copy only if available.`;
 				}
 				const alreadyOpen = details.alreadyOpen ? "Already open" : "Opened";
@@ -13679,6 +13704,7 @@ export const __browserRuntimeTest = {
 	assistantRoundToolCallsForTest: assistantRoundToolCalls,
 	deterministicPdfReviewScopeForTest: deterministicPdfReviewScope,
 	buildUnloadedPdfTabContextForTest: buildUnloadedPdfTabContext,
+	buildUnloadedPdfViewerContextForTest: buildUnloadedPdfViewerContext,
 	buildPdfNoTextContextForTest: pdfNoTextPreflightContext,
 	providerRetryDelayMsForTest: providerRetryDelayMs,
 	withModelStreamIdleTimeoutForTest: withModelStreamIdleTimeout,
@@ -15504,7 +15530,7 @@ function buildPageAction(toolName: string, result: any): PageAction | null {
 				tabId: tab?.id || null,
 				windowId: tab?.windowId || null,
 				...pageActionTabFields(tab),
-				label: viewerFailed ? "PDF viewer failed" : details.alreadyOpen ? "Using PDF viewer" : "Opened PDF viewer",
+				label: viewerFailed && PDF_NOT_ARRIVING_PATTERN.test(String(details.viewerReady.error || "")) ? "PDF not arriving" : viewerFailed && PDF_STILL_DOWNLOADING_PATTERN.test(String(details.viewerReady.error || "")) ? "PDF still downloading" : viewerFailed ? "PDF viewer failed" : details.alreadyOpen ? "Using PDF viewer" : "Opened PDF viewer",
 				detail,
 			};
 		}
@@ -16007,14 +16033,25 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		return opening;
 	}
 
+	// background.js adds up in pdfWait what one answer waits for PDFs that don't
+	// arrive, and stops waiting when it is enough or the answer is stopped.
+	function hostCountingPdfWaits(request: any): RuntimeHost {
+		const pdfWait = (request.pdfWait ||= { spentMs: 0, signal: request.abortController?.signal });
+		return {
+			...host,
+			runCommand: (name, args) => host.runCommand(name, name === "navigate" || name === "open_pdf_in_onhand_viewer" ? { ...args, pdfWait } : args),
+		};
+	}
+
 	function requestHostFor(request: any): RuntimeHost {
 		const run = <T>(operation: () => Promise<T>) => {
 			if (activeRequest !== request) return Promise.reject(new Error("Onhand request is no longer active."));
 			return withAbortSignal(request.abortController?.signal, operation);
 		};
+		const answerHost = hostCountingPdfWaits(request);
 		return {
 			...host,
-			runCommand: (name, args) => run(() => host.runCommand(name, args)),
+			runCommand: (name, args) => run(() => answerHost.runCommand(name, args)),
 			snapshotState: (args) => run(() => host.snapshotState(args)),
 		};
 	}
@@ -19015,6 +19052,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 								...(activeRequest.toolSelectionOptions || {}),
 								forceToolNames: forcedToolNames,
 							},
+							hostCountingPdfWaits(activeRequest),
 						);
 						const existingToolNames = new Set((activeAgent.state.tools || []).map((tool: AgentTool) => tool.name));
 						activeAgent.state.tools = [
@@ -22715,7 +22753,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 					const reasoningProfile = buildReasoningProfile(requestSettings, prompt, attachments, learningMode, { followsEarlierTurn });
 					if (request?.entry === "web-search") reasoningProfile.promptPolicy = `${reasoningProfile.promptPolicy} ${WEB_SEARCH_BUTTON_POLICY}`;
 					// The tab did not load, so the reads below would each wait on it and fail.
-					const unloadedPdfTabContext = pdfHandoff ? "" : buildUnloadedPdfTabContext(activeRequest.pdfHandoffFailure);
+					const unloadedPdfTabContext = pdfHandoff ? buildUnloadedPdfViewerContext(pdfHandoff) : buildUnloadedPdfTabContext(activeRequest.pdfHandoffFailure);
 					// Asked now, so the answer is there by the time the reads below end.
 					const earlierPageCheckPromise = pdfHandoff || unloadedPdfTabContext
 						? Promise.resolve(nothingGoneFromEarlierPage())
@@ -22736,7 +22774,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 					// Without this the model only saw the viewer URL and reopened the
 					// PDF "to be safe" — a redundant tool round trip on every PDF turn.
 					const pdfHandoffTabId = Number((pdfHandoff as any)?.tab?.id || 0);
-					const pdfHandoffContext = pdfHandoffTabId > 0
+					const pdfHandoffContext = pdfHandoffTabId > 0 && !unloadedPdfTabContext
 						? `Onhand already opened this PDF in its viewer (tabId ${pdfHandoffTabId}). Do not call browser_open_pdf_in_onhand_viewer again; use browser_pdf_search, browser_pdf_read_pages, and browser_highlight_text with tabId ${pdfHandoffTabId}.`
 						: "";
 					const browserContext = [browserContextDetails.text, pageInjectionNotice(browserContextDetails.text), pdfHandoffContext, unloadedPdfTabContext, pdfVisualCaptureContext, readablePageContext, pdfPagesContext].filter(Boolean).join("\n\n");
@@ -22773,7 +22811,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 					activeRequest.toolSelectionOptions = toolSelectionOptions;
 					const tools = selectToolsForPrompt(
 						createTools(
-							host,
+							hostCountingPdfWaits(activeRequest),
 							artifactHooks,
 							withRequestBrowserContext,
 							(event) =>
