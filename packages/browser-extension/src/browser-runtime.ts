@@ -1576,6 +1576,13 @@ function isConnectionError(error: unknown) {
 // Waits before asking again after a dropped connection: long enough for Wi-Fi
 // or a VPN to come back, and twice at most.
 const CONNECTION_RETRY_DELAYS_MS = [2500, 8000];
+// On Onhand Free each of those waits goes on until the service can be reached
+// again, or for this long. The two alone gave an answer up after 10.5 seconds.
+const CONNECTION_WAIT_MS = 30_000;
+// Pauses between looks at whether it can, the last one repeated, and how long
+// one look may take.
+const CONNECTION_CHECK_PAUSES_MS = [1000, 1500, 2000, 3000];
+const CONNECTION_CHECK_TIMEOUT_MS = 5000;
 // A retry that fails later than this was waiting on a network that answers nothing.
 const CONNECTION_RETRY_HUNG_MS = 15000;
 
@@ -1672,6 +1679,71 @@ function sleepUnlessAborted(delayMs: number, signal?: AbortSignal | null) {
 		const timer = setTimeout(done, delayMs);
 		signal?.addEventListener("abort", done, { once: true });
 	});
+}
+
+// Whether a lost connection to Onhand Free is waited for: the service has
+// answered a call since the extension's worker started, or the browser itself
+// is offline. On a network that never let one through, the reader is told
+// sooner.
+let freeTierHasAnswered = false;
+
+function freeTierConnectionMayReturn() {
+	return freeTierHasAnswered || !browserIsOnline();
+}
+
+// Whether anything answers at Onhand Free's address: a request with no token
+// and no body, which the service turns down without counting it. While the line
+// is down none of them reach it.
+async function freeTierAnswers(timeoutMs: number, signal?: AbortSignal | null) {
+	try {
+		const timeout = AbortSignal.timeout(timeoutMs);
+		// Reading the address from storage also keeps the extension's worker
+		// awake: with the panel closed nothing else might for 30 seconds.
+		await fetch(`${await getFreeTierBaseUrl()}/reachable`, {
+			method: "HEAD",
+			cache: "no-store",
+			signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+		});
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+// Waits for a lost connection. The time is added up from the waits, not read
+// from the clock, so a laptop that slept meanwhile still gets the rest of it.
+async function waitForConnection(signal?: AbortSignal | null) {
+	let leftMs = CONNECTION_WAIT_MS;
+	let online = browserIsOnline();
+	let wasDown = !online;
+	for (let look = 0; leftMs > 0 && !signal?.aborted; look += 1) {
+		let pauseMs = Math.min(leftMs, CONNECTION_CHECK_PAUSES_MS[Math.min(look, CONNECTION_CHECK_PAUSES_MS.length - 1)]);
+		while (pauseMs > 0 && !signal?.aborted) {
+			const stepMs = Math.min(250, pauseMs);
+			await sleepUnlessAborted(stepMs, signal);
+			pauseMs -= stepMs;
+			leftMs -= stepMs;
+			const wasOnline = online;
+			online = browserIsOnline();
+			wasDown ||= !online;
+			if (online && !wasOnline) break;
+		}
+		if (signal?.aborted) break;
+		const startedAt = Date.now();
+		if (await freeTierAnswers(CONNECTION_CHECK_TIMEOUT_MS, signal)) {
+			// The line was down, so a packed request that got no reply says
+			// nothing about packing (fetchFreeTierPacked).
+			if (wasDown) freeTierPackingDoubted = false;
+			return true;
+		}
+		wasDown = true;
+		leftMs -= Math.min(Date.now() - startedAt, CONNECTION_CHECK_TIMEOUT_MS);
+	}
+	return false;
+}
+
+function browserIsOnline() {
+	return globalThis.navigator?.onLine !== false;
 }
 
 function nowIso() {
@@ -7432,6 +7504,11 @@ const NO_MODEL_REPLY = "The model did not reply";
 
 function isNoModelReply(error: unknown) {
 	return String((error as any)?.message || error || "").trim().startsWith(NO_MODEL_REPLY);
+}
+
+// A reply that began and then stopped (withModelStreamIdleTimeout).
+function isStalledModelReply(error: unknown) {
+	return String((error as any)?.message || error || "").trim().startsWith("The model stopped responding");
 }
 
 function describeNoModelReply(rawMessage: unknown, settings: any) {
@@ -14233,6 +14310,7 @@ function withModelStreamIdleTimeout(
 			},
 			onResponse: (response: any, eventModel: any) => {
 				reply = { status: Number(response?.status) || 0, contentType: String(response?.headers?.["content-type"] || "") };
+				if (model?.provider === ONHAND_FREE_PROVIDER) freeTierHasAnswered = true;
 				// Something answered: from here the stalled-reply limit applies.
 				resetTimer();
 				return onResponse?.(response, eventModel);
@@ -14255,7 +14333,8 @@ function withModelStreamIdleTimeout(
 		try {
 			for await (const event of input) {
 				if (finished) break;
-				heard = true;
+				// How a call that never got through ends is no reply.
+				if (event?.type !== "error") heard = true;
 				resetTimer();
 				const described = event?.type === "error" && event.error ? describeModelReplyFailure(event.error.errorMessage, reply) : "";
 				output.push(described && described !== event.error.errorMessage ? { ...event, error: { ...event.error, errorMessage: described } } : event);
@@ -18800,16 +18879,26 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		await restoreLearningRequestFocus(activeRequest);
 				const agentMessages = messagesOverride || activeAgent?.state.messages || [];
 				let finalError = activeRequest.aborted ? null : error || extractAssistantFailure(agentMessages);
-				let assistantText = activeRequest.reply.trim() || extractAssistantText(agentMessages).trim();
+				// The one call made after a wait in which nothing answered (below).
+				const onLastCall = Boolean(activeRequest.connectionLastCall) && modelCallTiming(activeRequest).calls <= activeRequest.connectionLastCall;
+				let assistantText = activeRequest.reply.trim() || extractAssistantText(agentMessages).trim()
+					|| (onLastCall && (finalError || activeRequest.aborted) ? String(activeRequest.replyBeforeLastCall || "") : "");
 				const toolsAreOff = turnLengthToolsAreOff(activeRequest);
 				// A dropped connection is tried again twice, with time for the network
 				// to come back; any other temporary provider failure once.
 				const connectionLost = Boolean(finalError) && isConnectionError(finalError);
 				const connectionRetries = Number(activeRequest.connectionRetryCount || 0);
+				const waitsForConnection = connectionLost && activeAgent?.state.model?.provider === ONHAND_FREE_PROVIDER && freeTierConnectionMayReturn() && !activeRequest.connectionLastCall;
 				// A retry that itself took long to fail means requests are hanging,
-				// not being refused: a second one would only add the same wait.
-				const lastConnectionRetryHung = connectionRetries > 0 && Date.now() - Number(activeRequest.connectionRetryStartedAt || 0) > CONNECTION_RETRY_HUNG_MS;
-				const mayRetryFailure = connectionLost
+				// not being refused: a second one would only add the same wait. But
+				// when the last call got a reply, or failed soon, nothing hung: the
+				// line was lost again.
+				const lastCall: ModelCallRecord | null = modelCallTiming(activeRequest).last;
+				const lastConnectionRetryHung = connectionRetries > 0 && Date.now() - Number(activeRequest.connectionRetryStartedAt || 0) > CONNECTION_RETRY_HUNG_MS
+					&& !(waitsForConnection && lastCall && (lastCall.replied || lastCall.durationMs <= CONNECTION_RETRY_HUNG_MS));
+				const mayRetryFailure = onLastCall && (connectionLost || isNoModelReply(finalError))
+					? false
+					: connectionLost
 					? connectionRetries < CONNECTION_RETRY_DELAYS_MS.length && !lastConnectionRetryHung
 					: !activeRequest.transientProviderRetry && isTransientProviderError(finalError);
 				if (finalError && !activeRequest.aborted && activeAgent && mayRetryFailure) {
@@ -18818,19 +18907,39 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					// Without the reset, the retry generation appends to the failed
 					// call's partial reply blocks and the stale prefix survives into
 					// the final answer.
-					resetAssistantDraftText(activeRequest);
-					blankSupersededAssistantDraft(requestId);
+					const startOver = () => {
+						resetAssistantDraftText(activeRequest);
+						blankSupersededAssistantDraft(requestId);
+					};
+					// What was written so far stays to be read while Onhand waits.
+					if (!waitsForConnection) startOver();
 					const providerDelayMs = providerRetryDelayMs(String((finalError as any)?.message || finalError));
 					const retryDelayMs = connectionLost ? CONNECTION_RETRY_DELAYS_MS[connectionRetries] : providerDelayMs !== null ? providerDelayMs + 1000 : 1500;
 					await publishState({
-						status: connectionLost
+						status: waitsForConnection
+							? "Connection lost — waiting for it to come back..."
+							: connectionLost
 							? "Connection lost — trying again..."
 							: isNoModelReply(finalError) ? "No reply yet — trying again..."
+							: isStalledModelReply(finalError) ? "The answer stopped coming in — trying again..."
 							: retryDelayMs > 5000 ? `Model provider rate limit — retrying in ${Math.ceil(retryDelayMs / 1000)} s...` : "Model provider is busy — retrying...",
 					});
-					await sleepUnlessAborted(retryDelayMs, activeRequest.abortController?.signal);
+					const pausedAt = Date.now();
+					const pauseSignal = activeRequest.abortController?.signal;
+					const [connectionIsBack] = await Promise.all([
+						waitsForConnection ? waitForConnection(pauseSignal) : true,
+						sleepUnlessAborted(retryDelayMs, pauseSignal),
+					]);
 					if (!activeRequest.aborted) {
-					noteModelRetry(activeRequest, finalError, retryDelayMs);
+					// No look was answered, but a model call may be: something on the
+					// way can block the looks, or take longer than they are given. So
+					// the model is asked once more, and that is not waited for again.
+					if (!connectionIsBack) {
+						activeRequest.connectionLastCall = modelCallTiming(activeRequest).calls + 1;
+						activeRequest.replyBeforeLastCall = assistantText;
+					}
+					if (waitsForConnection) startOver();
+					noteModelRetry(activeRequest, finalError, Date.now() - pausedAt);
 					if (connectionLost) activeRequest.connectionRetryStartedAt = Date.now();
 					queueBlankReplyRetry(activeAgent, connectionLost
 						? "The previous model call was cut off by a lost connection. Continue now and answer the user's question."
