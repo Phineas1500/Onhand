@@ -99998,6 +99998,7 @@ function createOnhandBrowserRuntime(host) {
   freeTierAccountHeaderSource = typeof host.getFreeTierAccountHeader === "function" ? host.getFreeTierAccountHeader : null;
   let storePromise = null;
   const deletedSessions = /* @__PURE__ */ new Set();
+  let deletion = Promise.resolve();
   let uiState = null;
   const sidebarHistoryEpoch = crypto.randomUUID();
   let sidebarHistoryRevision = 0;
@@ -100271,8 +100272,15 @@ function createOnhandBrowserRuntime(host) {
   async function saveStore(store2, changed) {
     persistedStateRevision += 1;
     invalidateDueReviewCache();
+    const isDeleted = (session) => deletedSessions.has(session.id);
+    let sessions = changed?.sessions || [];
+    if (sessions.some(isDeleted)) {
+      for (const session of sessions.filter(isDeleted)) delete store2.sessions[session.id];
+      await deletion;
+      sessions = sessions.filter((session) => !isDeleted(session));
+    }
     try {
-      await putSessionRecords(changed?.sessions || []);
+      await putSessionRecords(sessions);
       await deleteSessionRecords(changed?.deletedSessionIds || [], { ...store2.summaries, ...store2.sessions });
       await chrome.storage.local.set({ [STORAGE_KEY]: { settings: store2.settings, currentSessionId: store2.currentSessionId } });
     } catch (error2) {
@@ -100829,8 +100837,10 @@ function createOnhandBrowserRuntime(host) {
   async function replaceCurrentSession(session) {
     const store2 = await loadStore();
     session.updatedAt = nowIso();
-    store2.sessions[session.id] = session;
-    store2.currentSessionId = session.id;
+    if (!deletedSessions.has(session.id)) {
+      store2.sessions[session.id] = session;
+      store2.currentSessionId = session.id;
+    }
     await saveStore(store2, { sessions: [session] });
     return session;
   }
@@ -100848,7 +100858,9 @@ function createOnhandBrowserRuntime(host) {
     host.onSidebarStateChanged?.({ now });
   }
   async function publishState(partial = {}) {
+    const store2 = await loadStore();
     const state2 = await ensureUiState();
+    if (partial.currentSession && partial.currentSession.sessionId !== store2.currentSessionId) return state2;
     uiState = {
       ...state2,
       ...partial,
@@ -105368,6 +105380,11 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
           store2.sessions[currentSession.id] = currentSession;
           store2.currentSessionId = currentSession.id;
         }
+        let ended = () => {
+        };
+        deletion = new Promise((resolve) => {
+          ended = resolve;
+        });
         try {
           await saveStore(store2, { sessions: currentSession ? [currentSession] : [], deletedSessionIds: [targetSessionId] });
         } catch (error2) {
@@ -105382,6 +105399,8 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
           }
           uiState = null;
           throw error2;
+        } finally {
+          ended();
         }
         if (wasCurrentSession) {
           uiState = createEmptyState(currentSession, store2.settings);

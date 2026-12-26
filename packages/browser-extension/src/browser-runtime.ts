@@ -15808,8 +15808,10 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	// older of the two, saved last, would undo what was added to the other.
 	let storePromise: Promise<any> | null = null;
 	// Deleted since the background started. A read that began before that must
-	// not bring one back.
+	// not bring one back, nor a save by an action that was still running on it.
 	const deletedSessions = new Set<string>();
+	// Until this ends, the last of them may still turn out not to be deleted.
+	let deletion: Promise<void> = Promise.resolve();
 	let uiState: any | null = null;
 	// A worker-local epoch prevents a sidebar's cached history from matching a
 	// different runtime after MV3 suspension/restart. Only the most recent input
@@ -16143,8 +16145,16 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		// state may already have changed, even when a subsequent disk write fails.
 		persistedStateRevision += 1;
 		invalidateDueReviewCache();
+		const isDeleted = (session: RuntimeSession) => deletedSessions.has(session.id);
+		let sessions = changed?.sessions || [];
+		if (sessions.some(isDeleted)) {
+			// Before the wait: another deletion would open it as the next session, and wait for itself.
+			for (const session of sessions.filter(isDeleted)) delete store.sessions[session.id];
+			await deletion;
+			sessions = sessions.filter((session) => !isDeleted(session));
+		}
 		try {
-			await putSessionRecords(changed?.sessions || []);
+			await putSessionRecords(sessions);
 			await deleteSessionRecords(changed?.deletedSessionIds || [], { ...store.summaries, ...store.sessions });
 			await chrome.storage.local.set({ [STORAGE_KEY]: { settings: store.settings, currentSessionId: store.currentSessionId } });
 		} catch (error: any) {
@@ -16861,8 +16871,10 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	async function replaceCurrentSession(session: RuntimeSession) {
 		const store = await loadStore();
 		session.updatedAt = nowIso();
-		store.sessions[session.id] = session;
-		store.currentSessionId = session.id;
+		if (!deletedSessions.has(session.id)) {
+			store.sessions[session.id] = session;
+			store.currentSessionId = session.id;
+		}
 		await saveStore(store, { sessions: [session] });
 		return session;
 	}
@@ -16883,7 +16895,10 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	}
 
 	async function publishState(partial: Record<string, unknown> = {}) {
+		const store = await loadStore();
 		const state = await ensureUiState();
+		// From an action that ended after its session was deleted or left: the panel shows another one by now.
+		if (partial.currentSession && (partial.currentSession as any).sessionId !== store.currentSessionId) return state;
 		uiState = {
 			...state,
 			...partial,
@@ -22117,6 +22132,8 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 					store.sessions[currentSession.id] = currentSession;
 					store.currentSessionId = currentSession.id;
 				}
+				let ended = () => {};
+				deletion = new Promise((resolve) => { ended = resolve; });
 				try {
 					await saveStore(store, { sessions: currentSession ? [currentSession] : [], deletedSessionIds: [targetSessionId] });
 				} catch (error) {
@@ -22133,6 +22150,8 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 					}
 					uiState = null;
 					throw error;
+				} finally {
+					ended();
 				}
 				if (wasCurrentSession) {
 					uiState = createEmptyState(currentSession, store.settings);
