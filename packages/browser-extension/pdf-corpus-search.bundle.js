@@ -84746,6 +84746,26 @@ var DEFAULT_MAX_PDF_BYTES = 40 * 1024 * 1024;
 var DEFAULT_CORPUS_SEARCH_TIMEOUT_MS = 3e4;
 var KEPT_TEXT_LIFE_MS = 10 * 60 * 1e3;
 var MAX_KEPT_TEXT_BYTES = 5e6;
+var PAGE_BREAK = "\f";
+var keptTexts = { byHash: /* @__PURE__ */ new Map(), byteLength: 0 };
+function forgetLinkedPdfText() {
+  keptTexts.byHash.clear();
+  keptTexts = { byHash: /* @__PURE__ */ new Map(), byteLength: 0 };
+}
+function keepText(texts, hash, pages) {
+  const bytes = new TextEncoder().encode(pages.map((page) => page.text).join(PAGE_BREAK));
+  if (texts !== keptTexts || texts.byHash.has(hash) || texts.byteLength + bytes.length > MAX_KEPT_TEXT_BYTES) return;
+  texts.byHash.set(hash, bytes);
+  texts.byteLength += bytes.length;
+  setTimeout(() => {
+    texts.byteLength -= texts.byHash.get(hash)?.length || 0;
+    texts.byHash.delete(hash);
+  }, KEPT_TEXT_LIFE_MS);
+}
+function keptPages(texts, hash) {
+  const bytes = texts.byHash.get(hash);
+  return bytes && new TextDecoder().decode(bytes).split(PAGE_BREAK).map((text, index) => ({ pageNumber: index + 1, text }));
+}
 var STOP_WORDS = /* @__PURE__ */ new Set([
   "a",
   "an",
@@ -84953,121 +84973,7 @@ async function readResponseBytes(response, controller, maxPdfBytes) {
   }
   return data;
 }
-var activeReads = /* @__PURE__ */ new Map();
-var downloads = /* @__PURE__ */ new Set();
-var thrownAway = /* @__PURE__ */ new Set();
-var keptTexts = /* @__PURE__ */ new Map();
-var keptBytes = 0;
-var PAGE_BREAK = "\f";
-function dropKeptText(key) {
-  const kept = keptTexts.get(key);
-  if (!kept) return;
-  clearTimeout(kept.dropTimer);
-  keptTexts.delete(key);
-  keptBytes -= kept.bytes.length;
-}
-function keepText(key, pages, version2) {
-  dropKeptText(key);
-  const bytes = new TextEncoder().encode(pages.map((page) => page.text).join(PAGE_BREAK));
-  if (keptBytes + bytes.length > MAX_KEPT_TEXT_BYTES) return;
-  keptBytes += bytes.length;
-  keptTexts.set(key, { bytes, version: version2, dropTimer: setTimeout(() => dropKeptText(key), KEPT_TEXT_LIFE_MS) });
-}
-function keptPages(kept) {
-  return new TextDecoder().decode(kept.bytes).split(PAGE_BREAK).map((text, index) => ({ pageNumber: index + 1, text }));
-}
-function forgetLinkedPdfText() {
-  for (const key of [...keptTexts.keys()]) dropKeptText(key);
-  activeReads.clear();
-}
-function startPdfRead(key, source, search) {
-  const read = { controller: new AbortController(), searches: /* @__PURE__ */ new Set(), version: "", received: false };
-  read.pages = readPdfPagesInTurn(source, search, read, search.privateWindow ? void 0 : key).then((pages) => {
-    if (read.version && activeReads.get(key) === read) keepText(key, pages, read.version);
-    return pages;
-  }).finally(() => {
-    if (activeReads.get(key) === read) activeReads.delete(key);
-  });
-  read.pages.catch(() => {
-  });
-  return read;
-}
-function track(download, ...sets) {
-  const ended = download.then(() => {
-  }, () => {
-  }).then(() => sets.forEach((set) => set.delete(ended)));
-  sets.forEach((set) => set.add(ended));
-}
-var FINAL_FAILURE = /^HTTP (401|404|410)$|size limit$/;
-async function readPdfPagesInTurn(source, search, read, key) {
-  const { signal } = read.controller;
-  for (let refusals = 0; ; refusals += 1) {
-    while (search.refused && thrownAway.size && (refusals > 1 || downloads.size >= search.concurrency)) await Promise.race(downloads);
-    if (signal.aborted) throw signal.reason;
-    const beside = thrownAway.size;
-    const pages = readPdfPages(source, search.fetchTimeoutMs, search.maxPdfBytes, read, key);
-    track(pages, downloads);
-    try {
-      return await pages;
-    } catch (error) {
-      if (read.received || !(beside || thrownAway.size) || FINAL_FAILURE.test(error?.message)) throw error;
-      search.refused = true;
-    }
-  }
-}
-function waitForPdfRead(read, search) {
-  const { signal } = search.controller;
-  let leave = () => {
-  };
-  read.searches.add(search);
-  return new Promise((resolve, reject) => {
-    leave = () => {
-      read.searches.delete(search);
-      if (!read.searches.size) read.controller.abort(signal.reason);
-      reject(signal.reason);
-    };
-    signal.addEventListener("abort", leave, { once: true });
-    read.pages.then(resolve, reject);
-  }).finally(() => signal.removeEventListener("abort", leave));
-}
-async function linkedPdfPages(source, search) {
-  const key = source.url.replace(/#.*$/, "");
-  if (search.privateWindow) return await waitForPdfRead(startPdfRead(key, source, search), search);
-  const shared = activeReads.get(key);
-  if (!shared) {
-    const read = startPdfRead(key, source, search);
-    activeReads.set(key, read);
-    return await waitForPdfRead(read, search);
-  }
-  try {
-    return await waitForPdfRead(shared, search);
-  } catch (error) {
-    if (search.controller.signal.aborted) throw error;
-    return await linkedPdfPages(source, search);
-  }
-}
-var SIGNATURE_PARAMETER = /^[?&](x-(amz|goog)-(algorithm|credential|date|expires|security-token|signature|signedheaders)|awsaccesskeyid|googleaccessid|key-pair-id|expires|signature)=/i;
-function fileVersion({ headers, url }) {
-  const [etag, modified, length] = ["etag", "last-modified", "content-length"].map((name) => headers.get(name) || "");
-  const address = url.replace(/[?&][^&]*/g, (parameter) => SIGNATURE_PARAMETER.test(parameter) ? "" : parameter);
-  return etag || modified && length ? `${address} ${etag} ${modified} ${length}` : "";
-}
-async function finishDownload(response, controller, maxPdfBytes, endsAt) {
-  const timer = setTimeout(() => controller.abort(), endsAt - Date.now());
-  let byteLength = 0;
-  await response.body?.pipeTo(new WritableStream({
-    write(chunk) {
-      byteLength += chunk.byteLength;
-      if (byteLength > maxPdfBytes) throw pdfSizeLimitError();
-    }
-  })).catch(() => {
-  });
-  clearTimeout(timer);
-}
-function hasPdfEnd(data) {
-  return new TextDecoder("latin1").decode(data.subarray(-1024)).includes("%%EOF");
-}
-async function readPdfPages(source, fetchTimeoutMs, maxPdfBytes, read, key) {
+async function readPdfPages(source, fetchTimeoutMs, maxPdfBytes, corpusController, corpusDeadlineAt = 0, texts) {
   const controller = new AbortController();
   let timeoutTriggered = false;
   let corpusDeadlineTriggered = false;
@@ -85082,18 +84988,18 @@ async function readPdfPages(source, fetchTimeoutMs, maxPdfBytes, read, key) {
   };
   const abortForCorpusDeadline = () => {
     corpusDeadlineTriggered = true;
-    controller.abort(corpusSignal.reason || new Error("PDF corpus search deadline exceeded"));
+    controller.abort(corpusSignal?.reason || new Error("PDF corpus search deadline exceeded"));
     void destroyLoadingTask();
   };
-  const corpusSignal = read.controller.signal;
+  const corpusSignal = corpusController?.signal;
   const enforceCorpusDeadline = () => {
-    for (const search of read.searches) {
-      if (Date.now() >= search.deadlineAt) search.controller.abort(new Error("PDF corpus search deadline exceeded"));
+    if (corpusDeadlineAt > 0 && Date.now() >= corpusDeadlineAt && !corpusSignal?.aborted) {
+      corpusController?.abort(new Error("PDF corpus search deadline exceeded"));
     }
-    if (corpusSignal.aborted) throw new Error("PDF corpus search deadline exceeded");
+    if (corpusSignal?.aborted) throw new Error("PDF corpus search deadline exceeded");
   };
-  corpusSignal.addEventListener("abort", abortForCorpusDeadline, { once: true });
-  const fetchEndsAt = Date.now() + fetchTimeoutMs;
+  if (corpusSignal?.aborted) abortForCorpusDeadline();
+  else corpusSignal?.addEventListener("abort", abortForCorpusDeadline, { once: true });
   const timeoutId = setTimeout(
     () => {
       timeoutTriggered = true;
@@ -85104,18 +85010,12 @@ async function readPdfPages(source, fetchTimeoutMs, maxPdfBytes, read, key) {
   try {
     const response = await fetch(source.url, { credentials: "omit", signal: controller.signal });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const version2 = fileVersion(response);
-    const kept = key && keptTexts.get(key);
-    if (version2 && kept && kept.version === version2) {
-      const searchEndsAt = Math.max(...Array.from(read.searches, (search) => search.deadlineAt));
-      track(finishDownload(response, controller, maxPdfBytes, Math.min(fetchEndsAt, searchEndsAt)), downloads, thrownAway);
-      return keptPages(kept);
-    }
     const data = await readResponseBytes(response, controller, maxPdfBytes);
-    read.received = true;
     clearTimeout(timeoutId);
+    const hash = texts ? new Uint8Array(await crypto.subtle.digest("SHA-256", data)).join() : "";
     enforceCorpusDeadline();
-    if (hasPdfEnd(data)) read.version = version2;
+    const kept = texts && keptPages(texts, hash);
+    if (kept) return kept;
     loadingTask = __webpack_exports__getDocument({ data });
     const document2 = await loadingTask.promise;
     enforceCorpusDeadline();
@@ -85133,14 +85033,15 @@ async function readPdfPages(source, fetchTimeoutMs, maxPdfBytes, read, key) {
         page.cleanup();
       }
     }
+    if (texts) keepText(texts, hash, pages);
     return pages;
   } catch (error) {
     if (timeoutTriggered) throw new Error(`PDF fetch timed out after ${fetchTimeoutMs}ms`);
-    if (corpusDeadlineTriggered || corpusSignal.aborted) throw new Error("PDF corpus search deadline exceeded");
+    if (corpusDeadlineTriggered || corpusSignal?.aborted) throw new Error("PDF corpus search deadline exceeded");
     throw error;
   } finally {
     clearTimeout(timeoutId);
-    corpusSignal.removeEventListener("abort", abortForCorpusDeadline);
+    corpusSignal?.removeEventListener("abort", abortForCorpusDeadline);
     await destroyLoadingTask();
   }
 }
@@ -85163,24 +85064,14 @@ async function searchPdfCorpus(options) {
   const fetchTimeoutMs = Math.max(100, Math.min(6e4, Number(options.fetchTimeoutMs) || DEFAULT_PDF_FETCH_TIMEOUT_MS));
   const maxPdfBytes = Math.max(1024, Math.min(DEFAULT_MAX_PDF_BYTES, Number(options.maxPdfBytes) || DEFAULT_MAX_PDF_BYTES));
   const overallTimeoutMs = Number(options.overallTimeoutMs) > 0 ? Math.max(100, Math.min(12e4, Number(options.overallTimeoutMs))) : DEFAULT_CORPUS_SEARCH_TIMEOUT_MS;
+  const texts = options.privateWindow ? void 0 : keptTexts;
   const corpusController = new AbortController();
-  const search = {
-    controller: corpusController,
-    deadlineAt: Date.now() + overallTimeoutMs,
-    fetchTimeoutMs,
-    maxPdfBytes,
-    privateWindow: options.privateWindow === true,
-    concurrency: Math.max(1, Math.min(4, Number(options.concurrency) || 2)),
-    refused: false
-  };
+  const corpusDeadlineAt = Date.now() + overallTimeoutMs;
   let deadlineExceeded = false;
-  let deadlineId;
-  const deadline = new Promise((passed) => {
-    deadlineId = setTimeout(() => {
-      corpusController.abort(new Error("PDF corpus search deadline exceeded"));
-      passed();
-    }, overallTimeoutMs);
-  });
+  const deadlineId = setTimeout(() => {
+    deadlineExceeded = true;
+    corpusController.abort(new Error("PDF corpus search deadline exceeded"));
+  }, overallTimeoutMs);
   let cursor = 0;
   let searchedSourceCount = 0;
   const worker = async () => {
@@ -85188,19 +85079,18 @@ async function searchPdfCorpus(options) {
       const source = sources[cursor++];
       searchedSourceCount += 1;
       try {
-        readable.push({ ...source, pages: await linkedPdfPages(source, search) });
+        readable.push({ ...source, pages: await readPdfPages(source, fetchTimeoutMs, maxPdfBytes, corpusController, corpusDeadlineAt, texts) });
       } catch (error) {
         failures.push({ ...source, error: compactText(error?.message || error, 300) });
       }
     }
   };
   try {
-    await Promise.all(Array.from({ length: search.concurrency }, worker));
-    deadlineExceeded = corpusController.signal.aborted;
-    if (search.refused) await Promise.race([Promise.all(thrownAway), deadline]);
+    await Promise.all(Array.from({ length: Math.max(1, Math.min(4, Number(options.concurrency) || 2)) }, worker));
   } finally {
     clearTimeout(deadlineId);
   }
+  deadlineExceeded = deadlineExceeded || corpusController.signal.aborted;
   return {
     searchedSourceCount,
     readableSourceCount: readable.length,

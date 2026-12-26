@@ -84,7 +84,8 @@ await measure(sources, largestRequest, "rank", 8);
 // Exercise the whole local search with PDF.js. Only the network is stubbed.
 const originalFetch = globalThis.fetch;
 try {
-	globalThis.fetch = async () => new Response(data, { headers: { etag: '"1"' } });
+	// The comment makes each a file of its own: the same bytes are parsed once.
+	globalThis.fetch = async (url) => new Response(new Blob([data, `% ${url}\n`]));
 	await measure(sources, slots, "parse + rank");
 	await measure(sources, slots, "second question");
 } finally {

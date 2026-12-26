@@ -12,12 +12,43 @@ const DEFAULT_MAX_PDF_BYTES = 40 * 1024 * 1024;
 const DEFAULT_CORPUS_SEARCH_TIMEOUT_MS = 30000;
 
 // One question can search the same linked PDFs twice, and the next question about
-// the page searches them again. Their text stays in memory for ten minutes, and is
-// used when the server or the browser's cache answers with the same version of the
-// file. The download carries no sign-in, so the text is what anyone with the link
-// can read.
+// the page searches them again. Every file is downloaded each time, but its text
+// stays in memory for ten minutes, under the hash of the file: the same bytes are
+// not parsed again, and any other file is.
 const KEPT_TEXT_LIFE_MS = 10 * 60 * 1000;
 const MAX_KEPT_TEXT_BYTES = 5_000_000;
+// Between two pages. compactText leaves none of these in a page.
+const PAGE_BREAK = "\f";
+type KeptTexts = { byHash: Map<string, Uint8Array>; byteLength: number };
+let keptTexts: KeptTexts = { byHash: new Map(), byteLength: 0 };
+
+// A file that is being read right now is not kept either: its search still holds
+// the old texts.
+export function forgetLinkedPdfText() {
+	keptTexts.byHash.clear();
+	keptTexts = { byHash: new Map(), byteLength: 0 };
+}
+
+function keepText(texts: KeptTexts, hash: string, pages: PdfCorpusPage[]) {
+	// Bytes, not strings: one for most characters, where a string takes two for
+	// all of a page with a single bullet or curly quote in it.
+	const bytes = new TextEncoder().encode(pages.map((page) => page.text).join(PAGE_BREAK));
+	// Nothing makes room for new text. A page whose PDFs do not all fit would
+	// push out the first ones just before the next question asks for them.
+	if (texts !== keptTexts || texts.byHash.has(hash) || texts.byteLength + bytes.length > MAX_KEPT_TEXT_BYTES) return;
+	texts.byHash.set(hash, bytes);
+	texts.byteLength += bytes.length;
+	setTimeout(() => {
+		// Not bytes.length: this timer would hold on to text that was forgotten.
+		texts.byteLength -= texts.byHash.get(hash)?.length || 0;
+		texts.byHash.delete(hash);
+	}, KEPT_TEXT_LIFE_MS);
+}
+
+function keptPages(texts: KeptTexts, hash: string): PdfCorpusPage[] | undefined {
+	const bytes = texts.byHash.get(hash);
+	return bytes && new TextDecoder().decode(bytes).split(PAGE_BREAK).map((text, index) => ({ pageNumber: index + 1, text }));
+}
 
 const STOP_WORDS = new Set([
 	"a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "how", "in", "into", "is", "it", "of", "on", "or", "that", "the", "their", "this", "to", "using", "what", "when", "with",
@@ -239,162 +270,14 @@ async function readResponseBytes(response: Response, controller: AbortController
 	return data;
 }
 
-type CorpusSearch = { controller: AbortController; deadlineAt: number; fetchTimeoutMs: number; maxPdfBytes: number; privateWindow: boolean; concurrency: number; refused: boolean };
-// One download, and the searches waiting for it.
-type PdfRead = { controller: AbortController; searches: Set<CorpusSearch>; version: string; received: boolean; pages: Promise<PdfCorpusPage[]> };
-type KeptText = { bytes: Uint8Array; version: string; dropTimer: ReturnType<typeof setTimeout> };
-
-const activeReads = new Map<string, PdfRead>();
-// Files being asked for or read, and downloads that are thrown away; then only those.
-const downloads = new Set<Promise<void>>();
-const thrownAway = new Set<Promise<void>>();
-const keptTexts = new Map<string, KeptText>();
-let keptBytes = 0;
-// Between two pages. compactText leaves none of these in a page.
-const PAGE_BREAK = "\f";
-
-function dropKeptText(key: string) {
-	const kept = keptTexts.get(key);
-	if (!kept) return;
-	clearTimeout(kept.dropTimer);
-	keptTexts.delete(key);
-	keptBytes -= kept.bytes.length;
-}
-
-function keepText(key: string, pages: PdfCorpusPage[], version: string) {
-	dropKeptText(key);
-	// Bytes, not strings: one for most characters, where a string takes two for
-	// all of a page with a single bullet or curly quote in it.
-	const bytes = new TextEncoder().encode(pages.map((page) => page.text).join(PAGE_BREAK));
-	// Nothing makes room for new text. A page whose PDFs do not all fit would
-	// push out the first ones just before the next question asks for them.
-	if (keptBytes + bytes.length > MAX_KEPT_TEXT_BYTES) return;
-	keptBytes += bytes.length;
-	keptTexts.set(key, { bytes, version, dropTimer: setTimeout(() => dropKeptText(key), KEPT_TEXT_LIFE_MS) });
-}
-
-function keptPages(kept: KeptText): PdfCorpusPage[] {
-	return new TextDecoder().decode(kept.bytes).split(PAGE_BREAK).map((text, index) => ({ pageNumber: index + 1, text }));
-}
-
-export function forgetLinkedPdfText() {
-	for (const key of [...keptTexts.keys()]) dropKeptText(key);
-	// What is being read right now is not kept either.
-	activeReads.clear();
-}
-
-function startPdfRead(key: string, source: PdfCorpusSource, search: CorpusSearch) {
-	const read = { controller: new AbortController(), searches: new Set(), version: "", received: false } as PdfRead;
-	read.pages = readPdfPagesInTurn(source, search, read, search.privateWindow ? undefined : key).then((pages) => {
-		if (read.version && activeReads.get(key) === read) keepText(key, pages, read.version);
-		return pages;
-	}).finally(() => {
-		if (activeReads.get(key) === read) activeReads.delete(key);
-	});
-	// Every search may have left by the time it fails.
-	read.pages.catch(() => {});
-	return read;
-}
-
-function track(download: Promise<unknown>, ...sets: Set<Promise<void>>[]) {
-	const ended = download.then(() => {}, () => {}).then(() => sets.forEach((set) => set.delete(ended)));
-	sets.forEach((set) => set.add(ended));
-}
-
-// Whatever else is running, these fail again.
-const FINAL_FAILURE = /^HTTP (401|404|410)$|size limit$/;
-
-// Some sites refuse a file while several others download, or after many requests
-// at once, and downloads that are thrown away come on top of what a search reads.
-// After such a refusal the search has no more running at a time than if it had to
-// read every file, and asks for that one again; the last time when none is thrown
-// away any more.
-async function readPdfPagesInTurn(source: PdfCorpusSource, search: CorpusSearch, read: PdfRead, key?: string) {
-	const { signal } = read.controller;
-	for (let refusals = 0; ; refusals += 1) {
-		while (search.refused && thrownAway.size && (refusals > 1 || downloads.size >= search.concurrency)) await Promise.race(downloads);
-		if (signal.aborted) throw signal.reason;
-		const beside = thrownAway.size;
-		const pages = readPdfPages(source, search.fetchTimeoutMs, search.maxPdfBytes, read, key);
-		track(pages, downloads);
-		try {
-			return await pages;
-		} catch (error: any) {
-			if (read.received || !(beside || thrownAway.size) || FINAL_FAILURE.test(error?.message)) throw error;
-			search.refused = true;
-		}
-	}
-}
-
-// A search that runs out of time leaves; the download stops with the last one.
-function waitForPdfRead(read: PdfRead, search: CorpusSearch) {
-	const { signal } = search.controller;
-	let leave = () => {};
-	read.searches.add(search);
-	return new Promise<PdfCorpusPage[]>((resolve, reject) => {
-		leave = () => {
-			read.searches.delete(search);
-			if (!read.searches.size) read.controller.abort(signal.reason);
-			reject(signal.reason);
-		};
-		signal.addEventListener("abort", leave, { once: true });
-		read.pages.then(resolve, reject);
-	}).finally(() => signal.removeEventListener("abort", leave));
-}
-
-async function linkedPdfPages(source: PdfCorpusSource, search: CorpusSearch): Promise<PdfCorpusPage[]> {
-	const key = source.url.replace(/#.*$/, "");
-	// Text from a private window stays out of the memory all windows share.
-	if (search.privateWindow) return await waitForPdfRead(startPdfRead(key, source, search), search);
-	const shared = activeReads.get(key);
-	if (!shared) {
-		const read = startPdfRead(key, source, search);
-		activeReads.set(key, read);
-		return await waitForPdfRead(read, search);
-	}
-	try {
-		return await waitForPdfRead(shared, search);
-	} catch (error) {
-		// The other search's download failed, perhaps on a connection that is back.
-		if (search.controller.signal.aborted) throw error;
-		return await linkedPdfPages(source, search);
-	}
-}
-
-// Storage sites (Amazon, Google, CloudFront) sign a link anew for every redirect.
-const SIGNATURE_PARAMETER = /^[?&](x-(amz|goog)-(algorithm|credential|date|expires|security-token|signature|signedheaders)|awsaccesskeyid|googleaccessid|key-pair-id|expires|signature)=/i;
-
-// What tells one version of a file from the next, or nothing if the server
-// does not say enough. Such a file is read every time. An ETag belongs to one
-// address, so where a redirect led counts too, except for its signature.
-function fileVersion({ headers, url }: Response) {
-	const [etag, modified, length] = ["etag", "last-modified", "content-length"].map((name) => headers.get(name) || "");
-	const address = url.replace(/[?&][^&]*/g, (parameter) => SIGNATURE_PARAMETER.test(parameter) ? "" : parameter);
-	return etag || (modified && length) ? `${address} ${etag} ${modified} ${length}` : "";
-}
-
-// Lets the download of a file whose text is kept come to its end, but no later
-// than it would have ended if the search had read it. Stopping it would close the
-// connection, which the next file can use, and leave a part of the file in the
-// browser's cache, which some sites complete with the end of a newer version.
-async function finishDownload(response: Response, controller: AbortController, maxPdfBytes: number, endsAt: number) {
-	const timer = setTimeout(() => controller.abort(), endsAt - Date.now());
-	let byteLength = 0;
-	await response.body?.pipeTo(new WritableStream<Uint8Array>({
-		write(chunk) {
-			byteLength += chunk.byteLength;
-			if (byteLength > maxPdfBytes) throw pdfSizeLimitError();
-		},
-	})).catch(() => {});
-	clearTimeout(timer);
-}
-
-// A connection closed early can leave a file that PDF.js still opens in part.
-function hasPdfEnd(data: Uint8Array) {
-	return new TextDecoder("latin1").decode(data.subarray(-1024)).includes("%%EOF");
-}
-
-async function readPdfPages(source: PdfCorpusSource, fetchTimeoutMs: number, maxPdfBytes: number, read: PdfRead, key?: string) {
+async function readPdfPages(
+	source: PdfCorpusSource,
+	fetchTimeoutMs: number,
+	maxPdfBytes: number,
+	corpusController?: AbortController,
+	corpusDeadlineAt = 0,
+	texts?: KeptTexts,
+) {
 	// Corpus candidates are normally public course/paper PDFs. Cross-origin
 	// credentialed fetches from an extension worker are rejected by many servers
 	// that otherwise serve the PDF, so keep the batch path credential-free. An
@@ -413,18 +296,18 @@ async function readPdfPages(source: PdfCorpusSource, fetchTimeoutMs: number, max
 	};
 	const abortForCorpusDeadline = () => {
 		corpusDeadlineTriggered = true;
-		controller.abort(corpusSignal.reason || new Error("PDF corpus search deadline exceeded"));
+		controller.abort(corpusSignal?.reason || new Error("PDF corpus search deadline exceeded"));
 		void destroyLoadingTask();
 	};
-	const corpusSignal = read.controller.signal;
+	const corpusSignal = corpusController?.signal;
 	const enforceCorpusDeadline = () => {
-		for (const search of read.searches) {
-			if (Date.now() >= search.deadlineAt) search.controller.abort(new Error("PDF corpus search deadline exceeded"));
+		if (corpusDeadlineAt > 0 && Date.now() >= corpusDeadlineAt && !corpusSignal?.aborted) {
+			corpusController?.abort(new Error("PDF corpus search deadline exceeded"));
 		}
-		if (corpusSignal.aborted) throw new Error("PDF corpus search deadline exceeded");
+		if (corpusSignal?.aborted) throw new Error("PDF corpus search deadline exceeded");
 	};
-	corpusSignal.addEventListener("abort", abortForCorpusDeadline, { once: true });
-	const fetchEndsAt = Date.now() + fetchTimeoutMs;
+	if (corpusSignal?.aborted) abortForCorpusDeadline();
+	else corpusSignal?.addEventListener("abort", abortForCorpusDeadline, { once: true });
 	const timeoutId = setTimeout(
 		() => {
 			timeoutTriggered = true;
@@ -435,18 +318,12 @@ async function readPdfPages(source: PdfCorpusSource, fetchTimeoutMs: number, max
 	try {
 		const response = await fetch(source.url, { credentials: "omit", signal: controller.signal });
 		if (!response.ok) throw new Error(`HTTP ${response.status}`);
-		const version = fileVersion(response);
-		const kept = key && keptTexts.get(key);
-		if (version && kept && kept.version === version) {
-			const searchEndsAt = Math.max(...Array.from(read.searches, (search) => search.deadlineAt));
-			track(finishDownload(response, controller, maxPdfBytes, Math.min(fetchEndsAt, searchEndsAt)), downloads, thrownAway);
-			return keptPages(kept);
-		}
 		const data = await readResponseBytes(response, controller, maxPdfBytes);
-		read.received = true;
 		clearTimeout(timeoutId);
+		const hash = texts ? new Uint8Array(await crypto.subtle.digest("SHA-256", data)).join() : "";
 		enforceCorpusDeadline();
-		if (hasPdfEnd(data)) read.version = version;
+		const kept = texts && keptPages(texts, hash);
+		if (kept) return kept;
 		// The corpus path extracts text only. Supplying browser font/CMap URLs makes
 		// PDF.js's display-layer fetch helper read `document.baseURI`, which does not
 		// exist in an MV3 service worker. Embedded text extraction works without
@@ -468,14 +345,15 @@ async function readPdfPages(source: PdfCorpusSource, fetchTimeoutMs: number, max
 				page.cleanup();
 			}
 		}
+		if (texts) keepText(texts, hash, pages);
 		return pages;
 	} catch (error) {
 		if (timeoutTriggered) throw new Error(`PDF fetch timed out after ${fetchTimeoutMs}ms`);
-		if (corpusDeadlineTriggered || corpusSignal.aborted) throw new Error("PDF corpus search deadline exceeded");
+		if (corpusDeadlineTriggered || corpusSignal?.aborted) throw new Error("PDF corpus search deadline exceeded");
 		throw error;
 	} finally {
 		clearTimeout(timeoutId);
-		corpusSignal.removeEventListener("abort", abortForCorpusDeadline);
+		corpusSignal?.removeEventListener("abort", abortForCorpusDeadline);
 		await destroyLoadingTask();
 	}
 }
@@ -511,24 +389,15 @@ export async function searchPdfCorpus(options: {
 	const overallTimeoutMs = Number(options.overallTimeoutMs) > 0
 		? Math.max(100, Math.min(120000, Number(options.overallTimeoutMs)))
 		: DEFAULT_CORPUS_SEARCH_TIMEOUT_MS;
+	// Text from a private window stays out of the memory all windows share.
+	const texts = options.privateWindow ? undefined : keptTexts;
 	const corpusController = new AbortController();
-	const search: CorpusSearch = {
-		controller: corpusController,
-		deadlineAt: Date.now() + overallTimeoutMs,
-		fetchTimeoutMs,
-		maxPdfBytes,
-		privateWindow: options.privateWindow === true,
-		concurrency: Math.max(1, Math.min(4, Number(options.concurrency) || 2)),
-		refused: false,
-	};
+	const corpusDeadlineAt = Date.now() + overallTimeoutMs;
 	let deadlineExceeded = false;
-	let deadlineId: ReturnType<typeof setTimeout> | undefined;
-	const deadline = new Promise<void>((passed) => {
-		deadlineId = setTimeout(() => {
+	const deadlineId = setTimeout(() => {
+			deadlineExceeded = true;
 			corpusController.abort(new Error("PDF corpus search deadline exceeded"));
-			passed();
 		}, overallTimeoutMs);
-	});
 	let cursor = 0;
 	let searchedSourceCount = 0;
 	const worker = async () => {
@@ -536,20 +405,18 @@ export async function searchPdfCorpus(options: {
 			const source = sources[cursor++];
 			searchedSourceCount += 1;
 			try {
-				readable.push({ ...source, pages: await linkedPdfPages(source, search) });
+				readable.push({ ...source, pages: await readPdfPages(source, fetchTimeoutMs, maxPdfBytes, corpusController, corpusDeadlineAt, texts) });
 			} catch (error: any) {
 				failures.push({ ...source, error: compactText(error?.message || error, 300) });
 			}
 		}
 	};
 	try {
-		await Promise.all(Array.from({ length: search.concurrency }, worker));
-		deadlineExceeded = corpusController.signal.aborted;
-		// Such a site would refuse the PDF that is opened next, too.
-		if (search.refused) await Promise.race([Promise.all(thrownAway), deadline]);
+		await Promise.all(Array.from({ length: Math.max(1, Math.min(4, Number(options.concurrency) || 2)) }, worker));
 	} finally {
 		clearTimeout(deadlineId);
 	}
+	deadlineExceeded = deadlineExceeded || corpusController.signal.aborted;
 	return {
 		searchedSourceCount,
 		readableSourceCount: readable.length,
