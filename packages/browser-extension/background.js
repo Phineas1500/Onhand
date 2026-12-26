@@ -5858,7 +5858,7 @@ const createPageToolkit = (options = {}) => {
 			style.id = styleId;
 			(document.head || document.documentElement).appendChild(style);
 		}
-		style.textContent = `
+		const css = `
 			${annotationFontFaces()}
 
 			/* Palette is scoped to Onhand nodes only so we never leak into the host page. */
@@ -6170,6 +6170,10 @@ const createPageToolkit = (options = {}) => {
 			  font-style: italic !important;
 			}
 		`;
+		// Each write makes the browser lay out the whole page again. A sheet that
+		// the page's security policy refused, or that a script emptied or switched
+		// off, still has its text.
+		if (style.textContent !== css || !style.sheet?.cssRules.length || style.sheet.disabled) style.textContent = css;
 		syncAnnotationThemeAttributes();
 	};
 
