@@ -46,10 +46,10 @@ async function openPanel({ renderSidebar, createState }) {
 		await sleep(panel.reading + 5);
 	};
 	// Words arrive every 20 ms for `ms`; returns how often the panel asked.
-	panel.stream = async (ms) => {
+	panel.stream = async (ms, textAt = (n) => `w${n}`) => {
 		panel.asked.length = 0;
 		for (let at = 0, n = 1; at < ms; at += 20, n += 1) {
-			panel.write(`w${n}`);
+			panel.write(textAt(n));
 			await sleep(20);
 		}
 		return panel.asked.length;
@@ -80,11 +80,11 @@ async function assertTextFlows(helpers) {
 
 async function assertLongConversationsRest(helpers) {
 	const panel = await openPanel(helpers);
-	// 60 ms for each refresh: it may take a fifth of the time.
+	// 60 ms for each refresh: it may take a tenth of the time.
 	panel.reading = 60;
 	await panel.afterPoll();
 	const some = await panel.stream(6000);
-	assert.ok(some >= 17 && some <= 21, `a refresh of 60 ms comes every 300 ms (${some} in 6 s)`);
+	assert.ok(some >= 8 && some <= 11, `a refresh of 60 ms comes every 600 ms (${some} in 6 s)`);
 	// 200 ms: the rest would outlast a poll, so the polls are all there is.
 	panel.reading = 200;
 	await panel.afterPoll();
@@ -114,33 +114,122 @@ async function assertChangesDuringARefreshAreNotLost(helpers) {
 	panel.window.close();
 }
 
-// A changed answer is drawn as new elements, so a reader who has hold of it
-// keeps it until the next poll, as before.
-async function assertReaderKeepsHoldOfTheAnswer(helpers) {
+// A reader who clicked in the answer, or selected words in it, keeps the focus
+// and the words, and the text goes on in small steps all the same.
+async function assertTextFlowsUnderTheReadersHands(helpers) {
 	const panel = await openPanel(helpers);
 	const { window, shadow } = panel;
-	const held = async (what, take, letGo) => {
-		await panel.afterPoll();
-		take();
-		const node = panel.answer();
-		const asked = await panel.stream(700);
-		assert.equal(asked, 0, `${what}: no refresh but the poll's`);
-		assert.equal(panel.answer(), node, `${what}: the answer keeps its elements`);
-		letGo();
-		await panel.afterPoll();
-		assert.ok(await panel.stream(700) >= 5, `${what}: text flows again afterwards`);
-	};
-	await held("focus in the answer", () => shadow.querySelector("[data-onhand-turn-id='streaming'] summary").focus(), () => shadow.activeElement?.blur());
-	// jsdom has no selection inside a shadow root.
-	let selected = null;
-	shadow.getSelection = () => ({ isCollapsed: !selected, anchorNode: selected, focusNode: selected });
-	await held("text selected in the answer", () => { selected = panel.answer().firstChild; }, () => { selected = null; });
-	await held("a button held down", () => { panel.pressed = true; }, () => { panel.pressed = false; });
-	// Text selected in an earlier answer, which is not drawn again, stops nothing.
+	const story = (n) => `The pool is warm.\n\nThe water${" rises".repeat(n)}`;
+	panel.write(story(1));
 	await panel.afterPoll();
-	selected = shadow.querySelector("[data-onhand-turn-id='turn-1'] .onhand-response");
-	assert.ok(await panel.stream(700) >= 5);
+	const summary = shadow.querySelector("[data-onhand-turn-id='streaming'] summary");
+	summary.focus();
+	const [warm, water] = [...panel.answer().querySelectorAll("p")].map((paragraph) => paragraph.firstChild);
+	const pick = (from, start, to, end) => {
+		const range = window.document.createRange();
+		range.setStart(from, start);
+		range.setEnd(to, end);
+		return range;
+	};
+	const picked = [pick(warm, 4, warm, 8), pick(water, 4, water, water.length), pick(warm, 12, water, 9)];
+	const words = picked.map(String);
+	// jsdom has no selection inside a shadow root.
+	shadow.getSelection = () => ({ isCollapsed: false, anchorNode: water, focusNode: water });
+	const asked = await panel.stream(3000, story);
+	assert.ok(asked >= 25 && asked <= 38, `3 s of text is shown in steps of about 80 ms (${asked})`);
+	assert.equal(shadow.activeElement, summary, "the focus stays");
+	assert.deepEqual(picked.map(String), words, "selected words stay selected: in a finished paragraph, up to the end of the growing one, and across both");
+
+	// Only while a button is held down does new text wait for the next poll.
+	await panel.afterPoll();
+	panel.pressed = true;
+	const node = panel.answer();
+	assert.equal(await panel.stream(700), 0, "a button held down: no refresh but the poll's");
+	assert.equal(panel.answer(), node);
+	panel.pressed = false;
+	await panel.afterPoll();
+	assert.ok(await panel.stream(700) >= 5, "text flows again afterwards");
 	window.close();
+}
+
+// What an answer can hold, cut off at every point while it is written.
+const ANSWER = [
+	"## What the page says", "First **bold words**, *light words*, `code()` and [a link](https://example.org/a?b=1&c=2). [[cite:one]]",
+	"- a point with \\(a_1^2\\)\n- **another** point [[cite:two]]\n- a third", "| Pool | Oxygen |\n| --- | --- |\n| shallow | $x_1$ |\n| deep | much [[cite:one]] |",
+	"```js\nif (a < b) return \"|x|\";\n```", "1. one\n2. two", "> a quoted line", "$$\\frac{a}{b} = 1$$", "The last words, once more from the first source. [[cite:one,two]]",
+].join("\n\n");
+
+// The answer being written grows in place: at every step it reads exactly like
+// one drawn in one go, and what was there already keeps its elements.
+async function assertTheAnswerGrowsInPlace(helpers) {
+	const panel = await openPanel(helpers);
+	const whole = await openPanel(helpers);
+	const { state, shadow } = panel;
+	const action = (id) => ({ key: `highlight:${id}`, type: "annotation", annotationId: id, title: "Tide pools", url: "https://example.test/", citationText: `The passage called ${id}.` });
+	const refresh = (which) => which.window.__onhandSidebarTestHooks.requestState();
+	const turn = (which) => which.shadow.querySelector("[data-onhand-turn-id='streaming']");
+	const step = async (text) => {
+		state.messages[1].text = text;
+		await refresh(panel);
+		// Another turn in its place first, so that this one is drawn from nothing.
+		Object.assign(whole.state, structuredClone(state), { activeRequestId: "other", currentTurnId: "other", messages: [{ id: "user:other", text: "Other" }] });
+		await refresh(whole);
+		Object.assign(whole.state, structuredClone(state));
+		await refresh(whole);
+		assert.equal(turn(panel).outerHTML, turn(whole).outerHTML, `the answer after ${JSON.stringify(text.slice(-30))}`);
+	};
+	state.pageActions = [action("one"), action("two")];
+	await step("");
+	const kept = { answer: turn(panel), log: turn(panel).querySelector(".onhand-progress > summary"), sources: turn(panel).querySelector(".onhand-source-summary") };
+	kept.log.focus();
+	let added = 0;
+	new panel.window.MutationObserver((list) => {
+		for (const { addedNodes } of list) for (const node of addedNodes) added += node.nodeType === 1 ? 1 + node.querySelectorAll("*").length : 0;
+	}).observe(shadow.getElementById("messages"), { subtree: true, childList: true });
+	for (let end = 5; end < ANSWER.length; end += 5) await step(ANSWER.slice(0, end));
+	await step(ANSWER);
+	const chips = [...turn(panel).querySelectorAll(".onhand-cite")];
+	assert.ok(chips.length >= 5);
+	const elements = turn(panel).querySelectorAll("*").length;
+	assert.ok(added < elements * 5, `${added} elements were made for an answer of ${elements}, in ${Math.ceil(ANSWER.length / 5)} steps`);
+	await step(`${ANSWER} And`);
+	assert.deepEqual([...turn(panel).querySelectorAll(".onhand-cite")], chips, "a source button that is there can be pressed while text arrives");
+	for (const [name, node] of Object.entries(kept)) assert.ok(turn(panel).contains(node), `${name} keeps its element`);
+	assert.equal(shadow.activeElement, kept.log, "the focus stays");
+
+	// The connection dropped: the text is taken back and written again.
+	await step("");
+	await step("Once **more");
+	await step("Once **more** [[cite:two]]");
+	// Complete, but not in the saved turns yet, and then one of them.
+	const paragraph = turn(panel).querySelector(".onhand-response > p");
+	state.answeredRequestId = "streaming";
+	state.messages[1].pending = false;
+	await step("Once **more** [[cite:two]] and done.");
+	assert.equal(turn(panel).querySelector(".onhand-response > p"), paragraph);
+	state.turns = [...state.turns, { id: "streaming", userPrompt: "Continue", reply: "Once **more** [[cite:two]] and done.", activities: [], pageActions: state.pageActions, createdAt: state.messages[0].createdAt }];
+	Object.assign(state, { activeRequestId: null, messages: [], pageActions: [] });
+	for (const which of [panel, whole]) { Object.assign(which.state, structuredClone(state)); await refresh(which); }
+	assert.equal(turn(panel).outerHTML, turn(whole).outerHTML);
+	assert.equal(turn(panel).querySelector(".onhand-response > p"), paragraph, "a complete answer keeps its elements too");
+
+	// The next answer. A press on its step log does its work once, however often
+	// the text has grown.
+	Object.assign(state, { activeRequestId: "next", currentTurnId: "next", messages: [{ id: "user:next", text: "And then?" }, { id: "assistant:next", text: "", pending: true }] });
+	await refresh(panel);
+	const log = shadow.querySelector("[data-onhand-turn-id='next'] .onhand-progress");
+	for (const open of [false, true, false]) {
+		for (const word of ["More ", "and ", "more. "]) {
+			state.messages[1].text += word;
+			await refresh(panel);
+		}
+		log.querySelector("summary").click();
+		assert.equal(log.open, open);
+	}
+	await refresh(panel);
+	assert.equal(shadow.querySelector("[data-onhand-turn-id='next'] .onhand-progress"), log);
+	assert.equal(log.open, false, "a step log the reader closed stays closed");
+	for (const which of [panel, whole]) which.window.close();
 }
 
 async function assertHiddenAndClosedPanelsStayQuiet(helpers) {
@@ -164,7 +253,8 @@ export async function runSidebarStateChangeRegressions(helpers) {
 	await assertTextFlows(helpers);
 	await assertLongConversationsRest(helpers);
 	await assertChangesDuringARefreshAreNotLost(helpers);
-	await assertReaderKeepsHoldOfTheAnswer(helpers);
+	await assertTextFlowsUnderTheReadersHands(helpers);
+	await assertTheAnswerGrowsInPlace(helpers);
 	await assertHiddenAndClosedPanelsStayQuiet(helpers);
 	console.log("Panel hears of changes: text in steps of about 80 ms, slow refreshes at the pace of the poll, urgent changes at once, nothing while idle");
 }

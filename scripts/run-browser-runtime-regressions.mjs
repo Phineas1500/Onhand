@@ -7,7 +7,7 @@ import { runVoiceTranscriptRegressions } from "./lib/voice-transcript-regression
 import { runSessionPageActionRestoreRegressions } from "./lib/session-page-action-restore-regressions.mjs";
 import { runPdfViewerTabRegressions } from "./lib/pdf-viewer-tab-regressions.mjs";
 import { runSkipIdleTimeRegressions } from "./lib/skip-idle-time-regressions.mjs";
-import { runTabWakeRegressions } from "./lib/tab-wake-regressions.mjs";
+import { runSleepingTabReuseRegressions, runTabWakeRegressions } from "./lib/tab-wake-regressions.mjs";
 import { runWelcomeOpenRegressions } from "./lib/welcome-open-regressions.mjs";
 import { runFeatureUsageRegressions } from "./lib/feature-usage-regressions.mjs";
 import { runDiagnosticsDeliveryRegressions } from "./lib/diagnostics-delivery-regressions.mjs";
@@ -22,12 +22,15 @@ import { runHighlightRefusalRegressions } from "./lib/highlight-refusal-regressi
 import { runStalledTurnRegressions } from "./lib/stalled-turn-regressions.mjs";
 import { runTurnLengthRegressions } from "./lib/turn-length-regressions.mjs";
 import { runModelCallTimingRegressions } from "./lib/model-call-timing-regressions.mjs";
+import { runLostConnectionRegressions } from "./lib/lost-connection-regressions.mjs";
 import { runFreeUploadRegressions } from "./lib/free-upload-regressions.mjs";
 import { runStaleHighlightRegressions } from "./lib/stale-highlight-regressions.mjs";
 import { runChangedPageRegressions } from "./lib/changed-page-regressions.mjs";
 import { runMissedQuoteRegressions } from "./lib/missed-quote-regressions.mjs";
 import { runMissingMarkRegressions } from "./lib/missing-mark-regressions.mjs";
+import { runLinkedPdfRegressions } from "./lib/linked-pdf-regressions.mjs";
 import { runRepeatedTextWorkRegressions } from "./lib/repeated-text-work-regressions.mjs";
+import { runGoogleDocsReadRegressions } from "./lib/google-docs-read-regressions.mjs";
 import assert from "node:assert/strict";
 import { getModels } from "@earendil-works/pi-ai/compat";
 import { startFixtureServer } from "./serve-browser-runtime-fixture.mjs";
@@ -4347,6 +4350,8 @@ async function assertPdfViewerFrameWaitsHaveTimeoutFallback() {
 		corpusTabCommandEnd >= 0 && corpusSearchStart > corpusTabCommandEnd,
 		"linked-PDF fetch, parse, and ranking must run after the tab-command timeout scope ends",
 	);
+	assert.match(corpusCommandCase, /privateWindow: tab\.incognito === true/, "text from a private window is not kept for later questions");
+	assert.match(background, /runtime\.deleteSession\([\s\S]{0,300}forgetLinkedPdfText\(\);[\s\S]{0,40}sendResponse/, "deleting a session drops the kept text of linked PDFs");
 	for (const [toolName, commandName] of [
 		["browser_list_tabs", "list_tabs"],
 		["browser_activate_tab", "activate_tab"],
@@ -4680,7 +4685,7 @@ async function assertConstitutionPromptContract() {
 	);
 	assert.match(
 		runtimeSourceForHighlightPolicy,
-		/transientProviderRetry = true;[\s\S]{0,1200}queueBlankReplyRetry/,
+		/transientProviderRetry = true;[\s\S]{0,2200}queueBlankReplyRetry/,
 		"transient provider failures should retry once before the raw error becomes the visible reply",
 	);
 	assert.match(
@@ -5361,7 +5366,7 @@ async function assertConstitutionPromptContract() {
 			assert.equal(isConnectionErrorForTest(null), false);
 			assert.match(
 				runtimeSourceForHighlightPolicy,
-				/connectionRetries < CONNECTION_RETRY_DELAYS_MS\.length && !lastConnectionRetryHung[\s\S]{0,900}activeRequest\.connectionRetryCount = connectionRetries \+ 1;[\s\S]{0,1400}Connection lost — trying again\.\.\.[\s\S]{0,500}activeRequest\.connectionRetryStartedAt = Date\.now\(\);\s+queueBlankReplyRetry/,
+				/connectionRetries < CONNECTION_RETRY_DELAYS_MS\.length && !lastConnectionRetryHung[\s\S]{0,900}activeRequest\.connectionRetryCount = connectionRetries \+ 1;[\s\S]{0,1400}Connection lost — trying again\.\.\.[\s\S]{0,1600}activeRequest\.connectionRetryStartedAt = Date\.now\(\);\s+queueBlankReplyRetry/,
 				"a dropped connection is tried again, twice at most, before the reader sees an error",
 			);
 			assert.match(
@@ -16363,7 +16368,9 @@ async function main() {
 	await assertLiveInterruptionWorkerRouting();
 	await assertManagedLiveRevisions();
 	await assertLiveTranscriptPersistence();
+	await runSleepingTabReuseRegressions();
 	await runPdfViewerTabRegressions();
+	await runLinkedPdfRegressions();
 	await runSkipIdleTimeRegressions();
 	await runTabWakeRegressions();
 	await runWelcomeOpenRegressions();
@@ -16376,12 +16383,14 @@ async function main() {
 	await runHighlightRefusalRegressions({ installChromeStorageStub });
 	await runTurnLengthRegressions({ installChromeStorageStub });
 	await runModelCallTimingRegressions({ installChromeStorageStub });
+	await runLostConnectionRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
 	await runStalledTurnRegressions({ installChromeStorageStub });
 	await runStaleHighlightRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion, getStoredStore });
 	await runChangedPageRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion, getStoredStore });
 	await runMissedQuoteRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
 	await runMissingMarkRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
 	await runRepeatedTextWorkRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
+	await runGoogleDocsReadRegressions({ installChromeStorageStub });
 	await assertPreparationCanBeStoppedWithoutLateContinuation();
 	await assertColdSubmissionAndSessionTransitionsAreExclusive();
 	await assertStorageFailuresDoNotWedgeRequests();

@@ -5,7 +5,7 @@
 	const SIDEBAR_WIDTH = 420;
 	const POLL_INTERVAL_MS = 900;
 	const STATE_CHANGE_GAP_MS = 80;
-	const STATE_CHANGE_REST_FACTOR = 4;
+	const STATE_CHANGE_REST_FACTOR = 9;
 	const ACTION_ACTIVATION_DEDUP_MS = 900;
 	const PAGE_OPEN_CLASS = "onhand-extension-sidebar-open";
 	const PAGE_STYLE_ID = "onhand-extension-sidebar-layout";
@@ -250,7 +250,9 @@
 	let messageTurnCache = [];
 	let messageRenderContext = "";
 	let lastEmptyMessagesMarkup = null;
-	let lastMessagesInput = "";
+	let lastMessagesInput = [];
+	// Each turn's content as text, kept until the background sends the turns again.
+	let turnSignatures = new WeakMap();
 	let messageRenderCount = 0;
 	let lastReplyMarkup = "";
 	const sourceDisclosureOpenKeys = new Set();
@@ -3683,7 +3685,7 @@
 	// The background says when what the panel shows has changed, and the panel
 	// asks for its state then instead of at its next poll. Every state it gets is
 	// drawn in full, which takes milliseconds in a short conversation and far
-	// longer in a long one or on a slow computer, so the panel then rests for four
+	// longer in a long one or on a slow computer, so the panel then rests for nine
 	// times as long as that took. Where the rest is longer than the time between
 	// two polls, the polls are all there is, as before. An urgent change
 	// (onSidebarStateChanged in browser-runtime.ts) does not wait for the rest.
@@ -3699,7 +3701,7 @@
 		if (!stateChangeWaiting || nextStateChangeReadAt === Infinity) return;
 		clearTimeout(stateChangeTimer);
 		stateChangeTimer = setTimeout(() => {
-			if (document.hidden || readerHasHoldOfAnswer()) return;
+			if (document.hidden || readerIsPressing()) return;
 			startPolling();
 			void requestState();
 		}, stateChangeUrgent ? 0 : Math.max(0, nextStateChangeReadAt - performance.now()));
@@ -3711,17 +3713,11 @@
 		scheduleStateChangeRead();
 	}
 
-	// An answer being written is drawn as new elements each time it changes, so a
-	// button being pressed in it, its focus and its selected text are lost. A
-	// reader who has hold of one keeps it until the next poll, as before.
-	function readerHasHoldOfAnswer() {
-		if (!currentState?.activeRequestId) return false;
-		if (host.matches(":active")) return true;
-		const answer = messageTurnCache.at(-1)?.node;
-		if (!answer) return false;
-		if (answer.contains(shadow.activeElement)) return true;
-		const selection = shadow.getSelection?.() || document.getSelection();
-		return Boolean(selection && !selection.isCollapsed && (answer.contains(selection.anchorNode) || answer.contains(selection.focusNode)));
+	// growInto keeps what stays the same in an answer being written, with the focus
+	// and the selected words in it. But new text can move what the reader is about
+	// to let go of, so while the mouse button is down it waits for the next poll.
+	function readerIsPressing() {
+		return Boolean(currentState?.activeRequestId) && host.matches(":active");
 	}
 
 	function getSessionDraftKey(state) {
@@ -4409,6 +4405,12 @@
 		throw new Error("Only image and text-based attachments are supported in the sidebar right now.");
 	}
 
+	// The other steps of an answer show themselves. A lost connection shows
+	// nothing, so what the runtime says about it goes where the reader looks.
+	function connectionLostStatus(state) {
+		return /^Connection lost/.test(state?.status || "") ? state.status : "";
+	}
+
 	function deriveCurrentTurn(state) {
 		const currentTurnId = state?.currentTurnId || state?.activeRequestId;
 		if (!currentTurnId) return null;
@@ -4430,6 +4432,7 @@
 			// Not in the saved turns yet: no buttons that look it up there.
 			unrecorded: true,
 			revising: Boolean(assistantMessage?.revising),
+			connectionLost: connectionLostStatus(state),
 			error: Boolean(assistantMessage?.error),
 			createdAt: userMessage?.createdAt || assistantMessage?.createdAt || new Date().toISOString(),
 		};
@@ -6286,6 +6289,7 @@
 
 	function buildProgressSummary(turn, tools, actions) {
 		const running = tools.find((activity) => activity?.state === "running");
+		if (turn?.pending && turn.connectionLost) return turn.connectionLost;
 		if (turn?.pending) return running ? `Working · ${trimProgressLabel(running.label || running.toolName)}` : "Working";
 		const parts = [turn?.interrupted ? "Interrupted" : turn?.error ? "Failed" : "Done"];
 		if (tools.length) parts.push(pluralize(tools.length, "step"));
@@ -7038,13 +7042,52 @@
 			);
 		}
 
+	function turnSignature(turn) {
+		let signature = turnSignatures.get(turn);
+		if (!signature) turnSignatures.set(turn, signature = JSON.stringify(turn));
+		return signature;
+	}
+
+	// Turns the nodes of the answer being written into `next`, its new drawing, and
+	// returns the one that is shown. Whatever is the same stays: a button being
+	// pressed, the focus, selected words, and the layout of all the text above.
+	function growInto(node, next) {
+		if (node.nodeType === Node.TEXT_NODE && next.nodeType === Node.TEXT_NODE) {
+			let same = 0;
+			while (same < node.length && node.data[same] === next.data[same]) same += 1;
+			if (same < node.length || same < next.length) node.replaceData(same, node.length - same, next.data.slice(same));
+			return node;
+		}
+		// A complete answer differs from a pending one in a class.
+		if (node.nodeName === next.nodeName && node.className !== next.className) node.className = next.className;
+		if (!node.cloneNode(false).isEqualNode(next.cloneNode(false))) {
+			node.replaceWith(next);
+			return next;
+		}
+		const shown = [...node.childNodes];
+		const wanted = [...next.childNodes];
+		// What stands after the text (the cursor, the sources) is the same most times.
+		let after = null;
+		while (shown.length && wanted.length && shown.at(-1).isEqualNode(wanted.at(-1))) {
+			after = shown.pop();
+			wanted.pop();
+		}
+		for (const [index, child] of wanted.entries()) {
+			if (index >= shown.length) node.insertBefore(child, after);
+			else if (!shown[index].isEqualNode(child)) growInto(shown[index], child);
+		}
+		for (const child of shown.slice(wanted.length)) child.remove();
+		return node;
+	}
+
 	function renderMessages(turns, annotationCount = 0) {
 		// Chrome messages are cloned: compare content, not object identity.
 		const context = JSON.stringify([getStateSessionPath(currentState), Boolean(katexModule)]);
 		// The empty state's starter questions depend on the page.
 		const starterKind = turns.length ? "" : starterPageKind(currentState);
-		const input = JSON.stringify([context, turns, Boolean(annotationCount), progressExpanded, [...sourceDisclosureOpenKeys], starterKind]);
-		if (input === lastMessagesInput) return;
+		const items = turns.filter(Boolean);
+		const input = [JSON.stringify([context, Boolean(annotationCount), progressExpanded, [...sourceDisclosureOpenKeys], starterKind]), ...items.map(turnSignature)];
+		if (input.length === lastMessagesInput.length && input.every((part, index) => part === lastMessagesInput[index])) return;
 		lastMessagesInput = input;
 		messageRenderCount += 1;
 		if (context !== messageRenderContext) {
@@ -7053,7 +7096,6 @@
 			lastEmptyMessagesMarkup = null;
 			messageRenderContext = context;
 		}
-		const items = (Array.isArray(turns) ? turns : []).filter(Boolean);
 		if (!items.length) {
 			const markup = annotationCount ? "" : `
 				<div class="onhand-empty">
@@ -7085,7 +7127,7 @@
 		const nextCache = [];
 		let inserted = false;
 		for (const [index, turn] of items.entries()) {
-			const signature = JSON.stringify(turn);
+			const signature = turnSignature(turn);
 			const cached = messageTurnCache[index];
 			const currentGroupIds = new Set();
 			for (const action of Array.isArray(turn.pageActions) ? turn.pageActions : []) {
@@ -7109,14 +7151,17 @@
 				const template = document.createElement("template");
 				template.innerHTML = markup;
 				const replacement = template.content.firstElementChild;
-				if (node) node.replaceWith(replacement);
-				else messagesEl.appendChild(replacement);
-				node = replacement;
-				bindProgressToggles(node);
-				bindSourceDisclosures(node);
+				bindProgressToggles(replacement);
+				bindSourceDisclosures(replacement);
+				if (node && cached.growingId === turn.id) node = growInto(node, replacement);
+				else {
+					if (node) node.replaceWith(replacement);
+					else messagesEl.appendChild(replacement);
+					node = replacement;
+				}
 				inserted = true;
 			}
-			nextCache.push({ signature, markup, node, cacheable: !duplicateIds, numbers: numbering.added, nextNumber: numbering.nextNumber });
+			nextCache.push({ signature, markup, node, growingId: turn.pending || turn.unrecorded ? turn.id : null, cacheable: !duplicateIds, numbers: numbering.added, nextNumber: numbering.nextNumber });
 		}
 		for (const entry of messageTurnCache.slice(items.length)) entry.node.remove();
 		messageTurnCache = nextCache;
@@ -7504,12 +7549,12 @@
 		sendButton.classList.toggle("stop-button", activeRequest);
 		sendButton.title = activeRequest ? "Stop current Onhand response" : "Ask Onhand";
 		sendButton.setAttribute("aria-label", activeRequest ? "Stop current Onhand response" : "Ask Onhand");
-		sendButton.innerHTML = activeRequest ? (stoppingRequest ? "Stopping..." : "Stop") : 'Ask <span class="kbd">&#8617;</span>';
+		drawMarkup(sendButton, activeRequest ? (stoppingRequest ? "Stopping..." : "Stop") : 'Ask <span class="kbd">&#8617;</span>');
 		attachButton.disabled = activeRequest || sending || changingSession;
 		fileInput.disabled = activeRequest || sending || changingSession;
 		refocusQuickAskComposerAfterRender();
 		helper.textContent = activeRequest
-			? liveVoice ? liveVoice.snapshot().delegation === "responses" ? "Speak or type a correction · Stop ends Voice" : "Speak or type a correction · Enter sends · Stop cancels" : "Onhand is responding · press Stop to cancel"
+			? liveVoice ? liveVoice.snapshot().delegation === "responses" ? "Speak or type a correction · Stop ends Voice" : "Speak or type a correction · Enter sends · Stop cancels" : `${connectionLostStatus(state) || "Onhand is responding"} · press Stop to cancel`
 			: realtimeConnected
 				? liveVoice ? "Live · speak naturally, or type here" : "voice is live · speak then pause, or type here"
 			: composerIdleHint();
@@ -7549,8 +7594,10 @@
 			stateRequestsInFlight -= 1;
 		}
 		if (!open || sequence !== stateRequestSequence) return;
+		if (!response?.historyUnchanged) turnSignatures = new WeakMap();
 		if (response?.ok && response.historyUnchanged) {
-			if (!historyBase || response.historyRevision !== historyBase.revision ||
+			const added = response.lastMessage;
+			if (!historyBase || (added ? historyBase.messages.at(-1)?.id !== added.id : response.historyRevision !== historyBase.revision) ||
 				getStateSessionPath(response.state) !== historyBase.sessionPath) {
 				sidebarHistory = null;
 				if (getStateSessionPath(response.state) !== getStateSessionPath(lastAcceptedSidebarState)) lastAcceptedSidebarState = null;
@@ -7559,7 +7606,8 @@
 				if (!forceFull) return await requestState({ poll, afterSessionChange, forceFull: true });
 				response = { ok: false, error: "Onhand could not refresh this conversation. Please reopen the side panel." };
 			} else {
-				response.state = { ...response.state, turns: historyBase.turns, messages: historyBase.messages };
+				const messages = added ? [...historyBase.messages.slice(0, -1), added] : historyBase.messages;
+				response.state = { ...response.state, turns: historyBase.turns, messages };
 			}
 		}
 		if (!response?.ok) {

@@ -9,6 +9,7 @@ import { runSidebarWebSearchRegressions } from "./lib/sidebar-web-search-regress
 import { runSidebarReviewRegressions } from "./lib/onhand-review-regressions.mjs";
 import { runLiveSidebarRegressions } from "./lib/sidebar-live-regressions.mjs";
 import { runSidebarStateChangeRegressions } from "./lib/sidebar-state-change-regressions.mjs";
+import { runLostConnectionPanelRegressions } from "./lib/lost-connection-regressions.mjs";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { JSDOM } from "jsdom";
@@ -2749,7 +2750,10 @@ async function assertActiveComposerButtonStopsCurrentRequest() {
 	assert.match(helper.textContent, /press Stop to cancel/);
 
 	composer.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+	assert.equal(sendButton.textContent, "Stopping...", "the button says that the press was heard");
+	assert.equal(sendButton.disabled, true);
 	await waitForSidebarTick(dom);
+	assert.match(sendButton.textContent, /^Ask/);
 
 	assert.equal(
 		runtimeMessages.some((message) => message?.type === "sidebar:stop"),
@@ -3020,6 +3024,7 @@ await runSidebarHistoryRegressions({ renderSidebar, createState });
 await runSidebarAnswerFeedbackRegressions({ renderSidebar, createState });
 await runSidebarWebSearchRegressions({ renderSidebar, createState });
 await runSidebarStateChangeRegressions({ renderSidebar, createState });
+await runLostConnectionPanelRegressions({ renderSidebar, createState });
 await assertNativePanelAnnouncesOpened();
 await assertProgressDistinguishesNewAndReusedSources();
 await assertFinishedStepLogCollapses();

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import vm from "node:vm";
 import { JSDOM } from "jsdom";
 import { scholarPdfHtml } from "./serve-browser-runtime-fixture.mjs";
+import { runGoogleDocsMarkRegressions } from "./lib/google-docs-mark-regressions.mjs";
 
 const PROJECT_ROOT = process.cwd();
 const GOOGLE_DOCS_FIXTURE_ID = "onhand-fixture-doc-id";
@@ -3092,14 +3093,16 @@ async function loadGoogleDocsBackgroundExportHelpers(fetchImpl) {
 		"buildGoogleDocsTextExportUrl",
 		"buildGoogleDocsPdfExportUrl",
 		"googleDocsTextExportUnsupportedPayload",
+		"googleDocsExportParagraphs",
 		"googleDocsTextExportPayloadFromText",
 		"googleDocsCaptureStatePayload",
 		"googleDocsVisibleTextPayloadFromExport",
 		"googleDocsViewportHeadingsPayloadFromExport",
 		"extractGoogleDocsTextExportForTab",
+		"noteGoogleDocsTextDigest",
 	];
 	const declarations = await Promise.all(functionNames.map((functionName) => loadBackgroundFunction(functionName)));
-	return new Function("fetch", `${declarations.join("\n")}\nreturn { ${functionNames.join(", ")} };`)(fetchImpl);
+	return new Function("fetch", `const googleDocsTextDigests = new Map();\n${declarations.join("\n")}\nreturn { ${functionNames.join(", ")} };`)(fetchImpl);
 }
 
 async function assertGoogleDocsBackgroundExportReadsText() {
@@ -4207,6 +4210,49 @@ async function assertFuzzyMatchingWorksOutsideLatinScript() {
 	assert.equal(afterEmoji.matchedText, "for readers: the café’s naïve résumé policy", "a match after an emoji covers exactly its own words");
 	dom.window.close();
 	console.log("Fuzzy matching outside Latin script and positions after an emoji passed");
+}
+
+// The browser lays out the whole page again after each write of a style sheet,
+// and every mark, found or not, used to write Onhand's again.
+async function assertMarksWriteTheirStyleSheetOnlyWhereItIsNotWhole() {
+	const words = ["one", "two", "three", "four", "five", "six", "seven", "eight"];
+	const { dom, toolkit } = await createToolkit(`<!doctype html><html><head></head><body>${words.map((word) => `<p>This is passage ${word} of the page.</p>`).join("")}</body></html>`);
+	const { document, HTMLStyleElement, Node } = dom.window;
+	const { get, set } = Object.getOwnPropertyDescriptor(Node.prototype, "textContent");
+	let writes = 0;
+	Object.defineProperty(HTMLStyleElement.prototype, "textContent", { configurable: true, get, set(value) { writes += 1; set.call(this, value); } });
+	const sheet = () => document.getElementById("onhand-browser-annotation-style");
+	const mark = async (toolkitNow = toolkit) => {
+		writes = 0;
+		await toolkitNow.highlightText(`This is passage ${words.shift()} of the page.`);
+		return writes;
+	};
+	assert.equal(await mark(), 1, "the first mark brings the sheet");
+	const whole = { text: sheet().textContent, rules: sheet().sheet.cssRules.length };
+	assert.ok(whole.rules > 20);
+	assert.equal(await mark(), 0, "the next one finds it there");
+	await assert.rejects(() => toolkit.highlightText("Words that the page does not hold."), /No visible text matched/);
+	assert.equal(writes, 0, "and so does a quote that is not on the page");
+
+	// Whatever else happened to the sheet, the next mark puts it right.
+	for (const [what, change] of Object.entries({
+		"taken out of the page": () => sheet().remove(),
+		"emptied": () => set.call(sheet(), ""),
+		"with other text, as from an older version of the extension": () => set.call(sheet(), whole.text.replace(/!important/g, "")),
+		"with its rules taken out one by one, its text still there": () => { while (sheet().sheet.cssRules.length) sheet().sheet.deleteRule(0); },
+		"switched off": () => { sheet().sheet.disabled = true; },
+	})) {
+		change();
+		assert.equal(await mark(), 1, what);
+		assert.deepEqual({ text: sheet().textContent, rules: sheet().sheet.cssRules.length }, whole, what);
+	}
+
+	// The theme is an attribute of each mark, not part of the sheet.
+	const factory = dom.window.eval(`(${await loadPageToolkitFactory()})`);
+	assert.equal(await mark(factory({ theme: "dark" })), 0);
+	assert.deepEqual(Array.from(document.querySelectorAll('[data-onhand-highlight-kind="inline"]'), (element) => element.getAttribute("data-onhand-theme")), Array(8).fill("dark"));
+	dom.window.close();
+	console.log("Marks write their style sheet only where it is not whole passed");
 }
 
 async function createToolkit(html, toolkitOptions = {}) {
@@ -8183,6 +8229,7 @@ async function main() {
 	await assertExtractContentUsesDebuggerFrameReadableFallback();
 	await assertTextbookHighlightPrefersBodyFrameOverSearchUi();
 	await assertGoogleDocsHighlightUsesPdfViewerHandoff();
+	await runGoogleDocsMarkRegressions();
 	await assertGoogleDocsSelectionUsesTextEventClipboardFallback();
 
 	await assertHighlight({
@@ -8284,6 +8331,7 @@ async function main() {
 	await assertLooseTextOutsideProseContainersHighlights();
 	await assertStrayEditableCaptionsHighlightByBlock();
 	await assertFuzzyMatchingWorksOutsideLatinScript();
+	await assertMarksWriteTheirStyleSheetOnlyWhereItIsNotWhole();
 	await assertChangedPageSaysWhatItStillHolds();
 	await assertNotesShowTheirTitle();
 	await assertNoteTextCannotBendNoteMarkup();
