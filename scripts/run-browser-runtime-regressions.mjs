@@ -7,7 +7,7 @@ import { runVoiceTranscriptRegressions } from "./lib/voice-transcript-regression
 import { runSessionPageActionRestoreRegressions } from "./lib/session-page-action-restore-regressions.mjs";
 import { runPdfViewerTabRegressions } from "./lib/pdf-viewer-tab-regressions.mjs";
 import { runSkipIdleTimeRegressions } from "./lib/skip-idle-time-regressions.mjs";
-import { runTabWakeRegressions } from "./lib/tab-wake-regressions.mjs";
+import { runSleepingTabReuseRegressions, runTabWakeRegressions } from "./lib/tab-wake-regressions.mjs";
 import { runWelcomeOpenRegressions } from "./lib/welcome-open-regressions.mjs";
 import { runFeatureUsageRegressions } from "./lib/feature-usage-regressions.mjs";
 import { runDiagnosticsDeliveryRegressions } from "./lib/diagnostics-delivery-regressions.mjs";
@@ -16002,6 +16002,7 @@ async function main() {
 	await assertLiveInterruptionWorkerRouting();
 	await assertManagedLiveRevisions();
 	await assertLiveTranscriptPersistence();
+	await runSleepingTabReuseRegressions();
 	await runPdfViewerTabRegressions();
 	await runSkipIdleTimeRegressions();
 	await runTabWakeRegressions();
