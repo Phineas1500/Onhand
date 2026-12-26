@@ -468,7 +468,7 @@ async function main() {
 	if (!result.ok) process.exitCode = 1;
 }
 
-main().catch((error) => {
+await main().catch((error) => {
 	console.error(error?.message || String(error));
 	process.exitCode = 1;
 });

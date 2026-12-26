@@ -583,7 +583,7 @@ async function main() {
 	console.log("Page toolkit sweep: PASS");
 }
 
-main().catch((error) => {
+await main().catch((error) => {
 	console.error(`page-toolkit-sweep: ${error?.message || error}`);
 	process.exitCode = 1;
 });

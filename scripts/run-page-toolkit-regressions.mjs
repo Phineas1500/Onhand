@@ -8343,7 +8343,7 @@ async function main() {
 	console.log("Page toolkit regressions: PASS");
 }
 
-main()
+await main()
 	.then(() => {
 		// JSDOM windows created with pretendToBeVisual keep an animation-frame
 		// clock alive, so the process can idle long after the last test (the
