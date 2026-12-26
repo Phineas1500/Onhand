@@ -85010,7 +85010,7 @@ async function readPdfPagesInTurn(source, search, read, key) {
     try {
       return await pages;
     } catch (error) {
-      if (refusals > 1 || read.received || !(beside || thrownAway.size) || FINAL_FAILURE.test(error?.message)) throw error;
+      if (read.received || !(beside || thrownAway.size) || FINAL_FAILURE.test(error?.message)) throw error;
       search.refused = true;
     }
   }

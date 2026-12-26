@@ -223,11 +223,13 @@ export async function runLinkedPdfRegressions() {
 			for (const [name, refusal] of Object.entries(refusals)) {
 				// A new connection takes longer, so one request can overtake another.
 				const site = siteWithLimit(`${name}-${limit}`, limit, refusal, { arrives: (_, asked) => asked % 3 * 100 });
-				// The last file sends no version, so it is read every time.
-				versions.set(site.at(-1).url, {});
+				// One file sends no version, so it is read every time.
+				versions.set(site[4].url, {});
 				for (const question of ["first", "second", "third"]) {
+					const before = requests.length;
 					const answered = await search(site, "entropy surprise", { concurrency: 3 });
 					assert.equal(answered.readableSourceCount, 9, `${question} question, ${name} beyond ${limit} downloads`);
+					assert.ok(requests.length - before <= 9 + 3, `${requests.length - before} requests: after a refusal the site gets no more at a time than it takes`);
 					// Cut off after the headers, a file whose text is known was not refused.
 					if (name !== "cut") assert.ok(requests.every(({ thrownAway }) => thrownAway !== "started"), "a PDF opened next is not refused either");
 				}
@@ -245,14 +247,14 @@ export async function runLinkedPdfRegressions() {
 			await wait(2000);
 		}
 		// A site can count the requests in a time instead: eight here, and one more
-		// every 150 ms.
+		// every 340 ms, which is as fast as a search without kept text asks.
 		let left = 8;
 		let counted = Date.now();
 		const paced = siteWithLimit("paced", 99, null, { count: 12 });
 		for (const { url } of paced) {
 			const answer = files.get(url);
 			files.set(url, (request) => {
-				left = Math.min(8, left + (Date.now() - counted) / 150);
+				left = Math.min(8, left + (Date.now() - counted) / 340);
 				counted = Date.now();
 				if (left < 1) return refusals["too-many"]();
 				left -= 1;
@@ -268,10 +270,15 @@ export async function runLinkedPdfRegressions() {
 		await search(withLong, "entropy", { concurrency: 3 });
 		const besideLong = await search(withLong, "entropy", { concurrency: 3, overallTimeoutMs: 8000 });
 		assert.deepEqual([besideLong.readableSourceCount, besideLong.deadlineExceeded], [9, false]);
+		// Not even one that another search left running, beyond the deadline.
+		await search([withLong[0]], "entropy");
+		const startedAt = Date.now();
+		assert.equal((await search(withLong.slice(1), "entropy", { concurrency: 3, overallTimeoutMs: 6000 })).readableSourceCount, 8);
+		assert.ok(Date.now() - startedAt < 6100, `${Date.now() - startedAt} ms`);
 		await wait(10000);
 		// Nobody waits for a file that is not there, too large or no PDF, and one
 		// refused for good is asked for three times.
-		const site = siteWithLimit("open", 99);
+		const site = siteWithLimit("open", 99, null, { lasts: (index) => index ? 1000 : 3000 });
 		await search(site, "entropy");
 		const links = {
 			"not-there": [() => new Response("", { status: 404 }), 1],
@@ -282,10 +289,10 @@ export async function runLinkedPdfRegressions() {
 		for (const [name, [answer, asks]] of Object.entries(links)) {
 			const link = serve(name, answer, {});
 			const [asked, before] = [Date.now(), requests.length];
-			assert.equal((await search([...site, link], "entropy")).readableSourceCount, 9);
+			assert.equal((await search([...site.slice(0, 4), link, ...site.slice(4)], "entropy")).readableSourceCount, 9);
 			assert.equal(requests.slice(before).filter(({ url }) => url === link.url).length, asks, name);
 			assert.equal(Date.now() - asked > 900, asks > 1, `${name}: ${Date.now() - asked} ms`);
-			await wait(2000);
+			await wait(4000);
 		}
 		// Whoever waits to ask again leaves at the deadline and asks for nothing more.
 		const slow = siteWithLimit("slow", 4, refusals.busy);
