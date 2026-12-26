@@ -650,6 +650,14 @@ const ONHAND_FREE_VISUAL_IMAGE_SMALL_BASE64_CHARS = 180000;
 const ONHAND_FREE_VISUAL_IMAGE_MAX_EDGE_PX = 1440;
 const ONHAND_FREE_VISUAL_IMAGE_EDGE_STEPS = [1440, 1200, 960];
 const ONHAND_FREE_VISUAL_IMAGE_QUALITY_STEPS = [0.76, 0.66, 0.56];
+// The other providers get every pixel, in a smaller file. A file up to this size is not worth the work.
+const MODEL_IMAGE_SMALL_BASE64_CHARS = 600000;
+const MODEL_IMAGE_JPEG_QUALITY = 0.9;
+// Claude scales a picture to 2,576 px or less itself, and refuses one of over 10 MB. OpenRouter
+// may send it by way of Bedrock, which refuses one of over 5 MB.
+const CLAUDE_IMAGE_MAX_EDGE_PX = 3000;
+const CLAUDE_IMAGE_MAX_BASE64_CHARS = 10000000;
+const CLAUDE_ROUTED_IMAGE_MAX_BASE64_CHARS = 5000000;
 // The hosted workers/free-tier proxy is injected only into packaged store builds
 // (npm run package:chrome), so tracked source and the tracked bundle never carry
 // it. Other builds leave Onhand Free unconfigured unless a profile sets the
@@ -9329,7 +9337,81 @@ async function compressImageDataUrlForFreeTier(dataUrl: string) {
 	}
 }
 
-async function compressFreeTierVisualImageBlock(block: any, compressDataUrl = compressImageDataUrlForFreeTier) {
+// JPEG stores colours at half the resolution. Thin coloured lines and small coloured text lose
+// theirs that way, and the text also its shape. True when that shows: when in one tile of 64 x 16
+// pixels, about a word, 12 pixels are off by more than 96 in red, green and blue together.
+// In photos, scans and black print hardly any is. The context holds the picture.
+async function jpegLosesColors(context: any, width: number, height: number, blob: Blob) {
+	const jpeg = await createImageBitmap(blob);
+	context.globalCompositeOperation = "difference";
+	context.drawImage(jpeg, 0, 0);
+	context.globalCompositeOperation = "source-over";
+	jpeg.close();
+	const { data } = context.getImageData(0, 0, width, height);
+	const columns = Math.ceil(width / 64);
+	const changed = new Uint16Array(columns * Math.ceil(height / 16));
+	for (let pixel = 0; pixel < width * height; pixel += 1) {
+		if (data[pixel * 4] + data[pixel * 4 + 1] + data[pixel * 4 + 2] <= 96) continue;
+		const tile = Math.floor(pixel / width / 16) * columns + Math.floor((pixel % width) / 64);
+		changed[tile] += 1;
+		if (changed[tile] === 12) return true;
+	}
+	return false;
+}
+
+// The same picture in a smaller file: a large PNG as a JPEG with every pixel. A picture that is a
+// JPEG already changes only when it is over the provider's limits. Everything else stays as it is.
+async function shrinkImageDataUrl(dataUrl: string, maxEdge = Infinity, maxChars = Infinity) {
+	const png = /^data:image\/png;/i.test(dataUrl);
+	if (!png && !(Number.isFinite(maxEdge) && /^data:image\/jpe?g;/i.test(dataUrl))) return dataUrl;
+	const size = dataUrlBase64Length(dataUrl);
+	if (size <= MODEL_IMAGE_SMALL_BASE64_CHARS) return dataUrl;
+	const image = await loadImageForFreeTierCompression(dataUrl);
+	try {
+		const dimensions = scaledImageDimensions(image?.width, image?.height, maxEdge);
+		if (!dimensions || (!png && dimensions.width === image.width && size <= maxChars)) return dataUrl;
+		const { width, height } = dimensions;
+		const canvas = new OffscreenCanvas(width, height);
+		const context: any = canvas.getContext("2d", { willReadFrequently: true });
+		const putOnWhite = () => {
+			context.globalCompositeOperation = "destination-over";
+			context.fillStyle = "#fff";
+			context.fillRect(0, 0, width, height);
+			context.globalCompositeOperation = "source-over";
+		};
+		const chars = (blob: Blob) => (blob.size * 4) / 3;
+		context.drawImage(image, 0, 0, width, height);
+		const jpeg = await canvas.convertToBlob({ type: "image/jpeg", quality: MODEL_IMAGE_JPEG_QUALITY });
+		if (size <= maxChars && chars(jpeg) > (png ? size / 2 : size)) return dataUrl;
+		// See-through pixels are black in a JPEG. Compared with white they count as lost as well.
+		if (png) putOnWhite();
+		if (!png || !(await jpegLosesColors(context, width, height, jpeg))) return await blobToDataUrl(jpeg);
+		if (size <= maxChars) return dataUrl;
+		// Too large for the provider. A PNG of fewer pixels keeps the colours, and so does a JPEG of quality 1.
+		for (const type of ["image/png", "image/jpeg"]) {
+			context.clearRect(0, 0, width, height);
+			context.drawImage(image, 0, 0, width, height);
+			if (type === "image/jpeg") putOnWhite();
+			const exact = await canvas.convertToBlob({ type, quality: 1 });
+			if (chars(exact) <= maxChars) return await blobToDataUrl(exact, type);
+		}
+		return await blobToDataUrl(await canvas.convertToBlob({ type: "image/jpeg", quality: MODEL_IMAGE_JPEG_QUALITY }));
+	} finally {
+		image?.close?.();
+	}
+}
+
+// Kept while the answer that holds the picture runs. Made once, a picture costs its work once,
+// and every model call carries the same bytes, so the provider's prompt cache still matches.
+const compressedImageBlocks = new WeakMap<object, Promise<any>>();
+
+function compressVisualImageBlock(block: any, compressDataUrl: (dataUrl: string) => Promise<string>) {
+	const compressed = compressedImageBlocks.get(block) || compressVisualImageBlockOnce(block, compressDataUrl);
+	compressedImageBlocks.set(block, compressed);
+	return compressed;
+}
+
+async function compressVisualImageBlockOnce(block: any, compressDataUrl: (dataUrl: string) => Promise<string>) {
 	const dataUrl = imageDataUrlFromBlock(block);
 	if (!dataUrl) return block;
 	try {
@@ -9341,20 +9423,23 @@ async function compressFreeTierVisualImageBlock(block: any, compressDataUrl = co
 	}
 }
 
-async function compressFreeTierVisualContextMessages(messages: any[] = [], compressDataUrl = compressImageDataUrlForFreeTier) {
+// One picture after the other: each takes tens of megabytes while it is open, and after a Stop
+// the rest are left as they are.
+async function compressVisualContextMessages(messages: any[] = [], compressDataUrl = compressImageDataUrlForFreeTier, signal?: AbortSignal) {
 	if (!messagesContainImage(messages)) return messages;
-	return await Promise.all(
-		messages.map(async (message) => {
-			const content = message?.content;
-			if (!Array.isArray(content)) return message;
-			const nextContent = await Promise.all(
-				content.map((block: any) =>
-					contentBlockIsImage(block) ? compressFreeTierVisualImageBlock(block, compressDataUrl) : block,
-				),
-			);
-			return { ...message, content: nextContent };
-		}),
-	);
+	const next: any[] = [];
+	for (const message of messages) {
+		if (!Array.isArray(message?.content)) {
+			next.push(message);
+			continue;
+		}
+		const content: any[] = [];
+		for (const block of message.content) {
+			content.push(contentBlockIsImage(block) && !signal?.aborted ? await compressVisualImageBlock(block, compressDataUrl) : block);
+		}
+		next.push({ ...message, content });
+	}
+	return next;
 }
 
 function contextContainsImage(context: any) {
@@ -9454,7 +9539,7 @@ function compactMessageForFreeTierVisualRoute(
 	if (!Array.isArray(content)) return message;
 	const nextContent = content.flatMap((block: any, blockIndex: number) => {
 		if (contentBlockIsImage(block)) {
-			if (imageKeysToKeep.has(imageKeyForMessageBlock(messageIndex, blockIndex))) return [{ ...block }];
+			if (imageKeysToKeep.has(imageKeyForMessageBlock(messageIndex, blockIndex))) return [block];
 			return [{ type: "text", text: "(older visual capture omitted from compacted Onhand Free image context)" }];
 		}
 		if (contentBlockIsText(block)) {
@@ -9555,10 +9640,15 @@ function compactFreeTierVisualContextMessages(messages: AgentMessage[] = [], lau
 	return enforceFreeTierVisualTextBudget(compacted, latestImageIndex, settled) as AgentMessage[];
 }
 
-async function transformFreeTierContextForModel(model: any, messages: AgentMessage[], launcherParts: LauncherPromptPart[] | null = null) {
-	if (model?.provider !== ONHAND_FREE_PROVIDER) return messages;
+async function transformContextForModel(model: any, messages: AgentMessage[], signal?: AbortSignal, launcherParts: LauncherPromptPart[] | null = null) {
+	if (model?.provider !== ONHAND_FREE_PROVIDER) {
+		const claude = /claude/i.test(String(model?.id || ""));
+		const maxEdge = claude ? CLAUDE_IMAGE_MAX_EDGE_PX : Infinity;
+		const maxChars = !claude ? Infinity : model.provider === ANTHROPIC_API_PROVIDER ? CLAUDE_IMAGE_MAX_BASE64_CHARS : CLAUDE_ROUTED_IMAGE_MAX_BASE64_CHARS;
+		return (await compressVisualContextMessages(messages, (dataUrl) => shrinkImageDataUrl(dataUrl, maxEdge, maxChars), signal)) as AgentMessage[];
+	}
 	const compacted = compactFreeTierVisualContextMessages(messages, launcherParts);
-	return (await compressFreeTierVisualContextMessages(compacted)) as AgentMessage[];
+	return (await compressVisualContextMessages(compacted, compressImageDataUrlForFreeTier, signal)) as AgentMessage[];
 }
 
 function imageAttachmentFromDataUrl(dataUrl: unknown, name = "visible-region.png") {
@@ -13701,8 +13791,10 @@ export const __browserRuntimeTest = {
 	compactFreeTierVisualContextMessagesForTest: compactFreeTierVisualContextMessages,
 	buildLauncherPromptForTest: buildLauncherPrompt,
 	buildLauncherPromptPartsForTest: buildLauncherPromptParts,
-	compressFreeTierVisualContextMessagesForTest: compressFreeTierVisualContextMessages,
+	compressFreeTierVisualContextMessagesForTest: compressVisualContextMessages,
+	transformContextForModelForTest: transformContextForModel,
 	messagesContainImageForTest: messagesContainImage,
+	markedTabsForTest: markedTabs,
 	getMissingApiKeyError,
 	getApiKeyForProvider,
 	getProviderModelOptions,
@@ -15541,6 +15633,38 @@ function isReviewableAnnotationAction(action: PageAction | null | undefined) {
 	if (!action || typeof action !== "object") return false;
 	if (action.type === "note") return true;
 	return action.type === "annotation" && (String(action.key || "").startsWith("highlight:") || action.label === "Highlighted text");
+}
+
+// Which page a tab shows. A place in it (#part) and the page in view of a PDF, which Onhand's viewer
+// writes into its address, are the same page. An app's view (#inbox/2) is another one.
+function pageAddress(url: unknown) {
+	return (onhandPdfViewerSourceUrl(url) || String(url || "")).replace(/#[^/]*$/, "");
+}
+
+// The open tabs that an answer marked, the one to keep a copy of first: the tab in front if it is one of
+// them, else the tab marked last.
+function markedTabs(state: any, marks: PageAction[], targetWindowId?: number) {
+	const tabIds = marks.map((mark) => mark.tabId);
+	const inFront = pickActiveTab(state, targetWindowId)?.id;
+	const rank = (tab: any) => (tab.id === inFront ? tabIds.length : tabIds.lastIndexOf(tab.id));
+	return flattenTabs(state).filter((tab: any) => tabIds.includes(tab.id)).sort((a: any, b: any) => rank(b) - rank(a));
+}
+
+function holdsMarks(page: any, marks: PageAction[]) {
+	const markIds = new Set((page?.annotations || []).map((annotation: any) => annotation?.annotationId));
+	return marks.some((mark) => mark.annotationId && markIds.has(mark.annotationId));
+}
+
+// Whether a tab's HTML is Onhand's PDF viewer or the browser's. Seen in the HTML, as a site's own page can
+// have an address like a PDF's.
+function holdsOnlyPdfViewer(tab: any, html: string | null) {
+	return Boolean(onhandPdfViewerSourceUrl(tab?.url))
+		|| /^<html\b[^>]*\sdata-onhand-inline-pdf-viewer=|<body\b[^>]*>\s*<embed\b[^>]*\stype="application\/pdf"[^>]*>\s*<\/body>/i.test(html || "");
+}
+
+// Its marks or its address: a site may change its own address under the marks, and a reload loses the marks.
+function showsMarkedPage(tab: any, page: any, marks: PageAction[]) {
+	return holdsMarks(page, marks) || marks.some((mark) => mark.url && pageAddress(mark.url) === pageAddress(tab?.url));
 }
 
 function getPublicActivities(activities: UiActivity[] = []) {
@@ -17886,7 +18010,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				thinkingLevel: "off",
 			},
 			sessionId: telemetry.sessionId || telemetry.turnId,
-			transformContext: (messages) => transformFreeTierContextForModel(model, messages),
+			transformContext: (messages, signal) => transformContextForModel(model, messages, signal),
 			getApiKey: (provider) => resolveApiKey(provider),
 			streamFn: (streamModel: any, streamContext: any, streamOptions: any = {}) =>
 				streamOnhandFast(streamModel, streamContext, {
@@ -18213,13 +18337,24 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		if (finalError || !shouldAutoPersistReviewSnapshot(request)) return;
 		try {
 			const labelBase = session.name || request.displayPrompt || "Onhand review snapshot";
-			const result = await captureArtifact({
-				persist: true,
-				includeHtml: true,
-				includeScreenshot: true,
-				label: `Review snapshot: ${truncate(labelBase, 96)}`,
-			});
-			appendUniquePageAction(request.pageActions, buildPageAction("browser_capture_state", { details: result }));
+			const marks: PageAction[] = request.pageActions.filter(isReviewableAnnotationAction);
+			for (const tab of markedTabs(await host.snapshotState(), marks, request.targetWindowId)) {
+				const result = await captureArtifact({
+					persist: true,
+					includeHtml: true,
+					includeScreenshot: true,
+					label: `Review snapshot: ${truncate(labelBase, 96)}`,
+					tabId: tab.id,
+					windowId: tab.windowId,
+					bringToFront: false,
+				}, marks.filter((mark) => mark.tabId === tab.id)).catch((error) => {
+					// Closed by now, or on a page Onhand cannot read: the next marked page may still be there.
+					host.log?.("automatic review snapshot of one tab failed", error);
+				});
+				if (!result?.persistedArtifact) continue;
+				appendUniquePageAction(request.pageActions, buildPageAction("browser_capture_state", { details: result }));
+				return;
+			}
 		} catch (error) {
 			host.log?.("automatic review snapshot capture failed", error);
 		}
@@ -19589,13 +19724,15 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		return `artifact_${stamp}_${title}_${crypto.randomUUID().slice(0, 8)}`;
 	}
 
-	async function captureArtifact(params: any = {}) {
-		const captureParams = withDefaultBrowserTarget(params);
+	// marks: only for the copy Onhand makes by itself. Nothing is saved unless the tab in params
+	// shows the page they were made on.
+	async function captureArtifact(params: any = {}, marks: PageAction[] | null = null) {
+		const captureParams = marks ? params : withDefaultBrowserTarget(params);
 		const capture = await host.runCommand("capture_state", captureParams);
 		const tab = capture?.tab || null;
 		const page = capture?.page || null;
 		let persistedArtifact: any = null;
-		if (params?.persist) {
+		if (params?.persist && (!marks || showsMarkedPage(tab, page, marks))) {
 			let outerHTML: string | null = null;
 			let screenshotDataUrl: string | null = null;
 			if (params.includeHtml === true) {
@@ -19616,6 +19753,14 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					host.log?.("artifact screenshot capture failed", error);
 				}
 			}
+			if (marks) {
+				// The reader may have followed a link in the meantime. A site that only changed its own address
+				// still holds the marks. A page that is still loading is not asked: the answer would wait for it.
+				const shown = flattenTabs(await host.snapshotState()).find((entry: any) => entry.id === tab.id);
+				const samePage = shown && (pageAddress(shown.url) === pageAddress(tab.url)
+					|| (shown.status !== "loading" && holdsMarks((await host.runCommand("capture_state", captureParams))?.page, marks)));
+				if (!samePage) return { tab, page, persistedArtifact };
+			}
 			const now = nowIso();
 			const artifact: BrowserArtifact = {
 				id: buildArtifactId(tab, page),
@@ -19628,6 +19773,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				outerHTML,
 				screenshotDataUrl,
 			};
+			// A PDF viewer's HTML holds no page of the PDF: alone, Review would show it as a PDF that never loads.
+			if (marks && !screenshotDataUrl && holdsOnlyPdfViewer(tab, outerHTML)) artifact.outerHTML = null;
 			await putBrowserArtifact(artifact);
 			if (activeRequest) {
 				activeRequest.artifactIds = Array.from(new Set([...(activeRequest.artifactIds || []), artifact.id]));
@@ -22513,7 +22660,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 							thinkingLevel: "off",
 						},
 						sessionId: session.id,
-						transformContext: (messages) => transformFreeTierContextForModel(model, messages, launcherPromptParts),
+						transformContext: (messages, signal) => transformContextForModel(model, messages, signal, launcherPromptParts),
 						getApiKey: (provider) => resolveApiKey(provider),
 						streamFn: (streamModel: any, streamContext: any, streamOptions: any = {}) => {
 							// The turn this call belongs to, for when it ends: a call the
