@@ -50,6 +50,11 @@
 	const PDF_READ_MAX_CHARS = 24000;
 	const PDF_READ_MAX_PAGES = 10;
 	const KEEPALIVE_MS = 20000;
+	// Pings in a row that nothing came back for before the relay counts as gone.
+	// It answers a ping at once, also during a call. Three make a minute, which
+	// is longer than it waits for a call (45 s), so an answer that is still
+	// wanted is never thrown away.
+	const MAX_UNANSWERED_PINGS = 3;
 	const HANDSHAKE_TIMEOUT_MS = 5000;
 	const RECONNECT_DELAYS_MS = [1000, 3000, 8000, 20000];
 	// Each highlight made for a chat app gets a link the app can put in its
@@ -912,6 +917,7 @@
 			socket = current;
 			setState("connecting");
 			let ready = false;
+			let unansweredPings = 0;
 			const nonce = randomHex();
 			handshakeTimer = timers.setTimeout(() => {
 				if (!ready) current.close();
@@ -952,6 +958,17 @@
 						// Any message resets the service worker's idle timer, so the
 						// worker stays up for as long as a program is connected.
 						keepaliveTimer = timers.setInterval(() => {
+							// The network can go without either end being told. Pings are
+							// counted, not minutes, so time asleep is not held against it.
+							// A program on this computer cannot be lost that way.
+							if (kind === "account" && unansweredPings >= MAX_UNANSWERED_PINGS) {
+								current.close();
+								// The browser reports the close only once the other end has
+								// agreed to it, or some seconds later.
+								ended();
+								return;
+							}
+							unansweredPings += 1;
 							try {
 								current.send("ping");
 							} catch {}
@@ -968,11 +985,12 @@
 			// otherwise be read as arriving before pairing and dropped.
 			let messageChain = Promise.resolve();
 			current.onmessage = (event) => {
+				unansweredPings = 0;
 				const text = typeof event.data === "string" ? event.data : "";
 				if (!text || text === "pong") return;
 				messageChain = messageChain.then(() => handleMessage(text)).catch(() => {});
 			};
-			current.onclose = (event) => {
+			const ended = (event) => {
 				if (socket !== current) return;
 				socket = null;
 				clearTimers();
@@ -982,6 +1000,7 @@
 					onClosed(Number(event?.code) || 0);
 				} catch {}
 			};
+			current.onclose = ended;
 			current.onerror = () => {};
 		}
 
