@@ -88740,6 +88740,9 @@ function isConnectionError2(error2) {
   return Boolean(message) && CONNECTION_ERROR_PATTERN.test(message);
 }
 var CONNECTION_RETRY_DELAYS_MS = [2500, 8e3];
+var CONNECTION_WAIT_MS = 3e4;
+var CONNECTION_CHECK_PAUSES_MS = [1e3, 1500, 2e3, 3e3];
+var CONNECTION_CHECK_TIMEOUT_MS = 5e3;
 var CONNECTION_RETRY_HUNG_MS = 15e3;
 function describeConnectionError(rawMessage) {
   return isConnectionError2(rawMessage) ? "Onhand lost its connection while answering. Check your internet connection, then ask again." : "";
@@ -88794,6 +88797,53 @@ function sleepUnlessAborted(delayMs, signal) {
     signal?.addEventListener("abort", done, { once: true });
   });
 }
+var freeTierHasAnswered = false;
+function freeTierConnectionMayReturn() {
+  return freeTierHasAnswered || !browserIsOnline();
+}
+async function freeTierAnswers(timeoutMs, signal) {
+  try {
+    const timeout = AbortSignal.timeout(timeoutMs);
+    await fetch(`${await getFreeTierBaseUrl()}/reachable`, {
+      method: "HEAD",
+      cache: "no-store",
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+async function waitForConnection(signal) {
+  let leftMs = CONNECTION_WAIT_MS;
+  let online = browserIsOnline();
+  let wasDown = !online;
+  for (let look = 0; leftMs > 0 && !signal?.aborted; look += 1) {
+    let pauseMs = Math.min(leftMs, CONNECTION_CHECK_PAUSES_MS[Math.min(look, CONNECTION_CHECK_PAUSES_MS.length - 1)]);
+    while (pauseMs > 0 && !signal?.aborted) {
+      const stepMs = Math.min(250, pauseMs);
+      await sleepUnlessAborted(stepMs, signal);
+      pauseMs -= stepMs;
+      leftMs -= stepMs;
+      const wasOnline = online;
+      online = browserIsOnline();
+      wasDown ||= !online;
+      if (online && !wasOnline) break;
+    }
+    if (signal?.aborted) break;
+    const startedAt = Date.now();
+    if (await freeTierAnswers(CONNECTION_CHECK_TIMEOUT_MS, signal)) {
+      if (wasDown) freeTierPackingDoubted = false;
+      return true;
+    }
+    wasDown = true;
+    leftMs -= Math.min(Date.now() - startedAt, CONNECTION_CHECK_TIMEOUT_MS);
+  }
+  return false;
+}
+function browserIsOnline() {
+  return globalThis.navigator?.onLine !== false;
+}
 function nowIso() {
   return (/* @__PURE__ */ new Date()).toISOString();
 }
@@ -88826,15 +88876,16 @@ function pageReadableExcerptForModel(content, text, startBlock) {
   const lastBlock = startBlock + shown - 1;
   const lastShownWasCut = shown === blocks.length && shown > 1 && Boolean(content?.truncated) && /…$/.test(String(blocks[shown - 1]?.text || ""));
   const nextBlock = startBlock + shown - (lastShownWasCut ? 1 : 0);
+  const total = Number(content?.totalBlocks) > 0 ? ` of ${content.totalBlocks}` : "";
   return {
     // Blocks are already normalized by extraction; collapsing spaces again
     // would flatten the indentation of extracted code.
     text: body.length <= READABLE_EXCERPT_MODEL_CHARS ? body.trim() : truncateStructuredText(body, READABLE_EXCERPT_MODEL_CHARS),
     note: more ? `
 
-(Showing blocks ${startBlock}-${lastBlock}; the page continues. To read on, call browser_extract_content again with startBlock ${nextBlock}.)` : startBlock > 0 ? `
+(Showing blocks ${startBlock}-${lastBlock}${total}; the page continues. To read on, call browser_extract_content again with startBlock ${nextBlock}.)` : startBlock > 0 ? `
 
-(Showing blocks ${startBlock}-${lastBlock}: this is the end of the page.)` : ""
+(Showing blocks ${startBlock}-${lastBlock}${total}: this is the end of the page.)` : ""
   };
 }
 function truncateStructuredText(value, maxChars = 1200) {
@@ -93319,6 +93370,9 @@ function describeReplyNotFromService(rawMessage, settings2) {
 var NO_MODEL_REPLY = "The model did not reply";
 function isNoModelReply(error2) {
   return String(error2?.message || error2 || "").trim().startsWith(NO_MODEL_REPLY);
+}
+function isStalledModelReply(error2) {
+  return String(error2?.message || error2 || "").trim().startsWith("The model stopped responding");
 }
 function describeNoModelReply(rawMessage, settings2) {
   if (!isNoModelReply(rawMessage)) return "";
@@ -98659,6 +98713,7 @@ function withModelStreamIdleTimeout(model2, options, startStream, idleTimeoutMs 
       },
       onResponse: (response, eventModel) => {
         reply = { status: Number(response?.status) || 0, contentType: String(response?.headers?.["content-type"] || "") };
+        if (model2?.provider === ONHAND_FREE_PROVIDER) freeTierHasAnswered = true;
         resetTimer();
         return onResponse?.(response, eventModel);
       },
@@ -98679,7 +98734,7 @@ function withModelStreamIdleTimeout(model2, options, startStream, idleTimeoutMs 
     try {
       for await (const event of input) {
         if (finished) break;
-        heard = true;
+        if (event?.type !== "error") heard = true;
         resetTimer();
         const described = event?.type === "error" && event.error ? describeModelReplyFailure(event.error.errorMessage, reply) : "";
         output.push(described && described !== event.error.errorMessage ? { ...event, error: { ...event.error, errorMessage: described } } : event);
@@ -99998,6 +100053,7 @@ function createOnhandBrowserRuntime(host) {
   freeTierAccountHeaderSource = typeof host.getFreeTierAccountHeader === "function" ? host.getFreeTierAccountHeader : null;
   let storePromise = null;
   const deletedSessions = /* @__PURE__ */ new Set();
+  let deletion = Promise.resolve();
   let uiState = null;
   const sidebarHistoryEpoch = crypto.randomUUID();
   let sidebarHistoryRevision = 0;
@@ -100271,8 +100327,15 @@ function createOnhandBrowserRuntime(host) {
   async function saveStore(store2, changed) {
     persistedStateRevision += 1;
     invalidateDueReviewCache();
+    const isDeleted = (session) => deletedSessions.has(session.id);
+    let sessions = changed?.sessions || [];
+    if (sessions.some(isDeleted)) {
+      for (const session of sessions.filter(isDeleted)) delete store2.sessions[session.id];
+      await deletion;
+      sessions = sessions.filter((session) => !isDeleted(session));
+    }
     try {
-      await putSessionRecords(changed?.sessions || []);
+      await putSessionRecords(sessions);
       await deleteSessionRecords(changed?.deletedSessionIds || [], { ...store2.summaries, ...store2.sessions });
       await chrome.storage.local.set({ [STORAGE_KEY]: { settings: store2.settings, currentSessionId: store2.currentSessionId } });
     } catch (error2) {
@@ -100829,8 +100892,10 @@ function createOnhandBrowserRuntime(host) {
   async function replaceCurrentSession(session) {
     const store2 = await loadStore();
     session.updatedAt = nowIso();
-    store2.sessions[session.id] = session;
-    store2.currentSessionId = session.id;
+    if (!deletedSessions.has(session.id)) {
+      store2.sessions[session.id] = session;
+      store2.currentSessionId = session.id;
+    }
     await saveStore(store2, { sessions: [session] });
     return session;
   }
@@ -100848,7 +100913,9 @@ function createOnhandBrowserRuntime(host) {
     host.onSidebarStateChanged?.({ now });
   }
   async function publishState(partial = {}) {
+    const store2 = await loadStore();
     const state2 = await ensureUiState();
+    if (partial.currentSession && partial.currentSession.sessionId !== store2.currentSessionId) return state2;
     uiState = {
       ...state2,
       ...partial,
@@ -101029,8 +101096,11 @@ function createOnhandBrowserRuntime(host) {
       if (input.prompt) {
         request2.prompt = String(input.prompt).slice(0, 2e4);
         request2.displayPrompt = `[Voice] ${request2.prompt}`;
-        const user = uiState?.messages?.find((message) => message.id === `user:${request2.id}`);
-        if (user) user.text = request2.displayPrompt;
+        const text = request2.displayPrompt;
+        const asked = (message) => message.id === `user:${request2.id}`;
+        if (uiState?.messages?.some((message) => asked(message) && message.text !== text)) {
+          uiState.messages = uiState.messages.map((message) => asked(message) ? { ...message, text } : message);
+        }
       }
       request2.learningMode = learningMode;
       updateAssistantDraft(request2.id, request2.reply, { pending: true });
@@ -102496,25 +102566,41 @@ ${notice}` : text;
     await restoreLearningRequestFocus(activeRequest);
     const agentMessages = messagesOverride || activeAgent?.state.messages || [];
     let finalError = activeRequest.aborted ? null : error2 || extractAssistantFailure(agentMessages);
-    let assistantText = activeRequest.reply.trim() || extractAssistantText(agentMessages).trim();
+    const onLastCall = Boolean(activeRequest.connectionLastCall) && modelCallTiming(activeRequest).calls <= activeRequest.connectionLastCall;
+    let assistantText = activeRequest.reply.trim() || extractAssistantText(agentMessages).trim() || (onLastCall && (finalError || activeRequest.aborted) ? String(activeRequest.replyBeforeLastCall || "") : "");
     const toolsAreOff = turnLengthToolsAreOff(activeRequest);
     const connectionLost = Boolean(finalError) && isConnectionError2(finalError);
     const connectionRetries = Number(activeRequest.connectionRetryCount || 0);
-    const lastConnectionRetryHung = connectionRetries > 0 && Date.now() - Number(activeRequest.connectionRetryStartedAt || 0) > CONNECTION_RETRY_HUNG_MS;
-    const mayRetryFailure = connectionLost ? connectionRetries < CONNECTION_RETRY_DELAYS_MS.length && !lastConnectionRetryHung : !activeRequest.transientProviderRetry && isTransientProviderError(finalError);
+    const waitsForConnection = connectionLost && activeAgent?.state.model?.provider === ONHAND_FREE_PROVIDER && freeTierConnectionMayReturn() && !activeRequest.connectionLastCall;
+    const lastCall = modelCallTiming(activeRequest).last;
+    const lastConnectionRetryHung = connectionRetries > 0 && Date.now() - Number(activeRequest.connectionRetryStartedAt || 0) > CONNECTION_RETRY_HUNG_MS && !(waitsForConnection && lastCall && (lastCall.replied || lastCall.durationMs <= CONNECTION_RETRY_HUNG_MS));
+    const mayRetryFailure = onLastCall && (connectionLost || isNoModelReply(finalError)) ? false : connectionLost ? connectionRetries < CONNECTION_RETRY_DELAYS_MS.length && !lastConnectionRetryHung : !activeRequest.transientProviderRetry && isTransientProviderError(finalError);
     if (finalError && !activeRequest.aborted && activeAgent && mayRetryFailure) {
       if (connectionLost) activeRequest.connectionRetryCount = connectionRetries + 1;
       else activeRequest.transientProviderRetry = true;
-      resetAssistantDraftText(activeRequest);
-      blankSupersededAssistantDraft(requestId);
+      const startOver = () => {
+        resetAssistantDraftText(activeRequest);
+        blankSupersededAssistantDraft(requestId);
+      };
+      if (!waitsForConnection) startOver();
       const providerDelayMs = providerRetryDelayMs(String(finalError?.message || finalError));
       const retryDelayMs = connectionLost ? CONNECTION_RETRY_DELAYS_MS[connectionRetries] : providerDelayMs !== null ? providerDelayMs + 1e3 : 1500;
       await publishState({
-        status: connectionLost ? "Connection lost \u2014 trying again..." : isNoModelReply(finalError) ? "No reply yet \u2014 trying again..." : retryDelayMs > 5e3 ? `Model provider rate limit \u2014 retrying in ${Math.ceil(retryDelayMs / 1e3)} s...` : "Model provider is busy \u2014 retrying..."
+        status: waitsForConnection ? "Connection lost \u2014 waiting for it to come back..." : connectionLost ? "Connection lost \u2014 trying again..." : isNoModelReply(finalError) ? "No reply yet \u2014 trying again..." : isStalledModelReply(finalError) ? "The answer stopped coming in \u2014 trying again..." : retryDelayMs > 5e3 ? `Model provider rate limit \u2014 retrying in ${Math.ceil(retryDelayMs / 1e3)} s...` : "Model provider is busy \u2014 retrying..."
       });
-      await sleepUnlessAborted(retryDelayMs, activeRequest.abortController?.signal);
+      const pausedAt = Date.now();
+      const pauseSignal = activeRequest.abortController?.signal;
+      const [connectionIsBack] = await Promise.all([
+        waitsForConnection ? waitForConnection(pauseSignal) : true,
+        sleepUnlessAborted(retryDelayMs, pauseSignal)
+      ]);
       if (!activeRequest.aborted) {
-        noteModelRetry(activeRequest, finalError, retryDelayMs);
+        if (!connectionIsBack) {
+          activeRequest.connectionLastCall = modelCallTiming(activeRequest).calls + 1;
+          activeRequest.replyBeforeLastCall = assistantText;
+        }
+        if (waitsForConnection) startOver();
+        noteModelRetry(activeRequest, finalError, Date.now() - pausedAt);
         if (connectionLost) activeRequest.connectionRetryStartedAt = Date.now();
         queueBlankReplyRetry(activeAgent, connectionLost ? "The previous model call was cut off by a lost connection. Continue now and answer the user's question." : "The previous model call failed with a temporary provider error. Continue now and answer the user's question.", (retryError) => {
           void finalizeRequest(session, requestId, retryError);
@@ -103183,6 +103269,9 @@ ${notice}` : text;
     const highlightParams = {
       ...targetedParams || {},
       reuseExisting: targetedParams?.reuseExisting !== false,
+      // The answer quotes a page it has read. A mark being put back may
+      // come before its text does, and is looked for on every route.
+      searchOnce: true,
       // The model does not choose whether a source highlight moves the
       // page (its scrollIntoView:false is not honored): the page going to
       // the first mark is the reader's live sign that Onhand is working.
@@ -103515,16 +103604,12 @@ ${notice}` : text;
     let restoredNotes = 0;
     const restoredTargets = [];
     const annotationResults = [];
+    const markSavedPassage = savedPassageMarker(tabId, annotations);
     for (const annotation of annotations) {
       const text = String(annotation?.matchedText || "").trim();
       if (!text) continue;
       try {
-        const highlighted = await highlightTextWithReplayCandidates(tabId, text, {
-          scrollIntoView: false,
-          pdfAnchor: annotation?.pdfAnchor,
-          anchor: annotation?.anchor,
-          scanPage: true
-        });
+        const highlighted = await markSavedPassage(annotation);
         restoredAnnotations += 1;
         const restoredFallback = String(highlighted?.annotation?.fallback || "");
         const recovered = restoredFallback === "context";
@@ -104195,6 +104280,7 @@ ${notice}` : text;
       lastError = initialAttempt.lastError || lastError;
     }
     if (options.scanPage) {
+      await options.beforeLook?.();
       if (options.visibleFirst !== false) {
         const visibleAttempt = await tryVisibleReplayTextCandidates(tabId, text, options);
         if (visibleAttempt.result) return visibleAttempt.result;
@@ -104207,6 +104293,49 @@ ${notice}` : text;
       if (missingSourceError) throw missingSourceError;
     }
     throw lastError || new Error(`No visible text matched: ${text}`);
+  }
+  function savedPassageMarker(tabId, annotations) {
+    const early = /* @__PURE__ */ new Map();
+    const used = /* @__PURE__ */ new Set();
+    let looked = false;
+    const removeMark = (id) => host.runCommand("remove_annotations", { tabId, annotationIds: [id] }).catch(() => {
+    });
+    const markThoseInPlace = async (lost) => {
+      if (looked) return;
+      looked = true;
+      const texts = annotations.map((annotation) => compactForStillShown(annotation?.matchedText));
+      const parts = annotations.map((annotation) => getReplayHighlightCandidates(annotation?.matchedText).map(compactForStillShown).filter(Boolean));
+      const holdsPartOf = (one, other) => texts[one].includes(texts[other]) || parts[other].some((part) => texts[one].includes(part));
+      for (let index = annotations.indexOf(lost) + 1; index < annotations.length; index += 1) {
+        const text = texts[index];
+        const { matchedText, kind, pdfAnchor, anchor } = annotations[index] || {};
+        if (!text || pdfAnchor || kind === "block" || texts.some((other, at) => at !== index && other && (holdsPartOf(at, index) || holdsPartOf(index, at)))) continue;
+        const made = await highlightTextWithReplayCandidates(tabId, matchedText, { scrollIntoView: false, anchor, wholeOnly: true }).catch(() => null);
+        const mark = made?.annotation;
+        if (!mark?.annotationId || mark.reusedExisting) continue;
+        if (mark.kind === "inline") early.set(annotations[index], String(mark.annotationId));
+        else await removeMark(mark.annotationId);
+      }
+    };
+    return async (annotation) => {
+      const text = String(annotation.matchedText || "").trim();
+      let id = "";
+      try {
+        const highlighted = await highlightTextWithReplayCandidates(tabId, text, {
+          scrollIntoView: false,
+          pdfAnchor: annotation.pdfAnchor,
+          anchor: annotation.anchor,
+          scanPage: true,
+          beforeLook: () => markThoseInPlace(annotation)
+        });
+        id = String(highlighted?.annotation?.annotationId || "");
+        used.add(id);
+        return highlighted;
+      } finally {
+        const made = early.get(annotation);
+        if (made && made !== id && !used.has(made)) await removeMark(made);
+      }
+    };
   }
   async function highlightExactReplaySource(tabId, text, options = {}) {
     const sourceText = stripReplayCitationMarkers(compactActionText(text));
@@ -104497,14 +104626,10 @@ ${notice}` : text;
       let recoveredAnnotations = 0;
       let restoredNotes = 0;
       const restoredIds = [];
+      const markSavedPassage = savedPassageMarker(tabId, annotations);
       for (const annotation of annotations) {
         try {
-          const highlighted = await highlightTextWithReplayCandidates(tabId, annotation.matchedText, {
-            scrollIntoView: false,
-            pdfAnchor: annotation.pdfAnchor,
-            anchor: annotation.anchor,
-            scanPage: true
-          });
+          const highlighted = await markSavedPassage(annotation);
           restoredAnnotations += 1;
           if (String(highlighted?.annotation?.fallback || "") === "context") recoveredAnnotations += 1;
           const annotationId = highlighted?.annotation?.annotationId;
@@ -104828,17 +104953,19 @@ ${requestHeldText(request2, tab)}`);
       sidebarToldOfChange = false;
       await notePanelSeen(typeof params.now === "number" ? params.now : Date.now());
       const state2 = await getPublicState(params);
-      const inputs = [state2.currentSession?.sessionId, state2.turns, state2.messages, persistedStateRevision, assistantDraftRevision];
+      const inputs = [state2.currentSession?.sessionId, state2.turns, state2.messages, persistedStateRevision];
       if (!sidebarHistoryInputs || inputs.some((value, index) => value !== sidebarHistoryInputs[index])) {
         sidebarHistoryInputs = inputs;
         sidebarHistoryRevision += 1;
       }
-      const historyRevision = `${sidebarHistoryEpoch}:${sidebarHistoryRevision}`;
-      const historyUnchanged = params.knownHistoryRevision === historyRevision;
+      const sameHistory = `${sidebarHistoryEpoch}:${sidebarHistoryRevision}.`;
+      const historyRevision = `${sameHistory}${assistantDraftRevision}`;
+      const historyUnchanged = Boolean(params.knownHistoryRevision?.startsWith(sameHistory));
       const listed = { sessionListRevision };
       if (historyUnchanged) {
-        const { turns: _turns, messages: _messages, ...partialState } = state2;
-        return { state: { ...partialState, ...listed }, historyRevision, historyUnchanged };
+        const { turns: _turns, messages, ...partialState } = state2;
+        const lastMessage = params.knownHistoryRevision === historyRevision ? {} : { lastMessage: messages.at(-1) };
+        return { state: { ...partialState, ...listed }, historyRevision, historyUnchanged, ...lastMessage };
       }
       return { state: { ...state2, ...listed }, historyRevision, historyUnchanged };
     },
@@ -105368,6 +105495,11 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
           store2.sessions[currentSession.id] = currentSession;
           store2.currentSessionId = currentSession.id;
         }
+        let ended = () => {
+        };
+        deletion = new Promise((resolve) => {
+          ended = resolve;
+        });
         try {
           await saveStore(store2, { sessions: currentSession ? [currentSession] : [], deletedSessionIds: [targetSessionId] });
         } catch (error2) {
@@ -105382,6 +105514,8 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
           }
           uiState = null;
           throw error2;
+        } finally {
+          ended();
         }
         if (wasCurrentSession) {
           uiState = createEmptyState(currentSession, store2.settings);

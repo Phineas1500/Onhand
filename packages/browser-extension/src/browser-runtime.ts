@@ -1576,6 +1576,13 @@ function isConnectionError(error: unknown) {
 // Waits before asking again after a dropped connection: long enough for Wi-Fi
 // or a VPN to come back, and twice at most.
 const CONNECTION_RETRY_DELAYS_MS = [2500, 8000];
+// On Onhand Free each of those waits goes on until the service can be reached
+// again, or for this long. The two alone gave an answer up after 10.5 seconds.
+const CONNECTION_WAIT_MS = 30_000;
+// Pauses between looks at whether it can, the last one repeated, and how long
+// one look may take.
+const CONNECTION_CHECK_PAUSES_MS = [1000, 1500, 2000, 3000];
+const CONNECTION_CHECK_TIMEOUT_MS = 5000;
 // A retry that fails later than this was waiting on a network that answers nothing.
 const CONNECTION_RETRY_HUNG_MS = 15000;
 
@@ -1674,6 +1681,71 @@ function sleepUnlessAborted(delayMs: number, signal?: AbortSignal | null) {
 	});
 }
 
+// Whether a lost connection to Onhand Free is waited for: the service has
+// answered a call since the extension's worker started, or the browser itself
+// is offline. On a network that never let one through, the reader is told
+// sooner.
+let freeTierHasAnswered = false;
+
+function freeTierConnectionMayReturn() {
+	return freeTierHasAnswered || !browserIsOnline();
+}
+
+// Whether anything answers at Onhand Free's address: a request with no token
+// and no body, which the service turns down without counting it. While the line
+// is down none of them reach it.
+async function freeTierAnswers(timeoutMs: number, signal?: AbortSignal | null) {
+	try {
+		const timeout = AbortSignal.timeout(timeoutMs);
+		// Reading the address from storage also keeps the extension's worker
+		// awake: with the panel closed nothing else might for 30 seconds.
+		await fetch(`${await getFreeTierBaseUrl()}/reachable`, {
+			method: "HEAD",
+			cache: "no-store",
+			signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+		});
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+// Waits for a lost connection. The time is added up from the waits, not read
+// from the clock, so a laptop that slept meanwhile still gets the rest of it.
+async function waitForConnection(signal?: AbortSignal | null) {
+	let leftMs = CONNECTION_WAIT_MS;
+	let online = browserIsOnline();
+	let wasDown = !online;
+	for (let look = 0; leftMs > 0 && !signal?.aborted; look += 1) {
+		let pauseMs = Math.min(leftMs, CONNECTION_CHECK_PAUSES_MS[Math.min(look, CONNECTION_CHECK_PAUSES_MS.length - 1)]);
+		while (pauseMs > 0 && !signal?.aborted) {
+			const stepMs = Math.min(250, pauseMs);
+			await sleepUnlessAborted(stepMs, signal);
+			pauseMs -= stepMs;
+			leftMs -= stepMs;
+			const wasOnline = online;
+			online = browserIsOnline();
+			wasDown ||= !online;
+			if (online && !wasOnline) break;
+		}
+		if (signal?.aborted) break;
+		const startedAt = Date.now();
+		if (await freeTierAnswers(CONNECTION_CHECK_TIMEOUT_MS, signal)) {
+			// The line was down, so a packed request that got no reply says
+			// nothing about packing (fetchFreeTierPacked).
+			if (wasDown) freeTierPackingDoubted = false;
+			return true;
+		}
+		wasDown = true;
+		leftMs -= Math.min(Date.now() - startedAt, CONNECTION_CHECK_TIMEOUT_MS);
+	}
+	return false;
+}
+
+function browserIsOnline() {
+	return globalThis.navigator?.onLine !== false;
+}
+
 function nowIso() {
 	return new Date().toISOString();
 }
@@ -1722,14 +1794,15 @@ function pageReadableExcerptForModel(content: any, text: string, startBlock: num
 	// resume at that block rather than skipping the rest of it.
 	const lastShownWasCut = shown === blocks.length && shown > 1 && Boolean(content?.truncated) && /…$/.test(String(blocks[shown - 1]?.text || ""));
 	const nextBlock = startBlock + shown - (lastShownWasCut ? 1 : 0);
+	const total = Number(content?.totalBlocks) > 0 ? ` of ${content.totalBlocks}` : "";
 	return {
 		// Blocks are already normalized by extraction; collapsing spaces again
 		// would flatten the indentation of extracted code.
 		text: body.length <= READABLE_EXCERPT_MODEL_CHARS ? body.trim() : truncateStructuredText(body, READABLE_EXCERPT_MODEL_CHARS),
 		note: more
-			? `\n\n(Showing blocks ${startBlock}-${lastBlock}; the page continues. To read on, call browser_extract_content again with startBlock ${nextBlock}.)`
+			? `\n\n(Showing blocks ${startBlock}-${lastBlock}${total}; the page continues. To read on, call browser_extract_content again with startBlock ${nextBlock}.)`
 			: startBlock > 0
-				? `\n\n(Showing blocks ${startBlock}-${lastBlock}: this is the end of the page.)`
+				? `\n\n(Showing blocks ${startBlock}-${lastBlock}${total}: this is the end of the page.)`
 				: "",
 	};
 }
@@ -7431,6 +7504,11 @@ const NO_MODEL_REPLY = "The model did not reply";
 
 function isNoModelReply(error: unknown) {
 	return String((error as any)?.message || error || "").trim().startsWith(NO_MODEL_REPLY);
+}
+
+// A reply that began and then stopped (withModelStreamIdleTimeout).
+function isStalledModelReply(error: unknown) {
+	return String((error as any)?.message || error || "").trim().startsWith("The model stopped responding");
 }
 
 function describeNoModelReply(rawMessage: unknown, settings: any) {
@@ -14232,6 +14310,7 @@ function withModelStreamIdleTimeout(
 			},
 			onResponse: (response: any, eventModel: any) => {
 				reply = { status: Number(response?.status) || 0, contentType: String(response?.headers?.["content-type"] || "") };
+				if (model?.provider === ONHAND_FREE_PROVIDER) freeTierHasAnswered = true;
 				// Something answered: from here the stalled-reply limit applies.
 				resetTimer();
 				return onResponse?.(response, eventModel);
@@ -14254,7 +14333,8 @@ function withModelStreamIdleTimeout(
 		try {
 			for await (const event of input) {
 				if (finished) break;
-				heard = true;
+				// How a call that never got through ends is no reply.
+				if (event?.type !== "error") heard = true;
 				resetTimer();
 				const described = event?.type === "error" && event.error ? describeModelReplyFailure(event.error.errorMessage, reply) : "";
 				output.push(described && described !== event.error.errorMessage ? { ...event, error: { ...event.error, errorMessage: described } } : event);
@@ -15808,8 +15888,10 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	// older of the two, saved last, would undo what was added to the other.
 	let storePromise: Promise<any> | null = null;
 	// Deleted since the background started. A read that began before that must
-	// not bring one back.
+	// not bring one back, nor a save by an action that was still running on it.
 	const deletedSessions = new Set<string>();
+	// Until this ends, the last of them may still turn out not to be deleted.
+	let deletion: Promise<void> = Promise.resolve();
 	let uiState: any | null = null;
 	// A worker-local epoch prevents a sidebar's cached history from matching a
 	// different runtime after MV3 suspension/restart. Only the most recent input
@@ -16143,8 +16225,16 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		// state may already have changed, even when a subsequent disk write fails.
 		persistedStateRevision += 1;
 		invalidateDueReviewCache();
+		const isDeleted = (session: RuntimeSession) => deletedSessions.has(session.id);
+		let sessions = changed?.sessions || [];
+		if (sessions.some(isDeleted)) {
+			// Before the wait: another deletion would open it as the next session, and wait for itself.
+			for (const session of sessions.filter(isDeleted)) delete store.sessions[session.id];
+			await deletion;
+			sessions = sessions.filter((session) => !isDeleted(session));
+		}
 		try {
-			await putSessionRecords(changed?.sessions || []);
+			await putSessionRecords(sessions);
 			await deleteSessionRecords(changed?.deletedSessionIds || [], { ...store.summaries, ...store.sessions });
 			await chrome.storage.local.set({ [STORAGE_KEY]: { settings: store.settings, currentSessionId: store.currentSessionId } });
 		} catch (error: any) {
@@ -16861,8 +16951,10 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	async function replaceCurrentSession(session: RuntimeSession) {
 		const store = await loadStore();
 		session.updatedAt = nowIso();
-		store.sessions[session.id] = session;
-		store.currentSessionId = session.id;
+		if (!deletedSessions.has(session.id)) {
+			store.sessions[session.id] = session;
+			store.currentSessionId = session.id;
+		}
 		await saveStore(store, { sessions: [session] });
 		return session;
 	}
@@ -16883,7 +16975,10 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	}
 
 	async function publishState(partial: Record<string, unknown> = {}) {
+		const store = await loadStore();
 		const state = await ensureUiState();
+		// From an action that ended after its session was deleted or left: the panel shows another one by now.
+		if (partial.currentSession && (partial.currentSession as any).sessionId !== store.currentSessionId) return state;
 		uiState = {
 			...state,
 			...partial,
@@ -17035,8 +17130,12 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			request.reply = String(input.reply || "");
 			if (input.prompt) {
 				request.prompt = String(input.prompt).slice(0, 20000); request.displayPrompt = `[Voice] ${request.prompt}`;
-				const user = uiState?.messages?.find((message: UiMessage) => message.id === `user:${request.id}`);
-				if (user) user.text = request.displayPrompt;
+				// A new list: a panel is sent only the last message while the others stay the same.
+				const text = request.displayPrompt;
+				const asked = (message: UiMessage) => message.id === `user:${request.id}`;
+				if (uiState?.messages?.some((message: UiMessage) => asked(message) && message.text !== text)) {
+					uiState.messages = uiState.messages.map((message: UiMessage) => asked(message) ? { ...message, text } : message);
+				}
 			}
 			request.learningMode = learningMode;
 			updateAssistantDraft(request.id, request.reply, { pending: true });
@@ -18799,16 +18898,26 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		await restoreLearningRequestFocus(activeRequest);
 				const agentMessages = messagesOverride || activeAgent?.state.messages || [];
 				let finalError = activeRequest.aborted ? null : error || extractAssistantFailure(agentMessages);
-				let assistantText = activeRequest.reply.trim() || extractAssistantText(agentMessages).trim();
+				// The one call made after a wait in which nothing answered (below).
+				const onLastCall = Boolean(activeRequest.connectionLastCall) && modelCallTiming(activeRequest).calls <= activeRequest.connectionLastCall;
+				let assistantText = activeRequest.reply.trim() || extractAssistantText(agentMessages).trim()
+					|| (onLastCall && (finalError || activeRequest.aborted) ? String(activeRequest.replyBeforeLastCall || "") : "");
 				const toolsAreOff = turnLengthToolsAreOff(activeRequest);
 				// A dropped connection is tried again twice, with time for the network
 				// to come back; any other temporary provider failure once.
 				const connectionLost = Boolean(finalError) && isConnectionError(finalError);
 				const connectionRetries = Number(activeRequest.connectionRetryCount || 0);
+				const waitsForConnection = connectionLost && activeAgent?.state.model?.provider === ONHAND_FREE_PROVIDER && freeTierConnectionMayReturn() && !activeRequest.connectionLastCall;
 				// A retry that itself took long to fail means requests are hanging,
-				// not being refused: a second one would only add the same wait.
-				const lastConnectionRetryHung = connectionRetries > 0 && Date.now() - Number(activeRequest.connectionRetryStartedAt || 0) > CONNECTION_RETRY_HUNG_MS;
-				const mayRetryFailure = connectionLost
+				// not being refused: a second one would only add the same wait. But
+				// when the last call got a reply, or failed soon, nothing hung: the
+				// line was lost again.
+				const lastCall: ModelCallRecord | null = modelCallTiming(activeRequest).last;
+				const lastConnectionRetryHung = connectionRetries > 0 && Date.now() - Number(activeRequest.connectionRetryStartedAt || 0) > CONNECTION_RETRY_HUNG_MS
+					&& !(waitsForConnection && lastCall && (lastCall.replied || lastCall.durationMs <= CONNECTION_RETRY_HUNG_MS));
+				const mayRetryFailure = onLastCall && (connectionLost || isNoModelReply(finalError))
+					? false
+					: connectionLost
 					? connectionRetries < CONNECTION_RETRY_DELAYS_MS.length && !lastConnectionRetryHung
 					: !activeRequest.transientProviderRetry && isTransientProviderError(finalError);
 				if (finalError && !activeRequest.aborted && activeAgent && mayRetryFailure) {
@@ -18817,19 +18926,39 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					// Without the reset, the retry generation appends to the failed
 					// call's partial reply blocks and the stale prefix survives into
 					// the final answer.
-					resetAssistantDraftText(activeRequest);
-					blankSupersededAssistantDraft(requestId);
+					const startOver = () => {
+						resetAssistantDraftText(activeRequest);
+						blankSupersededAssistantDraft(requestId);
+					};
+					// What was written so far stays to be read while Onhand waits.
+					if (!waitsForConnection) startOver();
 					const providerDelayMs = providerRetryDelayMs(String((finalError as any)?.message || finalError));
 					const retryDelayMs = connectionLost ? CONNECTION_RETRY_DELAYS_MS[connectionRetries] : providerDelayMs !== null ? providerDelayMs + 1000 : 1500;
 					await publishState({
-						status: connectionLost
+						status: waitsForConnection
+							? "Connection lost — waiting for it to come back..."
+							: connectionLost
 							? "Connection lost — trying again..."
 							: isNoModelReply(finalError) ? "No reply yet — trying again..."
+							: isStalledModelReply(finalError) ? "The answer stopped coming in — trying again..."
 							: retryDelayMs > 5000 ? `Model provider rate limit — retrying in ${Math.ceil(retryDelayMs / 1000)} s...` : "Model provider is busy — retrying...",
 					});
-					await sleepUnlessAborted(retryDelayMs, activeRequest.abortController?.signal);
+					const pausedAt = Date.now();
+					const pauseSignal = activeRequest.abortController?.signal;
+					const [connectionIsBack] = await Promise.all([
+						waitsForConnection ? waitForConnection(pauseSignal) : true,
+						sleepUnlessAborted(retryDelayMs, pauseSignal),
+					]);
 					if (!activeRequest.aborted) {
-					noteModelRetry(activeRequest, finalError, retryDelayMs);
+					// No look was answered, but a model call may be: something on the
+					// way can block the looks, or take longer than they are given. So
+					// the model is asked once more, and that is not waited for again.
+					if (!connectionIsBack) {
+						activeRequest.connectionLastCall = modelCallTiming(activeRequest).calls + 1;
+						activeRequest.replyBeforeLastCall = assistantText;
+					}
+					if (waitsForConnection) startOver();
+					noteModelRetry(activeRequest, finalError, Date.now() - pausedAt);
 					if (connectionLost) activeRequest.connectionRetryStartedAt = Date.now();
 					queueBlankReplyRetry(activeAgent, connectionLost
 						? "The previous model call was cut off by a lost connection. Continue now and answer the user's question."
@@ -19597,6 +19726,9 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		const highlightParams = {
 			...(targetedParams || {}),
 			reuseExisting: targetedParams?.reuseExisting !== false,
+			// The answer quotes a page it has read. A mark being put back may
+			// come before its text does, and is looked for on every route.
+			searchOnce: true,
 			// The model does not choose whether a source highlight moves the
 			// page (its scrollIntoView:false is not honored): the page going to
 			// the first mark is the reader's live sign that Onhand is working.
@@ -19974,16 +20106,12 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			let restoredNotes = 0;
 			const restoredTargets: any[] = [];
 			const annotationResults: any[] = [];
+			const markSavedPassage = savedPassageMarker(tabId, annotations);
 			for (const annotation of annotations) {
 				const text = String(annotation?.matchedText || "").trim();
 				if (!text) continue;
 				try {
-					const highlighted = await highlightTextWithReplayCandidates(tabId, text, {
-						scrollIntoView: false,
-						pdfAnchor: annotation?.pdfAnchor,
-						anchor: annotation?.anchor,
-						scanPage: true,
-					});
+					const highlighted = await markSavedPassage(annotation);
 				restoredAnnotations += 1;
 				// "context" is the anchored-recovery fallback on both surfaces: the
 				// saved text drifted and the highlight was re-anchored from its
@@ -20718,6 +20846,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			lastError = initialAttempt.lastError || lastError;
 		}
 		if (options.scanPage) {
+			await options.beforeLook?.();
 			// "visibleFirst: false": the page holds none of the passage, so
 			// whatever the window shows that reads like it is other text.
 			if (options.visibleFirst !== false) {
@@ -20732,6 +20861,59 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			if (missingSourceError) throw missingSourceError;
 		}
 		throw lastError || new Error(`No visible text matched: ${text}`);
+	}
+
+	// Puts one page's saved passages back, each in its turn. Looking for one that
+	// is not on the page takes seconds, and held up the marks after it. So before
+	// the first look, the passages after it that are on the page as they were saved
+	// are marked. Their turn still comes: it finds the mark, or makes another (the
+	// page has drawn itself anew, say) and takes the early one away.
+	// Inside a mark a passage is taken for marked, and so is any part by which it
+	// is looked for when it is not there whole. So passages that share such a part
+	// wait for their turn, and so does one whose mark is a whole row, list item
+	// or formula.
+	function savedPassageMarker(tabId: number, annotations: any[]) {
+		const early = new Map<any, string>();
+		const used = new Set<string>();
+		let looked = false;
+		const removeMark = (id: string) => host.runCommand("remove_annotations", { tabId, annotationIds: [id] }).catch(() => {});
+		const markThoseInPlace = async (lost: any) => {
+			if (looked) return;
+			looked = true;
+			const texts = annotations.map((annotation) => compactForStillShown(annotation?.matchedText));
+			const parts = annotations.map((annotation) => getReplayHighlightCandidates(annotation?.matchedText).map(compactForStillShown).filter(Boolean));
+			const holdsPartOf = (one: number, other: number) => texts[one].includes(texts[other]) || parts[other].some((part) => texts[one].includes(part));
+			for (let index = annotations.indexOf(lost) + 1; index < annotations.length; index += 1) {
+				const text = texts[index];
+				const { matchedText, kind, pdfAnchor, anchor } = annotations[index] || {};
+				if (!text || pdfAnchor || kind === "block" || texts.some((other, at) => at !== index && other && (holdsPartOf(at, index) || holdsPartOf(index, at)))) continue;
+				const made = await highlightTextWithReplayCandidates(tabId, matchedText, { scrollIntoView: false, anchor, wholeOnly: true }).catch(() => null);
+				const mark = made?.annotation;
+				if (!mark?.annotationId || mark.reusedExisting) continue;
+				if (mark.kind === "inline") early.set(annotations[index], String(mark.annotationId));
+				// Without a saved copy only the mark itself tells that it is a block's.
+				else await removeMark(mark.annotationId);
+			}
+		};
+		return async (annotation: any) => {
+			const text = String(annotation.matchedText || "").trim();
+			let id = "";
+			try {
+				const highlighted = await highlightTextWithReplayCandidates(tabId, text, {
+					scrollIntoView: false,
+					pdfAnchor: annotation.pdfAnchor,
+					anchor: annotation.anchor,
+					scanPage: true,
+					beforeLook: () => markThoseInPlace(annotation),
+				});
+				id = String(highlighted?.annotation?.annotationId || "");
+				used.add(id);
+				return highlighted;
+			} finally {
+				const made = early.get(annotation);
+				if (made && made !== id && !used.has(made)) await removeMark(made);
+			}
+		};
 	}
 
 	async function highlightExactReplaySource(tabId: number, text: string, options: any = {}) {
@@ -21074,14 +21256,10 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			let recoveredAnnotations = 0;
 			let restoredNotes = 0;
 			const restoredIds: string[] = [];
+			const markSavedPassage = savedPassageMarker(tabId, annotations);
 			for (const annotation of annotations) {
 				try {
-					const highlighted = await highlightTextWithReplayCandidates(tabId, annotation.matchedText, {
-						scrollIntoView: false,
-						pdfAnchor: annotation.pdfAnchor,
-						anchor: annotation.anchor,
-						scanPage: true,
-					});
+					const highlighted = await markSavedPassage(annotation);
 					restoredAnnotations += 1;
 					if (String(highlighted?.annotation?.fallback || "") === "context") recoveredAnnotations += 1;
 					const annotationId = highlighted?.annotation?.annotationId;
@@ -21520,21 +21698,24 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			sidebarToldOfChange = false;
 			await notePanelSeen(typeof params.now === "number" ? params.now : Date.now());
 			const state = await getPublicState(params);
-			const inputs = [state.currentSession?.sessionId, state.turns, state.messages, persistedStateRevision, assistantDraftRevision];
+			const inputs = [state.currentSession?.sessionId, state.turns, state.messages, persistedStateRevision];
 			if (!sidebarHistoryInputs || inputs.some((value, index) => value !== sidebarHistoryInputs![index])) {
 				sidebarHistoryInputs = inputs;
 				sidebarHistoryRevision += 1;
 			}
-			const historyRevision = `${sidebarHistoryEpoch}:${sidebarHistoryRevision}`;
-			const historyUnchanged = params.knownHistoryRevision === historyRevision;
+			const sameHistory = `${sidebarHistoryEpoch}:${sidebarHistoryRevision}.`;
+			const historyRevision = `${sameHistory}${assistantDraftRevision}`;
+			const historyUnchanged = Boolean(params.knownHistoryRevision?.startsWith(sameHistory));
 			// Goes up when a session appears without the panel asking for one (a
 			// chat app's marks), so an open panel knows to list sessions again.
 			const listed = { sessionListRevision };
 			if (historyUnchanged) {
 				// Keep all live context, page actions, settings and status fields.
 				// The caller may reuse only the two explicitly omitted history arrays.
-				const { turns: _turns, messages: _messages, ...partialState } = state;
-				return { state: { ...partialState, ...listed }, historyRevision, historyUnchanged };
+				const { turns: _turns, messages, ...partialState } = state;
+				// Words added to an answer change only the last message.
+				const lastMessage = params.knownHistoryRevision === historyRevision ? {} : { lastMessage: messages.at(-1) };
+				return { state: { ...partialState, ...listed }, historyRevision, historyUnchanged, ...lastMessage };
 			}
 			return { state: { ...state, ...listed }, historyRevision, historyUnchanged };
 		},
@@ -22117,6 +22298,8 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 					store.sessions[currentSession.id] = currentSession;
 					store.currentSessionId = currentSession.id;
 				}
+				let ended = () => {};
+				deletion = new Promise((resolve) => { ended = resolve; });
 				try {
 					await saveStore(store, { sessions: currentSession ? [currentSession] : [], deletedSessionIds: [targetSessionId] });
 				} catch (error) {
@@ -22133,6 +22316,8 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 					}
 					uiState = null;
 					throw error;
+				} finally {
+					ended();
 				}
 				if (wasCurrentSession) {
 					uiState = createEmptyState(currentSession, store.settings);

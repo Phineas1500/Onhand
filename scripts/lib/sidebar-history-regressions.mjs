@@ -105,6 +105,42 @@ async function assertFullSnapshotsReplaceCachedHistory({ renderSidebar, createSt
 	} finally { h.dom.window.close(); }
 }
 
+// While an answer grows, the background sends only its last message.
+async function assertGrowingAnswerIsPutIntoTheHistory({ renderSidebar, createState }) {
+	const state = createState();
+	state.activeRequestId = state.currentTurnId = "growing";
+	state.messages = [
+		{ id: "user:growing", text: "Current user question" },
+		{ id: "assistant:growing", text: "One", pending: true },
+	];
+	const h = await harness(renderSidebar, state);
+	const grown = (text, revision, id = "assistant:growing") =>
+		({ ...unchanged(state, revision), lastMessage: { id, text, pending: true } });
+	try {
+		await h.refresh();
+		const earlier = h.shadow.querySelector("[data-onhand-turn-id='turn-1']");
+		for (const [text, revision] of [["One two", "history-b"], ["One two three", "history-c"]]) {
+			h.setResponse(() => grown(text, revision));
+			await h.refresh();
+			assert.equal(h.shadow.querySelector("[data-onhand-turn-id='growing'] .onhand-response").textContent.trim(), text);
+		}
+		assert.match(h.text(), /Current user question/);
+		assert.equal(h.shadow.querySelector("[data-onhand-turn-id='turn-1']"), earlier, "earlier answers keep their elements");
+		h.setResponse(() => unchanged(state, "history-c"));
+		await h.refresh();
+		assert.equal(h.requests.at(-1).knownHistoryRevision, "history-c", "the history with the added words is what the next refresh builds on");
+		assert.match(h.text(), /One two three/);
+		// A last message that is not the one kept: read everything again.
+		const start = h.requests.length;
+		state.messages[1].text = "The whole history again";
+		h.setResponse((message) => message.knownHistoryRevision ? grown("Not in this history", "history-d", "assistant:other") : full(state, "history-d"));
+		await h.refresh();
+		assert.equal(h.requests.length - start, 2);
+		assert.match(h.text(), /The whole history again/);
+		assert.doesNotMatch(h.text(), /Not in this history/);
+	} finally { h.dom.window.close(); }
+}
+
 async function assertInvalidDeltaRecoversOnce({ renderSidebar, createState }) {
 	for (const mode of ["missing-base", "wrong-revision", "wrong-session"]) {
 		const state = createState();
@@ -239,6 +275,7 @@ export async function runSidebarHistoryRegressions(helpers) {
 	await assertHistoryReuseKeepsMetadataFresh(helpers);
 	await assertFullSnapshotsReplaceCachedHistory(helpers);
 	await assertInvalidDeltaRecoversOnce(helpers);
+	await assertGrowingAnswerIsPutIntoTheHistory(helpers);
 	await assertRepeatedMalformedDeltaAndErrorsClearCache(helpers);
 	await assertStaleResponsesCannotPoisonHistory(helpers);
 	await assertExplicitSessionTransitionRequestsFullHistory(helpers);

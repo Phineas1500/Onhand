@@ -11,6 +11,47 @@ const DEFAULT_PDF_FETCH_TIMEOUT_MS = 15000;
 const DEFAULT_MAX_PDF_BYTES = 40 * 1024 * 1024;
 const DEFAULT_CORPUS_SEARCH_TIMEOUT_MS = 30000;
 
+// One question can search the same linked PDFs twice, and the next question about
+// the page searches them again. Every file is downloaded each time, but its text
+// stays in memory for ten minutes, under the hash of the file: the same bytes are
+// not parsed again, and any other file is.
+const KEPT_TEXT_LIFE_MS = 10 * 60 * 1000;
+const MAX_KEPT_TEXT_BYTES = 5_000_000;
+// Between two pages. compactText leaves none of these in a page.
+const PAGE_BREAK = "\f";
+type KeptTexts = { byHash: Map<string, Uint8Array>; byteLength: number };
+let keptTexts: KeptTexts = { byHash: new Map(), byteLength: 0 };
+
+// A file that is being read right now is not kept either: its search still holds
+// the old texts.
+export function forgetLinkedPdfText() {
+	keptTexts.byHash.clear();
+	keptTexts = { byHash: new Map(), byteLength: 0 };
+}
+
+function keepText(texts: KeptTexts, hash: string, pages: PdfCorpusPage[]) {
+	// A file without pages would come back as one empty page.
+	if (!pages.length) return;
+	// Bytes, not strings: one for most characters, where a string takes two for
+	// all of a page with a single bullet or curly quote in it.
+	const bytes = new TextEncoder().encode(pages.map((page) => page.text).join(PAGE_BREAK));
+	// Nothing makes room for new text. A page whose PDFs do not all fit would
+	// push out the first ones just before the next question asks for them.
+	if (texts !== keptTexts || texts.byHash.has(hash) || texts.byteLength + bytes.length > MAX_KEPT_TEXT_BYTES) return;
+	texts.byHash.set(hash, bytes);
+	texts.byteLength += bytes.length;
+	setTimeout(() => {
+		// Not bytes.length: this timer would hold on to text that was forgotten.
+		texts.byteLength -= texts.byHash.get(hash)?.length || 0;
+		texts.byHash.delete(hash);
+	}, KEPT_TEXT_LIFE_MS);
+}
+
+function keptPages(texts: KeptTexts, hash: string): PdfCorpusPage[] | undefined {
+	const bytes = texts.byHash.get(hash);
+	return bytes && new TextDecoder().decode(bytes).split(PAGE_BREAK).map((text, index) => ({ pageNumber: index + 1, text }));
+}
+
 const STOP_WORDS = new Set([
 	"a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "how", "in", "into", "is", "it", "of", "on", "or", "that", "the", "their", "this", "to", "using", "what", "when", "with",
 ]);
@@ -237,6 +278,7 @@ async function readPdfPages(
 	maxPdfBytes: number,
 	corpusController?: AbortController,
 	corpusDeadlineAt = 0,
+	texts?: KeptTexts,
 ) {
 	// Corpus candidates are normally public course/paper PDFs. Cross-origin
 	// credentialed fetches from an extension worker are rejected by many servers
@@ -280,7 +322,10 @@ async function readPdfPages(
 		if (!response.ok) throw new Error(`HTTP ${response.status}`);
 		const data = await readResponseBytes(response, controller, maxPdfBytes);
 		clearTimeout(timeoutId);
+		const hash = texts ? new Uint8Array(await crypto.subtle.digest("SHA-256", data)).join() : "";
 		enforceCorpusDeadline();
+		const kept = texts && keptPages(texts, hash);
+		if (kept) return kept;
 		// The corpus path extracts text only. Supplying browser font/CMap URLs makes
 		// PDF.js's display-layer fetch helper read `document.baseURI`, which does not
 		// exist in an MV3 service worker. Embedded text extraction works without
@@ -302,6 +347,7 @@ async function readPdfPages(
 				page.cleanup();
 			}
 		}
+		if (texts) keepText(texts, hash, pages);
 		return pages;
 	} catch (error) {
 		if (timeoutTriggered) throw new Error(`PDF fetch timed out after ${fetchTimeoutMs}ms`);
@@ -323,6 +369,7 @@ export async function searchPdfCorpus(options: {
 	fetchTimeoutMs?: number;
 	maxPdfBytes?: number;
 	overallTimeoutMs?: number;
+	privateWindow?: boolean;
 }) {
 	GlobalWorkerOptions.workerSrc = new URL("./vendor/pdf.worker.mjs", import.meta.url).href;
 	const maximum = Math.max(1, Math.min(50, Number(options.maxSources) || 30));
@@ -344,6 +391,8 @@ export async function searchPdfCorpus(options: {
 	const overallTimeoutMs = Number(options.overallTimeoutMs) > 0
 		? Math.max(100, Math.min(120000, Number(options.overallTimeoutMs)))
 		: DEFAULT_CORPUS_SEARCH_TIMEOUT_MS;
+	// Text from a private window stays out of the memory all windows share.
+	const texts = options.privateWindow ? undefined : keptTexts;
 	const corpusController = new AbortController();
 	const corpusDeadlineAt = Date.now() + overallTimeoutMs;
 	let deadlineExceeded = false;
@@ -358,7 +407,7 @@ export async function searchPdfCorpus(options: {
 			const source = sources[cursor++];
 			searchedSourceCount += 1;
 			try {
-				readable.push({ ...source, pages: await readPdfPages(source, fetchTimeoutMs, maxPdfBytes, corpusController, corpusDeadlineAt) });
+				readable.push({ ...source, pages: await readPdfPages(source, fetchTimeoutMs, maxPdfBytes, corpusController, corpusDeadlineAt, texts) });
 			} catch (error: any) {
 				failures.push({ ...source, error: compactText(error?.message || error, 300) });
 			}

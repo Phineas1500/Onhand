@@ -40,7 +40,10 @@ const largestRequest = [
 const sources = Array.from({ length: 30 }, (_, i) => ({ url: `https://example.test/paper-${i}.pdf`, pages }));
 const median = (values) => values.sort((a, b) => a - b)[Math.floor(values.length / 2)];
 
-async function measure(documents, evidence, includeParsing = false, maxMatchesPerSlot = undefined) {
+// Text stays in memory between searches. "parse + rank" drops it before each
+// run, outside the measured time; "second question" leaves it.
+async function measure(documents, evidence, stage = "rank", maxMatchesPerSlot = undefined) {
+	const includeParsing = stage !== "rank";
 	const run = (version) => includeParsing
 		? version.searchPdfCorpus({ sources: documents, evidenceSlots: evidence, maxMatchesPerSlot })
 		: version.rankPdfCorpusTextPages(documents, evidence, maxMatchesPerSlot);
@@ -53,6 +56,7 @@ async function measure(documents, evidence, includeParsing = false, maxMatchesPe
 	const samples = new Map(versions.map((version) => [version, []]));
 	for (let round = -2; round < 9; round++) {
 		for (const version of versions.reverse()) {
+			if (stage === "parse + rank") version.forgetLinkedPdfText?.();
 			const start = performance.now();
 			const actual = await run(version);
 			const elapsed = performance.now() - start;
@@ -63,7 +67,7 @@ async function measure(documents, evidence, includeParsing = false, maxMatchesPe
 	const ms = median(samples.get(current));
 	const before = baseline && median(samples.get(baseline));
 	console.log({
-		stage: includeParsing ? "parse + rank" : "rank",
+		stage,
 		pages: documents.length * pages.length,
 		queries: ranked.reduce((sum, slot) => sum + slot.queries.length, 0),
 		medianMs: ms.toFixed(2),
@@ -75,13 +79,19 @@ async function measure(documents, evidence, includeParsing = false, maxMatchesPe
 await measure(sources.slice(0, 1), [{ id: "size", queries: ["small objects"] }]);
 await measure(sources.slice(0, 1), slots);
 await measure(sources, slots);
-await measure(sources, largestRequest, false, 8);
+await measure(sources, largestRequest, "rank", 8);
 
 // Exercise the whole local search with PDF.js. Only the network is stubbed.
 const originalFetch = globalThis.fetch;
 try {
-	globalThis.fetch = async () => new Response(data);
-	await measure(sources, slots, true);
+	// The comment makes each a file of its own: the same bytes are parsed once.
+	globalThis.fetch = async (url) => new Response(new Blob([data, `% ${url}\n`]));
+	await measure(sources, slots, "parse + rank");
+	await measure(sources, slots, "second question");
 } finally {
+	for (const version of [baseline, current]) version?.forgetLinkedPdfText?.();
 	globalThis.fetch = originalFetch;
 }
+
+// Text is forgotten above, but its ten-minute timers would keep Node waiting.
+process.exit();

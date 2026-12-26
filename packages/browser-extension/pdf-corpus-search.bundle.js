@@ -84744,6 +84744,29 @@ globalThis.pdfjsWorker ||= { WorkerMessageHandler: __webpack_exports__WorkerMess
 var DEFAULT_PDF_FETCH_TIMEOUT_MS = 15e3;
 var DEFAULT_MAX_PDF_BYTES = 40 * 1024 * 1024;
 var DEFAULT_CORPUS_SEARCH_TIMEOUT_MS = 3e4;
+var KEPT_TEXT_LIFE_MS = 10 * 60 * 1e3;
+var MAX_KEPT_TEXT_BYTES = 5e6;
+var PAGE_BREAK = "\f";
+var keptTexts = { byHash: /* @__PURE__ */ new Map(), byteLength: 0 };
+function forgetLinkedPdfText() {
+  keptTexts.byHash.clear();
+  keptTexts = { byHash: /* @__PURE__ */ new Map(), byteLength: 0 };
+}
+function keepText(texts, hash, pages) {
+  if (!pages.length) return;
+  const bytes = new TextEncoder().encode(pages.map((page) => page.text).join(PAGE_BREAK));
+  if (texts !== keptTexts || texts.byHash.has(hash) || texts.byteLength + bytes.length > MAX_KEPT_TEXT_BYTES) return;
+  texts.byHash.set(hash, bytes);
+  texts.byteLength += bytes.length;
+  setTimeout(() => {
+    texts.byteLength -= texts.byHash.get(hash)?.length || 0;
+    texts.byHash.delete(hash);
+  }, KEPT_TEXT_LIFE_MS);
+}
+function keptPages(texts, hash) {
+  const bytes = texts.byHash.get(hash);
+  return bytes && new TextDecoder().decode(bytes).split(PAGE_BREAK).map((text, index) => ({ pageNumber: index + 1, text }));
+}
 var STOP_WORDS = /* @__PURE__ */ new Set([
   "a",
   "an",
@@ -84951,7 +84974,7 @@ async function readResponseBytes(response, controller, maxPdfBytes) {
   }
   return data;
 }
-async function readPdfPages(source, fetchTimeoutMs, maxPdfBytes, corpusController, corpusDeadlineAt = 0) {
+async function readPdfPages(source, fetchTimeoutMs, maxPdfBytes, corpusController, corpusDeadlineAt = 0, texts) {
   const controller = new AbortController();
   let timeoutTriggered = false;
   let corpusDeadlineTriggered = false;
@@ -84990,7 +85013,10 @@ async function readPdfPages(source, fetchTimeoutMs, maxPdfBytes, corpusControlle
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const data = await readResponseBytes(response, controller, maxPdfBytes);
     clearTimeout(timeoutId);
+    const hash = texts ? new Uint8Array(await crypto.subtle.digest("SHA-256", data)).join() : "";
     enforceCorpusDeadline();
+    const kept = texts && keptPages(texts, hash);
+    if (kept) return kept;
     loadingTask = __webpack_exports__getDocument({ data });
     const document2 = await loadingTask.promise;
     enforceCorpusDeadline();
@@ -85008,6 +85034,7 @@ async function readPdfPages(source, fetchTimeoutMs, maxPdfBytes, corpusControlle
         page.cleanup();
       }
     }
+    if (texts) keepText(texts, hash, pages);
     return pages;
   } catch (error) {
     if (timeoutTriggered) throw new Error(`PDF fetch timed out after ${fetchTimeoutMs}ms`);
@@ -85038,6 +85065,7 @@ async function searchPdfCorpus(options) {
   const fetchTimeoutMs = Math.max(100, Math.min(6e4, Number(options.fetchTimeoutMs) || DEFAULT_PDF_FETCH_TIMEOUT_MS));
   const maxPdfBytes = Math.max(1024, Math.min(DEFAULT_MAX_PDF_BYTES, Number(options.maxPdfBytes) || DEFAULT_MAX_PDF_BYTES));
   const overallTimeoutMs = Number(options.overallTimeoutMs) > 0 ? Math.max(100, Math.min(12e4, Number(options.overallTimeoutMs))) : DEFAULT_CORPUS_SEARCH_TIMEOUT_MS;
+  const texts = options.privateWindow ? void 0 : keptTexts;
   const corpusController = new AbortController();
   const corpusDeadlineAt = Date.now() + overallTimeoutMs;
   let deadlineExceeded = false;
@@ -85052,7 +85080,7 @@ async function searchPdfCorpus(options) {
       const source = sources[cursor++];
       searchedSourceCount += 1;
       try {
-        readable.push({ ...source, pages: await readPdfPages(source, fetchTimeoutMs, maxPdfBytes, corpusController, corpusDeadlineAt) });
+        readable.push({ ...source, pages: await readPdfPages(source, fetchTimeoutMs, maxPdfBytes, corpusController, corpusDeadlineAt, texts) });
       } catch (error) {
         failures.push({ ...source, error: compactText(error?.message || error, 300) });
       }
@@ -85075,6 +85103,7 @@ async function searchPdfCorpus(options) {
   };
 }
 export {
+  forgetLinkedPdfText,
   rankPdfCorpusTextPages,
   searchPdfCorpus
 };
