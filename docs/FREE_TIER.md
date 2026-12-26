@@ -477,8 +477,9 @@ Extension-side events:
 - `extension_active` (once a UTC day while the browser runs with Onhand
   installed, from 0.5.0; the result is the bucket of answered questions:
   `answered_0`, `answered_1`, `answered_2_5` or `answered_6_plus`; it is sent
-  when the background starts, which in Firefox after 0.5.6 only opening the
-  browser or using Onhand does: a day with neither sends none)
+  when the background starts, and in Firefox after 0.5.6 a page load no longer
+  starts it: a day on which the reader neither opens the browser nor uses
+  Onhand can have none)
 
 Every event carries an `event_id` (a random UUID). An event the extension
 could not deliver waits in extension storage and is sent again with the
