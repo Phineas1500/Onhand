@@ -3701,7 +3701,7 @@
 		if (!stateChangeWaiting || nextStateChangeReadAt === Infinity) return;
 		clearTimeout(stateChangeTimer);
 		stateChangeTimer = setTimeout(() => {
-			if (document.hidden || readerHasHoldOfAnswer()) return;
+			if (document.hidden || readerIsPressing()) return;
 			startPolling();
 			void requestState();
 		}, stateChangeUrgent ? 0 : Math.max(0, nextStateChangeReadAt - performance.now()));
@@ -3713,17 +3713,11 @@
 		scheduleStateChangeRead();
 	}
 
-	// growInto keeps what stays the same in an answer being written, but the part
-	// that changes can be what the reader presses, has the focus on or selects. A
-	// reader who has hold of the answer gets new text at the next poll, as before.
-	function readerHasHoldOfAnswer() {
-		if (!currentState?.activeRequestId) return false;
-		if (host.matches(":active")) return true;
-		const answer = messageTurnCache.at(-1)?.node;
-		if (!answer) return false;
-		if (answer.contains(shadow.activeElement)) return true;
-		const selection = shadow.getSelection?.() || document.getSelection();
-		return Boolean(selection && !selection.isCollapsed && (answer.contains(selection.anchorNode) || answer.contains(selection.focusNode)));
+	// growInto keeps what stays the same in an answer being written, with the focus
+	// and the selected words in it. But new text can move what the reader is about
+	// to let go of, so while the mouse button is down it waits for the next poll.
+	function readerIsPressing() {
+		return Boolean(currentState?.activeRequestId) && host.matches(":active");
 	}
 
 	function getSessionDraftKey(state) {
@@ -7150,7 +7144,7 @@
 				const replacement = template.content.firstElementChild;
 				bindProgressToggles(replacement);
 				bindSourceDisclosures(replacement);
-				if (node && cached.pendingId === turn.id) node = growInto(node, replacement);
+				if (node && cached.growingId === turn.id) node = growInto(node, replacement);
 				else {
 					if (node) node.replaceWith(replacement);
 					else messagesEl.appendChild(replacement);
@@ -7158,7 +7152,7 @@
 				}
 				inserted = true;
 			}
-			nextCache.push({ signature, markup, node, pendingId: turn.pending ? turn.id : null, cacheable: !duplicateIds, numbers: numbering.added, nextNumber: numbering.nextNumber });
+			nextCache.push({ signature, markup, node, growingId: turn.pending || turn.unrecorded ? turn.id : null, cacheable: !duplicateIds, numbers: numbering.added, nextNumber: numbering.nextNumber });
 		}
 		for (const entry of messageTurnCache.slice(items.length)) entry.node.remove();
 		messageTurnCache = nextCache;

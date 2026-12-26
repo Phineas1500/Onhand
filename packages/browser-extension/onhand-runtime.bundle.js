@@ -101029,8 +101029,11 @@ function createOnhandBrowserRuntime(host) {
       if (input.prompt) {
         request2.prompt = String(input.prompt).slice(0, 2e4);
         request2.displayPrompt = `[Voice] ${request2.prompt}`;
-        const user = uiState?.messages?.find((message) => message.id === `user:${request2.id}`);
-        if (user) user.text = request2.displayPrompt;
+        const text = request2.displayPrompt;
+        const asked = (message) => message.id === `user:${request2.id}`;
+        if (uiState?.messages?.some((message) => asked(message) && message.text !== text)) {
+          uiState.messages = uiState.messages.map((message) => asked(message) ? { ...message, text } : message);
+        }
       }
       request2.learningMode = learningMode;
       updateAssistantDraft(request2.id, request2.reply, { pending: true });

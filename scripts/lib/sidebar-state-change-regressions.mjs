@@ -46,10 +46,10 @@ async function openPanel({ renderSidebar, createState }) {
 		await sleep(panel.reading + 5);
 	};
 	// Words arrive every 20 ms for `ms`; returns how often the panel asked.
-	panel.stream = async (ms) => {
+	panel.stream = async (ms, textAt = (n) => `w${n}`) => {
 		panel.asked.length = 0;
 		for (let at = 0, n = 1; at < ms; at += 20, n += 1) {
-			panel.write(`w${n}`);
+			panel.write(textAt(n));
 			await sleep(20);
 		}
 		return panel.asked.length;
@@ -114,32 +114,41 @@ async function assertChangesDuringARefreshAreNotLost(helpers) {
 	panel.window.close();
 }
 
-// The part of an answer that changes can be the one the reader has hold of, so
-// it is left alone until the next poll, as before.
-async function assertReaderKeepsHoldOfTheAnswer(helpers) {
+// A reader who clicked in the answer, or selected words in it, keeps the focus
+// and the words, and the text goes on in small steps all the same.
+async function assertTextFlowsUnderTheReadersHands(helpers) {
 	const panel = await openPanel(helpers);
 	const { window, shadow } = panel;
-	const held = async (what, take, letGo) => {
-		await panel.afterPoll();
-		take();
-		const node = panel.answer();
-		const asked = await panel.stream(700);
-		assert.equal(asked, 0, `${what}: no refresh but the poll's`);
-		assert.equal(panel.answer(), node, `${what}: the answer keeps its elements`);
-		letGo();
-		await panel.afterPoll();
-		assert.ok(await panel.stream(700) >= 5, `${what}: text flows again afterwards`);
-	};
-	await held("focus in the answer", () => shadow.querySelector("[data-onhand-turn-id='streaming'] summary").focus(), () => shadow.activeElement?.blur());
-	// jsdom has no selection inside a shadow root.
-	let selected = null;
-	shadow.getSelection = () => ({ isCollapsed: !selected, anchorNode: selected, focusNode: selected });
-	await held("text selected in the answer", () => { selected = panel.answer().firstChild; }, () => { selected = null; });
-	await held("a button held down", () => { panel.pressed = true; }, () => { panel.pressed = false; });
-	// Text selected in an earlier answer, which is not drawn again, stops nothing.
+	const story = (n) => `The pool is warm.\n\nThe water${" rises".repeat(n)}`;
+	panel.write(story(1));
 	await panel.afterPoll();
-	selected = shadow.querySelector("[data-onhand-turn-id='turn-1'] .onhand-response");
-	assert.ok(await panel.stream(700) >= 5);
+	const summary = shadow.querySelector("[data-onhand-turn-id='streaming'] summary");
+	summary.focus();
+	const [warm, water] = [...panel.answer().querySelectorAll("p")].map((paragraph) => paragraph.firstChild);
+	const pick = (from, start, to, end) => {
+		const range = window.document.createRange();
+		range.setStart(from, start);
+		range.setEnd(to, end);
+		return range;
+	};
+	const picked = [pick(warm, 4, warm, 8), pick(water, 4, water, water.length), pick(warm, 12, water, 9)];
+	const words = picked.map(String);
+	// jsdom has no selection inside a shadow root.
+	shadow.getSelection = () => ({ isCollapsed: false, anchorNode: water, focusNode: water });
+	const asked = await panel.stream(3000, story);
+	assert.ok(asked >= 25 && asked <= 38, `3 s of text is shown in steps of about 80 ms (${asked})`);
+	assert.equal(shadow.activeElement, summary, "the focus stays");
+	assert.deepEqual(picked.map(String), words, "selected words stay selected: in a finished paragraph, up to the end of the growing one, and across both");
+
+	// Only while a button is held down does new text wait for the next poll.
+	await panel.afterPoll();
+	panel.pressed = true;
+	const node = panel.answer();
+	assert.equal(await panel.stream(700), 0, "a button held down: no refresh but the poll's");
+	assert.equal(panel.answer(), node);
+	panel.pressed = false;
+	await panel.afterPoll();
+	assert.ok(await panel.stream(700) >= 5, "text flows again afterwards");
 	window.close();
 }
 
@@ -192,8 +201,12 @@ async function assertTheAnswerGrowsInPlace(helpers) {
 	await step("");
 	await step("Once **more");
 	await step("Once **more** [[cite:two]]");
-	// Complete, and one of the turns now.
+	// Complete, but not in the saved turns yet, and then one of them.
 	const paragraph = turn(panel).querySelector(".onhand-response > p");
+	state.answeredRequestId = "streaming";
+	state.messages[1].pending = false;
+	await step("Once **more** [[cite:two]] and done.");
+	assert.equal(turn(panel).querySelector(".onhand-response > p"), paragraph);
 	state.turns = [...state.turns, { id: "streaming", userPrompt: "Continue", reply: "Once **more** [[cite:two]] and done.", activities: [], pageActions: state.pageActions, createdAt: state.messages[0].createdAt }];
 	Object.assign(state, { activeRequestId: null, messages: [], pageActions: [] });
 	for (const which of [panel, whole]) { Object.assign(which.state, structuredClone(state)); await refresh(which); }
@@ -240,7 +253,7 @@ export async function runSidebarStateChangeRegressions(helpers) {
 	await assertTextFlows(helpers);
 	await assertLongConversationsRest(helpers);
 	await assertChangesDuringARefreshAreNotLost(helpers);
-	await assertReaderKeepsHoldOfTheAnswer(helpers);
+	await assertTextFlowsUnderTheReadersHands(helpers);
 	await assertTheAnswerGrowsInPlace(helpers);
 	await assertHiddenAndClosedPanelsStayQuiet(helpers);
 	console.log("Panel hears of changes: text in steps of about 80 ms, slow refreshes at the pace of the poll, urgent changes at once, nothing while idle");

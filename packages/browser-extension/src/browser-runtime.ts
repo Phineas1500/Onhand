@@ -17035,8 +17035,12 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			request.reply = String(input.reply || "");
 			if (input.prompt) {
 				request.prompt = String(input.prompt).slice(0, 20000); request.displayPrompt = `[Voice] ${request.prompt}`;
-				const user = uiState?.messages?.find((message: UiMessage) => message.id === `user:${request.id}`);
-				if (user) user.text = request.displayPrompt;
+				// A new list: a panel is sent only the last message while the others stay the same.
+				const text = request.displayPrompt;
+				const asked = (message: UiMessage) => message.id === `user:${request.id}`;
+				if (uiState?.messages?.some((message: UiMessage) => asked(message) && message.text !== text)) {
+					uiState.messages = uiState.messages.map((message: UiMessage) => asked(message) ? { ...message, text } : message);
+				}
 			}
 			request.learningMode = learningMode;
 			updateAssistantDraft(request.id, request.reply, { pending: true });

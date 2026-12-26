@@ -1,4 +1,26 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+
+// What background.js answers when a panel asks for its state: its own code, on
+// the given runtime. Only the page and the browser around it are stand-ins.
+async function createFetchState() {
+	const source = await readFile(new URL("../../packages/browser-extension/background.js", import.meta.url), "utf8");
+	const start = source.indexOf('if (message?.type === "sidebar:fetch-state")');
+	const end = source.indexOf('if (message?.type === "sidebar:', start + 1);
+	assert.ok(start > 0 && end > start, "background.js answers sidebar:fetch-state");
+	const deps = {
+		chrome: { runtime: { getManifest: () => ({ version: "0" }) } },
+		ONHAND_EXTENSION_RUNTIME_REVISION: "test",
+		resolveTargetTab: async () => ({ id: 9, url: "https://example.test/" }),
+		simplifyTab: (tab) => tab,
+		panelPageCapture: { cached: () => null, look: async () => null },
+	};
+	const handle = new Function(...Object.keys(deps), "getOnhandBrowserRuntime", "message", "sendResponse",
+		`return (async () => { ${source.slice(start, end)} })();`);
+	return (runtime, knownHistoryRevision) => new Promise((resolve, reject) => {
+		handle(...Object.values(deps), () => runtime, { type: "sidebar:fetch-state", knownHistoryRevision }, resolve).catch(reject);
+	});
+}
 
 // While an answer grows, a panel that has the rest is sent its last message
 // only. Whatever happens meanwhile, what it then has is what a full read gives.
@@ -6,12 +28,13 @@ async function assertLastMessageIsEnough({ installChromeStorageStub, createRepla
 	installChromeStorageStub();
 	globalThis.chrome.storage.local.data.onhandFreeTierBaseUrl = "https://free.test/v1"; // for the feedback
 	const { createOnhandBrowserRuntime } = await import("../../packages/browser-extension/onhand-runtime.bundle.js");
+	const fetchState = await createFetchState();
 	const openPanel = () => {
 		let known, history;
 		return {
 			// Says what came: the whole history, its last message, or neither.
 			async read(from = runtime) {
-				const next = structuredClone(await from.getSidebarState({ knownHistoryRevision: known }));
+				const next = structuredClone(await fetchState(from, known));
 				const whole = structuredClone(await from.getSidebarState());
 				assert.equal(next.historyRevision, whole.historyRevision);
 				if (!next.historyUnchanged) history = { turns: next.state.turns, messages: next.state.messages };
@@ -25,6 +48,8 @@ async function assertLastMessageIsEnough({ installChromeStorageStub, createRepla
 				return !next.historyUnchanged ? "whole" : next.lastMessage ? "last" : "same";
 			},
 			last: () => history.messages.at(-1),
+			question: () => history.messages.at(-2).text,
+			revision: () => known,
 			turns: () => history.turns,
 		};
 	};
@@ -58,8 +83,8 @@ async function assertLastMessageIsEnough({ installChromeStorageStub, createRepla
 		await model.say("Hello.");
 		model.end();
 		await waitForRuntimeCompletion(runtime);
-		const first = openPanel();
-		assert.equal(await first.read(), "whole");
+		const first = openPanel(), oldest = openPanel();
+		assert.deepEqual([await first.read(), await oldest.read()], ["whole", "whole"]);
 
 		await ask("Tell me a short story.");
 		assert.equal(await first.read(), "whole", "a new question");
@@ -104,6 +129,31 @@ async function assertLastMessageIsEnough({ installChromeStorageStub, createRepla
 		assert.equal(await first.read(), "whole", "another session");
 		assert.equal(await second.read(), "whole");
 		assert.deepEqual(second.turns().map((turn) => turn.reply), ["Hello.", "Once more"]);
+
+		// Hosted voice: the question can be put right while the answer is written.
+		const requestId = crypto.randomUUID();
+		const voice = (operation, more) => runtime.liveResponses({ operation, sessionId, requestId, ...more });
+		await voice("begin", { prompt: "How warm does it get?" });
+		assert.equal(await first.read(), "whole");
+		await voice("update", { prompt: "How warm does it get?", reply: "It can" });
+		assert.equal(await first.read(), "last", "the same question again");
+		await voice("update", { prompt: "How salty does it get?", reply: "" });
+		assert.equal(await first.read(), "whole", "a question put right");
+		assert.match(first.question(), /How salty/);
+		await voice("update", { prompt: "How salty does it get?", reply: "As water" });
+		assert.equal(await first.read(), "last");
+		assert.equal(first.last().text, "As water");
+		await voice("finish", { aborted: true });
+
+		// The first history and the tenth are not taken for one another.
+		const number = (panel) => panel.revision().split(":").at(-1).split(".")[0];
+		for (let i = 0; number(first).length === number(oldest).length; i += 1) {
+			assert.ok(i < 100, "each new name makes a new history");
+			await runtime.renameSession(`Name ${i}`);
+			await first.read();
+		}
+		assert.ok(number(first).startsWith(number(oldest)));
+		assert.equal(await oldest.read(), "whole");
 	} finally {
 		globalThis.fetch = originalFetch;
 	}
