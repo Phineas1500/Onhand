@@ -19,6 +19,7 @@ import { runCodexSpeedRegressions } from "./lib/codex-speed-regressions.mjs";
 import { runNoteTitleRegressions } from "./lib/note-title-regressions.mjs";
 import { runHighlightMissRegressions } from "./lib/highlight-miss-regressions.mjs";
 import { runHighlightRefusalRegressions } from "./lib/highlight-refusal-regressions.mjs";
+import { runSlowPdfRegressions } from "./lib/slow-pdf-regressions.mjs";
 import { runStalledTurnRegressions } from "./lib/stalled-turn-regressions.mjs";
 import { runTurnLengthRegressions } from "./lib/turn-length-regressions.mjs";
 import { runModelCallTimingRegressions } from "./lib/model-call-timing-regressions.mjs";
@@ -13991,7 +13992,7 @@ async function assertModelIntentClassifierOverridesPredicates() {
 	// the viewer sat out the 15 s timeout); a tab the navigation just created
 	// skips the existing-viewer probe that set off that navigation.
 	assert.match(backgroundSourceText, /if \(candidate\.status !== "complete" \|\| candidate\.pendingUrl\) \{\s*navigationShown = true;\s*return false;/, "a loading tab, or one with a pending address, is not loaded");
-	assert.match(backgroundSourceText, /freshBackgroundSource: true, newlyOpenedTab: true \}\)/);
+	assert.match(backgroundSourceText, /freshBackgroundSource: true, newlyOpenedTab: true, pdfWait \}\)/);
 	assert.match(backgroundSourceText, /if \(blocked \|\| navigation\?\.createdNewTab !== true \|\| !tab\?\.id \|\| tab\.active !== false \|\| tab\.status !== "complete" \|\| !isLikelyPdfResourceUrl\(tab\.url\)\) return null;/, "only a new, loaded, background PDF tab gets the viewer");
 	const reusedSourceRequest = {
 		toolTraces: [{
@@ -16131,6 +16132,26 @@ async function assertDeletedSessionArtifactsAreRemovedWithoutDeletingSharedSourc
 	assert.deepEqual(Object.keys(chrome.storage.local.data.onhandBrowserArtifacts), [], "last surviving references must release shared artifacts too");
 }
 
+// The runtimes of a test that sends usage events to a server that fails go on
+// trying again. After the test they would do that with the next tests' storage
+// and server, and send events that wait there.
+async function withoutTimersLeft(runTest) {
+	const { setTimeout } = globalThis;
+	const timers = [];
+	globalThis.setTimeout = (...args) => {
+		const timer = setTimeout(...args);
+		timers.push(timer);
+		return timer;
+	};
+	try {
+		await runTest();
+		for (let turn = 0; turn < 60; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+	} finally {
+		globalThis.setTimeout = setTimeout;
+		for (const timer of timers) clearTimeout(timer);
+	}
+}
+
 async function main() {
 	const voiceRuntime = await import("../packages/browser-extension/onhand-runtime.bundle.js");
 	sessionSaves.summarize = voiceRuntime.__browserRuntimeTest.summarizeSessionForTest;
@@ -16167,15 +16188,16 @@ async function main() {
 	await runTabWakeRegressions();
 	await runWelcomeOpenRegressions();
 	await runFeatureUsageRegressions({ installChromeStorageStub, createReplayHost });
-	await runDiagnosticsDeliveryRegressions({ installChromeStorageStub, createReplayHost });
+	await withoutTimersLeft(() => runDiagnosticsDeliveryRegressions({ installChromeStorageStub, createReplayHost }));
 	await runContextMenuRegressions();
 	await runSessionNotesRegressions({ installChromeStorageStub });
 	await runNoteTitleRegressions({ installChromeStorageStub });
 	await runHighlightMissRegressions({ installChromeStorageStub });
 	await runHighlightRefusalRegressions({ installChromeStorageStub });
+	await withoutTimersLeft(() => runSlowPdfRegressions({ installChromeStorageStub, createReplayHost, replaySmokeTab, waitForRuntimeCompletion }));
 	await runTurnLengthRegressions({ installChromeStorageStub });
 	await runModelCallTimingRegressions({ installChromeStorageStub });
-	await runLostConnectionRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
+	await withoutTimersLeft(() => runLostConnectionRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion }));
 	await runStalledTurnRegressions({ installChromeStorageStub });
 	await runStaleHighlightRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion, getStoredStore });
 	await runChangedPageRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion, getStoredStore });
