@@ -16782,8 +16782,15 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		return { events, failures: Number(stored?.failures) || 0, retryAt: Number(stored?.retryAt) || 0 };
 	}
 
+	// Events wait only while the reader still shares diagnostics. That can end
+	// while one is on its way, so it is asked before each is sent or kept.
+	async function dropDiagnosticsUnlessShared(queue: { events: QueuedDiagnosticsEvent[] }) {
+		if (!diagnosticsSharingAllowed((await loadSettings()).settings)) queue.events = [];
+		return queue.events.length > 0;
+	}
+
 	async function writeDiagnosticsQueue(queue: { events: QueuedDiagnosticsEvent[]; failures: number; retryAt: number }) {
-		if (queue.events.length) await chrome.storage.local.set({ [DIAGNOSTICS_QUEUE_STORAGE_KEY]: queue });
+		if (await dropDiagnosticsUnlessShared(queue)) await chrome.storage.local.set({ [DIAGNOSTICS_QUEUE_STORAGE_KEY]: queue });
 		else await chrome.storage.local.remove(DIAGNOSTICS_QUEUE_STORAGE_KEY);
 	}
 
@@ -16814,7 +16821,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			queue.events.splice(0, Math.max(0, queue.events.length - DIAGNOSTICS_QUEUE_MAX_EVENTS));
 			if (!queue.retryAt) queue.retryAt = Date.now() + DIAGNOSTICS_RETRY_DELAYS_MS[0];
 			await writeDiagnosticsQueue(queue);
-			scheduleDiagnosticsRetry(queue.retryAt);
+			if (queue.events.length) scheduleDiagnosticsRetry(queue.retryAt);
 		});
 	}
 
@@ -16825,11 +16832,6 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			const queue = await readDiagnosticsQueue();
 			if (!queue.events.length) return { sent: 0, waiting: 0 };
 			await firefoxTechnicalDataConsentReady;
-			// Events wait only while the reader still shares diagnostics.
-			if (!diagnosticsSharingAllowed((await loadSettings()).settings)) {
-				await writeDiagnosticsQueue({ events: [], failures: 0, retryAt: 0 });
-				return { sent: 0, waiting: 0 };
-			}
 			const now = Date.now();
 			queue.events = queue.events.filter((entry) => now - entry.queuedAt < DIAGNOSTICS_QUEUE_MAX_AGE_MS && entry.tries < DIAGNOSTICS_MAX_TRIES);
 			if (!connected && now < queue.retryAt) {
@@ -16839,7 +16841,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			}
 			const baseUrl = await getFreeTierBaseUrl();
 			let sent = 0;
-			while (queue.events.length) {
+			while (await dropDiagnosticsUnlessShared(queue)) {
 				const entry = queue.events[0];
 				const outcome = await postDiagnosticsEvent(baseUrl, { ...entry.payload, attempt: entry.tries });
 				if (outcome === "retry") {

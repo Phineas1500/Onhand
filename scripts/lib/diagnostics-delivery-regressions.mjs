@@ -35,7 +35,7 @@ export async function runDiagnosticsDeliveryRegressions({ installChromeStorageSt
 		const answer = answers.length > 1 ? answers.shift() : answers[0];
 		return answer();
 	};
-	const newRuntime = (host = {}) => createOnhandBrowserRuntime({ ...createReplayHost(), ...host });
+	const newRuntime = (host = {}, bundle = { createOnhandBrowserRuntime }) => bundle.createOnhandBrowserRuntime({ ...createReplayHost(), ...host });
 	const settle = async () => { for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
 	const offline = () => { throw new TypeError("Failed to fetch"); };
 	try {
@@ -184,6 +184,7 @@ export async function runDiagnosticsDeliveryRegressions({ installChromeStorageSt
 		assert.equal(sent.length, 0);
 		assert.equal(Object.hasOwn(data, QUEUE_KEY), false);
 
+		await assertSharingEndsWhileSending({ storage, newRuntime, share, settle, sent, now, answerWith: (answer) => { answers = [answer]; } });
 		await assertActiveDay();
 		await assertAnswerFeedback({ data, newRuntime, share, settle });
 	} finally {
@@ -194,6 +195,70 @@ export async function runDiagnosticsDeliveryRegressions({ installChromeStorageSt
 		data.onhandBrowserRuntime.settings = baseSettings;
 	}
 	console.log("Diagnostics delivery: event ids, build marks, retries, giving up, sharing turned off, the daily event and answer feedback passed");
+}
+
+// Sharing is turned off while an event is on its way. That one can't be called
+// back, but no other is sent, and it is not kept to be sent again. In Chrome it
+// is Onhand's own setting, in Firefox the browser's, which is read as the
+// runtime's file loads.
+async function assertSharingEndsWhileSending({ storage, newRuntime, share, settle, sent, now, answerWith }) {
+	const { data } = storage;
+	const hadBrowser = Object.getOwnPropertyDescriptor(globalThis, "browser");
+	const originalSet = storage.set;
+	let granted = true;
+	let onRemoved;
+	globalThis.browser = {
+		runtime: { getBrowserInfo: async () => ({ name: "Firefox" }) },
+		permissions: {
+			getAll: async () => ({ data_collection: granted ? ["technicalAndInteraction"] : [] }),
+			onAdded: { addListener() {} },
+			onRemoved: { addListener(listener) { onRemoved = listener; } },
+		},
+	};
+	try {
+		const firefox = await import("../../packages/browser-extension/onhand-runtime.bundle.js?diagnostics-firefox");
+		for (const [browser, start, turnOff] of [
+			["Chrome", () => newRuntime(), (runtime) => runtime.updateSettings({ diagnosticsEnabled: false })],
+			["Firefox", () => newRuntime({}, firefox), async () => { granted = false; onRemoved(); await settle(); }],
+		]) {
+			for (const [label, waiting, offDuring, arrives, run, result] of [
+				["in the middle of the queue", 40, 5, true, (runtime) => runtime.sendQueuedDiagnostics(), { sent: 5, waiting: 0 }],
+				["during the last waiting event", 1, 1, false, (runtime) => runtime.sendQueuedDiagnostics(), { sent: 0, waiting: 0 }],
+				["during a new event", 0, 1, false, (runtime) => runtime.trackEvent("session_started", { result: "ok" }), { tracked: true }],
+			]) {
+				share(true);
+				granted = true;
+				const runtime = start();
+				onRemoved();
+				await settle();
+				if (waiting) data[QUEUE_KEY] = { events: Array.from({ length: waiting }, (_, i) => ({ payload: { event_name: "session_started", event_id: `e${i + 1}` }, queuedAt: now, tries: 1 })), failures: 0, retryAt: 0 };
+				sent.length = 0;
+				let off = false;
+				const kept = [];
+				storage.set = async (values) => {
+					if (off && values[QUEUE_KEY]) kept.push(values[QUEUE_KEY].events.length);
+					return await originalSet.call(storage, values);
+				};
+				answerWith(async () => {
+					if (sent.length !== offDuring) return accepted();
+					await turnOff(runtime);
+					off = true;
+					if (!arrives) throw new TypeError("Failed to fetch");
+					return accepted();
+				});
+				assert.deepEqual(await run(runtime), result, `${browser}, ${label}`);
+				assert.equal(off, true);
+				await settle();
+				assert.equal(sent.length, offDuring, `${browser}, ${label}: nothing is sent after sharing is turned off`);
+				assert.deepEqual(kept, [], `${browser}, ${label}: nothing is kept after it either`);
+				assert.equal(Object.hasOwn(data, QUEUE_KEY), false, `${browser}, ${label}: nothing waits`);
+			}
+		}
+	} finally {
+		storage.set = originalSet;
+		if (hadBrowser) Object.defineProperty(globalThis, "browser", hadBrowser);
+		else delete globalThis.browser;
+	}
 }
 
 // background.js sends extension_active once a UTC day, with the uninstall
