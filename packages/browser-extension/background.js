@@ -4497,7 +4497,7 @@ function readArrivalInPage() {
 		const { data, parentElement } = walker.currentNode;
 		if (!parentElement?.closest("script, style, noscript, template")) chars += data.trim().length;
 	}
-	return { arrivingMs: performance.now() - (responseStart - navigationStart), hasText: chars >= 200 };
+	return { arrivingMs: performance.now() - (responseStart - navigationStart), hasText: chars >= 200, hasSelection: Boolean(String(document.getSelection()).trim()) };
 }
 
 // Null also for a page that cannot be asked: the real script then reports why.
@@ -4552,19 +4552,24 @@ async function waitForRestOfPage(tabId, puttingBack) {
 
 // Reads a page again while more of its text comes, so that its first part is
 // not answered from. What has not grown in one look is not waited for (HTML
-// that never ends), nor is text beyond what the model is given of a read.
+// that never ends), nor is text beyond what the model is given of a read. Nor
+// is the rest of a page with a passage selected: the question is about that.
 async function readWhilePageGrows(tabId, enoughChars, read) {
 	let found = await read();
 	let arrived = null;
 	while (found.content?.unfinished && !found.content.truncated && found.content.text.length < enoughChars) {
 		// Null: it has finished since. Nothing: it no longer answers.
 		const arrival = await Promise.race([pageArrival(tabId), delay(SCRIPT_EXECUTION_TIMEOUT_MS)]);
-		if (arrival !== null && !(arrival?.arrivingMs < PAGE_GROWTH_MAX_AGE_MS && (await chrome.tabs.get(tabId).catch(() => null))?.status === "loading")) break;
+		if (arrival !== null && !(arrival?.arrivingMs < PAGE_GROWTH_MAX_AGE_MS && !arrival.hasSelection && (await chrome.tabs.get(tabId).catch(() => null))?.status === "loading")) break;
 		arrived ||= pageArrived(tabId);
 		if ((await Promise.race([arrived, delay(PAGE_ARRIVAL_POLL_MS)])) === false) break;
-		const before = found;
-		found = await read().catch(() => before);
-		if (!(found.content?.text?.length > before.content.text.length)) break;
+		const next = await read().catch(() => null);
+		// Another page is in the tab now (the text of this one can be a frame's).
+		if (!next?.content || (next.content.url !== found.content.url && (await chrome.tabs.get(tabId).catch(() => null))?.url !== found.content.url)) break;
+		// Shorter when the article has begun and what came before it is left out.
+		const grew = next.content.root !== found.content.root || next.content.text.length > found.content.text.length;
+		found = next;
+		if (!grew || !arrival) break;
 	}
 	return found;
 }

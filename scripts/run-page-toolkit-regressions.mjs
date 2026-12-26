@@ -8007,7 +8007,7 @@ async function assertPagesStillArrivingCanBeRead() {
 	// Its first part is not answered from while more of it comes.
 	const maxAgeMs = constant("PAGE_GROWTH_MAX_AGE_MS");
 	const pollMs = constant("PAGE_ARRIVAL_POLL_MS");
-	const readGrowing = async ({ growsUntil = Infinity, enoughChars = Infinity, truncated = false, ...shape }) => {
+	const readGrowing = async ({ growsUntil = Infinity, enoughChars = Infinity, truncated = false, onRead, ...shape }) => {
 		const growing = makeTab(shape);
 		const { document } = growing.page;
 		const growth = setInterval(() => {
@@ -8021,13 +8021,21 @@ async function assertPagesStillArrivingCanBeRead() {
 			growing.readWhilePageGrows(7, enoughChars, async () => {
 				reads += 1;
 				const text = await growing.executeScriptInTab(7, () => document.body.textContent);
-				return { content: { text, truncated, ...(growing.page.arrived ? {} : { unfinished: true }) } };
+				const content = { url: "https://example.test/a", root: "main", text, truncated, ...(growing.page.arrived ? {} : { unfinished: true }) };
+				return { content: { ...content, ...onRead?.(reads, growing, text) } };
 			}),
 		);
 		clearInterval(growth);
-		return { ms: result.ms, reads, unfinished: result.value.content.unfinished === true, whole: result.value.content.text === document.body.textContent, probes: growing.seen.probes };
+		return { ms: result.ms, reads, unfinished: result.value.content.unfinished === true, text: result.value.content.text, whole: result.value.content.text === document.body.textContent, probes: growing.seen.probes };
 	};
-	assert.deepEqual(await readGrowing({ age: 2500, finishesAt: 4300 }), { ms: 1800, reads: 5, unfinished: false, whole: true, probes: 9 }, "read whole as soon as it has come");
+	const { text: wholeText, ...growingRead } = await readGrowing({ age: 2500, finishesAt: 4300 });
+	assert.deepEqual(growingRead, { ms: 1800, reads: 5, unfinished: false, whole: true, probes: 9 }, "read whole as soon as it has come");
+	// A list of links before <main>: once the article has begun, only that is read.
+	const menu = "x".repeat(3 * article.length);
+	const menuFirst = await readGrowing({ age: 2500, finishesAt: 4300, onRead: (reads, _, text) => (reads < 3 ? { root: "html", text: menu + text } : {}) });
+	assert.deepEqual([menuFirst.ms, menuFirst.unfinished, menuFirst.text], [1800, false, wholeText], "a read of less of the page is not a page that has stopped growing");
+	const oneArticle = sentence.repeat(4);
+	const otherPage = { url: "https://example.test/b", text: "Another page. ".repeat(200) };
 	const long = await readGrowing({ age: 2500, finishesAt: 12000 });
 	assert.deepEqual([long.ms, long.unfinished], [maxAgeMs - 2500, true], "and not waited for longer than this");
 	for (const [why, ms, shape] of [
@@ -8038,12 +8046,28 @@ async function assertPagesStillArrivingCanBeRead() {
 		["a read that holds all it may", 0, { age: 2500, truncated: true }],
 		["and one that holds all the model is given", pollMs, { age: 2500, enoughChars: 4 * article.length }],
 		["a page that no longer answers", constant("SCRIPT_EXECUTION_TIMEOUT_MS"), { age: 2500, during: (growing) => (growing.page.answers = 1) }],
+		["a page whose reading area goes back and forth", maxAgeMs - 2500, { age: 2500, growsUntil: 0, onRead: (reads) => ({ root: `part-${reads % 2}` }) }],
+		["a page with a passage selected", 0, { age: 2500, during: ({ page }) => page.document.getSelection().selectAllChildren(page.document.body.firstChild) }],
 		["the reader has gone to another page", 700, { age: 2500, during: (growing) => setTimeout(growing.page.leave, 700) }],
 	]) {
 		const read = await readGrowing(shape);
 		assert.deepEqual([read.ms, read.unfinished], [ms, true], why);
 	}
-	const finished = await readGrowing({ age: 40, growsUntil: 0, during: (growing) => growing.page.finish() });
+	// What was read stays when the next read fails, and when another page has
+	// come into the tab between two reads, loading or finished.
+	for (const [why, onRead] of [
+		["a read that fails", (reads) => { if (reads > 1) throw new Error("Cannot access contents of the page"); }],
+		["another page that is still coming", (reads, { tab }) => (reads > 1 ? otherPage : void (tab.url = otherPage.url))],
+		["another page that has finished", (reads, { tab }) => (reads > 1 ? { ...otherPage, unfinished: undefined } : void (tab.url = otherPage.url))],
+	]) {
+		const read = await readGrowing({ age: 2500, onRead });
+		assert.deepEqual([read.ms, read.reads, read.unfinished, read.text], [pollMs, 2, true, oneArticle], why);
+	}
+	const frameText = await readGrowing({ age: 2500, growsUntil: 0, onRead: (reads, { tab }) => (reads > 1 ? { url: "https://frame.test/", text: otherPage.text } : void (tab.url = "https://example.test/a")) });
+	assert.equal(frameText.text, otherPage.text, "the text of a frame in the same page is taken");
+	const lateFrame = await readGrowing({ age: 40, growsUntil: 0, during: (growing) => growing.page.finish(), onRead: (reads) => ({ root: `part-${reads % 2}`, unfinished: reads < 20 || undefined }) });
+	assert.deepEqual([lateFrame.ms, lateFrame.reads], [0, 2], "a finished page is not read over and over for a frame of it that has not");
+	const { text: _finishedText, ...finished } = await readGrowing({ age: 40, growsUntil: 0, during: (growing) => growing.page.finish() });
 	assert.deepEqual(finished, { ms: 0, reads: 1, unfinished: false, whole: true, probes: 1 }, "a finished page is read as before");
 	assert.match(background, /case "extract_content": \{\s*const tab = await resolveReadTargetTab\(args\);\s*return await readWhilePageGrows\(tab\.id, args\.maxChars \|\| PAGE_READ_MODEL_CHARS, \(\) => withTabCommand\(tab\.id, /);
 	assert.ok((await readSourceFile("packages/browser-extension/src/browser-runtime.ts")).includes(`const READABLE_EXCERPT_MODEL_CHARS = ${constant("PAGE_READ_MODEL_CHARS")};`), "what the model is given of a read, on both sides");
