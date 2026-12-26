@@ -9697,7 +9697,7 @@ async function assertRestoreMarksTextThatComesLater() {
 		answer: (name) => (name === "page_text_mark" ? textMark("same") : undefined),
 	});
 	assert.equal(next.restoredPages[0].restoredAnnotations, 1);
-	assert.ok(next.page.foundAt - next.page.restoredAt < 7 * 780, `a changed passage does not wait for the missing one before it (${next.page.foundAt - next.page.restoredAt} ms)`);
+	assert.ok(next.page.foundAt - next.page.restoredAt < 6000, `a changed passage does not wait for the missing one before it (${next.page.foundAt - next.page.restoredAt} ms)`);
 	// Text that comes for the first one when all have had their turn.
 	const firstLate = await restoreOntoPage({
 		quotes: [HERONS, SWALLOWS],
@@ -9706,8 +9706,29 @@ async function assertRestoreMarksTextThatComesLater() {
 		answer: (name, _args, page) => (name === "page_text_mark" ? textMark((page.late ||= Date.now() - page.restoredAt > 4500)) : undefined),
 	});
 	assert.deepEqual([firstLate.restoredPages[0].restoredAnnotations, firstLate.restoredPages[0].failedCount, firstLate.restoredPages[0].snapshotFallback], [1, 2, null], "all of them are tried again");
+	// A page that says "Loading" cannot be scrolled.
+	const loading = await restoreOntoPage({
+		quotes: [HERONS, SWALLOWS],
+		height: 800,
+		holds: (text, page) => text === SWALLOWS && Date.now() - page.restoredAt > 1300,
+		answer: (name, _args, page) => (name === "page_text_mark" ? textMark(Date.now() - page.restoredAt > 1300) : undefined),
+	});
+	assert.deepEqual([loading.restoredPages[0].restoredAnnotations, loading.restoredPages[0].snapshotFallback], [1, null], "a page that is still empty gets time to bring its text");
+	// On a slow computer the tries alone take longer than that.
+	const slowTries = await restoreOntoPage({
+		quotes: [HERONS],
+		height: 800,
+		holds: (text, page) => text === HERONS && Date.now() - page.restoredAt > 1000,
+		answer: async (name, _args, page) => {
+			if (name === "highlight_text") await new Promise((resolve) => setTimeout(resolve, 150));
+			return name === "page_text_mark" ? textMark(Date.now() - page.restoredAt > 1000) : undefined;
+		},
+	});
+	assert.deepEqual([slowTries.restoredPages[0].restoredAnnotations, slowTries.restoredPages[0].snapshotFallback], [1, null], "text that came while the wordings were tried is seen");
+	const signIn = await restoreOntoPage({ quotes: [HERONS, SWALLOWS], height: 800, holds: () => false, answer: (name) => (name === "page_text_mark" ? textMark("sign in") : undefined) });
+	assert.ok(signIn.page.restoredIn < 2 * 800 + 2500, `but not for long (${signIn.page.restoredIn} ms)`);
 	const short = await restoreOntoPage({ quotes: [HERONS], height: 1500, holds: () => false, answer: (name) => (name === "page_text_mark" ? textMark("sign in") : undefined) });
-	assert.ok(short.restoredPages[0].failedCount && short.page.restoredIn < 7 * 780 + 2500, `but a short page not as long as a long one (${short.page.restoredIn} ms)`);
+	assert.ok(short.restoredPages[0].failedCount && short.page.restoredIn < 7 * 600 + 3500, `but a short page not as long as a long one (${short.page.restoredIn} ms)`);
 }
 
 async function assertArtifactRestoreUsesSavedScrollContainerForVirtualizedPage() {

@@ -103542,6 +103542,7 @@ ${notice}` : text;
     const annotationResults = [];
     const seen = pages && pageTextSeen(pages, tabId);
     const triedSince = Date.now();
+    let until = 0;
     const failuresBefore = failures.length;
     do {
       failures.length = failuresBefore;
@@ -103594,7 +103595,7 @@ ${notice}` : text;
           });
         }
       }
-    } while (!restoredAnnotations && seen?.still && await moreTextCame(tabId, seen, triedSince + Math.min(3, annotations.length) * seen.places * REPLAY_LATE_PLACE_MS));
+    } while (!restoredAnnotations && seen?.still && await moreTextCame(tabId, seen, until ||= Math.max(triedSince + replayLateTextMs(annotations.length, seen.places), Date.now() + 1)));
     if (annotations.length > 0 && (typeof artifact.page?.scrollY === "number" || typeof artifact.page?.scrollX === "number" || artifact.page?.scrollContainer) && !await readerUsedPage(tabId, readerSince)) {
       await restoreReplayScrollPosition(tabId, artifact.page?.scrollX, artifact.page?.scrollY, artifact.page?.scrollContainer, pdfScroll).catch((error2) => {
         host.log?.("artifact scroll restore failed", error2);
@@ -103942,7 +103943,7 @@ ${notice}` : text;
   const REPLAY_TRY_MAX_MS = 80;
   const REPLAY_TEXT_STAYS_MS = 1500;
   const REPLAY_LATE_TEXT_EVERY_MS = 500;
-  const REPLAY_LATE_PLACE_MS = 780;
+  const replayLateTextMs = (marks, places) => places ? Math.min(3, marks) * places * 600 : Math.min(8, marks) * 800;
   function pageTextSeen(pages, tabId) {
     let seen = pages.get(tabId);
     if (!seen) pages.set(tabId, seen = { mark: "", whole: false, marked: false, places: 0, stayed: 0, scrolls: 0, still: false, unsure: false, missed: /* @__PURE__ */ new Set(), looked: /* @__PURE__ */ new Set() });
@@ -104223,7 +104224,7 @@ ${notice}` : text;
     };
     let lastError = null;
     let readerHere = false;
-    if (seen) Object.assign(seen, { places: positions.length, still: positions.length > 0, unsure: false });
+    if (seen) Object.assign(seen, { places: positions.length, still: true, unsure: false });
     for (const y of positions) {
       if (replayScanDeadlinePassed(options)) break;
       const placeAt = Date.now();

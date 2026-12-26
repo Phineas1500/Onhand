@@ -20008,6 +20008,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			const annotationResults: any[] = [];
 			const seen = pages && pageTextSeen(pages, tabId);
 			const triedSince = Date.now();
+			let until = 0;
 			const failuresBefore = failures.length;
 			// Once every passage has had its turn and none is there, the page may
 			// still bring its text. Then all of them are tried again.
@@ -20065,7 +20066,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 						});
 					}
 				}
-			} while (!restoredAnnotations && seen?.still && (await moreTextCame(tabId, seen, triedSince + Math.min(3, annotations.length) * seen.places * REPLAY_LATE_PLACE_MS)));
+			} while (!restoredAnnotations && seen?.still && (await moreTextCame(tabId, seen, (until ||= Math.max(triedSince + replayLateTextMs(annotations.length, seen.places), Date.now() + 1)))));
 			if (annotations.length > 0 && (typeof artifact.page?.scrollY === "number" || typeof artifact.page?.scrollX === "number" || artifact.page?.scrollContainer) && !(await readerUsedPage(tabId, readerSince))) {
 				await restoreReplayScrollPosition(tabId, artifact.page?.scrollX, artifact.page?.scrollY, artifact.page?.scrollContainer, pdfScroll).catch((error) => {
 					host.log?.("artifact scroll restore failed", error);
@@ -20452,10 +20453,10 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	const REPLAY_TRY_MAX_MS = 80;
 	const REPLAY_TEXT_STAYS_MS = 1500;
 	const REPLAY_LATE_TEXT_EVERY_MS = 500;
-	// How long a page that shows none of its marks is waited for before the saved
-	// copy is opened in its place: this long for each place it can be scrolled
-	// to, for each of the marks up to three.
-	const REPLAY_LATE_PLACE_MS = 780;
+	// How long a page that shows none of its marks has to bring its text before
+	// the saved copy is opened in its place. A page that is too short to scroll may
+	// say no more than "Loading".
+	const replayLateTextMs = (marks: number, places: number) => (places ? Math.min(3, marks) * places * 600 : Math.min(8, marks) * 800);
 
 	// What a restore knows of a page's text: how long and how many scrolls it has
 	// stayed the same ("stayed", "scrolls"), whether it changed in the last look
@@ -20783,7 +20784,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		};
 		let lastError: any = null;
 		let readerHere = false;
-		if (seen) Object.assign(seen, { places: positions.length, still: positions.length > 0, unsure: false });
+		if (seen) Object.assign(seen, { places: positions.length, still: true, unsure: false });
 		for (const y of positions) {
 			if (replayScanDeadlinePassed(options)) break;
 			const placeAt = Date.now();
