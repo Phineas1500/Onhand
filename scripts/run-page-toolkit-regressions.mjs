@@ -8139,10 +8139,10 @@ async function assertPagesStillArrivingCanBeRead() {
 	assert.match(background, /if \(await pageArrival\(tab\.id\)\) return unknown;[^;]*const top = await runPageToolkitMethod\(tab\.id, "checkStillShown"/);
 
 	// Every script for a page is timed this way. The rest: the question to the
-	// page itself, the wait for it, the check that a page answers at all, and a
-	// notice that can wait.
+	// page itself, the wait for it, the check that a page answers at all, a
+	// notice that can wait, and what tells whether more of its text has come.
 	const untimed = background.split("chrome.scripting.executeScript(").slice(1).map((rest) => rest.slice(0, 160)).filter((rest) => !/^\{\s*\.\.\.(?:\(await injectionTiming\(tabId\)\)|timing),/.test(rest));
-	assert.deepEqual(untimed.map((rest) => /func: (\w+|\(\) => true)/.exec(rest)?.[1]), ["readArrivalInPage", "() => true", "() => true", "showOnhandPageNotice"]);
+	assert.deepEqual(untimed.map((rest) => /func: (\w+|\(\) => true)/.exec(rest)?.[1]), ["readArrivalInPage", "() => true", "() => true", "showOnhandPageNotice", "readTextMarkInPage"]);
 	assert.match(background, /if \(changeInfo\?\.status === "loading"\) arrivedTabs\.delete\(tabId\);/, "the next page in the tab is asked again");
 }
 

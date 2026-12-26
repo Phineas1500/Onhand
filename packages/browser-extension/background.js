@@ -12766,6 +12766,15 @@ async function everyFrameMissed(tabId, missed = []) {
 	return frames.length > 0 && frames.every((frame) => missed.some((miss) => miss.frameId === frame.frameId && (!miss.documentId || miss.documentId === frame.documentId)));
 }
 
+// Changes when the text of a page or of a frame in it does. Notes are Onhand's.
+function readTextMarkInPage() {
+	let text = document.body?.textContent || "";
+	for (const note of document.querySelectorAll("[data-onhand-note-kind]")) text = text.replace(note.textContent, "");
+	let mark = text.length;
+	for (let index = 0; index < text.length; index += 1) mark = (mark * 31 + text.charCodeAt(index)) | 0;
+	return { mark, childFrames: window.length, marks: document.querySelectorAll("[data-onhand-highlight-kind]").length };
+}
+
 async function executePageToolkitMethodViaGenericWebFrame(tabId, methodName, args = [], toolkitOptions = {}) {
 	const serializedArgs = args.map((arg) => JSON.stringify(arg === undefined ? null : arg)).join(", ");
 	const serializedOptions = JSON.stringify(toolkitOptions);
@@ -18039,6 +18048,16 @@ async function handleCommandInner(name, args = {}) {
 					...cleared,
 				};
 			});
+		}
+		// "whole": every frame of the page answered, so none of its text can
+		// have changed unseen.
+		case "page_text_mark": {
+			const tab = await resolveTargetTab(args);
+			const results = await withTabCommand(tab.id, () =>
+				chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, func: readTextMarkInPage, injectImmediately: true }),
+			);
+			const frames = results.map((entry) => entry?.result).filter(Boolean);
+			return { mark: frames.map((frame) => frame.mark).join(" "), marks: frames.some((frame) => frame.marks), whole: frames.length === frames.reduce((count, frame) => count + frame.childFrames, 1) };
 		}
 		// Which of a session's earlier highlights and passages this tab still
 		// holds (see checkStillShown in the page toolkit). "known: false" means

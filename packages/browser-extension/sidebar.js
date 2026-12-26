@@ -4146,6 +4146,7 @@
 				sessionPath,
 				restoredPages: Array.isArray(response.restoredPages) ? response.restoredPages : [],
 				restoredCount: Number(response.restoredCount || 0),
+				at: Date.now(),
 			};
 			// A restore can change what a turn says (a chat app's saved passages
 			// become highlights): show that now, not at the next poll.
@@ -7516,6 +7517,8 @@
 		}
 		if (sentQuestion && sentQuestion.after === (state?.currentTurnId || null)) displayTurns.push(sentQuestion.turn);
 		currentState = state;
+		// A highlight reported as missing has been found since.
+		if (Number(state?.lateHighlightAt) > lastRestoreResult?.at) lastRestoreResult = null;
 		if (liveVoice) liveVoice.updateState(state);
 		if (!liveVoice && liveTranscriptSession !== nextSessionPath) void loadLiveTranscript(nextSessionPath);
 		renderMeta(state);
