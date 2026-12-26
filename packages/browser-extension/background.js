@@ -14523,18 +14523,22 @@ async function openPdfInOnhandViewer(args = {}) {
 	};
 }
 
-// The viewers one answer opened for the Google Docs it marks. Each mark used to
-// export its document again and open one more tab. Kept in memory, for the last
-// answer only, and without anything of the document: tab numbers and a digest
-// of its text. The next answer exports again, as the document may have changed.
-let googleDocsAnswer = null;
+// The viewers each answer opened for the Google Docs it marks. Each mark used
+// to export its document again and open one more tab. Kept in memory, without
+// anything of the document: tab numbers and a digest of its text. An answer
+// uses its own viewers only, as the document may have changed since another's.
+// The last four are kept, because chat apps make their calls side by side.
+const googleDocsAnswers = new Map();
 
 // answerId comes with a chat app's call; Onhand's own answer is named in pageMove.
+const googleDocsAnswerId = (args) => String(args.answerId || args.pageMove?.turn || "");
+
 function googleDocsAnswerFor(args = {}) {
-	const id = String(args.answerId || args.pageMove?.turn || "");
-	if (id && googleDocsAnswer?.id === id) return googleDocsAnswer;
-	const answer = { id, broughtViewerToFront: false, viewers: new Map(), markTabs: new Map() };
-	if (id) googleDocsAnswer = answer;
+	const id = googleDocsAnswerId(args);
+	if (googleDocsAnswers.has(id)) return googleDocsAnswers.get(id);
+	const answer = { broughtViewerToFront: false, viewers: new Map(), markTabs: new Map() };
+	if (id) googleDocsAnswers.set(id, answer);
+	if (googleDocsAnswers.size > 4) googleDocsAnswers.delete(googleDocsAnswers.keys().next().value);
 	return answer;
 }
 
@@ -14618,15 +14622,19 @@ async function highlightGoogleDocsViaPdfViewer(sourceTab, args = {}) {
 // Nothing about a document is kept longer than its tab.
 function forgetGoogleDocsTab(tabId) {
 	googleDocsTextDigests.delete(tabId);
-	const viewers = googleDocsAnswer?.viewers;
-	for (const [pdfUrl, opening] of viewers || []) {
-		opening.then((viewer) => viewer.tabId === tabId && viewers.get(pdfUrl) === opening && viewers.delete(pdfUrl), () => {});
+	for (const { viewers } of googleDocsAnswers.values()) {
+		for (const [pdfUrl, opening] of viewers) {
+			opening.then((viewer) => viewer.tabId === tabId && viewers.get(pdfUrl) === opening && viewers.delete(pdfUrl), () => {});
+		}
 	}
 }
 
-// A note for a mark in a Google Doc goes where the mark is: to the viewer.
-async function googleDocsMarkTab(tab, annotationId) {
-	const viewerTabId = isGoogleDocsDocumentUrl(tab?.url) && googleDocsAnswer?.markTabs.get(annotationId.trim());
+// A note for a mark in a Google Doc goes where the mark is: to the viewer. Its
+// own answer is asked first: two viewers can give marks of one moment one id.
+async function googleDocsMarkTab(tab, args) {
+	const id = args.annotationId.trim();
+	const answers = [googleDocsAnswers.get(googleDocsAnswerId(args)), ...googleDocsAnswers.values()];
+	const viewerTabId = isGoogleDocsDocumentUrl(tab?.url) && answers.find((answer) => answer?.markTabs.has(id))?.markTabs.get(id);
 	return (viewerTabId && (await chrome.tabs.get(viewerTabId).catch(() => null))) || tab;
 }
 
@@ -17545,7 +17553,7 @@ async function handleCommandInner(name, args = {}) {
 			if (typeof args.note !== "string" || !args.note.trim()) {
 				throw new Error("show_note requires a non-empty 'note'");
 			}
-			const tab = await googleDocsMarkTab(await resolveTargetTab(args), args.annotationId);
+			const tab = await googleDocsMarkTab(await resolveTargetTab(args), args);
 			return await withTabCommand(tab.id, async () => {
 				// framed: the note may quote another tab (an outside app wrote it),
 				// so its title and text must not be readable by this page. They go

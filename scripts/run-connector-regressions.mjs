@@ -539,10 +539,10 @@ await test("highlight: marks go on the page that was read, notes carry their tit
 	const { answerId } = marks[0].args;
 	assert.deepEqual(marks[0].args, { tabId: 1, text: "first passage", clearExisting: false, scrollIntoView: true, reuseExisting: true, answerId });
 	// framed: a note from an outside app is drawn where the page cannot read it.
-	assert.deepEqual(marks[1].args, { tabId: 1, annotationId: "a1", note: "Why it matters.", label: "Main claim", scrollIntoView: false, framed: true });
+	assert.deepEqual(marks[1].args, { tabId: 1, annotationId: "a1", note: "Why it matters.", label: "Main claim", scrollIntoView: false, framed: true, answerId });
 	assert.equal(marks[3].args.scrollIntoView, false);
 	// What tells a Google Doc's marks of one call from those of the next.
-	assert.ok(answerId && marks.filter((call) => call.name === "highlight_text").every((call) => call.args.answerId === answerId));
+	assert.ok(answerId && marks.every((call) => call.args.answerId === answerId));
 	const none = await connector.runTool("highlight_on_page", { highlights: [{ quote: "missing one" }] }, browser.deps);
 	assert.equal(none.isError, true);
 	assert.match(none.text, /^No highlight could be placed/);

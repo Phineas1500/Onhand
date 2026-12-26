@@ -718,7 +718,7 @@
 				// plants instructions could ask it to copy one into a note here. A
 				// framed note is drawn where this page's scripts cannot read it.
 				const label = String(item?.title || "").trim() || "Onhand";
-				const shown = await deps.runCommand("show_note", { tabId: tab.id, annotationId, note, label, scrollIntoView: false, framed: true });
+				const shown = await deps.runCommand("show_note", { tabId: tab.id, annotationId, note, label, scrollIntoView: false, framed: true, answerId });
 				// The note's frame had not drawn it within the wait (a page that
 				// blocks frames, or a tab the browser has put to sleep).
 				const text = shown?.note?.frameLoaded === false ? `Highlighted: “${clip(quote)}”. Its note has not appeared on the page yet.` : `Highlighted with a note: “${clip(quote)}”.`;

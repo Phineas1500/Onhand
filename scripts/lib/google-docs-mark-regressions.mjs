@@ -18,16 +18,21 @@ export async function runGoogleDocsMarkRegressions(source = null) {
 	const between = (from, to) => source.slice(source.indexOf(from), source.indexOf(to, source.indexOf(from)));
 	const highlightCase = between('case "highlight_text": {', 'case "show_note": {');
 	const noteCase = between('case "show_note": {', 'case "reopen_onhand_pdf_viewer": {');
+	const tabClosed = `${between("chrome.tabs.onRemoved.addListener(", "\n});")}\n});`;
 	const docUrl = (id) => `https://docs.google.com/document/d/${id}/edit`;
 	const viewerUrl = (id) => `chrome-extension://onhand-test/pdf-viewer.html?url=${encodeURIComponent(`https://docs.google.com/document/d/${id}/export?format=pdf`)}`;
 
 	function browser(documents) {
-		const h = { documents: { ...documents }, tabs: new Map(), front: 0, pdfExports: [], textExports: 0, viewers: new Map(), marks: [], notes: [], moves: [], failOpen: "", slowOpen: null, waits: 0 };
+		const h = { documents: { ...documents }, tabs: new Map(), front: 0, pdfExports: [], textExports: 0, viewers: new Map(), marks: [], notes: [], moves: [], asleep: new Set(), failOpen: "", slowOpen: null, waits: 0 };
 		let nextTab = 100;
 		h.addTab = (id, url) => h.tabs.set(id, { id, windowId: 1, url, status: "complete" });
-		h.closeTab = (id) => { h.tabs.delete(id); h.viewers.delete(id); h.page.forget(id); };
+		h.closeTab = (id) => { h.tabs.delete(id); h.viewers.delete(id); h.tabClosed(id); };
 		const dependencies = {
-			chrome: { tabs: { get: async (id) => { if (!h.tabs.has(id)) throw new Error(`No tab with id: ${id}.`); return { ...h.tabs.get(id), active: h.front === id }; } } },
+			chrome: { tabs: {
+				get: async (id) => { if (!h.tabs.has(id)) throw new Error(`No tab with id: ${id}.`); return { ...h.tabs.get(id), active: h.front === id }; },
+				onRemoved: { addListener: (run) => { h.tabClosed = run; } },
+			} },
+			pruneNoteFrames: async () => {},
 			fetch: async (url) => {
 				h.textExports += 1;
 				const text = h.documents[/\/d\/([^/]+)/.exec(url)[1]];
@@ -35,7 +40,7 @@ export async function runGoogleDocsMarkRegressions(source = null) {
 			},
 			resolveTargetTab: async (args) => await dependencies.chrome.tabs.get(args.tabId ?? h.front),
 			withTabCommand: async (_id, run) => await run(),
-			wakeTabForPageCommand: async (tab) => tab,
+			wakeTabForPageCommand: async (tab) => { h.asleep.delete(tab.id); return tab; },
 			simplifyTab: (tab) => ({ id: tab.id, url: tab.url }),
 			isOnhandPdfViewerLikeUrl: (url) => String(url).startsWith("chrome-extension://onhand-test/pdf-viewer.html"),
 			extractPdfSourceUrlFromViewerLikeUrl: (url) => new URL(url).searchParams.get("url"),
@@ -54,7 +59,7 @@ export async function runGoogleDocsMarkRegressions(source = null) {
 			},
 			safeWaitForOnhandPdfViewerReady: async (tabId) => {
 				h.waits += 1;
-				return { ok: h.viewers.get(tabId)?.ok === true };
+				return { ok: h.viewers.get(tabId)?.ok === true && !h.asleep.has(tabId) };
 			},
 			runPageToolkitMethod: async (tabId, method, first, ...rest) => {
 				const viewer = h.viewers.get(tabId);
@@ -69,13 +74,14 @@ export async function runGoogleDocsMarkRegressions(source = null) {
 				// "near:" stands for a quote the viewer matches to its closest words only.
 				const near = first.startsWith("near:");
 				if (near ? options.exactOnly === true || options.allowApproximate === false : !viewer.text.includes(first)) throw new Error(`No visible text matched: ${first}`);
-				const annotationId = `mark-${h.marks.length + 1}`;
+				// Each viewer counts its own marks: two made in one moment can have one id.
+				const annotationId = `mark-${h.marks.filter((mark) => !h.sameMoment || mark.tabId === tabId).length + 1}`;
 				h.marks.push({ tabId, annotationId, text: first, ...(near ? { near } : {}) });
 				h.moves.push(options.pageMove);
 				return { annotationId, matchedText: first };
 			},
 		};
-		h.page = new Function(...Object.keys(dependencies), `${state.join("\n")}\n${functions}\nreturn { run: async (name, args) => { switch (name) { ${highlightCase} ${noteCase} } }, read: extractGoogleDocsTextExportForTab, forget: forgetGoogleDocsTab, kept: () => [googleDocsTextDigests.size, googleDocsAnswer?.viewers.size ?? 0] };`)(...Object.values(dependencies));
+		h.page = new Function(...Object.keys(dependencies), `${state.join("\n")}\n${functions}\n${tabClosed}\nreturn { run: async (name, args) => { switch (name) { ${highlightCase} ${noteCase} } }, read: extractGoogleDocsTextExportForTab, kept: () => [googleDocsTextDigests.size, [...googleDocsAnswers.values()].reduce((sum, answer) => sum + answer.viewers.size, 0)] };`)(...Object.values(dependencies));
 		h.run = h.page.run;
 		h.mark = (args, turn = "answer-1") => h.run("highlight_text", { reuseExisting: true, scrollIntoView: true, ...(turn ? { pageMove: { turn, since: 5 } } : {}), ...args });
 		h.note = (args, turn = "answer-1") => h.run("show_note", { note: "Why it matters.", ...(turn ? { pageMove: { turn, since: 5 } } : {}), ...args });
@@ -175,9 +181,10 @@ export async function runGoogleDocsMarkRegressions(source = null) {
 		// The viewer is closed between two marks, or shows something else by then.
 		const h = browser({ notes: text });
 		h.addTab(1, docUrl("notes"));
-		const { tab } = await h.mark({ tabId: 1, text: passages[0] });
+		const { tab, annotation } = await h.mark({ tabId: 1, text: passages[0] });
 		h.closeTab(tab.id);
 		h.front = 1;
+		await assert.rejects(h.note({ tabId: 1, annotationId: annotation.annotationId }), /No annotation found/, "its note is answered as one for a mark that is gone");
 		const again = await h.mark({ tabId: 1, text: passages[1] });
 		assert.equal(h.pdfExports.length, 2);
 		assert.equal(h.front, 1, "a viewer the reader closed does not come back to the front");
@@ -204,6 +211,67 @@ export async function runGoogleDocsMarkRegressions(source = null) {
 		await h.mark({ tabId: 2, text: "about tides" });
 		assert.deepEqual(h.pdfExports, ["notes", "essay"]);
 		assert.equal(h.front, front, "one answer brings one viewer to the front");
+	}
+	{
+		// Answers side by side, as a chat app's calls are, or one of them beside
+		// Onhand's own: each has its viewer, and every note finds its mark.
+		for (const [ids, answers] of [
+			[["notes", "essay"], [{ answerId: "call-1" }, { answerId: "call-2" }]],
+			[["notes", "notes"], [{ answerId: "call-1" }, { pageMove: { turn: "answer-1", since: 5 } }]],
+		]) {
+			const h = browser({ notes: text, essay: text });
+			h.sameMoment = true;
+			ids.forEach((id, index) => h.addTab(index + 1, docUrl(id)));
+			const tabs = await Promise.all(answers.map(async (answer, index) => {
+				const used = new Set();
+				for (const passage of passages) {
+					const { tab, annotation } = await h.mark({ tabId: index + 1, text: passage, ...answer }, "");
+					const note = `${index}: ${passage}`;
+					await h.note({ tabId: index + 1, annotationId: annotation.annotationId, note, ...answer }, "");
+					assert.equal(h.notes.find((shown) => shown.note === note).tabId, tab.id);
+					used.add(tab.id);
+				}
+				return [...used];
+			}));
+			assert.deepEqual(h.pdfExports, ids);
+			assert.equal(new Set(tabs.flat()).size, 2);
+			assert.equal(h.notes.length, 10);
+		}
+	}
+	{
+		// Four answers are kept. The oldest of five exports again if it goes on.
+		const h = browser({ notes: text });
+		h.addTab(1, docUrl("notes"));
+		for (const turn of ["one", "two", "three", "four", "five"]) await h.mark({ tabId: 1, text: passages[0] }, turn);
+		assert.deepEqual(h.page.kept(), [0, 4]);
+		for (const turn of ["two", "three", "four", "five"]) await h.mark({ tabId: 1, text: passages[1] }, turn);
+		assert.equal(h.pdfExports.length, 5);
+		await h.mark({ tabId: 1, text: passages[1] }, "one");
+		assert.equal(h.pdfExports.length, 6);
+	}
+	{
+		// The browser has put the viewer to sleep: it is woken, not opened again.
+		const h = browser({ notes: text });
+		h.addTab(1, docUrl("notes"));
+		const { tab } = await h.mark({ tabId: 1, text: passages[0] });
+		h.asleep.add(tab.id);
+		assert.equal((await h.mark({ tabId: 1, text: passages[1] })).tab.id, tab.id);
+		assert.equal(h.pdfExports.length, 1);
+		// The text can't be had any more (signed out, or no access): a miss stays
+		// a miss, and no viewer that could only show an error is opened for it.
+		await h.page.read(h.tabs.get(1));
+		await h.mark({ tabId: 1, text: passages[0] }, "answer-2");
+		for (const answer of ["<!doctype html><title>Sign in</title>", undefined]) {
+			h.documents.notes = answer;
+			await assert.rejects(h.mark({ tabId: 1, text: "Nobody wrote this." }, "answer-2"), /No visible text matched/);
+			await h.mark({ tabId: 1, text: passages[1] }, "answer-2");
+		}
+		assert.equal(h.pdfExports.length, 2);
+		// A viewer that was reloaded and got no PDF is not used again.
+		h.documents.notes = text;
+		h.viewers.get(h.marks.at(-1).tabId).ok = false;
+		await h.mark({ tabId: 1, text: passages[2] }, "answer-2");
+		assert.equal(h.pdfExports.length, 3);
 	}
 	{
 		// An export that fails is not kept, and the next one may come to the front.
