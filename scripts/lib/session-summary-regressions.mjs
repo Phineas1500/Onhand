@@ -412,6 +412,10 @@ export async function runSessionSummaryRegressions({ installChromeStorageStub, c
 			const listed = (await runtime.listSessions()).sessions.map((session) => [session.id, session.turnCount, session.modifiedAt]);
 			assert.deepEqual(listed.sort(), [...stored(memory).values()].map((session) => [session.id, session.turns.length, session.updatedAt]).sort(), label);
 		};
+		const panelShowsItsOwnAnswers = async (memory, runtime, label) => {
+			const { currentSession, turns } = await runtime.getState();
+			assert.deepEqual(turns.map((turn) => turn.id), stored(memory).get(currentSession.sessionId).turns.map((turn) => turn.id), `the panel shows the answers of the session it names, ${label}`);
+		};
 		// The reader follows a chat app's link on a slow page and deletes another
 		// session; meanwhile the chat app marks more in the same conversation.
 		for (let head = 0; head < 60; head += 1) {
@@ -478,6 +482,72 @@ export async function runSessionSummaryRegressions({ installChromeStorageStub, c
 				await listIsWhatIsStored(memory, runtime, label);
 			}
 			await listIsWhatIsStored(restart(memory), start(), `${label}, after a restart`);
+		}
+		// An action still running on a session that is deleted ends without saving
+		// it again. When the deletion fails, what the action did is kept.
+		for (const failing of ["", "deletion"]) for (const [target, mark] of [["s09-chat-app", "highlight:cn-1"], ["s05-drifted", "highlight:ann-old"]]) for (let head = 0; head < 40; head += 1) {
+			const label = `${target}, ${head} steps${failing && ", the deletion fails"}`;
+			const memory = await oldDatabase(variedSessions(), variedPages());
+			const runtime = start(target, slowHost((name) => (name === "highlight_text" ? 12 : 1)));
+			await runtime.listSessions();
+			const marked = target === "s09-chat-app" ? steps((head * 7) % 23).then(() => runtime.recordConnectorMarks(quote("cn-2"))) : null;
+			const clicked = runtime.activateAction(mark, { sessionId: target }).catch((error) => assert.match(error.message, /Session not found/, label));
+			await steps(head);
+			if (failing) memory.control.fail = ({ kind, name, key }) => (kind === "delete" && name === SESSIONS && key === target ? new Error("The deletion failed") : null);
+			const deleted = runtime.deleteSession(target);
+			await (failing ? assert.rejects(deleted, /failed/, label) : deleted);
+			memory.control.fail = null;
+			await Promise.all([marked, clicked]);
+			assert.equal(stored(memory).has(target), Boolean(failing), label);
+			if (failing && marked) assert.ok([...stored(memory).keys()].some((id) => has(memory, id, "cn-2")), `the chat app's mark is kept, ${label}`);
+			await listIsWhatIsStored(memory, runtime, label);
+			await panelShowsItsOwnAnswers(memory, runtime, label);
+			assert.equal((await runtime.getState()).currentSession.sessionId === target, Boolean(failing), label);
+		}
+		// Nor does the panel show what it did once the reader has opened another session.
+		for (let head = 0; head < 40; head += 1) {
+			const memory = await oldDatabase(variedSessions(), variedPages());
+			const runtime = start("s05-drifted", slowHost((name) => (name === "highlight_text" ? 12 : 1)));
+			await runtime.listSessions();
+			const clicked = runtime.activateAction("highlight:ann-old", { sessionId: "s05-drifted" });
+			await steps(head);
+			await runtime.switchSession("s01-plain");
+			await clicked;
+			await panelShowsItsOwnAnswers(memory, runtime, `opened after ${head} steps`);
+		}
+		// Clicks on a deleted session, and new names for the open one, end at each
+		// step of the code while the open one is deleted. The deletion does not wait
+		// for itself, and what it opens is a session that is there.
+		{
+			const memory = await oldDatabase(variedSessions(), variedPages());
+			const host = createReplayHost({ tabs: openTabs(), rejectScrollToAnnotation: () => true });
+			const { runCommand } = host;
+			const runtime = start("s14-current", host);
+			// The next one to open is in memory: the deletion does not stop to read it.
+			for (const id of ["s12-other-page-user", "s14-current"]) await runtime.switchSession(id);
+			const clicks = [];
+			let clear = null;
+			host.runCommand = async (name, args) => {
+				if (name === "highlight_text") await new Promise((resolve) => clicks.push(resolve));
+				if (name === "clear_annotations") await new Promise((resolve) => { clear = resolve; });
+				return await runCommand(name, args);
+			};
+			const actions = Array.from({ length: 60 }, () => runtime.activateAction("highlight:ann-old", { sessionId: "s05-drifted" }));
+			while (clicks.length < actions.length) await steps(1);
+			await runtime.deleteSession("s05-drifted");
+			const deleting = runtime.deleteSession("s14-current").then(() => "ended");
+			while (!clear) await steps(1);
+			for (const [step, endClick] of clicks.entries()) {
+				endClick();
+				actions.push(runtime.renameSession("Named"));
+				if (step === 20) clear();
+				await null;
+			}
+			assert.equal(await Promise.race([deleting, steps(5000).then(() => "waits for itself")]), "ended");
+			await Promise.all(actions);
+			for (const id of ["s05-drifted", "s14-current"]) assert.equal(stored(memory).has(id), false, id);
+			await listIsWhatIsStored(memory, runtime, "actions that end at each step");
+			await panelShowsItsOwnAnswers(memory, runtime, "actions that end at each step");
 		}
 		// A session that is deleted while it is being read stays deleted.
 		for (let head = 0; head < 12; head += 1) {
