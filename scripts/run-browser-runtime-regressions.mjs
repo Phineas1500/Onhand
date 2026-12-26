@@ -9506,12 +9506,12 @@ async function assertArtifactRestoreScrollsBeforeHighlightForVirtualizedPage() {
 // "scrolled" runs when the page is scrolled away from there. A quote inside a
 // mark is taken for marked, and a mark made later may be around an earlier one,
 // so the latest is asked first.
-async function restoreOntoPage({ quotes, more = [], holds, mark = () => ({}), scrolled = () => {}, copy }) {
+async function restoreOntoPage({ quotes, more = [], holds, mark = () => ({}), scrolled = () => {}, removeFails = false, copy }) {
 	installChromeStorageStub();
 	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
 	const url = "https://example.test/saved-page";
 	const tab = replaySmokeTab({ id: 36, title: "Saved page", url });
-	const page = { places: 0, looseSearches: 0, tries: [], marks: new Map(), notes: new Map(), made: 0 };
+	const page = { places: 0, looseSearches: 0, tries: [], marks: new Map(), kinds: new Map(), notes: new Map(), made: 0 };
 	const host = createReplayHost({
 		tabs: [tab],
 		runJsResult: ({ expression = "" }) => {
@@ -9531,16 +9531,20 @@ async function restoreOntoPage({ quotes, more = [], holds, mark = () => ({}), sc
 	});
 	const runCommand = host.runCommand.bind(host);
 	host.runCommand = async (name, args) => {
-		if (name === "remove_annotations") return { removedCount: args.annotationIds.filter((id) => page.marks.delete(id)).length };
+		if (name === "remove_annotations") {
+			if (removeFails) throw new Error("The page did not answer.");
+			return { removedCount: args.annotationIds.filter((id) => page.marks.delete(id)).length };
+		}
 		if (name === "show_note") page.notes.set(args.annotationId, args.note);
 		if (name !== "highlight_text") return await runCommand(name, args);
 		await new Promise((resolve) => setTimeout(resolve, 4));
 		page.tries.push({ ...args, early: !page.looseSearches && !page.places });
 		const standing = [...page.marks].reverse().find(([, text]) => text.includes(args.text));
-		if (standing) return { tab, annotation: { annotationId: standing[0], kind: "inline", matchedText: standing[1], reusedExisting: true } };
+		if (standing) return { tab, annotation: { annotationId: standing[0], kind: page.kinds.get(standing[0]), matchedText: standing[1], reusedExisting: true } };
 		if (!holds(args.text, page)) throw new Error(`No visible text matched: ${args.text}`);
 		const annotation = { annotationId: `made-${(page.made += 1)}`, kind: "inline", matchedText: args.text, ...mark(args.text, page) };
 		page.marks.set(annotation.annotationId, annotation.matchedText);
+		page.kinds.set(annotation.annotationId, annotation.kind);
 		return { tab, annotation };
 	};
 	const runtime = createOnhandBrowserRuntime(host);
@@ -9596,6 +9600,8 @@ async function assertRestoreMarksWhatIsOnThePageFirst() {
 		assert.deepEqual([standing(redrawn.page), redrawn.page.made], [[SWALLOWS], 2], "a mark that the page dropped is made again");
 		const reused = await restoreOntoPage({ copy, quotes: [HERONS, SWALLOWS], holds: onPage, scrolled: (page) => page.marks.has("made-1") && page.marks.set("made-1", OTHER) });
 		assert.deepEqual([standing(reused.page), reused.page.made], [[SWALLOWS], 2], "a mark that is on other text by now is taken away");
+		const stuck = await restoreOntoPage({ copy, quotes: [HERONS, SWALLOWS], holds: onPage, removeFails: true, scrolled: (page) => page.marks.has("made-1") && page.marks.set("made-1", OTHER) });
+		assert.equal(stuck.restoredPages.at(-1).restoredAnnotations, 1, "a passage is back also when its early mark cannot be taken away");
 		const lostLater = await restoreOntoPage({
 			copy,
 			quotes: [HERONS, SWALLOWS],
@@ -9608,6 +9614,19 @@ async function assertRestoreMarksWhatIsOnThePageFirst() {
 		// A saved copy tells which mark that is.
 		const row = await restoreOntoPage({ copy, quotes: [HERONS, OTTERS, SWALLOWS], more: [{}, {}, copy ? { kind: "block" } : {}], holds: (text) => text === OTTERS || onPage(text), mark: (text) => (text === SWALLOWS ? { kind: "block", matchedText: `${SWALLOWS} ${OTTERS}` } : {}) });
 		assert.deepEqual([standing(row.page), row.page.made], [[OTTERS, `${SWALLOWS} ${OTTERS}`], copy ? 2 : 3], "it waits for its turn, and the passage before it keeps a mark of its own");
+		// Such a mark of a passage before the missing one is not the early round's to take away.
+		const rowBefore = await restoreOntoPage({ copy, quotes: [OTTERS, HERONS, SWALLOWS], more: [{ kind: "block" }], holds: (text) => text === OTTERS, mark: () => ({ kind: "block", matchedText: `${OTTERS} ${SWALLOWS}` }) });
+		assert.deepEqual([standing(rowBefore.page), rowBefore.page.made], [[`${OTTERS} ${SWALLOWS}`], 1]);
+
+		// Two passages share a sentence. The first is found by it: it was edited, or
+		// the mark of the second cuts it in two. Each has a mark and a note.
+		const [EDITED, WHOLE] = [`${GONE} ${SWALLOWS}`, `${OTTERS} ${SWALLOWS}`];
+		const shares = await restoreOntoPage({ copy, quotes: [HERONS, EDITED, WHOLE], holds: (text) => text === WHOLE || onPage(text) });
+		assert.deepEqual([standing(shares.page), shares.page.notes.size], [[SWALLOWS, WHOLE], copy ? 2 : 0], "the edited one does not take the other's mark");
+		const [BEFORE, AFTER] = [`${OTTERS} ${SWALLOWS}`, `${SWALLOWS} ${OTHER}`];
+		const overlaps = await restoreOntoPage({ copy, quotes: [HERONS, BEFORE, AFTER], holds: (text, page) => text === AFTER || onPage(text) || (text === BEFORE && !standing(page).includes(AFTER)) });
+		assert.deepEqual([standing(overlaps.page), overlaps.page.notes.size], [[BEFORE, AFTER], copy ? 2 : 0]);
+
 		// A passage that took a mark keeps it, whoever it was made for.
 		const shared = await restoreOntoPage({ copy, quotes: [HERONS, OTTERS, SWALLOWS], holds: (text) => text === OTTERS || onPage(text), mark: (text, page) => (text === SWALLOWS && page.made === 2 ? { matchedText: `The swifts have gone. ${OTTERS}` } : {}) });
 		assert.deepEqual(standing(shared.page), [`The swifts have gone. ${OTTERS}`, SWALLOWS]);
@@ -9625,7 +9644,7 @@ async function assertRestoreMarksWhatIsOnThePageFirst() {
 			holds: (text) => text === OTTERS || onPage(text) || OUTER.includes(text),
 		});
 		assert.deepEqual(early(several.page).map((attempt) => [attempt.text, attempt.scrollIntoView, attempt.anchor]), [[GONE, false, undefined], [SWALLOWS, false, anchor]]);
-		assert.equal(several.page.tries.filter((attempt) => attempt.text === SWALLOWS).length, 2, "its turn makes the second");
+		assert.deepEqual(several.page.tries.filter((attempt) => attempt.text === SWALLOWS).map((attempt) => attempt.anchor), [anchor, anchor], "its turn makes the second");
 
 		const piece = await restoreOntoPage({ copy, quotes: [HERONS, SWALLOWS], holds: (text) => onPage(text) || (HERONS.startsWith(text) && text.length < HERONS.length) });
 		assert.equal(piece.restoredPages[0].restoredAnnotations, 2, "a passage of which only a part is left is still marked");

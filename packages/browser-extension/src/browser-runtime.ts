@@ -22118,9 +22118,10 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	// the first look, the passages after it that are on the page as they were saved
 	// are marked. Their turn still comes: it finds the mark, or makes another (the
 	// page has drawn itself anew, say) and takes the early one away.
-	// Inside a mark a passage is taken for marked. So a passage inside another
-	// waits for its turn, and so does one whose mark is a whole row, list item or
-	// formula.
+	// Inside a mark a passage is taken for marked, and so is any part by which it
+	// is looked for when it is not there whole. So passages that share such a part
+	// wait for their turn, and so does one whose mark is a whole row, list item
+	// or formula.
 	function savedPassageMarker(tabId: number, annotations: any[]) {
 		const early = new Map<any, string>();
 		const used = new Set<string>();
@@ -22130,10 +22131,12 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			if (looked) return;
 			looked = true;
 			const texts = annotations.map((annotation) => compactForStillShown(annotation?.matchedText));
+			const parts = annotations.map((annotation) => getReplayHighlightCandidates(annotation?.matchedText).map(compactForStillShown).filter(Boolean));
+			const holdsPartOf = (one: number, other: number) => texts[one].includes(texts[other]) || parts[other].some((part) => texts[one].includes(part));
 			for (let index = annotations.indexOf(lost) + 1; index < annotations.length; index += 1) {
 				const text = texts[index];
 				const { matchedText, kind, pdfAnchor, anchor } = annotations[index] || {};
-				if (!text || pdfAnchor || kind === "block" || texts.some((other, at) => at !== index && other && (other.includes(text) || text.includes(other)))) continue;
+				if (!text || pdfAnchor || kind === "block" || texts.some((other, at) => at !== index && other && (holdsPartOf(at, index) || holdsPartOf(index, at)))) continue;
 				const made = await highlightTextWithReplayCandidates(tabId, matchedText, { scrollIntoView: false, anchor, wholeOnly: true }).catch(() => null);
 				const mark = made?.annotation;
 				if (!mark?.annotationId || mark.reusedExisting) continue;

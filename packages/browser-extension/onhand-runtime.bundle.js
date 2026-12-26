@@ -104409,10 +104409,12 @@ ${notice}` : text;
       if (looked) return;
       looked = true;
       const texts = annotations.map((annotation) => compactForStillShown(annotation?.matchedText));
+      const parts = annotations.map((annotation) => getReplayHighlightCandidates(annotation?.matchedText).map(compactForStillShown).filter(Boolean));
+      const holdsPartOf = (one, other) => texts[one].includes(texts[other]) || parts[other].some((part) => texts[one].includes(part));
       for (let index = annotations.indexOf(lost) + 1; index < annotations.length; index += 1) {
         const text = texts[index];
         const { matchedText, kind, pdfAnchor, anchor } = annotations[index] || {};
-        if (!text || pdfAnchor || kind === "block" || texts.some((other, at) => at !== index && other && (other.includes(text) || text.includes(other)))) continue;
+        if (!text || pdfAnchor || kind === "block" || texts.some((other, at) => at !== index && other && (holdsPartOf(at, index) || holdsPartOf(index, at)))) continue;
         const made = await highlightTextWithReplayCandidates(tabId, matchedText, { scrollIntoView: false, anchor, wholeOnly: true }).catch(() => null);
         const mark = made?.annotation;
         if (!mark?.annotationId || mark.reusedExisting) continue;
