@@ -28,6 +28,7 @@ import { runStaleHighlightRegressions } from "./lib/stale-highlight-regressions.
 import { runChangedPageRegressions } from "./lib/changed-page-regressions.mjs";
 import { runMissedQuoteRegressions } from "./lib/missed-quote-regressions.mjs";
 import { runMissingMarkRegressions } from "./lib/missing-mark-regressions.mjs";
+import { runLinkedPdfRegressions } from "./lib/linked-pdf-regressions.mjs";
 import { runRepeatedTextWorkRegressions } from "./lib/repeated-text-work-regressions.mjs";
 import { runGoogleDocsReadRegressions } from "./lib/google-docs-read-regressions.mjs";
 import assert from "node:assert/strict";
@@ -4349,6 +4350,8 @@ async function assertPdfViewerFrameWaitsHaveTimeoutFallback() {
 		corpusTabCommandEnd >= 0 && corpusSearchStart > corpusTabCommandEnd,
 		"linked-PDF fetch, parse, and ranking must run after the tab-command timeout scope ends",
 	);
+	assert.match(corpusCommandCase, /privateWindow: tab\.incognito === true/, "text from a private window is not kept for later questions");
+	assert.match(background, /runtime\.deleteSession\([\s\S]{0,300}forgetLinkedPdfText\(\);[\s\S]{0,40}sendResponse/, "deleting a session drops the kept text of linked PDFs");
 	for (const [toolName, commandName] of [
 		["browser_list_tabs", "list_tabs"],
 		["browser_activate_tab", "activate_tab"],
@@ -16159,6 +16162,7 @@ async function main() {
 	await assertLiveTranscriptPersistence();
 	await runSleepingTabReuseRegressions();
 	await runPdfViewerTabRegressions();
+	await runLinkedPdfRegressions();
 	await runSkipIdleTimeRegressions();
 	await runTabWakeRegressions();
 	await runWelcomeOpenRegressions();
