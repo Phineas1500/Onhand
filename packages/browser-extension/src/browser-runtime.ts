@@ -32,20 +32,16 @@ import type { LearningEvidenceAssessment, LearningResearchPlan } from "./researc
 import {
 	ARTIFACT_TOOL_NAMES,
 	BROAD_SOURCE_TOOL_NAMES,
-	CORE_READ_TOOL_NAMES,
 	DEBUG_INSPECTION_TOOL_NAMES,
-	ELEMENT_READ_TOOL_NAMES,
 	INTERACTION_TOOL_NAMES,
 	KNOWN_BROWSER_TOOL_NAMES,
 	LEARNING_TOOL_NAMES,
-	LINK_NAVIGATION_TOOL_NAMES,
 	PAGE_CHANGE_TOOL_NAMES,
 	PDF_ANNOTATION_TOOL_NAMES,
 	PDF_CORPUS_TOOL_NAMES,
 	PDF_TOOL_NAMES,
 	READER_SEARCH_TOOL_NAMES,
 	RUNTIME_JS_TOOL_NAMES,
-	TAB_TOOL_NAMES,
 	VISUAL_CONTEXT_TOOL_NAMES,
 	VISUAL_GROUNDING_TOOL_NAMES,
 } from "./tools/registry";
@@ -138,7 +134,6 @@ interface RuntimeSettings {
 	// no options UI.
 	liveNativeDecisions: boolean;
 	liveResponsesModel: "gpt-5.6-terra" | "gpt-5.6-luna";
-	// Kept for stored-state compatibility. The product no longer exposes speed modes.
 	aiProvider: string;
 	aiModel: string;
 	aiApiKey: string;
@@ -655,6 +650,14 @@ const ONHAND_FREE_VISUAL_IMAGE_SMALL_BASE64_CHARS = 180000;
 const ONHAND_FREE_VISUAL_IMAGE_MAX_EDGE_PX = 1440;
 const ONHAND_FREE_VISUAL_IMAGE_EDGE_STEPS = [1440, 1200, 960];
 const ONHAND_FREE_VISUAL_IMAGE_QUALITY_STEPS = [0.76, 0.66, 0.56];
+// The other providers get every pixel, in a smaller file. A file up to this size is not worth the work.
+const MODEL_IMAGE_SMALL_BASE64_CHARS = 600000;
+const MODEL_IMAGE_JPEG_QUALITY = 0.9;
+// Claude scales a picture to 2,576 px or less itself, and refuses one of over 10 MB. OpenRouter
+// may send it by way of Bedrock, which refuses one of over 5 MB.
+const CLAUDE_IMAGE_MAX_EDGE_PX = 3000;
+const CLAUDE_IMAGE_MAX_BASE64_CHARS = 10000000;
+const CLAUDE_ROUTED_IMAGE_MAX_BASE64_CHARS = 5000000;
 // The hosted workers/free-tier proxy is injected only into packaged store builds
 // (npm run package:chrome), so tracked source and the tracked bundle never carry
 // it. Other builds leave Onhand Free unconfigured unless a profile sets the
@@ -789,7 +792,6 @@ const SUPPORTED_API_PROVIDERS: Record<
 		defaultModel: OPENAI_API_MODEL,
 		keyLabel: "OpenAI platform API key",
 		keyPlaceholder: "sk-...",
-		keyPrefix: "sk-",
 		realtime: true,
 	},
 	[ANTHROPIC_API_PROVIDER]: {
@@ -798,7 +800,6 @@ const SUPPORTED_API_PROVIDERS: Record<
 		defaultModel: ANTHROPIC_API_MODEL,
 		keyLabel: "Anthropic API key",
 		keyPlaceholder: "sk-ant-...",
-		keyPrefix: "sk-ant-",
 		realtime: false,
 	},
 	[GOOGLE_API_PROVIDER]: {
@@ -807,7 +808,6 @@ const SUPPORTED_API_PROVIDERS: Record<
 		defaultModel: GOOGLE_API_MODEL,
 		keyLabel: "Gemini API key",
 		keyPlaceholder: "AIza...",
-		keyPrefix: "AIza",
 		realtime: false,
 	},
 	[OPENROUTER_API_PROVIDER]: {
@@ -816,7 +816,6 @@ const SUPPORTED_API_PROVIDERS: Record<
 		defaultModel: OPENROUTER_API_MODEL,
 		keyLabel: "OpenRouter API key",
 		keyPlaceholder: "sk-or-...",
-		keyPrefix: "sk-or-",
 		realtime: false,
 	},
 	[ONHAND_FREE_PROVIDER]: {
@@ -1534,7 +1533,6 @@ const WORKSPACE_TRUST_EXEMPT_FOCUS_COMMANDS = new Set(["navigate", "activate_tab
 
 function shouldPreserveTrustedWorkspaceTabId(commandName: string, tabId: unknown, request: any) {
 	if (typeof tabId !== "number" || !Number.isFinite(tabId)) return false;
-	if (commandName === "open_pdf_in_onhand_viewer" && sourceTabWasOpenedByRequest(request, tabId)) return true;
 	// A tab this request itself opened is grounded for any in-page command:
 	// navigate/viewer results print "[tabId N]" precisely so the model can keep
 	// working in that tab (read, click, mark). This guard exists for guessed or
@@ -3893,18 +3891,6 @@ function summarizeApiKeyProviders(settings: RuntimeSettings) {
 	});
 }
 
-function validateProviderApiKey(providerId: string, apiKey: string) {
-	const provider = getSupportedApiProvider(providerId);
-	if (!provider) return { ok: false, error: `Unsupported provider: ${providerId || "(blank)"}` };
-	if (provider.keyless) return { ok: true, providerId, providerName: provider.name };
-	const key = String(apiKey || "").trim();
-	if (!key) return { ok: false, error: `${provider.name} API key is missing.` };
-	if (provider.keyPrefix && !key.startsWith(provider.keyPrefix)) {
-		return { ok: false, error: `${provider.name} API key should start with ${provider.keyPrefix}.` };
-	}
-	return { ok: true, providerId, providerName: provider.name };
-}
-
 function getProviderModelOptions(providerId: string) {
 	if (providerId === ONHAND_FREE_PROVIDER) {
 		return [
@@ -3919,41 +3905,34 @@ function getProviderModelOptions(providerId: string) {
 			},
 		];
 	}
-	const isApiProvider = Boolean(getSupportedApiProvider(providerId));
-	const isOAuthProvider = isBrowserOAuthProvider(providerId);
-	if (!isApiProvider && !isOAuthProvider) return [];
-	try {
-		const catalogModels = getModels(providerId as any);
-		const models =
-			providerId === OPENAI_CODEX_PROVIDER
-				? [
-						...OPENAI_CODEX_ADDITIONAL_MODELS,
-						...catalogModels.filter(
-							(model: any) =>
-								!RETIRED_OPENAI_CODEX_MODELS.has(model?.id) && !OPENAI_CODEX_ADDITIONAL_MODELS.some((additional) => additional.id === model?.id),
-						),
-					]
-				: catalogModels;
-		return models
-			.filter((model: any) => model?.input?.includes?.("text"))
-			.filter((model: any) => providerId !== ANTHROPIC_API_PROVIDER || !RETIRED_ANTHROPIC_API_MODELS.has(model.id))
-			// OpenRouter lists hundreds of models; offer the validated cheap
-			// defaults and let the custom-model field cover the rest.
-			.filter((model: any) => providerId !== OPENROUTER_API_PROVIDER || /^deepseek\/deepseek-v4-(flash|pro)$/.test(model.id))
-			.map((model: any) => ({
-				id: model.id,
-				name: model.name || model.id,
-				api: model.api,
-				input: Array.isArray(model.input) ? model.input : [],
-				tools: ["openai-responses", "openai-completions", "openai-codex-responses", "anthropic-messages", "google-generative-ai"].includes(model.api),
-				structuredOutput: ["openai-responses", "openai-codex-responses", "anthropic-messages", "google-generative-ai"].includes(model.api),
-				realtime: providerId === OPENAI_API_PROVIDER && /realtime/i.test(model.id),
-				...(providerId === OPENAI_CODEX_PROVIDER ? { speeds: codexSpeedsForModel(model.id) } : {}),
-			}))
-			.slice(0, 80);
-	} catch {
-		return [];
-	}
+	const catalogModels = getModels(providerId as any);
+	const models =
+		providerId === OPENAI_CODEX_PROVIDER
+			? [
+					...OPENAI_CODEX_ADDITIONAL_MODELS,
+					...catalogModels.filter(
+						(model: any) =>
+							!RETIRED_OPENAI_CODEX_MODELS.has(model?.id) && !OPENAI_CODEX_ADDITIONAL_MODELS.some((additional) => additional.id === model?.id),
+					),
+				]
+			: catalogModels;
+	return models
+		.filter((model: any) => model?.input?.includes?.("text"))
+		.filter((model: any) => providerId !== ANTHROPIC_API_PROVIDER || !RETIRED_ANTHROPIC_API_MODELS.has(model.id))
+		// OpenRouter lists hundreds of models; offer the validated cheap
+		// defaults and let the custom-model field cover the rest.
+		.filter((model: any) => providerId !== OPENROUTER_API_PROVIDER || /^deepseek\/deepseek-v4-(flash|pro)$/.test(model.id))
+		.map((model: any) => ({
+			id: model.id,
+			name: model.name || model.id,
+			api: model.api,
+			input: Array.isArray(model.input) ? model.input : [],
+			tools: ["openai-responses", "openai-completions", "openai-codex-responses", "anthropic-messages", "google-generative-ai"].includes(model.api),
+			structuredOutput: ["openai-responses", "openai-codex-responses", "anthropic-messages", "google-generative-ai"].includes(model.api),
+			realtime: providerId === OPENAI_API_PROVIDER && /realtime/i.test(model.id),
+			...(providerId === OPENAI_CODEX_PROVIDER ? { speeds: codexSpeedsForModel(model.id) } : {}),
+		}))
+		.slice(0, 80);
 }
 
 function normalizeOAuthCredentials(value: unknown): Record<string, BrowserOAuthCredentials> {
@@ -4819,12 +4798,9 @@ function artifactReplayAnnotations(artifact: BrowserArtifact) {
 			const note = annotation.note && typeof annotation.note === "object" ? annotation.note : null;
 			return {
 				annotationId: String(annotation.annotationId || `artifact-${artifact.id}-${index}`),
-				kind: String(annotation.kind || "annotation"),
 				matchedText: compactActionText(annotation.matchedText || annotation.text || ""),
 				noteText: note ? compactActionText(note.text || "") : "",
 				noteLabel: note ? compactActionText(note.label || "Onhand") : "",
-				rect: annotation.rect || null,
-				noteRect: note?.rect || null,
 				container: annotation.container || null,
 				...(annotation.pdfAnchor ? { pdfAnchor: annotation.pdfAnchor } : {}),
 				...(annotation.anchor ? { anchor: annotation.anchor } : {}),
@@ -4842,12 +4818,7 @@ function replayArtifactSummary(artifact: BrowserArtifact) {
 			title: artifact.page?.title || artifact.tab?.title || "",
 			url: artifact.page?.url || artifact.tab?.url || "",
 			capturedAt: artifact.page?.capturedAt || null,
-			scrollX: typeof artifact.page?.scrollX === "number" ? artifact.page.scrollX : null,
-			scrollY: typeof artifact.page?.scrollY === "number" ? artifact.page.scrollY : null,
-			viewport: artifact.page?.viewport || null,
-			annotationCount: summary.annotationCount,
 		},
-		tab: artifact.tab || null,
 		annotations: artifactReplayAnnotations(artifact),
 	};
 }
@@ -4870,7 +4841,6 @@ function summarizeRestoredArtifact(result: any) {
 		tabId: typeof tab?.id === "number" ? tab.id : null,
 		title: artifact?.page?.title || artifact?.tab?.title || tab?.title || "",
 		url: artifact?.page?.url || artifact?.tab?.url || tab?.url || "",
-		restoredCount: Number(result?.restoredAnnotations || 0),
 		restoredAnnotations: Number(result?.restoredAnnotations || 0),
 		recoveredAnnotations: Number(result?.recoveredAnnotations || 0),
 		restoredNotes: Number(result?.restoredNotes || 0),
@@ -4900,7 +4870,6 @@ function coalesceRestoredPagesByTab(pages: any[]) {
 			continue;
 		}
 		existing.restoredAnnotations = Number(existing.restoredAnnotations || 0) + Number(page.restoredAnnotations || 0);
-		existing.restoredCount = existing.restoredAnnotations;
 		existing.recoveredAnnotations = Number(existing.recoveredAnnotations || 0) + Number(page.recoveredAnnotations || 0);
 		existing.restoredNotes = Number(existing.restoredNotes || 0) + Number(page.restoredNotes || 0);
 		existing.failures = [...(existing.failures || []), ...(page.failures || [])];
@@ -5847,13 +5816,11 @@ function joinAssistantTextBlocks(blocks: AssistantDraftTextBlock[] = []) {
 // a tool call would append into the previous message's block 0 ("...page?What
 // would..."). Later messages get block indexes after the earlier ones.
 function startAssistantDraftMessage(request: any) {
-	if (!request || typeof request !== "object") return;
 	const blocks: AssistantDraftTextBlock[] = Array.isArray(request.replyBlocks) ? request.replyBlocks : [];
 	request.replyMessageBase = blocks.length ? Math.max(...blocks.map((block) => normalizeAssistantTextBlockIndex(block?.contentIndex))) + 1 : 0;
 }
 
 function ensureAssistantDraftTextBlock(request: any, contentIndex: unknown) {
-	if (!request || typeof request !== "object") return null;
 	const index = normalizeAssistantTextBlockIndex(contentIndex, Array.isArray(request.replyBlocks) ? request.replyBlocks.length : 0) + normalizeAssistantTextBlockIndex(request.replyMessageBase);
 	if (!Array.isArray(request.replyBlocks)) request.replyBlocks = [];
 	let block = request.replyBlocks.find((candidate: AssistantDraftTextBlock) => candidate?.contentIndex === index);
@@ -5866,14 +5833,12 @@ function ensureAssistantDraftTextBlock(request: any, contentIndex: unknown) {
 
 function appendAssistantDraftTextDelta(request: any, event: any) {
 	const block = ensureAssistantDraftTextBlock(request, event?.contentIndex);
-	if (!block) return "";
 	block.text += String(event?.delta || "");
 	request.reply = joinAssistantTextBlocks(request.replyBlocks);
 	return request.reply;
 }
 
 function resetAssistantDraftText(request: any) {
-	if (!request || typeof request !== "object") return "";
 	request.reply = "";
 	request.replyBlocks = [];
 	request.replyMessageBase = 0;
@@ -6307,7 +6272,6 @@ function buildLearningWorkspaceEvidenceFallbackReply(request: any) {
 // passes on good answers that had correctly reused existing anchors.
 // Prompt policy and the trajectory evals own that middle ground.
 function isFinalizeGateEligibleRequest(request: any) {
-	if (!request) return false;
 	if (promptForbidsPageChanges(request.displayPrompt)) return false;
 	const markerPromptText = normalizePageSourcePromptText(request.displayPrompt);
 	return (
@@ -6647,7 +6611,6 @@ function buildPageSourceMarkerRetryPrompt(request: any, assistantText: string) {
 	const pageTraceText = traces
 		.filter((trace: any) => trace?.state === "complete" && ["browser_extract_content", "browser_get_visible_text"].includes(trace.toolName))
 		.map((trace: any) => `${trace.toolName}:\n${truncateStructuredText(String(trace.resultSummary || ""), 2400)}`)
-		.filter(Boolean)
 		.join("\n\n");
 	return [
 		markerInstruction,
@@ -6855,7 +6818,6 @@ function buildPdfAnchorRetryPrompt(request: any, assistantText: string) {
 	const pdfTraceText = traces
 		.filter((trace: any) => trace?.state === "complete" && ["browser_pdf_search", "browser_pdf_read_pages", "browser_pdf_jump_to_page"].includes(trace.toolName))
 		.map((trace: any) => `${trace.toolName}:\n${truncateStructuredText(String(trace.resultSummary || ""), 2400)}`)
-		.filter(Boolean)
 		.join("\n\n");
 	// The highlights are there and only the note is missing: ask for the note
 	// alone. The general wording below ("did not leave a ... highlight", jump,
@@ -6925,55 +6887,6 @@ function stripDanglingInlineMarkdownDelimiters(value: string) {
 	return String(value || "").replace(/[ \t]+(?:\*\*|__|`{1,3})(?=\s*(?:\n|$))/g, "");
 }
 
-function stripAssistantProcessNarration(value: string) {
-	let text = String(value || "");
-	text = text.replace(/^\s*(?:now\s+)?for\s+this\s+learning\s+session\.?\s*/gim, "");
-	text = text.replace(/\b(?:let me|i(?:'|’)ll|i will)\s+record\s+(?:the\s+)?(?:core\s+)?concept\s*:?\s*/gi, "");
-	text = text.replace(
-		/\b(?:[Ll]et me|[Ii](?:'|’)ll|[Ii] will)\s+add\s+(?:durable\s+)?source\s+markers?\b[^\n]{0,180}?(?=(?:[Hh]ere(?:'|’)s|[Hh]ere is|This|The)\b)/g,
-		"",
-	);
-	text = text.replace(
-		/\b(?:let me|i(?:'|’)ll|i will)\s+add\s+(?:(?:a|an|one|two|three|four|couple\s+of|few|some|durable|quick|additional|key|top-level|main)\s+){0,8}source\s+markers?\b[^.!?\n]*[.!?]+/gi,
-		"",
-	);
-	text = text.replace(/\b(?:let me|i(?:'|’)ll|i will)\s+put\s+(?:a\s+)?(?:durable\s+)?source\s+markers?\b[^.!?\n]*(?:[.!?]+)?/gi, "");
-	text = text.replace(/\bi(?:'|’)ve\s+highlighted\b[^.!?\n]*(?:[.!?]+)?/gi, "");
-	text = text.replace(/\b(?:let me|i(?:'|’)ll|i will)\s+start\s+by\s+(?:reading|extracting|checking|finding|looking(?:\s+at)?)\b[^.!?\n]*(?:[.!?]+)?/gi, "");
-	text = text.replace(/\b(?:let me|i(?:'|’)ll|i will)\s+start\s+with\b[^.!?\n]{0,180}(?=(?:here(?:'|’)s|here is|this|the|what)\b)/gi, "");
-	text = text.replace(/\b(?:let me|i(?:'|’)ll|i will)\s+start\s+with\b[^.!?\n]*(?:[.!?]+)?/gi, "");
-	text = text.replace(/\bi\s+found\s+(?:the\s+)?(?:key|relevant|best|main|core)?\s*(?:explanatory\s+)?(?:passages?|sections?|text|content|source(?:s)?)\.?/gi, "");
-	text = text.replace(
-		/\b(?:(?:now|first|next|also|okay|ok)[,\s]+)?(?:let me|i(?:'|’)ll|i will|i need to)\s+(?:(?:first|now|next|also|just|quickly|retry)\s+)?(?:read|extract|inspect|get|look(?:\s+at|\s+through)?|highlight(?:ing)?|add\s+(?:(?:[\w'-]+)\s+){0,10}(?:highlights?|markers?|notes?)|create\s+(?:(?:[\w'-]+)\s+){0,10}(?:highlights?|markers?|notes?)|ground|anchor|record|open|search|scroll|navigate|find|locate|check|capture|grab|mark|try)\b[^.!?\n]*(?:[.!?]+)?/gi,
-		"",
-	);
-	text = text.replace(
-		/\n{2,}\s*(?:(?:there(?:'|’)s|there is)\s+already\b[\s\S]{0,500}\bopen\b[\s\S]{0,500})?\b(?:let me|i(?:'|’)ll|i will|i need to)\s+try\b[\s\S]*$/i,
-		"",
-	);
-	text = text.replace(
-		/\n{2,}\s*(?:there(?:'|’)s|there is)\s+already\b[^\n]{0,220}\bopen\s+in\s+(?:another|a)\s+tab[.!?]?(?:\n{2,}\s*(?:the|this)\s+[^.\n]{0,180}\bpage\b[^.\n]*(?:[.!?])?)?\s*$/i,
-		"",
-	);
-	text = stripLeadingFiller(text);
-	text = text.replace(/^\s*[,.;:]\s*/i, "");
-	text = text.replace(/^\s*the page lays this out clearly\.?\s*/i, "");
-	text = text.replace(/^\s*(?:the\s+)?visible text\b[^.!?\n]*(?:[.!?]+)?\s*/i, "");
-	text = text.replace(/^\s*(?:the\s+)?visible snapshot shows\b[^.!?\n]*(?:but|however)\s*/i, "");
-	text = text.replace(/^\s*(?:now\s+)?i\s+have\s+the\s+page\s+content\.?\s*/i, "");
-	text = text.replace(/^\s*(?:good|ok|okay)[,\s]+(?:ok|okay)[,\s]+/i, "");
-	text = text.replace(/^\s*(?:here(?:'|’)s|here is)\s+how\s+the\s+page\s+(?:presents|compares|explains|frames)\b[^.!?\n]*(?:[.!?]+)?\s*/i, "");
-	text = text.replace(/\b(?:now\s+)?i can see\b[^.!?\n]*(?:[.!?]+)?/gi, "");
-	text = text.replace(/\bthe page is scrolled\b[^.!?\n]*(?:[.!?]+)?/gi, "");
-	text = text.replace(/^\s*the page is only\b[^.\n]*(?:scrolled|below)\b[^.!?\n]*(?:[.!?]+)?\s*$/gim, "");
-	text = text.replace(/^\s*good,\s+the page\b[^.!?\n]*(?:[.!?]+)?\s*$/gim, "");
-	text = text.replace(/^\s*the page (?:appears to be|has|is scrollable)\b[^.!?\n]*(?:[.!?]+)?\s*$/gim, "");
-	text = text.replace(/^\s*this looks like\b[^.!?\n]*\blet me\b[^.!?\n]*(?:[.!?]+)?\s*$/gim, "");
-	text = text.replace(/\b(?:good point|great question)\.\s*/gi, "");
-	text = text.replace(/\b(?:highlighted above|anchored above|source marker above)\b[.!?]?/gi, "");
-	return text;
-}
-
 // Filler openers ("Okay.", "Sure,", "Got it —") only when punctuation sets
 // them off: with it optional, a grading reply's "Good start on **1**" lost
 // "Good", and "Right-click the link" lost "Right-".
@@ -6982,280 +6895,6 @@ const LEADING_FILLER_PATTERN = /^\s*(?:(?:good|great|ok|okay|sure|right|got it)(
 function stripLeadingFiller(value: string) {
 	const stripped = value.replace(LEADING_FILLER_PATTERN, "");
 	return stripped === value ? value : stripped.replace(/^[a-z]{2,}\b/, (word) => word[0].toUpperCase() + word.slice(1));
-}
-
-function stripLeadingOrphanedProcessFragment(value: string) {
-	return String(value || "").replace(
-		/^\s*(?:(?:this|that|it|the\s+page|the\s+passage|the\s+section)\s+)?[a-z][a-z\s]{1,90}[.!?]\s*(?=(?:here(?:'|’)s|here is|this|the|what|how|why)\b)/i,
-		"",
-	);
-}
-
-function stripDuplicatedOpeningClause(value: string) {
-	let text = String(value || "");
-	text = text.replace(
-		/^\s*((?:Here(?:'|’)s|Here is)\s+(?:the\s+)?(?:roadmap|summary|answer|rundown|overview)\s*:)\s*((?:Here(?:'|’)s|Here is)\b)/i,
-		"$2",
-	);
-	text = text.replace(
-		/^\s*(?:Here(?:'|’)s|Here is)\s+(?:a|the)\s+(?:roadmap|summary|answer|rundown|overview)\b[^.!?\n]{0,180}[.!?]\s*((?:Here(?:'|’)s|Here is)\s+(?:a|the)\s+(?:roadmap|summary|answer|rundown|overview)\b[^\n]*)/i,
-		"$1",
-	);
-	text = text.replace(
-		/^\s*(?:Here(?:'|’)s|Here is)\b[^.!?\n]{20,180}(?=(?:Here(?:'|’)s|Here is)\b)\s*((?:Here(?:'|’)s|Here is)\b[^\n]*)/i,
-		"$1",
-	);
-	text = text.replace(
-		/^\s*(?:Here(?:'|’)s|Here is)\b[^—–\n]{20,180}\s+[—–-]\s+((?:Here(?:'|’)s|Here is)\b[^\n]+)/i,
-		"$1",
-	);
-	text = text.replace(
-		/^\s*Here\s+are\b[^—–\n]{20,180}\s+[—–-]\s+((?:Here(?:'|’)s|Here is)\b[^\n]+)/i,
-		"$1",
-	);
-	text = text.replace(
-		/^\s*(?:Here(?:'|’)s|Here is)\b[^:\n]{20,180}:\s*((?:Here(?:'|’)s|Here is)\b[^\n]+)/i,
-		"$1",
-	);
-	return text;
-}
-
-function stripLeadingGluedBoldLabels(value: string) {
-	return String(value || "").replace(
-		/^\s*(?:\*\*(?:\d+[.)]?\s*)?[^*\n]{2,140}\*\*){2,}\s*(?=(?:Here(?:'|’)s|Here is|This|The)\b)/i,
-		"",
-	);
-}
-
-function stripIncompleteTrailingLine(value: string) {
-	const lines = String(value || "").split("\n");
-	const lastNonEmptyIndex = () => {
-		for (let index = lines.length - 1; index >= 0; index -= 1) {
-			if (lines[index].trim()) return index;
-		}
-		return -1;
-	};
-	const unbalanced = (line: string, open: string, close: string) => line.split(open).length - 1 > line.split(close).length - 1;
-	let index = lastNonEmptyIndex();
-	if (index < 0) return "";
-	const trimmed = lines[index].trim();
-	const danglingDelimiter =
-		unbalanced(trimmed, "(", ")") ||
-		unbalanced(trimmed, "[", "]") ||
-		unbalanced(trimmed, "{", "}") ||
-		(trimmed.match(/`/g) || []).length % 2 === 1 ||
-		(trimmed.match(/\$/g) || []).length % 2 === 1;
-	if (danglingDelimiter) {
-		lines.splice(index);
-		index = lastNonEmptyIndex();
-	}
-	if (index >= 0 && /^(?:#{1,4}\s+\S|\*\*[^*\n]{2,120}\*\*\s*:?[.!?]?|[^.!?\n]{2,90}:[.!?]?)$/.test(lines[index].trim())) {
-		lines.splice(index);
-	}
-	return normalizeAssistantReplySpacing(lines.join("\n"));
-}
-
-function stripDuplicatedAnswerRestart(value: string) {
-	const text = String(value || "").trim();
-	if (visibleReplyWordCount(text) < 60) return text;
-	const restartPattern =
-		/(?:Here(?:'|’)s\s+(?:(?:the|a)\s+)?(?:compact\s+|concise\s+|short\s+)?(?:roadmap|summary|answer|rundown|overview)\b|Here(?:'|’)s\s+(?:what\s+this\s+(?:page|article|lecture|document)|how\s+the\s+page|the\s+key|a\s+practical|the\s+gist)|(?:This|The)\s+(?:page|article|chapter|document)(?:'s|’s)?\s+roadmap\b|(?:This|The)\s+(?:page|article|chapter|document)\s+covers\s+(?:\*\*)?(?:these|the\s+following|several|multiple|\d+|one|two|three|four|five|six|seven|eight|nine|ten|[a-z-]+\s+(?:core|main|major|supporting)))\b/gi;
-	for (const match of text.matchAll(restartPattern)) {
-		const index = Number(match.index || 0);
-		if (index < 180) continue;
-		const prefix = text.slice(0, index).trim();
-		if (visibleReplyWordCount(prefix) < 45) continue;
-		if (structuredListItemCount(prefix) < 3 && markdownSectionCount(prefix) < 2) continue;
-		const punctuated = /[.!?)]$/.test(prefix) ? prefix : `${prefix}.`;
-		return normalizeAssistantReplySpacing(punctuated);
-	}
-	return text;
-}
-
-function stripRedundantHighlightRecap(value: string) {
-	const text = String(value || "").trim();
-	if (visibleReplyWordCount(text) < 30) return text;
-	const recapPattern =
-		/\n{2,}(?:(?:The\s+(?:page|article|chapter|document)(?:'s|’s)?\s+roadmap(?:\s+at\s+a\s+glance|\s*\([^)]{0,80}\))?\.?\s*)?(?:Highlighted sections?|Source markers?|Marked sections?)(?:\s+on\s+the\s+page)?|The\s+(?:page|article|chapter|document)(?:'s|’s)?\s+roadmap\b|You can see|The highlights?(?:\s+on\s+the\s+page)?|The highlighted sections?)\b[^:\n]{0,180}:\s*\n/i;
-	const sentenceRecapPattern = /\n{2,}(?:The highlights?(?:\s+on\s+the\s+page)?\s+(?:mark|show|cover|identify)|The highlighted (?:passages?|sections?)\s+(?:mark|show|cover|identify))\b/i;
-	const match = text.match(recapPattern) || text.match(sentenceRecapPattern);
-	if (!match || typeof match.index !== "number") return text;
-	const prefix = text.slice(0, match.index).trim();
-	const suffix = text.slice(match.index + match[0].length).trim();
-	if (visibleReplyWordCount(prefix) < 10) return text;
-	if (structuredListItemCount(prefix) < 3) return text;
-	if (recapPattern.test(match[0]) && structuredListItemCount(suffix) < 2) return text;
-	const punctuated = /[.!?)]$/.test(prefix) ? prefix : `${prefix}.`;
-	return normalizeAssistantReplySpacing(punctuated);
-}
-
-const STRUCTURED_ITEM_COMMON_TERMS = new Set([
-	"section",
-	"sections",
-	"chapter",
-	"page",
-	"roadmap",
-	"covered",
-	"covers",
-	"data",
-	"structures",
-	"sequence",
-	"sequences",
-	"techniques",
-	"statement",
-	"type",
-	"main",
-	"what",
-	"with",
-	"from",
-	"using",
-	"more",
-	"other",
-	"types",
-]);
-
-function looksLikeStructuredRoadmapItemLine(line: string) {
-	const trimmed = String(line || "").trim();
-	return (
-		/^(?:[-*]\s+|\d+[.)]\s+)/.test(trimmed) ||
-		/^\*\*[^*\n]{2,120}\*\*\s*(?:[—–-]|:|\|)/.test(trimmed) ||
-		/^\d+(?:\.\d+){0,3}\.?\s+\S/.test(trimmed)
-	);
-}
-
-function sourceTextIncludesEntityTerm(normalizedSourceText: string, term: string) {
-	if (!normalizedSourceText || !term) return false;
-	if (normalizedSourceText.includes(term)) return true;
-	if (term.endsWith("ies") && term.length > 4) return normalizedSourceText.includes(`${term.slice(0, -3)}y`);
-	if (term.endsWith("s") && term.length > 4) return normalizedSourceText.includes(term.slice(0, -1));
-	return false;
-}
-
-function structuredItemLabelTerms(value: string) {
-	const trimmed = String(value || "").trim();
-	const boldLabel = trimmed.match(/^(?:[-*]\s+|\d+[.)]\s+)?\*\*([^*\n]{2,120})\*\*/);
-	const headingLabel = trimmed.match(/^\s{0,3}#{1,4}\s+([^\n:—–|-]{2,120})/);
-	const plainLabel = trimmed.match(/^(?:[-*]\s+|\d+[.)]\s+)([^:\n—–|-]{2,120})(?:[:—–-]|\s{2,})/);
-	const label = boldLabel?.[1] || headingLabel?.[1] || plainLabel?.[1] || "";
-	return entityWords(label)
-		.map((term) => term.toLowerCase())
-		.filter((term) => term.length >= 4 && !STRUCTURED_ITEM_COMMON_TERMS.has(term));
-}
-
-function structuredItemLineSupportedByHighlights(line: string, normalizedSourceText: string) {
-	const labelTerms = structuredItemLabelTerms(line);
-	if (labelTerms.length) return labelTerms.some((term) => sourceTextIncludesEntityTerm(normalizedSourceText, term));
-	const terms = entityWords(line)
-		.map((term) => term.toLowerCase())
-		.filter((term) => term.length >= 4 && !STRUCTURED_ITEM_COMMON_TERMS.has(term));
-	if (!terms.length) return true;
-	return terms.some((term) => sourceTextIncludesEntityTerm(normalizedSourceText, term));
-}
-
-function looksLikeStructuredRoadmapItemBlock(block: string) {
-	const trimmed = String(block || "").trim();
-	return (
-		/^\*\*[^*\n]{2,120}\*\*\s*(?:[—–-]|:|\n)/.test(trimmed) ||
-		/^(?:[-*]\s+|\d+[.)]\s+)\*\*[^*\n]{2,120}\*\*/.test(trimmed) ||
-		/^\s{0,3}#{1,4}\s+\S/.test(trimmed)
-	);
-}
-
-function looksLikeUnsupportedRemainderBlock(block: string) {
-	return /^(?:This|The)\s+(?:page|chapter|article|document|section)\s+(?:also\s+)?(?:includes?|covers?|mentions?|lists?|continues\s+with|goes\s+on\s+to)\b/i.test(
-		String(block || "").trim(),
-	);
-}
-
-function stripUnsupportedStructuredItemsByHighlights(value: string, request: any) {
-	if (!promptAsksForStructuredPageSourceMarker(request?.displayPrompt)) return value;
-	if (completedSourceHighlightCount(request) < 2) return value;
-	const normalizedSourceText = normalizeEntityText(completedSourceHighlightText(request));
-	if (!normalizedSourceText) return value;
-	const blocks = String(value || "").split(/\n{2,}/);
-	let blockChanged = false;
-	let itemBlocks = 0;
-	let keptItemBlocks = 0;
-	const keptBlocks = blocks.filter((block) => {
-		const trimmed = block.trim();
-		if (!trimmed) return true;
-		if (looksLikeUnsupportedRemainderBlock(trimmed)) {
-			blockChanged = true;
-			return false;
-		}
-		if (!looksLikeStructuredRoadmapItemBlock(trimmed)) return true;
-		itemBlocks += 1;
-		if (!structuredItemLineSupportedByHighlights(trimmed, normalizedSourceText)) {
-			blockChanged = true;
-			return false;
-		}
-		keptItemBlocks += 1;
-		return true;
-	});
-	const blockFilteredValue =
-		blockChanged && (itemBlocks === 0 || keptItemBlocks >= 2)
-			? normalizeAssistantReplySpacing(keptBlocks.join("\n\n"))
-			: String(value || "");
-	const lines = blockFilteredValue.split("\n");
-	const kept: string[] = [];
-	let changed = false;
-	let itemLines = 0;
-	let keptItemLines = 0;
-	for (let index = 0; index < lines.length; index += 1) {
-		const line = lines[index];
-		const trimmed = line.trim();
-		if (!trimmed) {
-			kept.push(line);
-			continue;
-		}
-		if (/\|/.test(trimmed) && (/\s\|\s/.test(trimmed) || /^\s*-{2,}:?\s*\|/.test(trimmed))) {
-			changed = true;
-			continue;
-		}
-		if (/^(?:This|The)\s+(?:page|chapter|article|document)\s+covers\b.*\b(?:main\s+)?sections?\b.*\broadmap\b/i.test(trimmed)) {
-			kept.push("Here is the roadmap supported by the source markers:");
-			changed = true;
-			continue;
-		}
-		if (looksLikeStructuredRoadmapItemLine(trimmed)) {
-			itemLines += 1;
-			if (!structuredItemLineSupportedByHighlights(trimmed, normalizedSourceText)) {
-				changed = true;
-				continue;
-			}
-			keptItemLines += 1;
-		}
-		kept.push(line);
-	}
-	if (!changed || (itemLines > 0 && keptItemLines < 2)) return blockFilteredValue;
-	return normalizeAssistantReplySpacing(kept.join("\n"));
-}
-
-function renumberTopLevelOrderedListLines(value: string) {
-	const lines = String(value || "").split("\n");
-	let expected = 1;
-	let inRun = false;
-	const output = lines.map((line) => {
-		const match = line.match(/^(\s{0,3})(\d+)([.)])(\s+\S.*)$/);
-		if (!match) {
-			if (line.trim() && !(inRun && /^\s{1,}[-*]\s+\S/.test(line))) inRun = false;
-			return line;
-		}
-		if (!inRun) {
-			expected = 1;
-			inRun = true;
-		}
-		const next = `${match[1]}${expected}${match[3]}${match[4]}`;
-		expected += 1;
-		return next;
-	});
-	return normalizeAssistantReplySpacing(output.join("\n"));
-}
-
-function normalizeDanglingTrailingPunctuation(value: string) {
-	return String(value || "")
-		.replace(/[ \t]+[—–-]\s*$/g, ".")
-		.replace(/[ \t]+[—–-]\s*(?=\n{2,}|$)/g, ".");
 }
 
 function stripHorizontalRuleSeparators(value: string) {
@@ -7294,176 +6933,10 @@ function normalizeMarkdownBlockBoundaries(value: string) {
 	return text.replace(/^(\s{0,3}#{1,4}\s+\d+[.)]\s+[^.!?\n]{3,90}[.!?])[ \t]+(?=\S)/gim, "$1\n\n");
 }
 
-function looksLikeStandaloneAssistantHeadingLine(value: string) {
-	const trimmed = String(value || "").trim();
-	return /^(?:#{1,4}\s+\S.{0,100}|\*\*[^*\n]{2,100}\*\*:?)$/.test(trimmed);
-}
-
-function stripEmptyAssistantHeadings(value: string) {
-	const lines = String(value || "").split("\n");
-	const kept: string[] = [];
-	for (let index = 0; index < lines.length; index += 1) {
-		const line = lines[index];
-		if (looksLikeStandaloneAssistantHeadingLine(line)) {
-			if (/\b(?:what|how|why|where|when)\s*$/i.test(compactActionText(line))) continue;
-			const nextNonEmpty = lines.slice(index + 1).find((candidate) => candidate.trim());
-			if (!nextNonEmpty || looksLikeStandaloneAssistantHeadingLine(nextNonEmpty) || compactActionText(nextNonEmpty) === compactTeachingFooter()) continue;
-		}
-		kept.push(line);
-	}
-	return normalizeAssistantReplySpacing(kept.join("\n"));
-}
-
-function stripDanglingLineBeforeCompactFooter(value: string) {
-	const lines = String(value || "").split("\n");
-	const footerIndex = lines.findIndex((line) => compactActionText(line) === compactTeachingFooter());
-	if (footerIndex <= 0) return normalizeAssistantReplySpacing(lines.join("\n"));
-	for (let index = footerIndex - 1; index >= 0; index -= 1) {
-		const trimmed = lines[index].trim();
-		if (!trimmed) continue;
-		const plain = compactActionText(trimmed);
-		const looksDangling =
-			!/[.!?)]$/.test(plain) &&
-			(/^\*\*[^*\n]{1,80}$/.test(trimmed) ||
-				/^(?:#{1,4}\s*)?(?:what|how|why|where|when)\b[^.!?\n]{0,60}$/i.test(plain) ||
-				/[—–-]\s+\S/.test(trimmed) ||
-				/\b(?:because|since|when|while|where|which|that|using|from|with|directly|through|via|into|then|therefore)$/i.test(plain) ||
-				plain.length > 70);
-		if (looksDangling) lines.splice(index, 1);
-		break;
-	}
-	return normalizeAssistantReplySpacing(lines.join("\n"));
-}
-
-function markdownTableCells(line: string) {
-	const trimmed = String(line || "").trim();
-	if (!trimmed.startsWith("|") || !trimmed.endsWith("|")) return [];
-	return trimmed
-		.replace(/^\|/, "")
-		.replace(/\|$/, "")
-		.split("|")
-		.map((cell) => cell.trim());
-}
-
-function isMarkdownTableSeparatorRow(cells: string[]) {
-	return cells.length > 0 && cells.every((cell) => /^:?-{3,}:?$/.test(cell.replace(/\s+/g, "")));
-}
-
-function convertMarkdownTableBlockToBullets(block: string[]) {
-	const rows = block
-		.map(markdownTableCells)
-		.filter((cells) => cells.length && cells.some((cell) => cell.trim()));
-	if (rows.length < 2) return block.filter((line) => line.trim() !== "|");
-	let header = rows[0];
-	const separator = rows[1];
-	if (!header.length || !isMarkdownTableSeparatorRow(separator)) return block;
-	const bodyRows = rows
-		.slice(2)
-		.filter((cells) => cells.length && !isMarkdownTableSeparatorRow(cells));
-	if (!bodyRows.length) return [];
-	const maxBodyCells = Math.max(...bodyRows.map((cells) => cells.length));
-	if (maxBodyCells === header.length + 1) header = ["Feature", ...header];
-	return bodyRows.map((cells) => {
-		const cleanCells = cells.map((cell) => cell.trim()).filter((cell, index) => cell || index < header.length);
-		if (header.length === 2 && cleanCells.length >= 2) return `- ${cleanCells[0]}: ${cleanCells[1]}`;
-		if (header.length >= 3 && cleanCells.length >= 3) {
-			const label = cleanCells[0];
-			const parts = cleanCells.slice(1).map((cell, index) => `${header[index + 1] || `Column ${index + 2}`}: ${cell}`);
-			return `- ${label}: ${parts.join("; ")}`;
-		}
-		const parts = cells.map((cell, index) => `${header[index] || `Column ${index + 1}`}: ${cell}`);
-		return `- ${parts.join("; ")}`;
-	});
-}
-
-function convertMarkdownTablesToBullets(value: string) {
-	const normalizedRows = String(value || "").replace(/\|[ \t]+\|/g, "|\n|");
-	const lines = normalizedRows.split("\n");
-	const output: string[] = [];
-	for (let index = 0; index < lines.length; ) {
-		if (!markdownTableCells(lines[index]).length) {
-			output.push(lines[index]);
-			index += 1;
-			continue;
-		}
-		const block: string[] = [];
-		while (index < lines.length && markdownTableCells(lines[index]).length) {
-			block.push(lines[index]);
-			index += 1;
-		}
-		output.push(...convertMarkdownTableBlockToBullets(block));
-	}
-	return output.join("\n");
-}
-
-function stripMalformedTableBulletArtifacts(value: string) {
-	const lines = String(value || "").split("\n");
-	return lines
-		.filter((line) => !/^\s*[-*]\s+[^:\n]{1,80}:\s+Aspect:\s+/i.test(line))
-		.join("\n");
-}
-
-function stripFragmentedMathLines(value: string) {
-	return String(value || "")
-		.replace(/^\s*(?:[$]{1,2}\s*)?(?:[pP𝑝]\s*(?:[A-Za-z\s]+)?\s*)?\([^)\n]{1,160}\)\s*=\s*(?:[$]{1,2}\s*)?$/gm, "")
-		.replace(/^\s*(?:[$]{1,2}\s*)?(?:[𝑊W]\s*(?:\||∣)[^\n]{1,140})\s*=\s*(?:[$]{1,2}\s*)?$/gm, "");
-}
-
 function stripEmptyCitationParentheses(value: string) {
 	return String(value || "")
 		.replace(/[ \t]+\(\)(?=\s*(?:\n|$))/g, "")
 		.replace(/[ \t]+\(\)(?=\s*[-–—:])/g, "");
-}
-
-function stripInlineHighlightLabels(value: string) {
-	return String(value || "")
-		.replace(
-			/(^|\n)([ \t]*(?:>[ \t]*)?)(?:Highlighted(?:\s+(?:on\s+the\s+page|passage|source))?|Source\s+(?:highlight|marker))\s*:\s*/gi,
-			"$1$2",
-		)
-		.replace(/[ \t]*[—–-][ \t]*(?:\*)?Highlighted\s+on\s+(?:the\s+)?page(?:\*)?/gi, "")
-		.replace(/[ \t]*\((?:\*)?highlighted\s+on\s+(?:the\s+)?page(?:\*)?\)/gi, "")
-		.replace(/[ \t]*\((?:\*)?highlights?\s*\d+(?:\s*(?:&|and|,)\s*\d+)*(?:\*)?\)/gi, "")
-		.replace(/[ \t]*\((?:\*)?highlight\s*\d+(?:\*)?\)/gi, "")
-		.replace(/[ \t]*\((?:\*)?(?:not\s+)?highlighted[^)]{0,100}(?:\*)?\)/gi, "");
-}
-
-function stripOrdinalHighlightParentheticals(value: string) {
-	return String(value || "").replace(
-		/\s*\((?:the\s+)?(?:first|second|third|fourth|fifth|sixth|\d+(?:st|nd|rd|th))\s+(?:source\s+)?highlight(?:\s*,\s*with\s+note)?\)/gi,
-		"",
-	);
-}
-
-function stripHighlightStatusClauses(value: string) {
-	return String(value || "")
-		.replace(/^\s*(?:unfortunately|sorry)[^.!?\n]{0,260}\b(?:durable\s+)?source\s+highlights?\b[^.!?\n]*(?:[.!?]+)\s*/i, "")
-		.replace(/\s+[—–-]\s+I(?:'ve| have)\s+(?:marked|highlighted)\s+[^:\n.]{1,120}:/gi, ":")
-		.replace(/\bI(?:'ve| have)\s+(?:marked|highlighted)\s+[^.\n]{1,120}\.\s*/gi, "")
-		.replace(/(?:^|\n)\s*Each\s+(?:section|item|source|passage|point)[^.\n]{0,160}\bhighlighted\b[^.\n]*\.\s*/gi, "\n")
-		.replace(/\b(?:the\s+)?highlights?(?:\s+and\s+notes?)?\s+on\s+(?:the\s+)?page\s+(?:cover|show|mark|identify)\b[^.!?\n]*(?:[.!?]+)?/gi, "")
-		.replace(/(?:^|\n)\s*(?:the\s+)?(?:source\s+)?markers?[^.\n]{0,220}\b(?:timed\s+out|failed|could(?:\s+not|n't)|cannot|can't|was\s+not|wasn't)\b[^.\n]*(?:[.!?]+)?\s*/gi, "\n")
-		.replace(/\b(?:though|although|while)?\s*(?:a|an|another|separate|additional|the)?\s*(?:source\s+)?(?:highlight|marker)[^.!?\n]{0,120}\b(?:could(?:\s+not|n't)|cannot|can't|failed\s+to|was\s+not|wasn't)\b[^.!?\n]*(?:[.!?]+)?/gi, "")
-		.replace(/\b(?:the\s+)?(?:one|two|three|four|five|six|\d+)\s+central\s+concepts?\s+are\s+highlighted\s+on\s+(?:the\s+)?page\b[^.!?\n]*(?:[.!?]+)?/gi, "");
-}
-
-function truncateAtMissingHighlightStatus(value: string) {
-	const text = String(value || "");
-	const missingMarker = /\b(?:highlight|marker)[^.!?\n]{0,120}\b(?:could(?:\s+not|n't)|cannot|can't|failed\s+to|was\s+not|wasn't)\b/i;
-	const blocks = text.split(/\n{2,}/);
-	const missingIndex = blocks.findIndex((block) => missingMarker.test(block));
-	if (missingIndex < 0) return text;
-	return blocks.slice(0, missingIndex).join("\n\n").trim();
-}
-
-function stripUnsupportedRemainingSectionsTail(value: string, request: any) {
-	const text = String(value || "").trim();
-	if (!text || !request || !promptAsksForStructuredPageSourceMarker(request?.displayPrompt)) return text;
-	const match = text.match(
-		/(?:^|\n{2,})\s*(?:(?:the\s+)?remaining\s+sections?|(?:the|this)\s+(?:page|article|chapter|document)\s+also\s+(?:covers?|includes?|mentions?|lists?)|it\s+also\s+(?:covers?|includes?|mentions?|lists?))\b/i,
-	);
-	if (!match || typeof match.index !== "number" || match.index <= 0) return text;
-	return text.slice(0, match.index).trim();
 }
 
 function isSurplusHighlightGuardSummary(value: unknown) {
@@ -7634,98 +7107,10 @@ function completedSourceHighlightCitations(request: any) {
 	return Array.from(new Set([...actionText, ...traceText].map((text) => text.trim()).filter(Boolean)));
 }
 
-function completedHighlightTraceForAnnotation(request: any, annotationId: unknown) {
-	const target = String(annotationId || "").trim();
-	if (!target) return null;
-	return (Array.isArray(request?.toolTraces) ? request.toolTraces : []).find((trace: any) => {
-		if (!isCompletedSourceHighlightTrace(trace)) return false;
-		const details = trace?.resultDetails || trace?.details || {};
-		const traceAnnotationId = String(details?.annotation?.annotationId || "");
-		return traceAnnotationId === target;
-	}) || null;
-}
-
 function completedHighlightUsedFrameFallback(trace: any) {
 	const details = trace?.resultDetails || trace?.details || {};
 	const fallback = details?.annotation?.pageToolkitFrameFallback;
 	return Boolean(fallback && typeof fallback === "object" && fallback.attempted === true);
-}
-
-function markdownSectionCount(value: string) {
-	return (String(value || "").match(/(?:^|\n)\s{0,3}#{1,4}\s+\S/g) || []).length;
-}
-
-function assistantSectionCount(value: string) {
-	return splitAssistantReplySections(value).length;
-}
-
-function splitAssistantReplySections(value: string) {
-	const text = String(value || "").trim();
-	if (!text) return [];
-	return text
-		.split(/\n{2,}(?=(?:\s{0,3}#{1,4}\s+\S|\*\*[^*\n]{3,90}\*\*\s*(?:\n|$)))/)
-		.map((section) => section.trim())
-		.filter(Boolean);
-}
-
-function promptAsksForFormulaOrExactMath(prompt: unknown) {
-	return /\b(?:formula|equation|derive|derivation|proof|theorem|math|notation|symbol|verbatim|exact)\b/i.test(String(prompt || ""));
-}
-
-function stripDisplayMathBlocks(value: string) {
-	return String(value || "")
-		.replace(/\$\$[\s\S]{0,900}?\$\$/g, "")
-		.replace(/\\\[[\s\S]{0,900}?\\\]/g, "")
-		.replace(/\n{3,}/g, "\n\n");
-}
-
-function stripDanglingDisplayMathFragments(value: string) {
-	return String(value || "")
-		.replace(/^\s*(?:\$\$\\?|\$\$|\\\[|\\\])\s*$/gm, "")
-		.replace(/\$\$\\?\s*(?=\n{2,}|$)/g, "")
-		.replace(/\\\[\s*(?=\n{2,}|$)/g, "");
-}
-
-function stripDanglingMathDefinitionLines(value: string) {
-	return String(value || "")
-		.split("\n")
-		.filter((line) => {
-			const trimmed = line.trim();
-			if (!/^where\b/i.test(trimmed)) return true;
-			return !/(?:[$\\{}^_=]|[𝑊𝑝𝑞𝑥𝑦𝑖𝑁𝑲𝑾WpqxyiNK]\b|\b(?:posterior|prior|likelihood|sampled|drawn|normal|distribution)\b)/iu.test(trimmed);
-		})
-		.join("\n");
-}
-
-function stripDanglingMathLeadIns(value: string) {
-	const lines = String(value || "").split("\n");
-	const kept: string[] = [];
-	for (let index = 0; index < lines.length; index += 1) {
-		const line = lines[index];
-		const trimmed = line.trim();
-		const plain = compactActionText(trimmed);
-		const nextNonEmpty = lines.slice(index + 1).find((candidate) => candidate.trim());
-		const looksLikeFormulaLeadIn =
-			(/:$/.test(trimmed) || /\b(?:is|as|by|with|equals?)$/i.test(plain)) &&
-			/\b(?:formula|equation|integral|integrates|prediction|posterior|prior|estimate|likelihood|probability|average|averaging|approximate|computed|given by|described as|written as|as follows|in practice)\b/i.test(plain);
-		const followedByNoFormula =
-			!nextNonEmpty ||
-			!/^(?:[$]|\\\[|\\\(|[A-Za-z𝑊𝑝𝑞𝑥𝑦𝑖𝑁𝑲𝑾WpqxyiNK][^.!?\n]{0,80}\s*[=∫∏∑≈≤≥<>|∣])/u.test(nextNonEmpty.trim());
-		if (looksLikeFormulaLeadIn && followedByNoFormula) {
-			if (trimmed.length >= 90 || /[.!?]\s+\S/.test(trimmed.replace(/:\s*$/, ""))) {
-				kept.push(line.replace(/:\s*$/, "."));
-			}
-			continue;
-		}
-		kept.push(line);
-	}
-	return normalizeAssistantReplySpacing(kept.join("\n"));
-}
-
-function stripCompactTeachingMathBlocks(value: string, request: any) {
-	if (!request || promptAsksForFormulaOrExactMath(request.displayPrompt)) return value;
-	if (!promptAsksForCompactPageTeaching(request.displayPrompt)) return value;
-	return stripDanglingMathLeadIns(stripDanglingMathDefinitionLines(stripDanglingDisplayMathFragments(stripDisplayMathBlocks(value))));
 }
 
 const GENERIC_ENTITY_STOPWORDS = new Set([
@@ -7793,443 +7178,17 @@ function normalizeEntityText(value: unknown) {
 		// into pieces too short to count ("re sume").
 		.replace(/[̀-ͯ]/g, "")
 		.replace(/[^\p{L}\p{M}\p{N}]+/gu, " ")
-		.replace(/\s+/g, " ")
 		.trim();
 }
 
 function entityWords(value: unknown) {
 	return normalizeEntityText(value)
 		.split(/\s+/)
-		.map((word) => word.trim())
 		.filter((word) => word.length >= 3 && !GENERIC_ENTITY_STOPWORDS.has(word));
 }
 
 function compactEntity(value: unknown) {
 	return entityWords(value).join(" ");
-}
-
-function extractSignificantEntities(value: unknown) {
-	const text = String(value || "");
-	const candidates = new Set<string>();
-	for (const match of text.matchAll(/\*\*([^*\n]{3,90})\*\*/g)) {
-		const entity = compactEntity(match[1]);
-		if (entity) candidates.add(entity);
-	}
-	for (const match of text.matchAll(/^\s*(?:[-*]|\d+[.)])\s+(?:\*\*)?([^:\n.]{3,90})(?:\*\*)?(?::|[—-]|\s{2,})/gm)) {
-		const entity = compactEntity(match[1]);
-		if (entity) candidates.add(entity);
-	}
-	for (const match of text.matchAll(/\b([A-Z][A-Za-z0-9]+(?:[-\s]+[A-Z][A-Za-z0-9]+){1,5})\b/g)) {
-		const entity = compactEntity(match[1]);
-		if (entity.split(/\s+/).length >= 2) candidates.add(entity);
-	}
-	return [...candidates].filter((entity) => entity.length >= 4).slice(0, 12);
-}
-
-function substantiveEntityMentionCount(value: string) {
-	return extractSignificantEntities(value).length;
-}
-
-function structuredListItemCount(value: string) {
-	return (String(value || "").match(/(?:^|\n)\s*(?:[-*]|\d+[.)])\s+\S/g) || []).length;
-}
-
-function markdownTableRowCount(value: string) {
-	return String(value || "")
-		.split("\n")
-		.filter((line) => markdownTableCells(line).length > 1)
-		.length;
-}
-
-function looksLikeRoadmapSection(value: string) {
-	const text = String(value || "").toLowerCase();
-	return (
-		/\b(?:rest of (?:the )?(?:page|article|lecture|document|chapter)|what comes next|goes on to|builds up from|spends .* on|practical challenge|how to|roadmap|progression|workflow|pipeline|sequence)\b/.test(text) ||
-		/\b(?:sampling|analysis|proof|derivation|workflow|pipeline)\s+methods?\b/.test(text) ||
-		/\b(?:bulk|remainder) of (?:the )?(?:page|article|lecture|document|chapter)\b.*\b(?:covers?|explains?|walks? through)\b/.test(text) ||
-		/\b(?:methods?|approaches|techniques?|steps?|stages?|phases?|algorithms?)\b/.test(text) ||
-		structuredListItemCount(value) >= 3 ||
-		markdownTableRowCount(value) >= 4
-	);
-}
-
-function mentionsUnsupportedRoadmap(value: string) {
-	const text = String(value || "").toLowerCase();
-	return (
-		/\b(?:rest of (?:the )?(?:page|article|lecture|document|chapter)|what comes next|goes on to|builds up from|spends .* on|practical challenge|roadmap|progression)\b/.test(text) ||
-		/\b(?:bulk|remainder) of (?:the )?(?:page|article|lecture|document|chapter)\b.*\b(?:covers?|explains?|walks? through)\b/.test(text) ||
-		(structuredListItemCount(value) >= 3 && /\b(?:methods?|approaches|techniques?|steps?|stages?|phases?|algorithms?|challenge)\b/.test(text)) ||
-		markdownTableRowCount(value) >= 4 ||
-		(substantiveEntityMentionCount(value) >= 3 && /\b(?:covers?|includes?|methods?|approaches|techniques?|lecture|page|article|document|chapter)\b/.test(text)) ||
-		substantiveEntityMentionCount(value) >= 4
-	);
-}
-
-function sourceHighlightsCoverRoadmap(request: any, reply: string) {
-	const sourceText = completedSourceHighlightTraceText(request) || completedSourceHighlightText(request);
-	if (!sourceText.trim()) return false;
-	if (structuredListItemCount(sourceText) >= 3 || markdownTableRowCount(sourceText) >= 4) return true;
-	const normalizedSource = normalizeEntityText(sourceText);
-	const entities = extractSignificantEntities(reply);
-	if (!entities.length) return false;
-	const sourceTokens = new Set(normalizedSource.split(/\s+/).filter(Boolean));
-	const sourceCoversEntity = (entity: string) => {
-		if (normalizedSource.includes(entity)) return true;
-		const words = entity.split(/\s+/).filter(Boolean);
-		const acronym = words.map((word) => word[0] || "").join("");
-		return acronym.length >= 2 && sourceTokens.has(acronym);
-	};
-	return entities.every(sourceCoversEntity);
-}
-
-function visibleReplySourceMarkerCount(value: unknown) {
-	const markers = new Set<string>();
-	for (const match of String(value || "").matchAll(/(?:^|[^\w])\[(\d{1,3})\](?!\w)/g)) {
-		markers.add(match[1]);
-	}
-	return markers.size;
-}
-
-function shouldPreserveSubstantiveMultiSourceReply(value: string, request: any) {
-	if (!request) return false;
-	const prompt = request.displayPrompt;
-	const isPageTeaching =
-		promptAsksForTeachingPageSourceMarker(prompt) ||
-		promptAsksForStructuredPageSourceMarker(prompt);
-	if (!isPageTeaching) return false;
-	if (completedSourceHighlightCount(request) < 2) return false;
-	if (visibleReplySourceMarkerCount(value) < 2) return false;
-	if (visibleReplyWordCount(value) < 90) return false;
-	return (
-		assistantSectionCount(value) >= 2 ||
-		markdownSectionCount(value) >= 2 ||
-		structuredListItemCount(value) >= 2
-	);
-}
-
-function removeUnsupportedRoadmapSections(value: string) {
-	const sections = splitAssistantReplySections(value);
-	if (sections.length < 2) return value;
-	const keep: string[] = [];
-	for (const section of sections) {
-		if (looksLikeRoadmapSection(section) && keep.length > 0) break;
-		keep.push(section);
-	}
-	return keep.length ? keep.join("\n\n") : value;
-}
-
-function removeUnsupportedRoadmapLead(value: string) {
-	const blocks = String(value || "")
-		.trim()
-		.split(/\n{2,}/)
-		.map((block) => block.trim())
-		.filter(Boolean);
-	if (blocks.length < 2) return value;
-	const first = blocks[0];
-	const firstWords = visibleReplyWordCount(first);
-	const broadPageOverview =
-		firstWords <= 70 &&
-		/\b(?:this|the)\s+(?:page|article|lecture|document|chapter)\b/i.test(first) &&
-		/\b(?:covers?|introduces?|focus(?:es)?\s+on|walks?\s+through|builds?\s+(?:up\s+)?(?:to|from)|goes?\s+on\s+to)\b/i.test(first);
-	if (!broadPageOverview) return value;
-	return blocks.slice(1).join("\n\n") || value;
-}
-
-function removeUnsupportedRoadmapTail(value: string) {
-	const text = String(value || "").trim();
-	const match = text.match(
-		/\b(?:the\s+)?(?:rest|bulk|remainder) of (?:the )?(?:page|article|lecture|document|chapter)\b|(?:^|\n)\s*(?:later|next|subsequent)\s+sections?\b|\b(?:sampling|analysis|proof|derivation|workflow|pipeline)\s+methods?\b/i,
-	);
-	if (!match || typeof match.index !== "number" || match.index <= 0) return text;
-	const prefix = text
-		.slice(0, match.index)
-		.replace(/[ \t]*(?:[-–—,:;]\s*)?$/g, "")
-		.trim();
-	return prefix || text;
-}
-
-function removeTrailingQuestionLine(value: string) {
-	const lines = String(value || "").split("\n");
-	for (let index = lines.length - 1; index >= 0; index -= 1) {
-		const line = lines[index].trim();
-		if (!line) continue;
-		if (line.endsWith("?")) lines.splice(index, 1);
-		break;
-	}
-	return normalizeAssistantReplySpacing(lines.join("\n"));
-}
-
-function truncateReplyAtWordBudget(value: string, maxWords: number) {
-	const text = String(value || "").trim();
-	const words = [...text.matchAll(/\S+/g)];
-	if (words.length <= maxWords) return text;
-	const last = words[maxWords - 1];
-	const truncated = text.slice(0, Number(last.index || 0) + last[0].length).trim();
-	const sentenceMatch = truncated.match(/^([\s\S]*[.!?])(?:\s|$)/);
-	return (sentenceMatch?.[1] || truncated).trim();
-}
-
-function compactOverbroadPageTeachingReply(value: string, request: any) {
-	const text = normalizeAssistantReplySpacing(stripEmptyAssistantHeadings(value));
-	if (!text || !request || promptForbidsPageChanges(request.displayPrompt)) return text;
-	const isSourceMarkedTeaching =
-		promptAsksForTeachingPageSourceMarker(request.displayPrompt) ||
-		promptAsksForStructuredPageSourceMarker(request.displayPrompt);
-	if (!isSourceMarkedTeaching) return text;
-	const traceHighlightCount = completedSourceHighlightTraceCount(request);
-	const highlightCount = traceHighlightCount || completedSourceHighlightCount(request);
-	const compactFirstPass = promptAsksForCompactPageTeaching(request.displayPrompt) && highlightCount <= 1;
-	const mathTrimmedText = compactFirstPass ? normalizeAssistantReplySpacing(stripCompactTeachingMathBlocks(text, request)) : text;
-	const unsupportedSamplingRoadmap =
-		highlightCount > 0 &&
-		highlightCount <= TEACHING_SOURCE_HIGHLIGHT_MAX &&
-		mentionsUnsupportedRoadmap(mathTrimmedText) &&
-		!sourceHighlightsCoverRoadmap(request, mathTrimmedText);
-	const unsupportedCompactFirstPassRoadmap =
-		compactFirstPass &&
-		highlightCount <= 1 &&
-		mentionsUnsupportedRoadmap(mathTrimmedText);
-	if (highlightCount > 1 && !unsupportedSamplingRoadmap) return text;
-	const overbroad =
-		unsupportedSamplingRoadmap ||
-		unsupportedCompactFirstPassRoadmap ||
-		(compactFirstPass &&
-			(visibleReplyWordCount(mathTrimmedText) > 220 ||
-				assistantSectionCount(mathTrimmedText) >= 3 ||
-				/\$\$|\\\[/.test(text) ||
-				mentionsUnsupportedRoadmap(mathTrimmedText))) ||
-		visibleReplyWordCount(mathTrimmedText) > 450 ||
-		markdownSectionCount(mathTrimmedText) >= 3 ||
-		substantiveEntityMentionCount(mathTrimmedText) >= 4;
-	if (!overbroad) return text;
-	const withoutQuestion = removeTrailingQuestionLine(mathTrimmedText);
-	const withoutUnsupportedRoadmap =
-		unsupportedSamplingRoadmap || unsupportedCompactFirstPassRoadmap
-			? removeUnsupportedRoadmapTail(removeUnsupportedRoadmapSections(removeUnsupportedRoadmapLead(withoutQuestion)))
-			: withoutQuestion;
-	const sections = splitAssistantReplySections(withoutQuestion);
-	const unsupportedRemovalChanged =
-		normalizeAssistantReplySpacing(withoutUnsupportedRoadmap) !== normalizeAssistantReplySpacing(withoutQuestion);
-	const focused =
-		(unsupportedSamplingRoadmap || unsupportedCompactFirstPassRoadmap) && unsupportedRemovalChanged
-			? (() => {
-				const cleanedSections = splitAssistantReplySections(withoutUnsupportedRoadmap);
-				return cleanedSections.length >= 3 ? cleanedSections.slice(0, compactFirstPass ? 2 : 2).join("\n\n") : withoutUnsupportedRoadmap;
-			})()
-			: sections.length >= 3
-				? sections.slice(0, compactFirstPass ? 3 : 2).join("\n\n")
-				: withoutQuestion;
-	const compact = truncateReplyAtWordBudget(focused, compactFirstPass ? 200 : 280);
-	const footer = promptAsksForTeachingPageSourceMarker(request.displayPrompt)
-		? ""
-		: "";
-	return normalizeAssistantReplySpacing(`${compact}${footer}`);
-}
-
-function firstCompletedSourceHighlightCitation(request: any) {
-	const actions = Array.isArray(request?.pageActions) ? request.pageActions : [];
-	for (const action of actions) {
-		const isHighlight = String(action?.key || "").startsWith("highlight:") || action?.label === "Highlighted text" || action?.type === "highlight" || action?.type === "annotation";
-		if (!isHighlight) continue;
-		const text = compactActionText(action.citationText || action.matchedText || action.detail);
-		if (text) return text;
-	}
-	const traces = Array.isArray(request?.toolTraces) ? request.toolTraces : [];
-	for (const trace of traces) {
-		if (!isCompletedSourceHighlightTrace(trace)) continue;
-		const details = trace?.resultDetails || trace?.details || {};
-		const annotation = details?.annotation || {};
-		const text = compactActionText(annotation.matchedText || annotation.container?.text || details?.matchedText);
-		if (text) return text;
-		const summary = String(trace?.resultSummary || "");
-		const match = summary.match(/Highlighted\s+"([^"\n]{20,240})"/i);
-		if (match?.[1]) return compactActionText(match[1]);
-		const labelMatch = summary.match(/Highlighted(?:\s+text)?:\s*([^\n]{20,320})/i);
-		if (labelMatch?.[1]) return compactActionText(labelMatch[1].replace(/\bannotationId:\s*[a-z0-9_-]+\b.*$/i, ""));
-	}
-	return "";
-}
-
-function truncateWords(value: unknown, maxWords: number) {
-	const text = compactActionText(value);
-	const words = text.match(/\S+/g) || [];
-	if (words.length <= maxWords) return text;
-	return `${words.slice(0, maxWords).join(" ").replace(/[,:;.!?]+$/, "")}...`;
-}
-
-function compactTeachingFooter() {
-	return "This keeps the first pass focused. Ask for a section-by-section walkthrough to expand it.";
-}
-
-function removeCompactTeachingFooter(value: string) {
-	return normalizeAssistantReplySpacing(String(value || "").replace(new RegExp(compactTeachingFooter().replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), ""));
-}
-
-function dedupeCompactTeachingFooter(value: string) {
-	const footer = compactTeachingFooter();
-	const pattern = new RegExp(footer.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
-	let seen = false;
-	return normalizeAssistantReplySpacing(String(value || "").replace(pattern, () => {
-		if (seen) return "";
-		seen = true;
-		return footer;
-	}));
-}
-
-function cleanCompactTeachingSubject(value: unknown) {
-	const text = compactActionText(value)
-		.replace(/^(?:the|this|current)\s+(?:page|article|lecture|document|chapter)\s+(?:says?|is|covers?|about)\s+/i, "")
-		.replace(/\b(?:on|in|from)\s+(?:this|the|current)\s+(?:page|article|lecture|document|chapter)\b.*$/i, "")
-		.replace(/[.?!:;,\s]+$/g, "")
-		.trim();
-	if (!text || text.length < 4 || text.length > 90) return "";
-	const words = text.match(/[A-Za-z][A-Za-z0-9'’-]*/g) || [];
-	if (words.length < 1 || words.length > 9) return "";
-	const generic = new Set(["page", "article", "lecture", "document", "chapter", "source", "this", "that", "current", "it"]);
-	if (words.every((word) => generic.has(word.toLowerCase()))) return "";
-	return text;
-}
-
-function extractCompactTeachingSubject(prompt: unknown) {
-	const text = stripVoicePromptPrefix(String(prompt || "")).replace(/\s+/g, " ").trim();
-	const patterns = [
-		/\b(?:says?|teaches?|explains?|covers?)\s+about\s+(.+?)\s*[.?!]?$/i,
-		/\b(?:teach|review|summarize|walk\s+through|explain)\s+(?:me\s+)?(?:what\s+)?(?:this|the|current)?\s*(?:page|article|lecture|document|chapter)?\s*(?:says?|teaches?|explains?|covers?)?\s+about\s+(.+?)\s*[.?!]?$/i,
-		/\babout\s+(.+?)\s*[.?!]?$/i,
-	];
-	for (const pattern of patterns) {
-		const match = text.match(pattern);
-		const subject = cleanCompactTeachingSubject(match?.[1] || "");
-		if (subject) return subject;
-	}
-	return "";
-}
-
-function ensureCompactTeachingSubject(value: string, request: any) {
-	const text = normalizeAssistantReplySpacing(value);
-	if (!request || !promptAsksForCompactPageTeaching(request.displayPrompt)) return text;
-	const subject = extractCompactTeachingSubject(request.displayPrompt);
-	if (!subject) return text;
-	const subjectTerms = entityWords(subject).filter((term) => term.length >= 4);
-	if (subjectTerms.length && subjectTerms.every((term) => normalizeEntityText(text).includes(term))) return text;
-	const heading = `**What this page says about ${subject}:**`;
-	if (/^\s*\*\*What the highlighted passage says:\*\*/i.test(text)) {
-		return normalizeAssistantReplySpacing(text.replace(/^\s*\*\*What the highlighted passage says:\*\*/i, heading));
-	}
-	if (/^\s*(?:What the highlighted passage says:)/i.test(text)) {
-		return normalizeAssistantReplySpacing(text.replace(/^\s*What the highlighted passage says:/i, heading));
-	}
-	return normalizeAssistantReplySpacing(`${heading}\n\n${text}`);
-}
-
-function looksLikeThinCompactTeachingReply(value: string, request: any) {
-	if (!promptAsksForCompactPageTeaching(request?.displayPrompt)) return false;
-	if (completedSourceHighlightCount(request) < 1) return false;
-	const body = removeCompactTeachingFooter(stripAssistantProcessNarration(value));
-	if (visibleReplyWordCount(body) < 35) return true;
-	if (visibleReplyWordCount(body) < 90 && /\bhighlighted\s+passage\s+(?:captures|shows|gives|contains)\b[\s\S]{0,120}\bcore\s+idea\b/i.test(body)) return true;
-	const promptTerms = extractPromptConceptTerms(request?.displayPrompt || "").slice(0, 5);
-	const highlightTerms = entityWords(firstCompletedSourceHighlightCitation(request)).slice(0, 6);
-	const terms = [...new Set([...promptTerms, ...highlightTerms])].filter((term) => term.length >= 4);
-	if (!terms.length) return false;
-	return terms.filter((term) => normalizeEntityText(body).includes(term)).length < Math.min(2, terms.length);
-}
-
-function cleanFallbackSupportSentence(value: unknown) {
-	let text = compactActionText(value);
-	text = text.replace(/^[#*\-\d.)\s]+/, "").trim();
-	text = stripShortLeadingHighlightLabel(text);
-	if (/\b(?:ICML|AAAI|NeurIPS|ICLR|CVPR|ACL|EMNLP|arXiv|preprint|Proceedings|Conference|Journal|Handbook|doi:|https?:\/\/|www\.)\b/i.test(text)) return "";
-	if (/^(?:\(?[A-Z][A-Za-z'’-]+,\s*\d{4}\)?|[A-Z][A-Za-z'’-]+,\s+[A-Z]\.|[A-Z][A-Za-z'’-]+ et al\.?)/.test(text)) return "";
-	const beforeFormulaNoise = trimHighlightCandidateBeforeFormulaNoise(text);
-	if (beforeFormulaNoise.length >= 35) text = beforeFormulaNoise;
-	else {
-		text = text.replace(
-			/\s*[A-Za-z𝑊W*⋆′'{}\\\s^_-]+\s*(?:!=|==|<=|>=|\\neq|≠|≤|≥)\s*[A-Za-z𝑊W*⋆′'{}\\\s^_-]+(?:\s*\([^)]*\))?/gu,
-			" ",
-		);
-	}
-	text = text.replace(/\s+/g, " ").trim();
-	if (text.length < 35 || text.length > 320) return "";
-	const formulaSymbolCount = (text.match(/[=∫∏∑√≈≤≥<>|∣]/gu) || []).length;
-	const proseWordCount = (text.match(/[A-Za-z]{3,}/g) || []).length;
-	if (formulaSymbolCount >= 2 && proseWordCount <= 10) return "";
-	if (/[=∫∏∑√≈≤≥<>|∣]/u.test(text) && text.length > 140) return "";
-	if (/^(?:readable content|page heading outline|source frame|warning|note:)/i.test(text)) return "";
-	return text;
-}
-
-function scoreFallbackSupportSentence(sentence: string, request: any, highlightText: string) {
-	const normalized = normalizeEntityText(sentence);
-	if (!normalized) return 0;
-	const normalizedHighlight = normalizeEntityText(highlightText);
-	if (normalizedHighlight && normalized.includes(normalizedHighlight)) return 0;
-	const promptTerms = extractPromptConceptTerms(request?.displayPrompt || "").filter((term) => term.length >= 4);
-	const highlightTerms = entityWords(highlightText).filter((term) => term.length >= 4);
-	let score = 0;
-	for (const term of new Set([...promptTerms, ...highlightTerms])) {
-		if (normalized.includes(term)) score += 2;
-	}
-	const highlightOverlap = [...new Set(highlightTerms)].filter((term) => normalized.includes(term)).length;
-	if (highlightTerms.length >= 3 && highlightOverlap >= Math.ceil(highlightTerms.length * 0.6)) score -= highlightOverlap * 2;
-	if (/\b(?:model|models|data|posterior|prior|method|approach|prediction|estimate|example|result|because|means|shows|uses|works)\b/i.test(sentence)) score += 1;
-	if (/\b(?:weights?|parameters?|configurations?|likelihood|objective|evidence|support|constraint|assumption|trade[-\s]?off)\b/i.test(sentence)) score += 3;
-	if (/[=∫∏∑√≈≤≥<>|∣]/u.test(sentence)) score -= 1;
-	return score;
-}
-
-function pickFallbackSupportSentence(request: any, highlightText: string) {
-	const candidates: string[] = [];
-	for (const block of recentReadableTraceBlocks(request)) {
-		const parts = String(block || "")
-			.split(/(?<=[.!?])\s+|\n+|(?:\s+-\s+)/)
-			.map(cleanFallbackSupportSentence)
-			.filter(Boolean);
-		for (const part of parts) {
-			if (!candidates.some((existing) => normalizeEntityText(existing) === normalizeEntityText(part))) candidates.push(part);
-		}
-	}
-	return candidates
-		.map((sentence) => ({ sentence, score: scoreFallbackSupportSentence(sentence, request, highlightText) }))
-		.filter((entry) => entry.score > 0)
-		.sort((left, right) => right.score - left.score || left.sentence.length - right.sentence.length)[0]?.sentence || "";
-}
-
-function buildCompactTeachingFallbackReply(request: any) {
-	const highlightText = firstCompletedSourceHighlightCitation(request);
-	if (!highlightText) return "";
-	const support = pickFallbackSupportSentence(request, highlightText);
-	const lines = [
-		`Core idea: ${truncateWords(highlightText, 26)}`,
-		support ? `Context: ${truncateWords(support, 30)}` : "",
-		`Takeaway: start with that source passage; it is the page's hook for the first explanation.`,
-		compactTeachingFooter(),
-	].filter(Boolean);
-	return normalizeAssistantReplySpacing(lines.join("\n\n"));
-}
-
-function recoverLowInformationCompactTeachingReply(value: string, request: any) {
-	const text = normalizeAssistantReplySpacing(value);
-	if (!looksLikeThinCompactTeachingReply(text, request)) return text;
-	return buildCompactTeachingFallbackReply(request) || text;
-}
-
-function normalizeTrailingLearningCheck(value: string, request: any) {
-	const text = normalizeAssistantReplySpacing(value);
-	if (!text || !request?.learningMode) return text;
-	const check = extractTrailingCheckQuestion(text);
-	if (!check) return text;
-	const shouldDropCheck =
-		Boolean(request?.pageSourceMarkerRetry || request?.pdfAnchorRetry) ||
-		visibleReplyWordCount(text) > 220;
-	if (shouldDropCheck) return removeTrailingQuestionLine(text);
-	const lines = text.split("\n");
-	for (let index = lines.length - 1; index >= 0; index -= 1) {
-		if (!lines[index].trim()) continue;
-		lines[index] = `Check: ${check}`;
-		break;
-	}
-	return normalizeAssistantReplySpacing(lines.join("\n"));
 }
 
 function stripTinyVisibleReplyArtifacts(value: string) {
@@ -8843,26 +7802,22 @@ function queueBlankReplyRetry(agent: Agent, prompt: string, onError: (error: Err
 		return true;
 	};
 	if (cancelled()) return;
-	if (typeof (agent as any).followUp === "function" && typeof (agent as any).waitForIdle === "function" && typeof (agent as any).continue === "function") {
-		(agent as any).followUp({
-			role: "user",
-			content: [{ type: "text", text: prompt }],
-			timestamp: Date.now(),
-		});
-		void (agent as any).waitForIdle().then(
-			() => {
-				if (cancelled()) return;
-				void (agent as any).continue().catch((retryError: unknown) => {
-					onError(retryError instanceof Error ? retryError : new Error(String(retryError)));
-				});
-			},
-			(retryError: unknown) => {
+	(agent as any).followUp({
+		role: "user",
+		content: [{ type: "text", text: prompt }],
+		timestamp: Date.now(),
+	});
+	void (agent as any).waitForIdle().then(
+		() => {
+			if (cancelled()) return;
+			void (agent as any).continue().catch((retryError: unknown) => {
 				onError(retryError instanceof Error ? retryError : new Error(String(retryError)));
-			},
-		);
-		return;
-	}
-	void agent.prompt(prompt).catch((retryError) => onError(retryError instanceof Error ? retryError : new Error(String(retryError))));
+			});
+		},
+		(retryError: unknown) => {
+			onError(retryError instanceof Error ? retryError : new Error(String(retryError)));
+		},
+	);
 }
 
 function buildSessionTitleFromPrompt(prompt: string) {
@@ -8961,39 +7916,12 @@ function promptKeywordsForPriorPageContext(prompt: unknown) {
 function promptReferencesPriorPageContext(prompt: unknown) {
 	const text = String(prompt || "").toLowerCase();
 	return (
-		/\b(?:using|from|based on|with)\s+(?:the\s+)?(?:same|previous|prior|earlier|above)\s+(?:page|document|doc|article|paper|source|context|extract|lecture|notes?)\b/.test(text) ||
 		/\b(?:same|previous|prior|earlier|above)\s+(?:page|document|doc|article|paper|source|context|extract|lecture|notes?)\b/.test(text)
 	);
 }
 
 function promptNeedsExactReadableContext(prompt: unknown) {
 	return /\b(?:exact|verbatim|quote|quoted|formula|equation|symbol|notation|math|sinusoidal|sine|cosine|table|tables|row|rows|column|columns|tensor|tensors|parameter(?:[-\s]?count)?|parameters?|params?|percent|percentage|value|values)\b|%/i.test(String(prompt || ""));
-}
-
-function promptNeedsFocusedReadableContext(prompt: unknown) {
-	const text = normalizePageSourcePromptText(prompt);
-	if (!text) return false;
-	if (promptNeedsExactReadableContext(text)) return true;
-	if (promptAsksForStructuredPageSourceMarker(text)) return true;
-	if (
-		textHasAny(text, /\b(?:compare|comparison|contrast|versus|vs\.?|differ(?:ence|ences|ent)?)\b/) &&
-		(promptReferencesCurrentPageMaterial(text) || extractComparisonEntities(text).length >= 2)
-	) {
-		return true;
-	}
-	if (
-		textHasAny(text, /\b(?:roadmap|outline|progression|methods?|approaches?|techniques?|algorithm)\b/) &&
-		/\b(?:page|article|lecture|document|section|source|method|technique|process|workflow|algorithm|approach|chapter)\b/.test(text)
-	) {
-		return true;
-	}
-	if (
-		textHasAny(text, /\b(?:where|derive|derivation|proof|walk(?:\s+me)?\s+through|how\s+(?:does|do|did))\b/) &&
-		/\b(?:page|article|lecture|document|section|source|formula|equation|theorem|algorithm|method|process|chapter)\b/.test(text)
-	) {
-		return true;
-	}
-	return false;
 }
 
 function buildReadableContentQuery(prompt: unknown) {
@@ -9304,20 +8232,6 @@ interface ModelIntentClassification {
 
 const LEARNING_CORPUS_PREFLIGHT_DEADLINE_MS = 12000;
 
-const LEARNING_RESEARCH_FORCE_TOOL_NAMES = [
-	"browser_list_tabs",
-	"browser_get_visible_text",
-	"browser_extract_content",
-	"browser_find_elements",
-	"browser_navigate",
-	"browser_open_pdf_in_onhand_viewer",
-	"browser_search_linked_pdf_corpus",
-	"browser_pdf_search",
-	"browser_pdf_read_pages",
-	"browser_highlight_text",
-	"browser_show_note",
-];
-
 function parseLearningJsonObject(text: unknown) {
 	const match = String(text || "").match(/\{[\s\S]*\}/);
 	if (!match) return null;
@@ -9388,7 +8302,6 @@ function parseLearningResearchPlan(text: unknown, browserContextDetails: any): L
 		.filter((slot: any) => slot.queries.length)
 		.slice(0, 8);
 	return {
-		problemHelp: parsed.problemHelp === true,
 		selectedTextIsTarget: parsed.selectedTextIsTarget === true,
 		requiresWorkspaceResearch: parsed.requiresWorkspaceResearch === true,
 		target: String(parsed.target || "").replace(/\s+/g, " ").trim().slice(0, 800),
@@ -9449,7 +8362,6 @@ function parseLearningCorpusReranker(text: unknown, plan: LearningResearchPlan |
 			.filter((candidate: any) => candidate && candidate.slotId === id)
 			.filter((candidate: any, index: number, values: any[]) => values.findIndex((value) => value.candidateId === candidate.candidateId) === index)
 			.slice(0, 3)
-			.map((candidate: any) => ({ ...candidate, modelSelected: true }));
 		const requestedCoverage = String(entry?.coverage || "").toLowerCase();
 		const coverage = matches.length ? (requestedCoverage === "strong" ? "strong" : "partial") : "none";
 		return {
@@ -10425,7 +9337,81 @@ async function compressImageDataUrlForFreeTier(dataUrl: string) {
 	}
 }
 
-async function compressFreeTierVisualImageBlock(block: any, compressDataUrl = compressImageDataUrlForFreeTier) {
+// JPEG stores colours at half the resolution. Thin coloured lines and small coloured text lose
+// theirs that way, and the text also its shape. True when that shows: when in one tile of 64 x 16
+// pixels, about a word, 12 pixels are off by more than 96 in red, green and blue together.
+// In photos, scans and black print hardly any is. The context holds the picture.
+async function jpegLosesColors(context: any, width: number, height: number, blob: Blob) {
+	const jpeg = await createImageBitmap(blob);
+	context.globalCompositeOperation = "difference";
+	context.drawImage(jpeg, 0, 0);
+	context.globalCompositeOperation = "source-over";
+	jpeg.close();
+	const { data } = context.getImageData(0, 0, width, height);
+	const columns = Math.ceil(width / 64);
+	const changed = new Uint16Array(columns * Math.ceil(height / 16));
+	for (let pixel = 0; pixel < width * height; pixel += 1) {
+		if (data[pixel * 4] + data[pixel * 4 + 1] + data[pixel * 4 + 2] <= 96) continue;
+		const tile = Math.floor(pixel / width / 16) * columns + Math.floor((pixel % width) / 64);
+		changed[tile] += 1;
+		if (changed[tile] === 12) return true;
+	}
+	return false;
+}
+
+// The same picture in a smaller file: a large PNG as a JPEG with every pixel. A picture that is a
+// JPEG already changes only when it is over the provider's limits. Everything else stays as it is.
+async function shrinkImageDataUrl(dataUrl: string, maxEdge = Infinity, maxChars = Infinity) {
+	const png = /^data:image\/png;/i.test(dataUrl);
+	if (!png && !(Number.isFinite(maxEdge) && /^data:image\/jpe?g;/i.test(dataUrl))) return dataUrl;
+	const size = dataUrlBase64Length(dataUrl);
+	if (size <= MODEL_IMAGE_SMALL_BASE64_CHARS) return dataUrl;
+	const image = await loadImageForFreeTierCompression(dataUrl);
+	try {
+		const dimensions = scaledImageDimensions(image?.width, image?.height, maxEdge);
+		if (!dimensions || (!png && dimensions.width === image.width && size <= maxChars)) return dataUrl;
+		const { width, height } = dimensions;
+		const canvas = new OffscreenCanvas(width, height);
+		const context: any = canvas.getContext("2d", { willReadFrequently: true });
+		const putOnWhite = () => {
+			context.globalCompositeOperation = "destination-over";
+			context.fillStyle = "#fff";
+			context.fillRect(0, 0, width, height);
+			context.globalCompositeOperation = "source-over";
+		};
+		const chars = (blob: Blob) => (blob.size * 4) / 3;
+		context.drawImage(image, 0, 0, width, height);
+		const jpeg = await canvas.convertToBlob({ type: "image/jpeg", quality: MODEL_IMAGE_JPEG_QUALITY });
+		if (size <= maxChars && chars(jpeg) > (png ? size / 2 : size)) return dataUrl;
+		// See-through pixels are black in a JPEG. Compared with white they count as lost as well.
+		if (png) putOnWhite();
+		if (!png || !(await jpegLosesColors(context, width, height, jpeg))) return await blobToDataUrl(jpeg);
+		if (size <= maxChars) return dataUrl;
+		// Too large for the provider. A PNG of fewer pixels keeps the colours, and so does a JPEG of quality 1.
+		for (const type of ["image/png", "image/jpeg"]) {
+			context.clearRect(0, 0, width, height);
+			context.drawImage(image, 0, 0, width, height);
+			if (type === "image/jpeg") putOnWhite();
+			const exact = await canvas.convertToBlob({ type, quality: 1 });
+			if (chars(exact) <= maxChars) return await blobToDataUrl(exact, type);
+		}
+		return await blobToDataUrl(await canvas.convertToBlob({ type: "image/jpeg", quality: MODEL_IMAGE_JPEG_QUALITY }));
+	} finally {
+		image?.close?.();
+	}
+}
+
+// Kept while the answer that holds the picture runs. Made once, a picture costs its work once,
+// and every model call carries the same bytes, so the provider's prompt cache still matches.
+const compressedImageBlocks = new WeakMap<object, Promise<any>>();
+
+function compressVisualImageBlock(block: any, compressDataUrl: (dataUrl: string) => Promise<string>) {
+	const compressed = compressedImageBlocks.get(block) || compressVisualImageBlockOnce(block, compressDataUrl);
+	compressedImageBlocks.set(block, compressed);
+	return compressed;
+}
+
+async function compressVisualImageBlockOnce(block: any, compressDataUrl: (dataUrl: string) => Promise<string>) {
 	const dataUrl = imageDataUrlFromBlock(block);
 	if (!dataUrl) return block;
 	try {
@@ -10437,20 +9423,23 @@ async function compressFreeTierVisualImageBlock(block: any, compressDataUrl = co
 	}
 }
 
-async function compressFreeTierVisualContextMessages(messages: any[] = [], compressDataUrl = compressImageDataUrlForFreeTier) {
+// One picture after the other: each takes tens of megabytes while it is open, and after a Stop
+// the rest are left as they are.
+async function compressVisualContextMessages(messages: any[] = [], compressDataUrl = compressImageDataUrlForFreeTier, signal?: AbortSignal) {
 	if (!messagesContainImage(messages)) return messages;
-	return await Promise.all(
-		messages.map(async (message) => {
-			const content = message?.content;
-			if (!Array.isArray(content)) return message;
-			const nextContent = await Promise.all(
-				content.map((block: any) =>
-					contentBlockIsImage(block) ? compressFreeTierVisualImageBlock(block, compressDataUrl) : block,
-				),
-			);
-			return { ...message, content: nextContent };
-		}),
-	);
+	const next: any[] = [];
+	for (const message of messages) {
+		if (!Array.isArray(message?.content)) {
+			next.push(message);
+			continue;
+		}
+		const content: any[] = [];
+		for (const block of message.content) {
+			content.push(contentBlockIsImage(block) && !signal?.aborted ? await compressVisualImageBlock(block, compressDataUrl) : block);
+		}
+		next.push({ ...message, content });
+	}
+	return next;
 }
 
 function contextContainsImage(context: any) {
@@ -10550,7 +9539,7 @@ function compactMessageForFreeTierVisualRoute(
 	if (!Array.isArray(content)) return message;
 	const nextContent = content.flatMap((block: any, blockIndex: number) => {
 		if (contentBlockIsImage(block)) {
-			if (imageKeysToKeep.has(imageKeyForMessageBlock(messageIndex, blockIndex))) return [{ ...block }];
+			if (imageKeysToKeep.has(imageKeyForMessageBlock(messageIndex, blockIndex))) return [block];
 			return [{ type: "text", text: "(older visual capture omitted from compacted Onhand Free image context)" }];
 		}
 		if (contentBlockIsText(block)) {
@@ -10651,10 +9640,15 @@ function compactFreeTierVisualContextMessages(messages: AgentMessage[] = [], lau
 	return enforceFreeTierVisualTextBudget(compacted, latestImageIndex, settled) as AgentMessage[];
 }
 
-async function transformFreeTierContextForModel(model: any, messages: AgentMessage[], launcherParts: LauncherPromptPart[] | null = null) {
-	if (model?.provider !== ONHAND_FREE_PROVIDER) return messages;
+async function transformContextForModel(model: any, messages: AgentMessage[], signal?: AbortSignal, launcherParts: LauncherPromptPart[] | null = null) {
+	if (model?.provider !== ONHAND_FREE_PROVIDER) {
+		const claude = /claude/i.test(String(model?.id || ""));
+		const maxEdge = claude ? CLAUDE_IMAGE_MAX_EDGE_PX : Infinity;
+		const maxChars = !claude ? Infinity : model.provider === ANTHROPIC_API_PROVIDER ? CLAUDE_IMAGE_MAX_BASE64_CHARS : CLAUDE_ROUTED_IMAGE_MAX_BASE64_CHARS;
+		return (await compressVisualContextMessages(messages, (dataUrl) => shrinkImageDataUrl(dataUrl, maxEdge, maxChars), signal)) as AgentMessage[];
+	}
 	const compacted = compactFreeTierVisualContextMessages(messages, launcherParts);
-	return (await compressFreeTierVisualContextMessages(compacted)) as AgentMessage[];
+	return (await compressVisualContextMessages(compacted, compressImageDataUrlForFreeTier, signal)) as AgentMessage[];
 }
 
 function imageAttachmentFromDataUrl(dataUrl: unknown, name = "visible-region.png") {
@@ -11388,10 +10382,6 @@ async function renderBrowserContextDetails(
 	}
 }
 
-async function renderBrowserContext(host: RuntimeHost, options: { targetWindowId?: number } = {}) {
-	return (await renderBrowserContextDetails(host, options)).text;
-}
-
 function promptAsksAboutVisualRegion(prompt: unknown) {
 	return /\b(image|figure|diagram|chart|plot|graph|equation|formula|math|visual|screenshot|picture|table|axis|axes|curve|arrow|box|region|shown|see here|look at)\b/i.test(
 		String(prompt || ""),
@@ -11686,10 +10676,6 @@ function inferPdfVisualPageNumberFromPdfHandoffResult(result: any) {
 	return null;
 }
 
-function shouldCapturePdfPageImageForPrompt(prompt: unknown, details?: any) {
-	return Boolean(promptAsksAboutVisualRegion(prompt) && browserContextLooksLikePdf(details));
-}
-
 function textLooksLikePdfReaderSurface(text: unknown) {
 	const value = String(text || "");
 	if (!value) return false;
@@ -11716,9 +10702,6 @@ function promptAsksForTeachingPageSourceMarker(prompt: unknown) {
 	if (modelIntent) return modelIntent.teaching && modelIntent.pageScoped;
 	const asksForTeaching =
 		/\b(?:teach(?:\s+me)?|tutor|review|study|walk(?:\s+me)?\s+through|explain|summar(?:y|ies|i[sz]e)|overview|takeaways?|rundown)\b/.test(text);
-	// Use the centralized page-reference check (shared with comparison/structured
-	// routing) rather than a local near-duplicate, so the "here" signal — and any
-	// future page-reference additions — stay consistent across every lane.
 	return asksForTeaching && promptReferencesCurrentPageMaterial(text);
 }
 
@@ -11757,9 +10740,7 @@ function promptReferencesCurrentPageMaterial(text: string) {
 	if (modelIntent) return modelIntent.pageScoped;
 	return (
 		/\b(?:this|the|current|these|those)\s+(?:page|article|lecture|document|doc|reading|section|passage|material|source|slide|deck|paper|comments?|thread|discussion|post|conversation|dashboard|artifact)\b/.test(text) ||
-		/\b(?:on|in|from|according to)\s+(?:this|the|current|these|those)\s+(?:page|article|lecture|document|doc|reading|section|passage|material|source|slide|deck|paper|comments?|thread|discussion|post|conversation|dashboard|artifact)\b/.test(text) ||
 		/\b(?:page|article|lecture|document|doc|reading|section|passage|material|source|slide|deck|paper|comments?|thread|discussion|post|conversation|dashboard|artifact)\s+(?:says?|covers?|discuss(?:es)?|teach(?:es)?|explains?|mentions?|shows?|derives?|lists?|calls?|notes?)\b/.test(text) ||
-		/\bwhat\s+(?:this|the|current|these|those)\s+(?:page|article|lecture|document|doc|reading|section|passage|material|source|slide|deck|paper|comments?|thread|discussion|post|conversation|dashboard|artifact)\s+(?:says?|means?|shows?|covers?|teach(?:es)?|explains?)\b/.test(text) ||
 		// In the sidebar the user is looking at a page, so "<content-verb> here"
 		// refers to the open document: "...described here", "...covered here",
 		// "...shown here". Without this, natural page-scoped asks that say "here"
@@ -11944,11 +10925,6 @@ function promptAllowsPageSourceHighlights(prompt: unknown) {
 		promptAsksForPageAnchors(text) ||
 		promptAsksForTeachingPageSourceMarker(prompt) ||
 		promptAsksForStructuredPageSourceMarker(prompt) ||
-		// Grant highlight/note tools for single-page comparisons too. The model
-		// classifier separates comparison from enumerable coverage, so the
-		// structured predicate above no longer covers a classified comparison —
-		// yet promptRequiresPageSourceMarker() still demands markers for it, so
-		// without this the retry asks for tools the agent was never given.
 		promptAsksForSinglePageComparison(prompt) ||
 		promptAsksForMarkupPass(prompt) ||
 		promptAsksForCrossTabComparison(prompt) ||
@@ -12248,311 +11224,6 @@ function parseJsonObject(value: unknown) {
 
 function compactInternalText(value: unknown, maxLength = 240) {
 	return truncate(String(value || "").replace(/\s+/g, " ").trim(), maxLength);
-}
-
-function firstSentenceLike(value: unknown, maxLength = 220) {
-	const text = compactInternalText(value, maxLength);
-	if (!text) return "";
-	const match = text.match(/^(.+?[.!?])(?:\s|$)/);
-	return compactInternalText(match ? match[1] : text, maxLength);
-}
-
-type PlannerAnchorCandidate = {
-	text: string;
-	source: "selection" | "page_match" | "visible";
-	score: number;
-};
-
-function normalizePlannerAnchorCandidateText(value: unknown) {
-	return String(value || "")
-		.replace(/\r\n?/g, "\n")
-		.replace(/^\s*\[[^\]]{1,40}\]\s*/u, "")
-		.replace(/^\s*(?:[-*•]|\d+[.)])\s+/u, "")
-		.replace(/^\s{0,3}#{1,6}\s+/u, "")
-		.replace(/\s+/g, " ")
-		.trim();
-}
-
-function splitPlannerAnchorText(value: unknown) {
-	const text = String(value || "")
-		.replace(/\r\n?/g, "\n")
-		.replace(/[ \t\f\v]+/g, " ")
-		.replace(/\n{3,}/g, "\n\n")
-		.trim();
-	if (!text) return [];
-	const candidates: string[] = [];
-	const addCandidate = (candidate: unknown) => {
-		const normalized = normalizePlannerAnchorCandidateText(candidate);
-		if (normalized.length < 24 || normalized.length > 320) return;
-		if (/^(active tab|open tabs|visible text snapshot|readable page excerpt|warning):/i.test(normalized)) return;
-		if (!candidates.some((existing) => existing.toLowerCase() === normalized.toLowerCase())) candidates.push(normalized);
-	};
-	for (const block of text.split(/\n+/)) {
-		const normalizedBlock = normalizePlannerAnchorCandidateText(block);
-		if (!normalizedBlock) continue;
-		if (normalizedBlock.length <= 320) {
-			addCandidate(normalizedBlock);
-			continue;
-		}
-		for (const sentence of normalizedBlock.split(/(?<=[.!?])\s+/u)) addCandidate(sentence);
-	}
-	return candidates;
-}
-
-function questionTokenPhrases(userQuestion: string) {
-	const tokens = tokenizeLearnerConceptMatchText(userQuestion);
-	const phrases = new Set<string>();
-	for (let size = Math.min(5, tokens.length); size >= 2; size--) {
-		for (let index = 0; index + size <= tokens.length; index++) {
-			phrases.add(tokens.slice(index, index + size).join(" "));
-		}
-	}
-	return phrases;
-}
-
-function scorePlannerAnchorText(text: string, userQuestion: string, source: PlannerAnchorCandidate["source"] = "page_match") {
-	const promptTokens = new Set(tokenizeLearnerConceptMatchText(userQuestion));
-	if (!promptTokens.size) return source === "selection" ? 100 : 0;
-	const normalizedText = normalizeLearnerConceptMatchText(text);
-	const tokens = tokenizeLearnerConceptMatchText(text);
-	const overlap = new Set(tokens.filter((token) => promptTokens.has(token))).size;
-	let score = overlap * 4;
-	for (const phrase of questionTokenPhrases(userQuestion)) {
-		if (normalizedText.includes(phrase)) score += Math.min(20, phrase.split(" ").length * 5);
-	}
-	if (source === "selection") score += 100;
-	if (source === "visible") score -= 1;
-	return score;
-}
-
-function buildPlannerAnchorCandidates(input: {
-	userQuestion: string;
-	selection?: unknown;
-	visible?: unknown;
-	extracted?: unknown;
-	browserContext?: string;
-}) {
-	const candidates: PlannerAnchorCandidate[] = [];
-	const addCandidate = (text: unknown, source: PlannerAnchorCandidate["source"]) => {
-		const normalized = firstSentenceLike(normalizePlannerAnchorCandidateText(text), 260);
-		if (!normalized) return;
-		const score = scorePlannerAnchorText(normalized, input.userQuestion, source);
-		if (source !== "selection" && score < 4) return;
-		const existing = candidates.find((candidate) => candidate.text.toLowerCase() === normalized.toLowerCase());
-		if (existing) {
-			existing.score = Math.max(existing.score, score);
-			if (existing.source !== "selection" && source === "selection") existing.source = source;
-			return;
-		}
-		candidates.push({ text: normalized, source, score });
-	};
-	const selectionText = getSelectionText(input.selection);
-	if (selectionText) addCandidate(selectionText, "selection");
-
-	const readableText = extractReadableContentText(input.extracted);
-	for (const candidate of splitPlannerAnchorText(readableText)) addCandidate(candidate, "page_match");
-
-	const visibleText = formatVisibleTextForModel(input.visible, BROWSER_CONTEXT_MAX_CHARS);
-	for (const candidate of splitPlannerAnchorText(visibleText)) addCandidate(candidate, "visible");
-
-	if (!candidates.length && input.browserContext) {
-		for (const candidate of splitPlannerAnchorText(input.browserContext)) addCandidate(candidate, "page_match");
-	}
-
-	return candidates.sort((left, right) => right.score - left.score || left.text.length - right.text.length).slice(0, 5);
-}
-
-function formatPlannerAnchorCandidatesForPrompt(candidates: PlannerAnchorCandidate[]) {
-	if (!candidates.length) return "";
-	return candidates
-		.map((candidate, index) => `${index + 1}. (${candidate.source}) ${candidate.text}`)
-		.join("\n");
-}
-
-function choosePlannerAnchorText(rawAnchorText: string, fallback: { userQuestion: string; browserContext: string; anchorCandidates?: PlannerAnchorCandidate[] }) {
-	const candidates = Array.isArray(fallback.anchorCandidates) ? fallback.anchorCandidates : [];
-	const bestCandidate = candidates[0];
-	if (!bestCandidate) return rawAnchorText || pickPlannerFallbackAnchor(fallback.browserContext, fallback.userQuestion) || compactInternalText(fallback.userQuestion, 180);
-	if (!rawAnchorText) return bestCandidate.text;
-
-	const rawAnchor = compactInternalText(rawAnchorText, 260);
-	const rawLower = rawAnchor.toLowerCase();
-	for (const candidate of candidates) {
-		const candidateLower = candidate.text.toLowerCase();
-		if (rawLower.includes(candidateLower) || candidateLower.includes(rawLower)) {
-			if (candidate.score + 4 >= bestCandidate.score) return rawAnchor;
-			break;
-		}
-	}
-
-	const rawScore = scorePlannerAnchorText(rawAnchor, fallback.userQuestion, "page_match");
-	if (bestCandidate.score >= 8 && rawScore + 4 < bestCandidate.score) return bestCandidate.text;
-	return rawAnchor;
-}
-
-function pickPlannerFallbackAnchor(browserContext: string, userQuestion: string, anchorCandidates: PlannerAnchorCandidate[] = []) {
-	if (anchorCandidates.length) return anchorCandidates[0].text;
-	const lines = String(browserContext || "")
-		.split("\n")
-		.map((line) => line.trim())
-		.filter((line) => line.length >= 24 && !/^[-*]?\s*(tab|url|title|visible|selection|captured|browser context)/i.test(line));
-	const promptTokens = new Set(tokenizeLearnerConceptMatchText(userQuestion));
-	const scored = lines
-		.map((line) => {
-			const tokens = tokenizeLearnerConceptMatchText(line);
-			const overlap = tokens.filter((token) => promptTokens.has(token)).length;
-			return { line, score: overlap };
-		})
-		.sort((left, right) => right.score - left.score);
-	return firstSentenceLike(scored[0]?.line || lines[0] || "", 220);
-}
-
-function normalizePlannerMove(rawValue: unknown, fallback: { userQuestion: string; browserContext: string; anchorCandidates?: PlannerAnchorCandidate[] }) {
-	const raw = parseJsonObject(rawValue) as any;
-	const rawAnchor = raw.anchor && typeof raw.anchor === "object" ? raw.anchor : {};
-	const rawAnchorText = compactInternalText(rawAnchor.text_excerpt || rawAnchor.text || raw.text_excerpt, 260);
-	const anchorText = choosePlannerAnchorText(rawAnchorText, fallback);
-	const voiceScript =
-		compactInternalText(raw.voice_script || raw.question || raw.prompt, 220) ||
-		`Looking at the highlighted line, what do you think it is saying in your own words?`;
-	const expectedConcepts = Array.isArray(raw.expected_concepts)
-		? raw.expected_concepts.map((entry: unknown) => compactInternalText(entry, 80)).filter(Boolean).slice(0, 4)
-		: [];
-	return {
-		anchor: {
-			text_excerpt: anchorText,
-			kind: compactInternalText(rawAnchor.kind || "question_anchor", 40) || "question_anchor",
-			note: compactInternalText(rawAnchor.note || raw.note || "Key evidence for this question.", 80),
-		},
-		move_type: compactInternalText(raw.move_type || "prediction_prompt", 40) || "prediction_prompt",
-		voice_script: voiceScript,
-		sidebar_markdown:
-			compactInternalText(raw.sidebar_markdown || `**Your turn:** ${voiceScript}`, 360) || `**Your turn:** ${voiceScript}`,
-		expected_concepts: expectedConcepts.length ? expectedConcepts : ["Page concept"],
-		stuck_fallback:
-			compactInternalText(raw.stuck_fallback || "Focus on the highlighted wording and say what relation it describes.", 180) ||
-			"Focus on the highlighted wording.",
-		misconceptions: Array.isArray(raw.misconceptions)
-			? raw.misconceptions
-					.map((entry: any) => ({
-						wrong_idea: compactInternalText(entry?.wrong_idea, 120),
-						nudge: compactInternalText(entry?.nudge, 180),
-					}))
-					.filter((entry: any) => entry.wrong_idea || entry.nudge)
-					.slice(0, 3)
-			: [],
-	};
-}
-
-function normalizeEvaluatorMove(rawValue: unknown, fallback: { userResponse: string; previousMove: any }) {
-	const raw = parseJsonObject(rawValue) as any;
-	const previousVoice = compactInternalText(fallback.previousMove?.voice_script || fallback.previousMove?.question, 180);
-	const correctPoints = Array.isArray(raw.correct_points)
-		? raw.correct_points
-				.map((entry: any) => ({
-					concept: compactInternalText(entry?.concept || entry, 100),
-					anchor_text: compactInternalText(entry?.anchor_text, 180),
-				}))
-				.filter((entry: any) => entry.concept || entry.anchor_text)
-				.slice(0, 3)
-		: [];
-	const missedPoints = Array.isArray(raw.missed_points)
-		? raw.missed_points
-				.map((entry: any) => ({
-					concept: compactInternalText(entry?.concept || entry, 100),
-					anchor_text: compactInternalText(entry?.anchor_text, 180),
-					nudge: compactInternalText(entry?.nudge, 180),
-				}))
-				.filter((entry: any) => entry.concept || entry.anchor_text || entry.nudge)
-				.slice(0, 3)
-		: [];
-	const nextMove = ["nudge", "deeper", "move_on", "direct_answer_escape"].includes(raw.next_move) ? raw.next_move : "move_on";
-	const feedback =
-		compactInternalText(raw.feedback_summary || raw.voice_script || raw.sidebar_markdown, 220) ||
-		(previousVoice
-			? "Good start — that answers the check. I'll mark it and move on."
-			: "Good start — that answers the check.");
-	return {
-		correct_points: correctPoints,
-		missed_points: missedPoints,
-		next_move: nextMove,
-		feedback_summary: feedback,
-		voice_script: compactInternalText(raw.voice_script || feedback, 220) || feedback,
-		sidebar_markdown: compactInternalText(raw.sidebar_markdown || feedback, 420) || feedback,
-		assessment: compactInternalText(raw.assessment || (missedPoints.length ? "partial" : "correct"), 24) || "partial",
-		evidence: compactInternalText(raw.evidence || fallback.userResponse, 260),
-	};
-}
-
-function buildRealtimePlannerPrompt(options: {
-	userQuestion: string;
-	browserContext: string;
-	anchorCandidates?: PlannerAnchorCandidate[];
-	recentConversation: string;
-	learnerState: LearnerState;
-}) {
-	const learnerStateSummary = buildLearnerStatePromptSummary(options.learnerState, options.userQuestion);
-	const anchorCandidateText = formatPlannerAnchorCandidatesForPrompt(options.anchorCandidates || []);
-	return [
-		`${ONHAND_INTERNAL_PROMPT_PREFIX} Realtime Learning Mode planner.`,
-		"Return only JSON. Do not wrap it in markdown.",
-		"You are planning one Socratic voice tutoring move for a student reading the current browser page.",
-		"Do not answer the user's question. Produce a question or nudge that helps the student reason from the page.",
-		"Required output shape:",
-		`{"anchor":{"text_excerpt":"exact visible text from the page","kind":"question_anchor","note":"max 80 chars"},"move_type":"prediction_prompt|retrieval_prompt|clarifying_question","voice_script":"one short spoken question, max 35 words","sidebar_markdown":"written mirror, max 280 chars","expected_concepts":["short concept labels"],"stuck_fallback":"one hint, max 25 words","misconceptions":[{"wrong_idea":"...","nudge":"..."}]}`,
-		"Hard constraints:",
-		"- anchor.text_excerpt is required and must be copied from the captured page context when possible.",
-		"- If Question-matched anchor candidates are present, choose anchor.text_excerpt from those candidates unless the user clearly asks about a different page area.",
-		"- If a visible-region image is attached, use it only for the visual part of the move and keep the page reference tied to exact text when exact text is available.",
-		"- If the visual region is necessary but no exact text source is available, set anchor.kind to visual_region and make voice_script ask the student to identify or select the relevant visual part instead of inventing an explanation.",
-		"- Do not include an answer field.",
-		"- The voice_script should be one question or one hint, not an explanation.",
-		"- The note must be local marginalia, not a summary.",
-		...(options.recentConversation ? ["", "Recent conversation:", options.recentConversation] : []),
-		"",
-		learnerStateSummary,
-		"",
-		`User question:\n${options.userQuestion}`,
-		...(anchorCandidateText ? ["", "Question-matched anchor candidates:", anchorCandidateText] : []),
-		"",
-		"Captured browser context:",
-		options.browserContext,
-	].join("\n");
-}
-
-function buildRealtimeEvaluatorPrompt(options: {
-	userResponse: string;
-	previousMove: any;
-	browserContext: string;
-	recentConversation: string;
-	learnerState: LearnerState;
-}) {
-	const previousMoveText = JSON.stringify(options.previousMove || {}, null, 2);
-	return [
-		`${ONHAND_INTERNAL_PROMPT_PREFIX} Realtime Learning Mode evaluator.`,
-		"Return only JSON. Do not wrap it in markdown.",
-		"Evaluate the student's spoken response to the previous Socratic move. Nudge before correcting.",
-		"Required output shape:",
-		`{"correct_points":[{"concept":"...","anchor_text":"exact page text if relevant"}],"missed_points":[{"concept":"...","anchor_text":"exact page text if relevant","nudge":"..."}],"next_move":"nudge|deeper|move_on|direct_answer_escape","feedback_summary":"under 30 words","voice_script":"under 35 words","sidebar_markdown":"brief durable mirror","assessment":"correct|partial|incorrect|skipped","evidence":"brief model-visible rationale"}`,
-		"Hard constraints:",
-		"- Keep feedback short enough for voice.",
-		"- Anchor page-material feedback to the previous move or captured page context.",
-		"- If feedback depends on an attached visible-region image, refer to the visual region explicitly and avoid unsupported claims when the image or text source is insufficient.",
-		"- Treat a reasonable paraphrase as an answer, even if it is informal. Do not repeat the same question after the student answers it.",
-		"- If the user asks whether they already answered, says they just answered, or seems frustrated, acknowledge that and set next_move to direct_answer_escape or move_on.",
-		"- Prefer move_on for substantially correct or partially correct answers. Use nudge only when the response is clearly missing the central point.",
-		...(options.recentConversation ? ["", "Recent conversation:", options.recentConversation] : []),
-		"",
-		buildLearnerStatePromptSummary(options.learnerState, options.userResponse),
-		"",
-		"Previous pedagogical move:",
-		previousMoveText,
-		"",
-		`Student response:\n${options.userResponse}`,
-		"",
-		"Captured browser context:",
-		options.browserContext,
-	].join("\n");
 }
 
 function toolResultText(result: any, maxChars = 5000) {
@@ -13149,7 +11820,6 @@ function toolResultTextForModelRaw(toolName: string, result: any) {
 			return `Scroll state for ${formatCompactTab(tab || scroll)}: y=${scroll.scrollY ?? "?"}/${scroll.maxScrollY ?? "?"}, progress=${progress}, atTop=${Boolean(scroll.atTop)}, atBottom=${Boolean(scroll.atBottom)}`;
 		}
 		case "browser_highlight_text": {
-			if (details.guardrail?.message) return String(details.guardrail.message);
 			const annotationId = details.annotation?.annotationId || "(unknown annotation)";
 			const matchedText = details.annotation?.matchedText || details.annotation?.text || "the requested text";
 			const fallback = details.highlightRetry?.originalText
@@ -13164,7 +11834,6 @@ function toolResultTextForModelRaw(toolName: string, result: any) {
 			return `Highlighted ${JSON.stringify(truncate(matchedText, 500))} on ${formatCompactTab(tab)}. annotationId: ${annotationId}.${fallback}${closest}`;
 		}
 		case "browser_show_note": {
-			if (details.guardrail?.message) return String(details.guardrail.message);
 			const annotationId = details.note?.annotationId || details.annotation?.annotationId || "(unknown annotation)";
 			const noteText = details.note?.note || details.note?.text || details.note?.label || "";
 			return `Added note to annotationId ${annotationId}: ${truncate(noteText, 700)}`;
@@ -13278,19 +11947,6 @@ function findReadyPdfSelectionHandoffFromTraces(traces: unknown) {
 				pageNumber,
 				toolName,
 			};
-		}
-		const summary = String((trace as any).resultSummary || "");
-		const summaryMatch = summary.match(/Transferred selected text(?:\s+\(p\.\s*(\d+)\))?:\s*([\s\S]+)/i);
-		if (summaryMatch) {
-			const text = summaryMatch[2].trim();
-			if (text) {
-				const pageNumber = Number(summaryMatch[1] || 0);
-				return {
-					text,
-					pageNumber: Number.isFinite(pageNumber) && pageNumber > 0 ? pageNumber : null,
-					toolName,
-				};
-			}
 		}
 	}
 	return null;
@@ -14117,7 +12773,6 @@ function buildSurplusTeachingHighlightGuardResult(toolName: string, commandName:
 function buildSurplusTeachingNoteGuardResult(toolName: string, commandName: string, prompt: unknown, request: any) {
 	if (commandName !== "show_note") return null;
 	if (promptExplicitlyRequestsNote(prompt)) return null;
-	if (promptAsksForMarkupPass(prompt)) return null;
 	if (!promptAsksForCompactPageTeaching(prompt)) return null;
 	if (countToolTracesByState(request, "browser_show_note", ["complete"]) < TEACHING_SOURCE_NOTE_MAX) return null;
 	// A first-pass note on the homework prompt must not consume the only note
@@ -14141,7 +12796,6 @@ function buildSurplusTeachingNoteGuardResult(toolName: string, commandName: stri
 function buildCompactTeachingNoteFailureGuardResult(toolName: string, commandName: string, prompt: unknown, request: any) {
 	if (commandName !== "show_note") return null;
 	if (promptExplicitlyRequestsNote(prompt)) return null;
-	if (promptAsksForMarkupPass(prompt)) return null;
 	if (!promptAsksForCompactPageTeaching(prompt)) return null;
 	if (countToolTracesByState(request, "browser_show_note", ["complete"]) > 0) return null;
 	// Only notes that reached the page and failed count: an argument or
@@ -14194,9 +12848,7 @@ function buildStructuredHighlightBudgetGuardResult(toolName: string, commandName
 
 function buildCompactTeachingHighlightBudgetGuardResult(toolName: string, commandName: string, prompt: unknown, request: any) {
 	if (commandName !== "highlight_text") return null;
-	if (promptAsksForMarkupPass(prompt)) return null;
 	if (!promptAsksForCompactPageTeaching(prompt)) return null;
-	if (promptAsksForStructuredPageSourceMarker(prompt) || promptAsksForComparison(prompt)) return null;
 	const highlightCount = completedSourceHighlightTraceCount(request) || completedSourceHighlightCount(request);
 	const errorCount = countCountableHighlightFailureTraces(request);
 	if (!(highlightCount > 0 && errorCount >= COMPACT_TEACHING_HIGHLIGHT_ERROR_LIMIT)) return null;
@@ -14237,14 +12889,6 @@ function buildStructuredNoteBudgetGuardResult(toolName: string, commandName: str
 			].join(" "),
 		},
 	};
-}
-
-function buildOptionalFrameFallbackNoteGuardResult(_toolName: string, _commandName: string, _params: any, _prompt: unknown, _request: any) {
-	// Notes are core to Onhand ("the marks do the talking"): never suppress a note just because the
-	// highlight was created via a frame fallback. show_note runs against the same frame DOM (per-frame
-	// isolated world via the generic web-frame executor) and finds the annotation, so the note persists.
-	// (Verified: a note attached to a debugger-frame highlight now lands and increments noteCount.)
-	return null;
 }
 
 const READABLE_REWRITE_TRACE_TOOL_NAMES = new Set([
@@ -14463,10 +13107,6 @@ function findRecentReadableExactPhrase(request: any, proposed: unknown) {
 			const near = significantWordOverlap(proposedWords, words) >= 0.82;
 			if (!near && !candidateLoose.includes(proposedLoose) && !proposedLoose.includes(candidateLoose)) continue;
 			if (looksLikeExpandedMathExtractionCandidate(candidate, proposedText)) continue;
-			if (candidateLoose === proposedLoose) {
-				if (candidate !== proposedText) return candidate;
-				continue;
-			}
 			// Expanding a fragment to its sentence helps it anchor; expanding an
 			// already-complete sentence only adds text the model did not quote,
 			// and the near-match test below would accept any such superset.
@@ -14761,38 +13401,23 @@ const LOCATION_CONCEPT_STOPWORDS = new Set([
 	"about",
 	"area",
 	"block",
-	"current",
 	"derive",
 	"does",
 	"equation",
-	"explain",
 	"explains",
 	"find",
-	"formula",
-	"highlight",
 	"locate",
 	"location",
 	"over",
-	"page",
 	"place",
-	"section",
 	"show",
 	"shows",
 	"tell",
-	"theorem",
-	"where",
 ]);
 
 const NAMED_FORMULA_STOPWORDS = new Set([
-	"current",
 	"equation",
-	"formula",
-	"highlight",
-	"page",
-	"section",
 	"show",
-	"theorem",
-	"this",
 ]);
 
 function extractPromptConceptTerms(prompt: unknown, extraStopwords: Set<string> = new Set()) {
@@ -14971,7 +13596,6 @@ export const __browserRuntimeTest = {
 	isTransientProviderErrorForTest: isTransientProviderError,
 	isConnectionErrorForTest: isConnectionError,
 	describeConnectionErrorForTest: describeConnectionError,
-	formatPdfSearchForModelForTest: formatPdfSearchForModel,
 	highlightResultHintForTest: highlightResultHint,
 	ownHighlightScrollHintForTest: ownHighlightScrollHint,
 	assistantRoundToolCallsForTest: assistantRoundToolCalls,
@@ -15026,7 +13650,6 @@ export const __browserRuntimeTest = {
 	setDecisionsRequestAnswersForPromptForTest: setDecisionsRequestAnswersForPrompt,
 	promptPageChangePolicyForTest: promptPageChangePolicy,
 	promptAsksForQuizForTest: promptAsksForQuiz,
-	promptHoldsPageMarksForQuizForTest: promptHoldsPageMarksForQuiz,
 	promptAsksForHintForTest: promptAsksForHint,
 	promptAsksForCitedSourceForTest: promptAsksForCitedSource,
 	promptAsksForExternalBrowsingForTest: promptAsksForExternalBrowsing,
@@ -15037,8 +13660,6 @@ export const __browserRuntimeTest = {
 	shouldRequireMoreDepthRetry,
 	buildMoreDepthRetryPrompt,
 	buildFruitlessSearchGuardResult,
-	buildVoiceCommandRequestForTest: buildVoiceCommandRequest,
-	readVoiceCommandChoiceForTest: readVoiceCommandChoice,
 	setDecisionsFetchForTest(fetcher: typeof fetch | null) {
 		decisionsFetchForTest = fetcher;
 	},
@@ -15089,8 +13710,6 @@ export const __browserRuntimeTest = {
 		TEACHING_SOURCE_HIGHLIGHT_MAX,
 		TEACHING_SOURCE_NOTE_MAX,
 		REVIEW_SOURCE_HIGHLIGHT_SOFT_TARGET,
-		REVIEW_SOURCE_HIGHLIGHT_MAX,
-		REVIEW_SOURCE_NOTE_MAX,
 		ON_PAGE_NOTE_MAX_CHARS,
 	},
 	markPolicyForTest: MARK_POLICY,
@@ -15119,27 +13738,22 @@ export const __browserRuntimeTest = {
 	buildStructuredNoteBudgetGuardResultForTest: buildStructuredNoteBudgetGuardResult,
 	cleanMarkdownHeadingHighlightTextForTest: cleanMarkdownHeadingHighlightText,
 	stripTrailingHeadingAnchorMarkerForTest: stripTrailingHeadingAnchorMarker,
-	looksLikeExpandedMathExtractionCandidateForTest: looksLikeExpandedMathExtractionCandidate,
 	canRewriteToContainedReadablePhraseForTest: canRewriteToContainedReadablePhrase,
 	sourceCitationProvidesExplanatoryComparisonSupportForTest: sourceCitationProvidesExplanatoryComparisonSupport,
 	isCompletedSourceHighlightTraceForTest: isCompletedSourceHighlightTrace,
 	rewriteHighlightTextToRecentReadableExactPhraseForTest: rewriteHighlightTextToRecentReadableExactPhrase,
 	rewriteComparisonHighlightTextForTest: (value: unknown, _prompt: unknown, request: any) => rewriteHighlightTextToRecentReadableExactPhrase(value, request),
 	shouldAbortAfterRepeatedHighlightFailuresForTest: shouldAbortAfterRepeatedHighlightFailures,
-	shouldStopHighlightingAfterMissesForTest: shouldStopHighlightingAfterMisses,
 	highlightTargetIsOnhandPdfViewerForTest: highlightTargetIsOnhandPdfViewer,
 	preferredHighlightMissErrorForTest: preferredHighlightMissError,
-	buildPlannerAnchorCandidates,
 	buildReplayAnnotationsFromPageActions,
 	computeDueReviews,
 	createEmptyLearnerState,
 	extractTrailingCheckQuestion,
-	normalizeReviewConceptKey,
 	withFallbackOpenCheck,
 	appendAssistantDraftTextDeltaForTest: appendAssistantDraftTextDelta,
 	joinAssistantTextBlocksForTest: joinAssistantTextBlocks,
 	resetAssistantDraftTextForTest: resetAssistantDraftText,
-	applyNavigateNewTabDefaultForTest: applyNavigateNewTabDefault,
 	formatPdfCitationForModel,
 	formatVisibleTextForModel,
 	formatToolResultForModel: toolResultTextForModel,
@@ -15152,7 +13766,6 @@ export const __browserRuntimeTest = {
 	buildRepeatedViewportReadGuardResultForTest: buildRepeatedViewportReadGuardResult,
 	buildRepeatedHighlightFailureGuardResultForTest: buildRepeatedHighlightFailureGuardResult,
 	buildPostHighlightFailureAnswerNowGuardResultForTest: buildPostHighlightFailureAnswerNowGuardResult,
-	buildOptionalFrameFallbackNoteGuardResultForTest: buildOptionalFrameFallbackNoteGuardResult,
 	buildVisiblePdfSelectionFirstPassGuardResultForTest: buildVisiblePdfSelectionFirstPassGuardResult,
 		promptAllowsPageSourceHighlightsForTest: promptAllowsPageSourceHighlights,
 		shouldRequirePageSourceMarkerRetryForTest: shouldRequirePageSourceMarkerRetry,
@@ -15178,8 +13791,10 @@ export const __browserRuntimeTest = {
 	compactFreeTierVisualContextMessagesForTest: compactFreeTierVisualContextMessages,
 	buildLauncherPromptForTest: buildLauncherPrompt,
 	buildLauncherPromptPartsForTest: buildLauncherPromptParts,
-	compressFreeTierVisualContextMessagesForTest: compressFreeTierVisualContextMessages,
+	compressFreeTierVisualContextMessagesForTest: compressVisualContextMessages,
+	transformContextForModelForTest: transformContextForModel,
 	messagesContainImageForTest: messagesContainImage,
+	markedTabsForTest: markedTabs,
 	getMissingApiKeyError,
 	getApiKeyForProvider,
 	getProviderModelOptions,
@@ -15187,7 +13802,6 @@ export const __browserRuntimeTest = {
 	normalizeApiKeys,
 	normalizeProviderForAuthMode,
 	normalizeModelForProvider,
-	validateProviderApiKey,
 	getReplayHighlightCandidates,
 	getPublicActivities,
 	buildPriorExtractedPageContextForTest: buildPriorExtractedPageContext,
@@ -15195,7 +13809,6 @@ export const __browserRuntimeTest = {
 	stillShownPiecesForTest: stillShownPieces,
 	savedReadPiecesForTest: savedReadPieces,
 	earlierPageCheckItemsForTest: earlierPageCheckItems,
-	readEarlierPageCheckForTest: readEarlierPageCheck,
 	findEarlierPageContentThatIsGoneForTest: findEarlierPageContentThatIsGone,
 	buildPageChangedNoticeForTest: buildPageChangedNotice,
 	pageChangedPolicyForTest: PAGE_CHANGED_POLICY,
@@ -15215,12 +13828,9 @@ export const __browserRuntimeTest = {
 	splitReadablePhraseCandidatesForTest: splitReadablePhraseCandidates,
 	redactEmailAddressesForTest: (text: string) => text.replace(EMAIL_ADDRESSES_PATTERN, redactedEmailAddresses),
 	getSelectionText,
-	getSelectionPageNumber,
 	inferPdfPageNumberFromBrowserContextDetails,
-	inferPdfCurrentPageNumberFromBrowserContextDetails,
 	inferPdfVisualPageNumberFromBrowserContextDetails,
 	inferPdfVisualPageNumberFromPdfHandoffResult,
-	shouldCapturePdfPageImageForPrompt,
 	browserContextLooksLikePdf,
 	isOnhandPdfViewerUrl,
 	parseExplicitPdfHandoffParams,
@@ -15234,8 +13844,6 @@ export const __browserRuntimeTest = {
 	buildVisualResponseFormatRequirementForTest: buildVisualResponseFormatRequirement,
 	shouldDeferPdfViewerForVisibleSelectionPrompt,
 	shouldCaptureVisualRegionForPrompt,
-	shouldCaptureVisualRegionForPdfSelectionFallback,
-	normalizePlannerMove,
 	normalizeLearnerState,
 	getPromptContractForTest() {
 		const learnerState = applyLearningEvent(
@@ -17027,6 +15635,38 @@ function isReviewableAnnotationAction(action: PageAction | null | undefined) {
 	return action.type === "annotation" && (String(action.key || "").startsWith("highlight:") || action.label === "Highlighted text");
 }
 
+// Which page a tab shows. A place in it (#part) and the page in view of a PDF, which Onhand's viewer
+// writes into its address, are the same page. An app's view (#inbox/2) is another one.
+function pageAddress(url: unknown) {
+	return (onhandPdfViewerSourceUrl(url) || String(url || "")).replace(/#[^/]*$/, "");
+}
+
+// The open tabs that an answer marked, the one to keep a copy of first: the tab in front if it is one of
+// them, else the tab marked last.
+function markedTabs(state: any, marks: PageAction[], targetWindowId?: number) {
+	const tabIds = marks.map((mark) => mark.tabId);
+	const inFront = pickActiveTab(state, targetWindowId)?.id;
+	const rank = (tab: any) => (tab.id === inFront ? tabIds.length : tabIds.lastIndexOf(tab.id));
+	return flattenTabs(state).filter((tab: any) => tabIds.includes(tab.id)).sort((a: any, b: any) => rank(b) - rank(a));
+}
+
+function holdsMarks(page: any, marks: PageAction[]) {
+	const markIds = new Set((page?.annotations || []).map((annotation: any) => annotation?.annotationId));
+	return marks.some((mark) => mark.annotationId && markIds.has(mark.annotationId));
+}
+
+// Whether a tab's HTML is Onhand's PDF viewer or the browser's. Seen in the HTML, as a site's own page can
+// have an address like a PDF's.
+function holdsOnlyPdfViewer(tab: any, html: string | null) {
+	return Boolean(onhandPdfViewerSourceUrl(tab?.url))
+		|| /^<html\b[^>]*\sdata-onhand-inline-pdf-viewer=|<body\b[^>]*>\s*<embed\b[^>]*\stype="application\/pdf"[^>]*>\s*<\/body>/i.test(html || "");
+}
+
+// Its marks or its address: a site may change its own address under the marks, and a reload loses the marks.
+function showsMarkedPage(tab: any, page: any, marks: PageAction[]) {
+	return holdsMarks(page, marks) || marks.some((mark) => mark.url && pageAddress(mark.url) === pageAddress(tab?.url));
+}
+
 function getPublicActivities(activities: UiActivity[] = []) {
 	return activities.filter((activity) => activity?.kind === "tool" && !isInternalToolName(activity.toolName || ""));
 }
@@ -17081,7 +15721,6 @@ function normalizeOptionalBrowserTargetNumber(value: unknown) {
 	if (typeof value === "number") return asValidId(value);
 	if (typeof value !== "string") return undefined;
 	const text = value.trim();
-	if (!text || /^(?:undefined|null|none|nan)$/i.test(text)) return undefined;
 	return asValidId(Number(text));
 }
 
@@ -17089,7 +15728,6 @@ function normalizeOptionalBrowserTargetNumbers(params: any = {}) {
 	if (!params || typeof params !== "object") return {};
 	const normalized = { ...params };
 	for (const key of ["tabId", "windowId"]) {
-		if (!Object.prototype.hasOwnProperty.call(normalized, key)) continue;
 		const number = normalizeOptionalBrowserTargetNumber(normalized[key]);
 		if (typeof number === "number") normalized[key] = number;
 		else delete normalized[key];
@@ -17535,12 +16173,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			auth_mode: compactTelemetryValue(settings.authMode, 40),
 			ai_provider: compactTelemetryValue(settings.aiProvider, 80),
 			ai_model: compactTelemetryValue(settings.aiModel, 120),
-			realtime_voice_enabled: Boolean(settings.realtimeVoiceEnabled),
-			learning_mode: Boolean(settings.learningMode),
 			result: compactTelemetryValue(data.result, 48),
-			status: finiteTelemetryNumber(data.status),
 			duration_ms: finiteTelemetryNumber((data as any).duration_ms ?? (data as any).durationMs),
-			body_bytes: finiteTelemetryNumber((data as any).body_bytes ?? (data as any).bodyBytes),
 			action_count: finiteTelemetryNumber((data as any).action_count ?? (data as any).actionCount),
 			artifact_count: finiteTelemetryNumber((data as any).artifact_count ?? (data as any).artifactCount),
 			tool_step_count: finiteTelemetryNumber((data as any).tool_step_count ?? (data as any).toolStepCount),
@@ -17585,7 +16219,6 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	}
 
 	function shouldSuppressSentryException(kind: string, error: unknown, data: Record<string, unknown> = {}) {
-		if ((data as any).force_sentry_capture || (data as any).forceSentryCapture) return false;
 		const message = compactTelemetryValue((error as any)?.message || error, 500).toLowerCase();
 		const messageType = compactTelemetryValue((data as any).message_type || (data as any).messageType, 120);
 		const errorKind = compactTelemetryValue((data as any).error_kind || (data as any).errorKind || classifyTelemetryError(error), 80);
@@ -17605,8 +16238,6 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		// session with nothing saved.
 		if (/voice needs an openai|runs on your own openai api key|this is a local file tab|asking the reader to choose|this tab is the chrome web store|no saved pages or highlights to restore/.test(message)) return true;
 		if (kind !== "runtime_exception") return false;
-		if (messageType === "sidebar:submit-prompt" && /already responding|already processing|wait for the current reply/.test(message)) return true;
-		if (messageType === "browser-runtime:oauth-sign-in" && /closed before authorization completed/.test(message)) return true;
 		if (/^sidebar:(?:activate-action|scroll-to-annotation|jump-learner-source)$/.test(messageType)) {
 			return /source not found|saved source text is not currently loaded|no annotation found|no visible text matched/.test(message);
 		}
@@ -17854,10 +16485,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	}
 
 	function setSentryTags(scope: any, settings: RuntimeSettings, kind: string, data: Record<string, unknown> = {}) {
-		scope.setTag("surface", "browser_runtime");
 		scope.setTag("kind", compactTelemetryValue(kind, 80));
-		scope.setTag("extension_version", compactTelemetryValue(host.extensionVersion || "", 40));
-		scope.setTag("runtime_revision", compactTelemetryValue(host.runtimeRevision || "", 80));
 		scope.setTag("auth_mode", compactTelemetryValue(settings.authMode, 40));
 		scope.setTag("ai_provider", compactTelemetryValue(settings.aiProvider, 80));
 		scope.setTag("ai_model", compactTelemetryValue(settings.aiModel, 120));
@@ -18017,7 +16645,6 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			action_count: Array.isArray(turn.pageActions) ? turn.pageActions.length : 0,
 			tool_failure_reasons: reliability.tool_failure_reasons,
 			activity_summary: getPublicActivities(turn.activities || [])
-				.filter((activity) => activity?.kind === "tool")
 				.slice(-16)
 				.map((activity) => ({
 					kind: "tool",
@@ -18032,7 +16659,6 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		const settings = store.settings as RuntimeSettings;
 		if (settings.diagnosticsClientId) return settings.diagnosticsClientId;
 		settings.diagnosticsClientId = crypto.randomUUID();
-		store.settings = settings;
 		await saveStore(store, {});
 		return settings.diagnosticsClientId;
 	}
@@ -18556,7 +17182,6 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		Array.from(crypto.getRandomValues(new Uint8Array(8)), (value) => CONNECTOR_CHAT_CODE_ALPHABET[value % CONNECTOR_CHAT_CODE_ALPHABET.length]).join("");
 
 	async function findConnectorSession(store: any, call: { client: string; chat: string; question: string }): Promise<RuntimeSession | null> {
-		// The list of pages an app read is a session of its own and takes no marks.
 		const sessions = knownSessions(store).filter((candidate) => candidate.connector);
 		const known = call.chat
 			? sessions.find((candidate) => candidate.connector!.chat === call.chat)
@@ -18720,12 +17345,6 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		return await result;
 	}
 
-	// A highlight a chat app saved for a page that was not open, made now: the
-	// reader followed its link (or its chip in the panel) and the page is in
-	// `tab`. The quote was never checked against the page, so it is looked for
-	// the way any quote from a chat app is. When the page does not have it,
-	// the page stays open with a notice and the mark is kept as not found;
-	// following the link again tries again.
 	// A tab can report itself loaded while the page is still drawing its text,
 	// so a passage that is not there yet is looked for again, for about five
 	// seconds in all, before the page is told it does not have it.
@@ -19391,7 +18010,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				thinkingLevel: "off",
 			},
 			sessionId: telemetry.sessionId || telemetry.turnId,
-			transformContext: (messages) => transformFreeTierContextForModel(model, messages),
+			transformContext: (messages, signal) => transformContextForModel(model, messages, signal),
 			getApiKey: (provider) => resolveApiKey(provider),
 			streamFn: (streamModel: any, streamContext: any, streamOptions: any = {}) =>
 				streamOnhandFast(streamModel, streamContext, {
@@ -19718,13 +18337,24 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		if (finalError || !shouldAutoPersistReviewSnapshot(request)) return;
 		try {
 			const labelBase = session.name || request.displayPrompt || "Onhand review snapshot";
-			const result = await captureArtifact({
-				persist: true,
-				includeHtml: true,
-				includeScreenshot: true,
-				label: `Review snapshot: ${truncate(labelBase, 96)}`,
-			});
-			appendUniquePageAction(request.pageActions, buildPageAction("browser_capture_state", { details: result }));
+			const marks: PageAction[] = request.pageActions.filter(isReviewableAnnotationAction);
+			for (const tab of markedTabs(await host.snapshotState(), marks, request.targetWindowId)) {
+				const result = await captureArtifact({
+					persist: true,
+					includeHtml: true,
+					includeScreenshot: true,
+					label: `Review snapshot: ${truncate(labelBase, 96)}`,
+					tabId: tab.id,
+					windowId: tab.windowId,
+					bringToFront: false,
+				}, marks.filter((mark) => mark.tabId === tab.id)).catch((error) => {
+					// Closed by now, or on a page Onhand cannot read: the next marked page may still be there.
+					host.log?.("automatic review snapshot of one tab failed", error);
+				});
+				if (!result?.persistedArtifact) continue;
+				appendUniquePageAction(request.pageActions, buildPageAction("browser_capture_state", { details: result }));
+				return;
+			}
 		} catch (error) {
 			host.log?.("automatic review snapshot capture failed", error);
 		}
@@ -19803,54 +18433,42 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			return null;
 		}
 		if (!shouldAutoOpenPdfViewerForTab(activeTab)) return null;
-		try {
-			return await runPdfHandoffPreflight(
-				{
-					active: true,
-					newTab: false,
-					waitForLoad: true,
-					timeoutMs: 20000,
-				},
-				targetWindowId,
-				{
-					activityId: "tool:preflight:browser_open_pdf_in_onhand_viewer:auto",
-					failRequest: false,
-					tabId: Number(activeTab?.id || 0),
-				},
-				requestHost,
-			);
-		} catch (error) {
-			host.log?.("automatic PDF handoff failed", error);
-			await publishState({ status: "Could not open PDF in Onhand viewer; reading the current page..." });
-			return null;
-		}
+		return await runPdfHandoffPreflight(
+			{
+				active: true,
+				newTab: false,
+				waitForLoad: true,
+				timeoutMs: 20000,
+			},
+			targetWindowId,
+			{
+				activityId: "tool:preflight:browser_open_pdf_in_onhand_viewer:auto",
+				failRequest: false,
+				tabId: Number(activeTab?.id || 0),
+			},
+			requestHost,
+		);
 	}
 
 	async function runUnknownPdfSelectionHandoffIfNeeded(prompt: string, details: any, targetWindowId?: number, requestHost: RuntimeHost = host) {
 		if (!activeRequest || !shouldOpenPdfViewerForUnknownPdfSelection(prompt, details)) return null;
 		const pageLocation = inferPdfPageNumberFromBrowserContextDetails(details);
-		try {
-			return await runPdfHandoffPreflight(
-				{
-					active: true,
-					newTab: false,
-					waitForLoad: true,
-					timeoutMs: 20000,
-					...(pageLocation?.pageNumber ? { pageNumber: pageLocation.pageNumber, initialPageSource: pageLocation.source } : {}),
-					...(details?.selection ? { selection: details.selection } : {}),
-				},
-				targetWindowId,
-				{
-					activityId: "tool:preflight:browser_open_pdf_in_onhand_viewer:unknown-selection",
-					failRequest: false,
-				},
-				requestHost,
-			);
-		} catch (error) {
-			host.log?.("unknown PDF selection handoff failed", error);
-			await publishState({ status: "Could not open PDF in Onhand viewer; reading the current page..." });
-			return null;
-		}
+		return await runPdfHandoffPreflight(
+			{
+				active: true,
+				newTab: false,
+				waitForLoad: true,
+				timeoutMs: 20000,
+				...(pageLocation?.pageNumber ? { pageNumber: pageLocation.pageNumber, initialPageSource: pageLocation.source } : {}),
+				...(details?.selection ? { selection: details.selection } : {}),
+			},
+			targetWindowId,
+			{
+				activityId: "tool:preflight:browser_open_pdf_in_onhand_viewer:unknown-selection",
+				failRequest: false,
+			},
+			requestHost,
+		);
 	}
 
 	// Most page questions began with a model round trip that only called
@@ -20053,7 +18671,6 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	}
 
 	function unknownPdfSelectionHandoffNeedsReselect(result: any, details?: any) {
-		if (!result) return false;
 		return !getSelectionText(result.selectionHandoff) && !getSelectionText(details?.selection);
 	}
 
@@ -20132,7 +18749,6 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					buildSurplusTeachingNoteGuardResult(toolName, commandName, prompt, activeRequest) ||
 					buildCompactTeachingNoteFailureGuardResult(toolName, commandName, prompt, activeRequest) ||
 					buildStructuredNoteBudgetGuardResult(toolName, commandName, prompt, activeRequest) ||
-					buildOptionalFrameFallbackNoteGuardResult(toolName, commandName, effectiveParams, prompt, activeRequest) ||
 					buildCompactTeachingHighlightBudgetGuardResult(toolName, commandName, prompt, activeRequest) ||
 					buildStructuredHighlightBudgetGuardResult(toolName, commandName, prompt, activeRequest) ||
 					buildSurplusReviewHighlightGuardResult(toolName, commandName, prompt, activeRequest) ||
@@ -20231,7 +18847,6 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				// less verbatim text per step; up to two attempts.
 				if (finalError && !activeRequest.aborted && Number(activeRequest.contentFilterRetryCount || 0) < 2 && activeAgent && /content_filter/i.test(String((finalError as any)?.message || finalError))) {
 					activeRequest.contentFilterRetryCount = Number(activeRequest.contentFilterRetryCount || 0) + 1;
-					activeRequest.contentFilterRetry = true;
 					resetAssistantDraftText(activeRequest);
 					blankSupersededAssistantDraft(requestId);
 					await publishState({ status: "Continuing after a provider filter..." });
@@ -20289,7 +18904,6 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				if (!finalError && !activeRequest.aborted && activeRequest.learningResearchPlan?.requiresWorkspaceResearch && !activeRequest.learningFinalAnswerRetry) {
 					await publishState({ status: "Evaluating the supporting material..." });
 					const assessment = await assessLearningResearchEvidence(activeRequest, assistantText);
-					activeRequest.learningEvidenceAssessment = assessment;
 					const sufficient = assessment?.sufficient ?? hasCompletedNonActiveWorkspaceRead(activeRequest);
 					if (!sufficient) {
 						const retryCount = Number(activeRequest.learningResearchPlanRetryCount || 0);
@@ -20569,7 +19183,6 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					const cleanup = await host.runCommand("close_scaffolding_tabs", { tabIds: scaffoldingTabIds });
 					const closedCount = Number((cleanup as any)?.closedCount || 0);
 					if (closedCount) {
-						activeRequest.closedResearchTabCount = closedCount;
 						appendActivity({
 							id: `cleanup:${activeRequest.id}`,
 							kind: "tool",
@@ -20693,13 +19306,6 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					});
 					if (toolName === "browser_run_js") {
 						void trackExtensionEvent("browser_run_js_failed", { result: "error" }).catch(() => {});
-					}
-					// Repeated highlight failures no longer abort the whole request (which discarded the
-					// answer and surfaced "Request was aborted"). buildRepeatedHighlightFailureGuardResult
-					// intercepts further highlight_text calls and tells the model to answer from readable
-					// page content (noting it could not highlight), so the user still gets an answer.
-					if (toolName === "browser_highlight_text" && shouldAbortAfterRepeatedHighlightFailures(activeRequest)) {
-						void publishState({ status: "Answering without highlights..." });
 					}
 					void publishState({ status: "Trying a different approach..." });
 				} else {
@@ -21118,13 +19724,15 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		return `artifact_${stamp}_${title}_${crypto.randomUUID().slice(0, 8)}`;
 	}
 
-	async function captureArtifact(params: any = {}) {
-		const captureParams = withDefaultBrowserTarget(params);
+	// marks: only for the copy Onhand makes by itself. Nothing is saved unless the tab in params
+	// shows the page they were made on.
+	async function captureArtifact(params: any = {}, marks: PageAction[] | null = null) {
+		const captureParams = marks ? params : withDefaultBrowserTarget(params);
 		const capture = await host.runCommand("capture_state", captureParams);
 		const tab = capture?.tab || null;
 		const page = capture?.page || null;
 		let persistedArtifact: any = null;
-		if (params?.persist) {
+		if (params?.persist && (!marks || showsMarkedPage(tab, page, marks))) {
 			let outerHTML: string | null = null;
 			let screenshotDataUrl: string | null = null;
 			if (params.includeHtml === true) {
@@ -21145,6 +19753,14 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					host.log?.("artifact screenshot capture failed", error);
 				}
 			}
+			if (marks) {
+				// The reader may have followed a link in the meantime. A site that only changed its own address
+				// still holds the marks. A page that is still loading is not asked: the answer would wait for it.
+				const shown = flattenTabs(await host.snapshotState()).find((entry: any) => entry.id === tab.id);
+				const samePage = shown && (pageAddress(shown.url) === pageAddress(tab.url)
+					|| (shown.status !== "loading" && holdsMarks((await host.runCommand("capture_state", captureParams))?.page, marks)));
+				if (!samePage) return { tab, page, persistedArtifact };
+			}
 			const now = nowIso();
 			const artifact: BrowserArtifact = {
 				id: buildArtifactId(tab, page),
@@ -21157,6 +19773,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				outerHTML,
 				screenshotDataUrl,
 			};
+			// A PDF viewer's HTML holds no page of the PDF: alone, Review would show it as a PDF that never loads.
+			if (marks && !screenshotDataUrl && holdsOnlyPdfViewer(tab, outerHTML)) artifact.outerHTML = null;
 			await putBrowserArtifact(artifact);
 			if (activeRequest) {
 				activeRequest.artifactIds = Array.from(new Set([...(activeRequest.artifactIds || []), artifact.id]));
@@ -22222,10 +20840,6 @@ function documentKeysOverlap(leftKeys: string[], rightKeys: string[]) {
 	return leftKeys.some((key) => rightKeys.includes(key));
 }
 
-function actionUrlKey(action: PageAction | null | undefined) {
-	return restorablePageUrlMatchKey(action?.url);
-}
-
 function actionTitleKey(action: PageAction | null | undefined) {
 	return compactActionText(action?.title).toLowerCase();
 }
@@ -22299,11 +20913,6 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 	}
 	return samePageHighlights.length === 1 ? samePageHighlights[0] : null;
 }
-
-	function findPairedHighlightSourceText(action: PageAction, actions: PageAction[] = []) {
-		const paired = findPairedHighlightAction(action, actions);
-		return compactActionText(paired?.citationText || paired?.detail);
-	}
 
 		function activationSourceText(action: PageAction, actions: PageAction[] = []) {
 			const paired = findPairedHighlightAction(action, actions);
@@ -23295,14 +21904,9 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 				diagnosticsClientId: typeof nextPartial.diagnosticsClientId === "string" ? nextPartial.diagnosticsClientId : store.settings.diagnosticsClientId,
 				advancedRuntimeInspectionEnabled: RUNTIME_JS_ALLOWED && (nextPartial.advancedRuntimeInspectionEnabled ?? store.settings.advancedRuntimeInspectionEnabled) !== false,
 				experimentalModelLaneClassifier: (nextPartial.experimentalModelLaneClassifier ?? store.settings.experimentalModelLaneClassifier) === true,
-				// Any settings save settles the migration: a subsequent stored false is
-				// now an authoritative opt-out, not a legacy artifact.
-				modelLaneClassifierDefaultMigrated: true,
-				voiceDefaultsMigrated: true,
 				codexSpeed: normalizeCodexSpeed(nextPartial.codexSpeed ?? store.settings.codexSpeed),
 				followUpSuggestionsEnabled: (nextPartial.followUpSuggestionsEnabled ?? store.settings.followUpSuggestionsEnabled) !== false,
 			};
-			delete (store.settings as any).voiceEngine;
 			syncSentryDiagnostics(store.settings as RuntimeSettings);
 			const session = store.sessions[store.currentSessionId] as RuntimeSession;
 			session.learnerState = setLearnerStateMode(session.learnerState, store.settings.learningMode ? "learning" : "answer");
@@ -23367,13 +21971,6 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 				detail: `Using ${provider.name} with ${nextModel}.`,
 			});
 			return await getPublicSettings();
-		},
-
-		async validateApiKey(request: any = {}) {
-			const store = await loadStore();
-			const providerId = normalizeProviderForAuthMode(String(request.providerId || store.settings.aiProvider || OPENAI_API_PROVIDER).trim(), "api-key", true);
-			const apiKey = typeof request.apiKey === "string" ? request.apiKey : getApiKeyForProvider(store.settings, providerId);
-			return validateProviderApiKey(providerId, apiKey);
 		},
 
 		async removeApiKey(providerId: string) {
@@ -23491,7 +22088,6 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 
 		async startNewSession(options: any = {}) {
 			return await runSessionTransition(async () => {
-				if (activeRequest) throw new Error("Wait for the current Onhand reply to finish before starting a new session.");
 				const targetWindowId = typeof options?.targetWindowId === "number" && Number.isFinite(options.targetWindowId) ? options.targetWindowId : undefined;
 				// keepPageMarks: leaving a record of a chat app's marks to talk to
 				// Onhand should not wipe the marks the reader is looking at.
@@ -23513,7 +22109,6 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 
 		async switchSession(sessionId: string, options: any = {}) {
 			return await runSessionTransition(async () => {
-				if (activeRequest) throw new Error("Wait for the current Onhand reply to finish before switching sessions.");
 				const targetWindowId = typeof options?.targetWindowId === "number" && Number.isFinite(options.targetWindowId) ? options.targetWindowId : undefined;
 				await clearActivePageAnnotations(targetWindowId);
 				const store = await loadStore();
@@ -23535,7 +22130,6 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 
 		async deleteSession(sessionId?: string, options: any = {}) {
 			return await runSessionTransition(async () => {
-				if (activeRequest) throw new Error("Wait for the current Onhand reply to finish before deleting a session.");
 				const store = await loadStore();
 				const targetSessionId = String(sessionId || store.currentSessionId || "").trim();
 				if (!store.summaries[targetSessionId]) await ensureSessionLoaded(store, targetSessionId);
@@ -24036,7 +22630,6 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 						forcePdfTools,
 						visiblePdfSelectionFirstPass: firstPassPdfSelectionQuestion,
 						advancedRuntimeInspectionEnabled: requestSettings.advancedRuntimeInspectionEnabled,
-						...(learningResearchPlan?.requiresWorkspaceResearch ? { forceToolNames: LEARNING_RESEARCH_FORCE_TOOL_NAMES } : {}),
 					};
 					activeRequest.toolSelectionOptions = toolSelectionOptions;
 					const tools = selectToolsForPrompt(
@@ -24077,7 +22670,6 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 								buildSurplusTeachingNoteGuardResult(toolName, commandName, prompt, activeRequest) ||
 								buildCompactTeachingNoteFailureGuardResult(toolName, commandName, prompt, activeRequest) ||
 								buildStructuredNoteBudgetGuardResult(toolName, commandName, prompt, activeRequest) ||
-								buildOptionalFrameFallbackNoteGuardResult(toolName, commandName, effectiveParams, prompt, activeRequest) ||
 								buildCompactTeachingHighlightBudgetGuardResult(toolName, commandName, prompt, activeRequest) ||
 								buildStructuredHighlightBudgetGuardResult(toolName, commandName, prompt, activeRequest) ||
 								buildSurplusReviewHighlightGuardResult(toolName, commandName, prompt, activeRequest) ||
@@ -24111,7 +22703,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 							thinkingLevel: "off",
 						},
 						sessionId: session.id,
-						transformContext: (messages) => transformFreeTierContextForModel(model, messages, launcherPromptParts),
+						transformContext: (messages, signal) => transformContextForModel(model, messages, signal, launcherPromptParts),
 						getApiKey: (provider) => resolveApiKey(provider),
 						streamFn: (streamModel: any, streamContext: any, streamOptions: any = {}) => {
 							// The turn this call belongs to, for when it ends: a call the
@@ -24294,10 +22886,6 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 								timeoutMs: 15000,
 							});
 							await host.runCommand("pdf_jump_to_page", jumpArgs);
-							// The page is right, but the mark may be gone (stale id, or the viewer
-							// reloaded and wiped its annotations). Return only if the annotation
-							// actually scrolls; otherwise fall through to the restore/replay below,
-							// which re-creates the highlight before scrolling.
 							try {
 								const scrolled = await host.runCommand("scroll_to_annotation", { tabId, annotationId: targetAnnotationId || action.annotationId, target: targetKind });
 								const target = scrolled?.annotation || scrolled;

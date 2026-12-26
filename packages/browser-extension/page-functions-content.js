@@ -284,7 +284,6 @@ globalThis.__onhandPageFunctions = {
 		if (!text) return 0;
 		let score = 0;
 		for (const token of queryTokens) {
-			if (!token) continue;
 			if (text.includes(token)) score += /[0-9.%]/.test(token) ? 5 : Math.min(4, Math.max(1, token.length - 2));
 			if (token.endsWith("s") && token.length > 4 && text.includes(token.slice(0, -1))) score += 1;
 		}
@@ -292,7 +291,6 @@ globalThis.__onhandPageFunctions = {
 	};
 	const queryTokenMatches = (value, token) => {
 		const text = normalize(value).toLowerCase();
-		if (!text || !token) return false;
 		if (text.includes(token)) return true;
 		return token.endsWith("s") && token.length > 4 && text.includes(token.slice(0, -1));
 	};
@@ -302,7 +300,6 @@ globalThis.__onhandPageFunctions = {
 		const lower = clean.toLowerCase();
 		const hits = [];
 		for (const token of queryTokens) {
-			if (!token) continue;
 			const variants = [token];
 			if (token.endsWith("s") && token.length > 4) variants.push(token.slice(0, -1));
 			for (const variant of variants) {
@@ -963,7 +960,6 @@ globalThis.__onhandPageFunctions = {
 	const readyTimeoutMs = Math.max(0, Math.min(20000, Number(options.readyTimeoutMs || 10000) || 10000));
 	const openResult = Boolean(options.openResult);
 	const resultIndex = Math.max(1, Math.min(50, Number(options.resultIndex || 1) || 1));
-	const startedAt = Date.now();
 	const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 	const normalize = (value) => String(value || "").replace(/\s+/g, " ").trim();
 	const lower = (value) => normalize(value).toLowerCase();
@@ -1271,7 +1267,6 @@ globalThis.__onhandPageFunctions = {
 			if (resultPageLabel(text)) score += 8;
 			if (clickableForResult(element)) score += 5;
 			if (searchish) score += 4;
-			if (score <= 0) continue;
 			const key = lower(text).slice(0, 360);
 			if (seen.has(key)) continue;
 			seen.add(key);
@@ -1316,7 +1311,6 @@ globalThis.__onhandPageFunctions = {
 		return {
 			controls,
 			searchInput: input,
-			waitedMs: Math.max(0, Date.now() - startedAt),
 		};
 	};
 	const waitForResultNavigation = async (previousUrl, previousTitle) => {
@@ -1329,7 +1323,6 @@ globalThis.__onhandPageFunctions = {
 			if (lastUrl !== previousUrl || lastTitle !== previousTitle) {
 				return {
 					afterUrl: lastUrl,
-					afterTitle: lastTitle,
 					navigated: true,
 				};
 			}
@@ -1337,7 +1330,6 @@ globalThis.__onhandPageFunctions = {
 		}
 		return {
 			afterUrl: location.href,
-			afterTitle: document.title,
 			navigated: location.href !== previousUrl || document.title !== previousTitle,
 		};
 	};
@@ -1432,7 +1424,6 @@ globalThis.__onhandPageFunctions = {
 				selector: selectorFor(entry.element),
 				score: entry.score,
 			})),
-			waitedForSearchMs: shell.waitedMs,
 			results: [],
 			resultCount: 0,
 			url: location.href,
@@ -1472,7 +1463,6 @@ globalThis.__onhandPageFunctions = {
 				index: resultIndex,
 				title: target.title,
 				pageLabel: target.pageLabel,
-				beforeUrl,
 				...navigation,
 				dismissedSearchUi,
 			};
@@ -1520,12 +1510,8 @@ globalThis.__onhandPageFunctions = {
 		totalResultCount,
 		results,
 		openedResult,
-		waitedForSearchMs: shell.waitedMs,
 		url: location.href,
 		title: document.title,
-		beforeUrl,
-		beforeTitle,
-		elapsedMs: Date.now() - startedAt,
 	};
 },
 	clickElementInPage: async ({ selector }) => {

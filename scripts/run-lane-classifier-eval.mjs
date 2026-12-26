@@ -34,26 +34,6 @@ import { readFileSync } from "node:fs";
 // An unpacked copy loaded from another folder (a worktree) gets another id.
 const EXT_ID = process.env.ONHAND_EXTENSION_ID || "hpjpjeehgbloadhdidmecpijppodibim";
 
-function installChromeStub() {
-	globalThis.chrome = {
-		runtime: {
-			getURL: (path = "") => `chrome-extension://onhand-eval/${path}`,
-			getManifest: () => ({ version: "eval" }),
-		},
-		storage: {
-			local: {
-				data: {},
-				async get(defaults) {
-					return { ...defaults, ...this.data };
-				},
-				async set(values) {
-					Object.assign(this.data, values);
-				},
-			},
-		},
-	};
-}
-
 const CORPUS_FILE = new URL("../evals/intent-classifier/cases.json", import.meta.url);
 const flagValue = (name) => (process.argv.includes(name) ? String(process.argv[process.argv.indexOf(name) + 1] || "") : "");
 const SOURCE_FILTER = flagValue("--source");
@@ -127,7 +107,6 @@ function score(name, verdictsByCase) {
 		console.log("misses:");
 		for (const miss of misses) console.log(miss);
 	}
-	return { scored, correct };
 }
 
 async function classifyLive(test, prompt) {
@@ -220,7 +199,6 @@ async function classifyThroughBrowser(port, { provider = "", engine = "", model 
 	return { results, payloads };
 }
 
-installChromeStub();
 const { __browserRuntimeTest: test } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
 
 const regexResults = new Map(CORPUS.map(([prompt], index) => [index, regexVerdicts(test, prompt)]));
