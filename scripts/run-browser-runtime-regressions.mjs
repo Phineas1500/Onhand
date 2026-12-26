@@ -16132,6 +16132,26 @@ async function assertDeletedSessionArtifactsAreRemovedWithoutDeletingSharedSourc
 	assert.deepEqual(Object.keys(chrome.storage.local.data.onhandBrowserArtifacts), [], "last surviving references must release shared artifacts too");
 }
 
+// The runtimes of a test that sends usage events to a server that fails go on
+// trying again. After the test they would do that with the next tests' storage
+// and server, and send events that wait there.
+async function withoutTimersLeft(runTest) {
+	const { setTimeout } = globalThis;
+	const timers = [];
+	globalThis.setTimeout = (...args) => {
+		const timer = setTimeout(...args);
+		timers.push(timer);
+		return timer;
+	};
+	try {
+		await runTest();
+		for (let turn = 0; turn < 60; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+	} finally {
+		globalThis.setTimeout = setTimeout;
+		for (const timer of timers) clearTimeout(timer);
+	}
+}
+
 async function main() {
 	const voiceRuntime = await import("../packages/browser-extension/onhand-runtime.bundle.js");
 	sessionSaves.summarize = voiceRuntime.__browserRuntimeTest.summarizeSessionForTest;
@@ -16168,16 +16188,16 @@ async function main() {
 	await runTabWakeRegressions();
 	await runWelcomeOpenRegressions();
 	await runFeatureUsageRegressions({ installChromeStorageStub, createReplayHost });
-	await runDiagnosticsDeliveryRegressions({ installChromeStorageStub, createReplayHost });
+	await withoutTimersLeft(() => runDiagnosticsDeliveryRegressions({ installChromeStorageStub, createReplayHost }));
 	await runContextMenuRegressions();
 	await runSessionNotesRegressions({ installChromeStorageStub });
 	await runNoteTitleRegressions({ installChromeStorageStub });
 	await runHighlightMissRegressions({ installChromeStorageStub });
 	await runHighlightRefusalRegressions({ installChromeStorageStub });
-	await runSlowPdfRegressions({ installChromeStorageStub, createReplayHost, replaySmokeTab, waitForRuntimeCompletion });
+	await withoutTimersLeft(() => runSlowPdfRegressions({ installChromeStorageStub, createReplayHost, replaySmokeTab, waitForRuntimeCompletion }));
 	await runTurnLengthRegressions({ installChromeStorageStub });
 	await runModelCallTimingRegressions({ installChromeStorageStub });
-	await runLostConnectionRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
+	await withoutTimersLeft(() => runLostConnectionRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion }));
 	await runStalledTurnRegressions({ installChromeStorageStub });
 	await runStaleHighlightRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion, getStoredStore });
 	await runChangedPageRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion, getStoredStore });
