@@ -5,7 +5,7 @@ import { uploadLiveImage, uploadLiveText } from "./live-responses-files.js";
 import { createPanelPageCapture } from "./panel-page-capture.js";
 import { ONHAND_EXTENSION_RUNTIME_REVISION } from "./runtime-revision.js";
 import { createOnhandBrowserRuntime } from "./onhand-runtime.bundle.js";
-import { searchPdfCorpus } from "./pdf-corpus-search.bundle.js";
+import { forgetLinkedPdfText, searchPdfCorpus } from "./pdf-corpus-search.bundle.js";
 
 const SCREENSHOT_DELAY_MS = 150;
 const SCRIPT_EXECUTION_TIMEOUT_MS = 2500;
@@ -558,8 +558,24 @@ async function refuseStuckPendingTab(tabId, options = {}) {
 	if (tabIsStuckPending(await chrome.tabs.get(tabId).catch(() => null))) throw new Error(TAB_STILL_LOADING_MESSAGE);
 }
 
+function tabIsAsleep(tab) {
+	return Boolean(tab?.discarded) || tab?.status === "unloaded";
+}
+
+// Waits for the page of a tab that was already open. The browser loads a
+// sleeping tab only when it is shown: waiting for one in the background without
+// reloading it ran out the whole limit (15 s) and returned it still asleep.
+// Not in Firefox, where a reload can leave such a tab blank.
+async function waitForOpenTab(tab, timeoutMs) {
+	if (!IS_FIREFOX && tabIsAsleep(tab)) {
+		log("Reloading a discarded tab", tab.id);
+		await chrome.tabs.reload(tab.id);
+	}
+	return await waitForTabComplete(tab.id, timeoutMs);
+}
+
 async function wakeTabForPageCommand(tab) {
-	const unloaded = Boolean(tab?.discarded) || tab?.status === "unloaded";
+	const unloaded = tabIsAsleep(tab);
 	const stillOpening = tab?.status === "loading" && (Boolean(tab.pendingUrl) || !tab.url || tab.url === "about:blank");
 	if (!tab?.id || (!unloaded && !stillOpening) || (unloaded && !tab.url)) return tab;
 	// Already found waiting on its site: the command is refused, not waited for.
@@ -571,7 +587,9 @@ async function wakeTabForPageCommand(tab) {
 	return await waitForTabComplete(tab.id, TAB_WAKE_TIMEOUT_MS);
 }
 
-async function resolveTargetTab(args = {}) {
+// loadsTab: the command shows the tab or sends it to another address, which
+// loads it. A tab found by its title is then not woken first.
+async function resolveTargetTab(args = {}, { loadsTab = false } = {}) {
 	if (typeof args.tabId === "number") {
 		return await wakeTabForPageCommand(await chrome.tabs.get(args.tabId));
 	}
@@ -590,7 +608,12 @@ async function resolveTargetTab(args = {}) {
 		if (!matches.length) {
 			throw new Error(`No tab matched ${titleNeedle ? `title "${args.titleContains}"` : ""}${titleNeedle && urlNeedle ? " and " : ""}${urlNeedle ? `URL "${args.urlContains}"` : ""}`);
 		}
-		return matches.find((tab) => tab.active) || matches[0];
+		const match = matches.find((tab) => tab.active) || matches[0];
+		if (loadsTab || IS_FIREFOX) return match;
+		const tab = await wakeTabForPageCommand(match);
+		// Its site did not answer: the command is refused, not waited for again.
+		if (tabIsAsleep(match)) markTabStuckPending(tab);
+		return tab;
 	}
 
 	const [tab] = await chrome.tabs.query(
@@ -2589,12 +2612,12 @@ function normalizeClipboardSelectionText(value) {
 		.trim();
 }
 
+// Spaces and line breaks don't count: a long paragraph is read in pieces, and
+// Chinese or Japanese has no space where it is split.
 function googleDocsExportTextContainsSelection(content, selectionText) {
-	const normalizedSelection = normalizeClipboardSelectionText(selectionText).toLowerCase();
-	if (!normalizedSelection) return false;
-	const normalizedDocument = normalizeClipboardSelectionText(content?.text || content?.markdown || "").toLowerCase();
-	if (!normalizedDocument) return false;
-	return normalizedDocument.includes(normalizedSelection);
+	const bare = (value) => String(value ?? "").replace(/\s+/g, "").toLowerCase();
+	const selection = bare(selectionText);
+	return Boolean(selection) && bare(content?.text || content?.markdown).includes(selection);
 }
 
 function getGoogleDocsTextEventCopyExpression() {
@@ -5854,7 +5877,7 @@ const createPageToolkit = (options = {}) => {
 			style.id = styleId;
 			(document.head || document.documentElement).appendChild(style);
 		}
-		style.textContent = `
+		const css = `
 			${annotationFontFaces()}
 
 			/* Palette is scoped to Onhand nodes only so we never leak into the host page. */
@@ -6166,6 +6189,10 @@ const createPageToolkit = (options = {}) => {
 			  font-style: italic !important;
 			}
 		`;
+		// Each write makes the browser lay out the whole page again. A sheet that
+		// the page's security policy refused, or that a script emptied or switched
+		// off, still has its text.
+		if (style.textContent !== css || !style.sheet?.cssRules.length || style.sheet.disabled) style.textContent = css;
 		syncAnnotationThemeAttributes();
 	};
 
@@ -11758,6 +11785,7 @@ async function pruneNoteFrames(closedTabId = null) {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
 	pruneNoteFrames(tabId).catch(() => {});
+	forgetGoogleDocsTab(tabId);
 });
 
 // A page's own account of its notes has no words for a framed one; put them
@@ -11815,13 +11843,17 @@ async function executePageToolkitMethodViaScripting(tabId, methodName, args = []
 				return {
 					ok: false,
 					error: error?.message || String(error),
+					childFrames: window.length,
+					usesMathJax: Boolean(document.querySelector('script[src*="mathjax" i], mjx-container, .MathJax')),
 				};
 			}
 		},
 		[createPageToolkit.toString(), methodName, args, toolkitOptions, useToolkitFile],
 	);
 	if (!payload?.ok) {
-		throw new Error(payload?.error || `Page toolkit method failed: ${methodName}`);
+		throw Object.assign(new Error(payload?.error || `Page toolkit method failed: ${methodName}`), {
+			missed: isHighlightMiss(payload, methodName, args) ? [{ ...payload, frameId: 0 }] : [],
+		});
 	}
 	return payload.value;
 }
@@ -12695,6 +12727,8 @@ async function executePageToolkitMethodViaScriptingFrames(tabId, methodName, arg
 				return {
 					ok: false,
 					error: error?.message || String(error),
+					childFrames: window.length,
+					usesMathJax: Boolean(document.querySelector('script[src*="mathjax" i], mjx-container, .MathJax')),
 					url: location.href,
 					title: document.title,
 				};
@@ -12708,6 +12742,7 @@ async function executePageToolkitMethodViaScriptingFrames(tabId, methodName, arg
 			return {
 				...result,
 				frameId: entry?.frameId,
+				documentId: entry?.documentId,
 				frameUrl: frameUrlById.get(entry?.frameId) || result.url || "",
 				frameTitle: result.title || "",
 			};
@@ -12727,7 +12762,27 @@ async function executePageToolkitMethodViaScriptingFrames(tabId, methodName, arg
 		.map((payload) => payload.error)
 		.filter(Boolean)
 		.filter((message, index, all) => all.indexOf(message) === index);
-	throw new Error(errors.slice(0, 3).join("; ") || `No page toolkit frame could run ${methodName}`);
+	throw Object.assign(new Error(errors.slice(0, 3).join("; ") || `No page toolkit frame could run ${methodName}`), {
+		missed: payloads.filter((payload) => isHighlightMiss(payload, methodName, args)),
+	});
+}
+
+// The page went through its text for a quote and does not hold it. A quote that
+// is there but hidden, or a page around a PDF, gives another message. How far
+// MathJax is with a page can only be seen from the page's own scripts, where the
+// last of the routes looks.
+function isHighlightMiss(answer, methodName, args) {
+	return methodName === "highlightText" && args[1]?.searchOnce === true && answer?.error === `No visible text matched: ${args[0]}` && !answer.usesMathJax;
+}
+
+// Whether the frames that missed a quote are all the frames the tab has now. One
+// that failed, gave no answer or came in the meantime may still hold it. The
+// browser's list leaves out frames at a blob: address, so the number of frames
+// the pages themselves have must agree too.
+async function everyFrameMissed(tabId, missed = []) {
+	if (!missed.length || missed.length !== missed.reduce((count, miss) => count + miss.childFrames, 1)) return false;
+	const frames = await getAllFramesForTab(tabId).catch(() => []);
+	return frames.length > 0 && frames.every((frame) => missed.some((miss) => miss.frameId === frame.frameId && (!miss.documentId || miss.documentId === frame.documentId)));
 }
 
 async function executePageToolkitMethodViaGenericWebFrame(tabId, methodName, args = [], toolkitOptions = {}) {
@@ -13171,6 +13226,10 @@ async function runPageToolkitMethod(tabId, methodName, ...args) {
 			throw scriptError;
 		}
 		if (shouldTryGenericWebFramePageToolkit(methodName)) {
+			// The routes below search the same text again: a quote that is
+			// nowhere in the tab was looked for five times. Once every frame
+			// has said that it does not hold it, that is the answer.
+			if (await everyFrameMissed(tabId, scriptError?.missed)) throw scriptError;
 			try {
 				return await withOperationTimeout(
 					executePageToolkitMethodViaScriptingFrames(tabId, methodName, args, toolkitOptions),
@@ -13178,6 +13237,7 @@ async function runPageToolkitMethod(tabId, methodName, ...args) {
 					`Page toolkit web-frame scripting timed out: ${methodName}`,
 				);
 			} catch (scriptingFrameError) {
+				if (await everyFrameMissed(tabId, scriptingFrameError?.missed)) throw scriptError;
 				try {
 					return await withOperationTimeout(
 						executePageToolkitMethodViaGenericWebFrame(tabId, methodName, args, toolkitOptions),
@@ -13800,7 +13860,7 @@ async function navigateBrowser(args = {}) {
 				args.active !== false
 					? await focusTab(existingTab.id)
 					: waitForLoad && existingTab.status !== "complete"
-						? await waitForTabComplete(existingTab.id, timeoutMs)
+						? await waitForOpenTab(existingTab, timeoutMs)
 						: existingTab;
 			return {
 				tab,
@@ -13840,7 +13900,7 @@ async function navigateBrowser(args = {}) {
 		};
 	}
 
-	const targetTab = await resolveTargetTab(args);
+	const targetTab = await resolveTargetTab(args, { loadsTab: true });
 	const commits = watchMainFrameCommits();
 	let finalTab;
 	try {
@@ -14345,6 +14405,8 @@ async function openPdfInOnhandViewer(args = {}) {
 		let viewerTab;
 		let created = false;
 		if (existing && isOwnExtensionPdfViewerUrl(existing.url)) {
+			// Woken, the viewer asks for the file again.
+			if (!IS_FIREFOX && tabIsAsleep(existing)) grantOnhandPdfViewerCredentialedSource(existing.id, pdfUrl);
 			viewerTab = args.active === false ? existing : await focusTab(existing.id);
 		} else if (ownsSourceTab) {
 			grantOnhandPdfViewerCredentialedSource(sourceTab.id, pdfUrl);
@@ -14361,7 +14423,11 @@ async function openPdfInOnhandViewer(args = {}) {
 			viewerTab = await chrome.tabs.update(viewerTab.id, { url: viewerUrl });
 			created = true;
 		}
-		const loadedTab = waitForLoad ? await waitForTabComplete(viewerTab.id, timeoutMs, created ? viewerTabWait : {}) : await chrome.tabs.get(viewerTab.id);
+		const loadedTab = !waitForLoad
+			? await chrome.tabs.get(viewerTab.id)
+			: created
+				? await waitForTabComplete(viewerTab.id, timeoutMs, viewerTabWait)
+				: await waitForOpenTab(viewerTab, timeoutMs);
 		const viewerReady = waitForLoad && isOwnExtensionPdfViewerUrl(loadedTab?.url) ? await safeWaitForOnhandPdfViewerReady(loadedTab.id, timeoutMs, pdfUrl, args.pdfWait) : null;
 		if (created && viewerReady?.ok === false && /failed to load the pdf/i.test(String(viewerReady.error || ""))) {
 			// The file is not a PDF Onhand can read: don't leave a tab that
@@ -14579,35 +14645,119 @@ async function openPdfInOnhandViewer(args = {}) {
 	};
 }
 
-async function highlightGoogleDocsViaPdfViewer(sourceTab, args = {}) {
-	const pdfUrl = buildGoogleDocsPdfExportUrl(sourceTab?.url);
-	if (!pdfUrl) throw new Error("Could not build a Google Docs PDF export URL for this document.");
-	const handoff = await openPdfInOnhandViewer({
+// The viewers each answer opened for the Google Docs it marks. Each mark used
+// to export its document again and open one more tab. Kept in memory, without
+// anything of the document: tab numbers and a digest of its text. An answer
+// uses its own viewers only, as the document may have changed since another's.
+// The last four are kept, because chat apps make their calls side by side.
+const googleDocsAnswers = new Map();
+
+// answerId comes with a chat app's call; Onhand's own answer is named in pageMove.
+const googleDocsAnswerId = (args) => String(args.answerId || args.pageMove?.turn || "");
+
+function googleDocsAnswerFor(args = {}) {
+	const id = googleDocsAnswerId(args);
+	if (googleDocsAnswers.has(id)) return googleDocsAnswers.get(id);
+	const answer = { broughtViewerToFront: false, viewers: new Map(), markTabs: new Map() };
+	if (id) googleDocsAnswers.set(id, answer);
+	if (googleDocsAnswers.size > 4) googleDocsAnswers.delete(googleDocsAnswers.keys().next().value);
+	return answer;
+}
+
+async function openGoogleDocsViewer(sourceTab, pdfUrl, answer, args) {
+	const textDigest = googleDocsTextDigests.get(sourceTab.id);
+	const opening = openPdfInOnhandViewer({
 		...args,
 		tabId: sourceTab.id,
 		pdfUrl,
 		newTab: true,
 		waitForLoad: true,
-		active: args.active,
+		// An answer brings one viewer to the front. Another one (for a second
+		// document, or because the reader closed the first or is writing in the
+		// document) opens behind the tab they are on.
+		active: answer.broughtViewerToFront ? false : args.active,
+	}).then((handoff) => {
+		if (typeof handoff?.tab?.id !== "number") throw new Error("Could not open the Google Doc in Onhand's PDF viewer.");
+		return { tabId: handoff.tab.id, ready: handoff.viewerReady?.ok === true, textDigest };
 	});
-	const viewerTabId = handoff?.tab?.id;
-	if (typeof viewerTabId !== "number") {
-		throw new Error("Could not open the Google Doc in Onhand's PDF viewer.");
+	answer.broughtViewerToFront = true;
+	// Kept while it opens, so that a mark that stopped waiting for a slow export
+	// leaves it to the next one.
+	answer.viewers.set(pdfUrl, opening);
+	const viewer = await opening.catch(() => null);
+	if (!viewer?.ready) {
+		answer.viewers.delete(pdfUrl);
+		// One that only shows an error does not count, unless the reader closed it.
+		if (viewer && (await chrome.tabs.get(viewer.tabId).catch(() => null))) answer.broughtViewerToFront = false;
 	}
-	const annotation = await runPageToolkitMethod(viewerTabId, "highlightText", args.text, {
-		occurrence: args.occurrence,
-		clearExisting: args.clearExisting,
-		scrollIntoView: args.scrollIntoView,
-		exactOnly: args.exactOnly,
-		allowApproximate: args.allowApproximate,
-		reuseExisting: args.reuseExisting,
-		pdfAnchor: args.pdfAnchor,
-	});
-	const viewerTab = await chrome.tabs.get(viewerTabId);
+	return await opening;
+}
+
+// The viewer this answer opened for the document, or null if it is gone.
+async function openedGoogleDocsViewer(pdfUrl, answer) {
+	const viewer = await answer.viewers.get(pdfUrl)?.catch(() => null);
+	if (!viewer) return null;
+	const tab = await chrome.tabs.get(viewer.tabId).then(wakeTabForPageCommand).catch(() => null);
+	if (!pdfTabMatchesSource(tab, pdfUrl)) return null;
+	return (await safeWaitForOnhandPdfViewerReady(viewer.tabId, 15000, pdfUrl)).ok ? viewer : null;
+}
+
+async function highlightGoogleDocsViaPdfViewer(sourceTab, args = {}) {
+	const pdfUrl = buildGoogleDocsPdfExportUrl(sourceTab?.url);
+	if (!pdfUrl) throw new Error("Could not build a Google Docs PDF export URL for this document.");
+	const answer = googleDocsAnswerFor(args);
+	const opened = answer.viewers.has(pdfUrl) && (await openedGoogleDocsViewer(pdfUrl, answer));
+	let viewer = opened || (await openGoogleDocsViewer(sourceTab, pdfUrl, answer, args));
+	const place = (options = {}) =>
+		runPageToolkitMethod(viewer.tabId, "highlightText", args.text, {
+			occurrence: args.occurrence,
+			// The viewer holds this answer's marks only: asked to clear, it would lose them.
+			clearExisting: false,
+			scrollIntoView: args.scrollIntoView,
+			exactOnly: args.exactOnly,
+			allowApproximate: args.allowApproximate,
+			reuseExisting: args.reuseExisting,
+			pdfAnchor: args.pdfAnchor,
+			...pageMoveForTab(args.pageMove, { id: viewer.tabId }),
+			...options,
+		});
+	let annotation;
+	if (opened) {
+		// The passage may have been written since this viewer's export. That is
+		// looked up before a near match is taken or a miss is reported.
+		annotation = await place({ exactOnly: true }).catch(async (error) => {
+			if (!/No (?:visible|readable) text matched/i.test(String(error?.message || error))) throw error;
+			if (await googleDocsTextChangedSince(sourceTab, opened)) viewer = await openGoogleDocsViewer(sourceTab, pdfUrl, answer, args);
+			return await place();
+		});
+	} else {
+		annotation = await place();
+	}
+	if (annotation?.annotationId) answer.markTabs.set(annotation.annotationId, viewer.tabId);
+	const viewerTab = await chrome.tabs.get(viewer.tabId);
 	return {
 		tab: simplifyTab(viewerTab),
 		annotation,
 	};
+}
+
+// Nothing about a document is kept longer than its tab.
+function forgetGoogleDocsTab(tabId) {
+	googleDocsTextDigests.delete(tabId);
+	for (const { viewers } of googleDocsAnswers.values()) {
+		for (const [pdfUrl, opening] of viewers) {
+			opening.then((viewer) => viewer.tabId === tabId && viewers.get(pdfUrl) === opening && viewers.delete(pdfUrl), () => {});
+		}
+	}
+}
+
+// A note for a mark in a Google Doc goes where the mark is: to the viewer. Its
+// own answer is asked first: two viewers can give marks of one moment one id.
+async function googleDocsMarkTab(tab, args) {
+	const id = args.annotationId.trim();
+	const answers = [googleDocsAnswers.get(googleDocsAnswerId(args)), ...googleDocsAnswers.values()];
+	const viewerTabId = isGoogleDocsDocumentUrl(tab?.url) && answers.find((answer) => answer?.markTabs.has(id))?.markTabs.get(id);
+	return (viewerTabId && (await chrome.tabs.get(viewerTabId).catch(() => null))) || tab;
 }
 
 async function getCookiesForTab(tabId) {
@@ -15202,16 +15352,38 @@ function googleDocsTextExportUnsupportedPayload(tab, reason, exportUrl = "") {
 	};
 }
 
-function googleDocsTextExportPayloadFromText(tab, text, exportUrl, maxChars = 20000) {
+// A document's paragraphs in order: the blocks that startBlock counts. Text
+// pasted without breaks can be one paragraph longer than a read shows, so such
+// a paragraph is split: after a space or a Chinese or Japanese sentence mark,
+// and between any two characters if it has neither.
+function googleDocsExportParagraphs(text) {
+	const paragraphs = [];
+	for (const line of normalizeGoogleDocsExportText(text).split("\n")) {
+		let rest = line.trim();
+		while (rest.length > 4000) {
+			const head = rest.slice(0, 4000).replace(/[\uD800-\uDBFF]$/, "");
+			const end = head.search(/[\s。！？][^\s。！？]*$/) + 1 || head.length;
+			paragraphs.push(rest.slice(0, end).trimEnd());
+			rest = rest.slice(end).trimStart();
+		}
+		if (rest) paragraphs.push(rest);
+	}
+	return paragraphs;
+}
+
+function googleDocsTextExportPayloadFromText(tab, text, exportUrl, maxChars = 20000, startBlock = 0) {
 	const limit = Math.max(1000, Math.min(50000, Number(maxChars || 20000) || 20000));
-	const normalized = normalizeGoogleDocsExportText(text);
-	const truncatedText = normalized.length > limit ? `${normalized.slice(0, Math.max(0, limit - 1))}…` : normalized;
+	const first = Math.max(0, Math.min(100000, Math.floor(Number(startBlock) || 0)));
+	const paragraphs = googleDocsExportParagraphs(text);
 	const blocks = [];
 	let usedChars = 0;
-	for (const paragraph of truncatedText.split(/\n{2,}|\n/g).map((part) => part.trim()).filter(Boolean)) {
+	let lastWasCut = false;
+	for (const paragraph of paragraphs.slice(first)) {
 		if (usedChars >= limit || blocks.length >= 120) break;
-		const remaining = limit - usedChars;
-		const output = paragraph.length > remaining ? `${paragraph.slice(0, Math.max(0, remaining - 1))}…` : paragraph;
+		// The first one is given whole: reading on would skip the rest of it.
+		const remaining = blocks.length ? limit - usedChars : Infinity;
+		lastWasCut = paragraph.length > remaining;
+		const output = lastWasCut ? `${paragraph.slice(0, Math.max(0, remaining - 1))}…` : paragraph;
 		blocks.push({
 			tag: "p",
 			selector: "google-docs-export",
@@ -15220,6 +15392,7 @@ function googleDocsTextExportPayloadFromText(tab, text, exportUrl, maxChars = 20
 		usedChars += output.length + 2;
 	}
 	const markdown = blocks.map((block) => block.text).join("\n\n");
+	const emptyText = first > 0 ? "" : "Google Docs export returned no document body text.";
 	return {
 		surface: "google-docs",
 		source: "google-docs-export",
@@ -15229,10 +15402,13 @@ function googleDocsTextExportPayloadFromText(tab, text, exportUrl, maxChars = 20
 		root: "google-docs-export",
 		blockCount: blocks.length,
 		charCount: markdown.length,
-		truncated: normalized.length > limit,
+		truncated: lastWasCut || first + blocks.length < paragraphs.length,
+		pagingSupported: true,
+		startBlock: first,
+		totalBlocks: paragraphs.length,
 		blocks,
-		markdown: markdown || "Google Docs export returned no document body text.",
-		text: markdown || "Google Docs export returned no document body text.",
+		markdown: markdown || emptyText,
+		text: markdown || emptyText,
 	};
 }
 
@@ -15345,6 +15521,24 @@ function googleDocsViewportHeadingsPayloadFromExport(tab, content, options = {})
 	};
 }
 
+// A digest of the text each document's tab gave when it was last read.
+const googleDocsTextDigests = new Map();
+
+async function noteGoogleDocsTextDigest(tabId, text) {
+	const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+	googleDocsTextDigests.set(tabId, Array.from(new Uint8Array(digest)).join(","));
+}
+
+async function googleDocsTextChangedSince(tab, viewer) {
+	// A quote that misses is tried in other wordings right after. One look at
+	// the text serves them all, unless the document was read again since.
+	if (Date.now() - (viewer.textCheckedAt || 0) < 5000 && googleDocsTextDigests.get(tab.id) === viewer.textDigest) return false;
+	const content = await extractGoogleDocsTextExportForTab(tab);
+	if (content?.unsupported) return false;
+	viewer.textCheckedAt = Date.now();
+	return googleDocsTextDigests.get(tab.id) !== viewer.textDigest;
+}
+
 async function extractGoogleDocsTextExportForTab(tab, options = {}) {
 	if (!isGoogleDocsDocumentUrl(tab?.url)) return null;
 	const exportUrl = buildGoogleDocsTextExportUrl(tab.url);
@@ -15360,10 +15554,11 @@ async function extractGoogleDocsTextExportForTab(tab, options = {}) {
 		}
 		const contentType = String(response.headers?.get?.("content-type") || "");
 		const text = await response.text();
+		await noteGoogleDocsTextDigest(tab.id, text);
 		if (/text\/html/i.test(contentType) || /^\s*<!doctype html/i.test(text) || /^\s*<html[\s>]/i.test(text)) {
 			return googleDocsTextExportUnsupportedPayload(tab, "Google Docs returned an HTML page instead of document text.", exportUrl);
 		}
-		return googleDocsTextExportPayloadFromText(tab, text, exportUrl, options.maxChars);
+		return googleDocsTextExportPayloadFromText(tab, text, exportUrl, options.maxChars, options.startBlock);
 	} catch (error) {
 		return googleDocsTextExportUnsupportedPayload(tab, `Could not export this Google Doc as text: ${error?.message || String(error)}`, exportUrl);
 	}
@@ -17242,6 +17437,7 @@ async function handleCommandInner(name, args = {}) {
 				maxMatchesPerSlot: args.maxMatchesPerSlot,
 				concurrency: args.concurrency,
 				overallTimeoutMs: Math.max(100, remainingOverallMs()),
+				privateWindow: tab.incognito === true,
 			});
 			if (!corpus.readableSourceCount && corpus.failures?.length) {
 				console.warn("Onhand linked-PDF corpus search could not read any sources", corpus.failures.slice(0, 4));
@@ -17253,7 +17449,7 @@ async function handleCommandInner(name, args = {}) {
 			};
 		}
 		case "activate_tab": {
-			const tab = await resolveTargetTab(args);
+			const tab = await resolveTargetTab(args, { loadsTab: true });
 			const focusedTab = await focusTab(tab.id);
 			return {
 				tab: simplifyTab(focusedTab),
@@ -17414,12 +17610,16 @@ async function handleCommandInner(name, args = {}) {
 				try {
 					const read = pageFunctionCall(extractReadableContentInPage, { maxChars: args.maxChars, query: args.query, startBlock: args.startBlock });
 					content =
-						(await extractGoogleDocsTextExportForTab(tab, { maxChars: args.maxChars })) ||
+						(await extractGoogleDocsTextExportForTab(tab, { maxChars: args.maxChars, startBlock: args.startBlock })) ||
 						(await evaluateInTab(tab.id, read.expression, read.options));
-					content = await maybeGetDebuggerFrameReadableContent(tab, content, {
-						maxChars: args.maxChars,
-						query: args.query,
-					});
+					// The end of a document can be a few words, or nothing. A search of
+					// the tab's frames for more would bring back its first part.
+					if (!(content?.source === "google-docs-export" && content.startBlock > 0)) {
+						content = await maybeGetDebuggerFrameReadableContent(tab, content, {
+							maxChars: args.maxChars,
+							query: args.query,
+						});
+					}
 				} catch (error) {
 					if (isUnreadableTabError(tab, error)) content = unsupportedTabPayload(tab, error);
 					else throw error;
@@ -17488,6 +17688,7 @@ async function handleCommandInner(name, args = {}) {
 					exactOnly: args.exactOnly,
 					allowApproximate: args.allowApproximate,
 					reuseExisting: args.reuseExisting,
+					searchOnce: args.searchOnce,
 					pdfAnchor: args.pdfAnchor,
 					anchor: args.anchor,
 					...pageMoveForTab(args.pageMove, tab),
@@ -17509,7 +17710,7 @@ async function handleCommandInner(name, args = {}) {
 			if (typeof args.note !== "string" || !args.note.trim()) {
 				throw new Error("show_note requires a non-empty 'note'");
 			}
-			const tab = await resolveTargetTab(args);
+			const tab = await googleDocsMarkTab(await resolveTargetTab(args), args);
 			return await withTabCommand(tab.id, async () => {
 				// framed: the note may quote another tab (an outside app wrote it),
 				// so its title and text must not be readable by this page. They go
@@ -18683,7 +18884,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 			} catch (error) {
 				tabCaptureError = error?.message || String(error);
 			}
-			const { state: runtimeState, historyRevision, historyUnchanged } = await runtime.getSidebarState({
+			const { state: runtimeState, historyRevision, historyUnchanged, lastMessage } = await runtime.getSidebarState({
 				knownHistoryRevision: typeof message.knownHistoryRevision === "string" ? message.knownHistoryRevision : undefined,
 				activeUrl: resolvedTab?.url || "",
 			});
@@ -18732,6 +18933,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 				state,
 				historyRevision,
 				historyUnchanged,
+				lastMessage,
 			});
 			return;
 		}
@@ -18965,6 +19167,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 				targetWindowId: typeof message.windowId === "number" ? message.windowId : undefined,
 			});
 			await chrome.storage.local.remove(`onhandLiveTranscript:${response.deletedSessionId}`);
+			forgetLinkedPdfText();
 			sendResponse({
 				ok: true,
 				deletedSessionId: response.deletedSessionId,

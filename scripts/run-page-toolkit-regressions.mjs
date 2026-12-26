@@ -5,6 +5,7 @@ import { join } from "node:path";
 import vm from "node:vm";
 import { JSDOM } from "jsdom";
 import { scholarPdfHtml } from "./serve-browser-runtime-fixture.mjs";
+import { runGoogleDocsMarkRegressions } from "./lib/google-docs-mark-regressions.mjs";
 
 const PROJECT_ROOT = process.cwd();
 const GOOGLE_DOCS_FIXTURE_ID = "onhand-fixture-doc-id";
@@ -360,7 +361,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	const attachRefused = () => new Error("Cannot attach to this target.");
 
 	// 1. The toolkit's own call. Evaluated text is refused in Chrome's stand-in and works in Firefox's.
-	const scriptingDeclarations = await Promise.all(["pageToolkitMethodLoadsFromFile", "executePageToolkitMethodViaScripting", "injectPageToolkitFactoryFile"].map(loadBackgroundFunction));
+	const scriptingDeclarations = await Promise.all(["pageToolkitMethodLoadsFromFile", "executePageToolkitMethodViaScripting", "isHighlightMiss", "injectPageToolkitFactoryFile"].map(loadBackgroundFunction));
 	const makeScripting = ({ firefox = false, fileLoads = true } = {}) => {
 		const seen = { files: [], evaluated: 0 };
 		const page = {};
@@ -378,6 +379,8 @@ async function assertPageStepsRunWithoutTheDebugger() {
 			async (tabId, func, args) => {
 				const realEval = globalThis.eval;
 				globalThis.__onhandPageToolkitFactory = page.factory;
+				globalThis.window = { length: 0 };
+				globalThis.document = { querySelector: () => null };
 				globalThis.eval = () => {
 					seen.evaluated += 1;
 					if (!firefox) throw new EvalError(evalRefused);
@@ -387,6 +390,8 @@ async function assertPageStepsRunWithoutTheDebugger() {
 					return await func(...args);
 				} finally {
 					globalThis.eval = realEval;
+					delete globalThis.window;
+					delete globalThis.document;
 					delete globalThis.__onhandPageToolkitFactory;
 				}
 			},
@@ -565,7 +570,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	const toolkitDeclarations = await Promise.all(
 		["shouldTryGenericWebFramePageToolkit", "shouldAggregateGenericWebFramePageToolkit", "frameOrContextLooksLikeGenericWebFrame", "lookForMarksInTabFrames", "isDebuggerUnavailableError", "isRestrictedScriptingError", "pageToolkitMethodLoadsFromFile", "withoutInjectedScriptStack", "runPageToolkitMethod"].map(loadBackgroundFunction),
 	);
-	const makeToolkit = ({ scripting, fromFile, frames, debuggerFrames, debuggerRoute, tabFrames = [], marksInFrames, hasDebugger = true, firefox = false }) => {
+	const makeToolkit = ({ scripting, fromFile, frames, debuggerFrames, debuggerRoute, tabFrames = [], marksInFrames, hasDebugger = true, firefox = false, more = {}, moreDeclarations = [] }) => {
 		const calls = [];
 		const settle = async (outcome) => {
 			const value = typeof outcome === "function" ? outcome() : outcome;
@@ -642,8 +647,9 @@ async function assertPageStepsRunWithoutTheDebugger() {
 			isUnreadableTabError: () => false,
 			isOwnExtensionPdfViewerUrl: () => false,
 			createPageToolkit: () => ({}),
+			...more,
 		};
-		const run = new Function("deps", `with (deps) {\n${gestureMethods}\n${genericMethods}\n${toolkitDeclarations.join("\n")}\nreturn runPageToolkitMethod;\n}`)(deps);
+		const run = new Function("deps", `with (deps) {\n${gestureMethods}\n${genericMethods}\n${[...toolkitDeclarations, ...moreDeclarations].join("\n")}\nreturn runPageToolkitMethod;\n}`)(deps);
 		return { run, calls };
 	};
 
@@ -708,6 +714,86 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	assert.equal(trim("TypeError: x is not a function\n\tat run (<anonymous>:1:1)").message, "TypeError: x is not a function", "another kind of error keeps its name");
 	assert.equal(trim("Error: \n    at <anonymous>:1:1"), "Error: \n    at <anonymous>:1:1", "nothing is made of an empty message");
 	assert.equal(trim(null), null);
+
+	// A quote that is nowhere in the tab. The page, all its frames and three
+	// debugger routes used to search the same text for it, one after the other.
+	// Each frame here runs the script Onhand puts into it, on a page of its own,
+	// and the quote comes in as the answer sends it: as a highlight_text command.
+	const QUOTE = "the rate doubles every ten degrees";
+	const missDeclarations = await Promise.all(
+		["executePageToolkitMethodViaScripting", "executePageToolkitMethodViaScriptingFrames", "isHighlightMiss", "everyFrameMissed", "pickBestPageToolkitFramePayload", "annotatePageToolkitFrameValue"].map(loadBackgroundFunction),
+	);
+	const commandDeclarations = await Promise.all(["handleCommandInner", "runPdfViewerToolkitMethod"].map(loadBackgroundFunction));
+	const lookFor = async ({ frames, tabFrames = frames, method = "highlightText", searchOnce = true }) => {
+		const inFrame = async (frame, func, args) => {
+			toolkit.calls.push(`frame ${frame.frameId}`);
+			const answer = async (text) => {
+				if (frame.holds) return { matchedText: text };
+				throw new Error(frame.says || `No visible text matched: ${text}`);
+			};
+			const script = new Function("globalThis", "window", "document", "location", `return (${func});`)(
+				{ __onhandPageToolkitFactory: () => ({ highlightText: answer, showNote: answer }) },
+				{ length: frame.childFrames || 0 },
+				{ title: "", querySelector: (selector) => (frame.has && selector.includes(frame.has) ? {} : null) },
+				{ href: "https://course.example.test/week-1" },
+			);
+			return await script(...args);
+		};
+		const toolkit = makeToolkit({
+			tabFrames,
+			debuggerFrames: new Error("not found by the debugger"),
+			debuggerRoute: { matchedText: "found by the debugger" },
+			moreDeclarations: missDeclarations,
+			more: {
+				injectPageToolkitFactoryFile: async () => true,
+				ensurePageToolkitFactoryFileInFrames: async () => {},
+				pageToolkitFramePayloadLooksLikeReaderSearchUi: () => false,
+				executeScriptInTab: async (tabId, func, args) => await inFrame(frames[0], func, args),
+				executeScriptInAllFrames: async (tabId, func, args) =>
+					await Promise.all(frames.filter((frame) => !frame.silent).map(async (frame) => ({ frameId: frame.frameId, documentId: frame.documentId, result: await inFrame(frame, func, args) }))),
+			},
+		});
+		const command = new Function("deps", `with (deps) {\n${commandDeclarations.join("\n")}\nreturn handleCommandInner;\n}`)({
+			resolveTargetTab: async () => ({ id: 7, url: "https://course.example.test/week-1" }),
+			withTabCommand: async (tabId, steps) => await steps(),
+			isGoogleDocsDocumentUrl: () => false,
+			isLikelyPdfResourceUrl: () => false,
+			pageMoveForTab: () => ({}),
+			waitForRestOfPage: async () => false,
+			simplifyTab: (tab) => tab,
+			runPageToolkitMethod: toolkit.run,
+		});
+		const asked = method === "highlightText" ? command("highlight_text", { text: QUOTE, searchOnce }).then(({ annotation }) => annotation) : toolkit.run(7, method, QUOTE, { searchOnce });
+		const result = await asked.then((value) => value.matchedText, (error) => error.message);
+		return { result, calls: toolkit.calls };
+	};
+	const alone = { frameId: 0, documentId: "A" };
+	const top = { ...alone, childFrames: 1 };
+	const ad = { frameId: 5, documentId: "B" };
+	const MISS = `No visible text matched: ${QUOTE}`;
+	assert.deepEqual(await lookFor({ frames: [alone] }), { result: MISS, calls: ["frame 0"] }, "a page with no other frame is searched once");
+	assert.deepEqual(await lookFor({ frames: [top, ad] }), { result: MISS, calls: ["frame 0", "frame 0", "frame 5"] }, "and with frames, once more with them");
+	assert.deepEqual(await lookFor({ frames: [top, { ...ad, holds: true }] }), { result: QUOTE, calls: ["frame 0", "frame 0", "frame 5"] }, "a quote in a frame is found there");
+	assert.deepEqual(await lookFor({ frames: [top, { ...ad, holds: true }], tabFrames: [top] }), { result: QUOTE, calls: ["frame 0", "frame 0", "frame 5"] }, "and in a frame the browser does not list");
+	// Whatever is not a clear "no" from every frame of the tab goes on to the debugger, as before.
+	for (const [why, tab] of Object.entries({
+		"a frame that gave no answer": { frames: [top, { ...ad, silent: true }] },
+		"a frame where the search failed": { frames: [top, { ...ad, says: "Cannot read properties of null" }] },
+		"a frame added since": { frames: [alone], tabFrames: [alone, ad] },
+		"a frame the browser does not list, and that gave no answer": { frames: [top, { ...ad, silent: true }], tabFrames: [top] },
+		"a frame that has moved on to another page": { frames: [top, ad], tabFrames: [top, { ...ad, documentId: "C" }] },
+		"no list of frames": { frames: [alone], tabFrames: [] },
+		"a quote that is there but hidden": { frames: [{ ...alone, says: "That text is on the page but hidden (in a collapsed or inactive section), so it cannot be highlighted." }] },
+		"a page around a PDF": { frames: [{ ...alone, says: `${MISS}\nThis page shows a PDF in an embedded viewer that Onhand cannot mark in place.` }] },
+		"MathJax on the page": { frames: [{ ...alone, has: "mjx-container" }] },
+		"MathJax in a frame": { frames: [top, { ...ad, has: "mathjax" }] },
+		"another command": { frames: [alone], method: "showNote" },
+		"a mark being put back": { frames: [alone], searchOnce: false },
+	})) {
+		const { result, calls } = await lookFor(tab);
+		assert.equal(result, "found by the debugger", why);
+		assert.deepEqual(calls.slice(-2), ["debugger, a frame", "debugger"], why);
+	}
 
 	// A click by its text: through the debugger where it attaches, from the prebuilt file where it does not.
 	const refusedText = () => new Error(evalRefused);
@@ -3055,14 +3141,16 @@ async function loadGoogleDocsBackgroundExportHelpers(fetchImpl) {
 		"buildGoogleDocsTextExportUrl",
 		"buildGoogleDocsPdfExportUrl",
 		"googleDocsTextExportUnsupportedPayload",
+		"googleDocsExportParagraphs",
 		"googleDocsTextExportPayloadFromText",
 		"googleDocsCaptureStatePayload",
 		"googleDocsVisibleTextPayloadFromExport",
 		"googleDocsViewportHeadingsPayloadFromExport",
 		"extractGoogleDocsTextExportForTab",
+		"noteGoogleDocsTextDigest",
 	];
 	const declarations = await Promise.all(functionNames.map((functionName) => loadBackgroundFunction(functionName)));
-	return new Function("fetch", `${declarations.join("\n")}\nreturn { ${functionNames.join(", ")} };`)(fetchImpl);
+	return new Function("fetch", `const googleDocsTextDigests = new Map();\n${declarations.join("\n")}\nreturn { ${functionNames.join(", ")} };`)(fetchImpl);
 }
 
 async function assertGoogleDocsBackgroundExportReadsText() {
@@ -4170,6 +4258,49 @@ async function assertFuzzyMatchingWorksOutsideLatinScript() {
 	assert.equal(afterEmoji.matchedText, "for readers: the café’s naïve résumé policy", "a match after an emoji covers exactly its own words");
 	dom.window.close();
 	console.log("Fuzzy matching outside Latin script and positions after an emoji passed");
+}
+
+// The browser lays out the whole page again after each write of a style sheet,
+// and every mark, found or not, used to write Onhand's again.
+async function assertMarksWriteTheirStyleSheetOnlyWhereItIsNotWhole() {
+	const words = ["one", "two", "three", "four", "five", "six", "seven", "eight"];
+	const { dom, toolkit } = await createToolkit(`<!doctype html><html><head></head><body>${words.map((word) => `<p>This is passage ${word} of the page.</p>`).join("")}</body></html>`);
+	const { document, HTMLStyleElement, Node } = dom.window;
+	const { get, set } = Object.getOwnPropertyDescriptor(Node.prototype, "textContent");
+	let writes = 0;
+	Object.defineProperty(HTMLStyleElement.prototype, "textContent", { configurable: true, get, set(value) { writes += 1; set.call(this, value); } });
+	const sheet = () => document.getElementById("onhand-browser-annotation-style");
+	const mark = async (toolkitNow = toolkit) => {
+		writes = 0;
+		await toolkitNow.highlightText(`This is passage ${words.shift()} of the page.`);
+		return writes;
+	};
+	assert.equal(await mark(), 1, "the first mark brings the sheet");
+	const whole = { text: sheet().textContent, rules: sheet().sheet.cssRules.length };
+	assert.ok(whole.rules > 20);
+	assert.equal(await mark(), 0, "the next one finds it there");
+	await assert.rejects(() => toolkit.highlightText("Words that the page does not hold."), /No visible text matched/);
+	assert.equal(writes, 0, "and so does a quote that is not on the page");
+
+	// Whatever else happened to the sheet, the next mark puts it right.
+	for (const [what, change] of Object.entries({
+		"taken out of the page": () => sheet().remove(),
+		"emptied": () => set.call(sheet(), ""),
+		"with other text, as from an older version of the extension": () => set.call(sheet(), whole.text.replace(/!important/g, "")),
+		"with its rules taken out one by one, its text still there": () => { while (sheet().sheet.cssRules.length) sheet().sheet.deleteRule(0); },
+		"switched off": () => { sheet().sheet.disabled = true; },
+	})) {
+		change();
+		assert.equal(await mark(), 1, what);
+		assert.deepEqual({ text: sheet().textContent, rules: sheet().sheet.cssRules.length }, whole, what);
+	}
+
+	// The theme is an attribute of each mark, not part of the sheet.
+	const factory = dom.window.eval(`(${await loadPageToolkitFactory()})`);
+	assert.equal(await mark(factory({ theme: "dark" })), 0);
+	assert.deepEqual(Array.from(document.querySelectorAll('[data-onhand-highlight-kind="inline"]'), (element) => element.getAttribute("data-onhand-theme")), Array(8).fill("dark"));
+	dom.window.close();
+	console.log("Marks write their style sheet only where it is not whole passed");
 }
 
 async function createToolkit(html, toolkitOptions = {}) {
@@ -8221,6 +8352,7 @@ async function main() {
 	await assertExtractContentUsesDebuggerFrameReadableFallback();
 	await assertTextbookHighlightPrefersBodyFrameOverSearchUi();
 	await assertGoogleDocsHighlightUsesPdfViewerHandoff();
+	await runGoogleDocsMarkRegressions();
 	await assertGoogleDocsSelectionUsesTextEventClipboardFallback();
 
 	await assertHighlight({
@@ -8322,6 +8454,7 @@ async function main() {
 	await assertLooseTextOutsideProseContainersHighlights();
 	await assertStrayEditableCaptionsHighlightByBlock();
 	await assertFuzzyMatchingWorksOutsideLatinScript();
+	await assertMarksWriteTheirStyleSheetOnlyWhereItIsNotWhole();
 	await assertChangedPageSaysWhatItStillHolds();
 	await assertNotesShowTheirTitle();
 	await assertNoteTextCannotBendNoteMarkup();
