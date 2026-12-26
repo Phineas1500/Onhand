@@ -3007,6 +3007,7 @@ async function loadGoogleDocsBackgroundExportHelpers(fetchImpl) {
 		"buildGoogleDocsTextExportUrl",
 		"buildGoogleDocsPdfExportUrl",
 		"googleDocsTextExportUnsupportedPayload",
+		"googleDocsExportParagraphs",
 		"googleDocsTextExportPayloadFromText",
 		"googleDocsCaptureStatePayload",
 		"googleDocsVisibleTextPayloadFromExport",

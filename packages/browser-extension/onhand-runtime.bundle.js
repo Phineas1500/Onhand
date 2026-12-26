@@ -88826,15 +88826,16 @@ function pageReadableExcerptForModel(content, text, startBlock) {
   const lastBlock = startBlock + shown - 1;
   const lastShownWasCut = shown === blocks.length && shown > 1 && Boolean(content?.truncated) && /…$/.test(String(blocks[shown - 1]?.text || ""));
   const nextBlock = startBlock + shown - (lastShownWasCut ? 1 : 0);
+  const total = Number(content?.totalBlocks) > 0 ? ` of ${content.totalBlocks}` : "";
   return {
     // Blocks are already normalized by extraction; collapsing spaces again
     // would flatten the indentation of extracted code.
     text: body.length <= READABLE_EXCERPT_MODEL_CHARS ? body.trim() : truncateStructuredText(body, READABLE_EXCERPT_MODEL_CHARS),
     note: more ? `
 
-(Showing blocks ${startBlock}-${lastBlock}; the page continues. To read on, call browser_extract_content again with startBlock ${nextBlock}.)` : startBlock > 0 ? `
+(Showing blocks ${startBlock}-${lastBlock}${total}; the page continues. To read on, call browser_extract_content again with startBlock ${nextBlock}.)` : startBlock > 0 ? `
 
-(Showing blocks ${startBlock}-${lastBlock}: this is the end of the page.)` : ""
+(Showing blocks ${startBlock}-${lastBlock}${total}: this is the end of the page.)` : ""
   };
 }
 function truncateStructuredText(value, maxChars = 1200) {

@@ -2593,12 +2593,12 @@ function normalizeClipboardSelectionText(value) {
 		.trim();
 }
 
+// Spaces and line breaks don't count: a long paragraph is read in pieces, and
+// Chinese or Japanese has no space where it is split.
 function googleDocsExportTextContainsSelection(content, selectionText) {
-	const normalizedSelection = normalizeClipboardSelectionText(selectionText).toLowerCase();
-	if (!normalizedSelection) return false;
-	const normalizedDocument = normalizeClipboardSelectionText(content?.text || content?.markdown || "").toLowerCase();
-	if (!normalizedDocument) return false;
-	return normalizedDocument.includes(normalizedSelection);
+	const bare = (value) => String(value ?? "").replace(/\s+/g, "").toLowerCase();
+	const selection = bare(selectionText);
+	return Boolean(selection) && bare(content?.text || content?.markdown).includes(selection);
 }
 
 function getGoogleDocsTextEventCopyExpression() {
@@ -15174,16 +15174,38 @@ function googleDocsTextExportUnsupportedPayload(tab, reason, exportUrl = "") {
 	};
 }
 
-function googleDocsTextExportPayloadFromText(tab, text, exportUrl, maxChars = 20000) {
+// A document's paragraphs in order: the blocks that startBlock counts. Text
+// pasted without breaks can be one paragraph longer than a read shows, so such
+// a paragraph is split: after a space or a Chinese or Japanese sentence mark,
+// and between any two characters if it has neither.
+function googleDocsExportParagraphs(text) {
+	const paragraphs = [];
+	for (const line of normalizeGoogleDocsExportText(text).split("\n")) {
+		let rest = line.trim();
+		while (rest.length > 4000) {
+			const head = rest.slice(0, 4000).replace(/[\uD800-\uDBFF]$/, "");
+			const end = head.search(/[\s。！？][^\s。！？]*$/) + 1 || head.length;
+			paragraphs.push(rest.slice(0, end).trimEnd());
+			rest = rest.slice(end).trimStart();
+		}
+		if (rest) paragraphs.push(rest);
+	}
+	return paragraphs;
+}
+
+function googleDocsTextExportPayloadFromText(tab, text, exportUrl, maxChars = 20000, startBlock = 0) {
 	const limit = Math.max(1000, Math.min(50000, Number(maxChars || 20000) || 20000));
-	const normalized = normalizeGoogleDocsExportText(text);
-	const truncatedText = normalized.length > limit ? `${normalized.slice(0, Math.max(0, limit - 1))}…` : normalized;
+	const first = Math.max(0, Math.min(100000, Math.floor(Number(startBlock) || 0)));
+	const paragraphs = googleDocsExportParagraphs(text);
 	const blocks = [];
 	let usedChars = 0;
-	for (const paragraph of truncatedText.split(/\n{2,}|\n/g).map((part) => part.trim()).filter(Boolean)) {
+	let lastWasCut = false;
+	for (const paragraph of paragraphs.slice(first)) {
 		if (usedChars >= limit || blocks.length >= 120) break;
-		const remaining = limit - usedChars;
-		const output = paragraph.length > remaining ? `${paragraph.slice(0, Math.max(0, remaining - 1))}…` : paragraph;
+		// The first one is given whole: reading on would skip the rest of it.
+		const remaining = blocks.length ? limit - usedChars : Infinity;
+		lastWasCut = paragraph.length > remaining;
+		const output = lastWasCut ? `${paragraph.slice(0, Math.max(0, remaining - 1))}…` : paragraph;
 		blocks.push({
 			tag: "p",
 			selector: "google-docs-export",
@@ -15192,6 +15214,7 @@ function googleDocsTextExportPayloadFromText(tab, text, exportUrl, maxChars = 20
 		usedChars += output.length + 2;
 	}
 	const markdown = blocks.map((block) => block.text).join("\n\n");
+	const emptyText = first > 0 ? "" : "Google Docs export returned no document body text.";
 	return {
 		surface: "google-docs",
 		source: "google-docs-export",
@@ -15201,10 +15224,13 @@ function googleDocsTextExportPayloadFromText(tab, text, exportUrl, maxChars = 20
 		root: "google-docs-export",
 		blockCount: blocks.length,
 		charCount: markdown.length,
-		truncated: normalized.length > limit,
+		truncated: lastWasCut || first + blocks.length < paragraphs.length,
+		pagingSupported: true,
+		startBlock: first,
+		totalBlocks: paragraphs.length,
 		blocks,
-		markdown: markdown || "Google Docs export returned no document body text.",
-		text: markdown || "Google Docs export returned no document body text.",
+		markdown: markdown || emptyText,
+		text: markdown || emptyText,
 	};
 }
 
@@ -15335,7 +15361,7 @@ async function extractGoogleDocsTextExportForTab(tab, options = {}) {
 		if (/text\/html/i.test(contentType) || /^\s*<!doctype html/i.test(text) || /^\s*<html[\s>]/i.test(text)) {
 			return googleDocsTextExportUnsupportedPayload(tab, "Google Docs returned an HTML page instead of document text.", exportUrl);
 		}
-		return googleDocsTextExportPayloadFromText(tab, text, exportUrl, options.maxChars);
+		return googleDocsTextExportPayloadFromText(tab, text, exportUrl, options.maxChars, options.startBlock);
 	} catch (error) {
 		return googleDocsTextExportUnsupportedPayload(tab, `Could not export this Google Doc as text: ${error?.message || String(error)}`, exportUrl);
 	}
@@ -17383,12 +17409,16 @@ async function handleCommandInner(name, args = {}) {
 				try {
 					const read = pageFunctionCall(extractReadableContentInPage, { maxChars: args.maxChars, query: args.query, startBlock: args.startBlock });
 					content =
-						(await extractGoogleDocsTextExportForTab(tab, { maxChars: args.maxChars })) ||
+						(await extractGoogleDocsTextExportForTab(tab, { maxChars: args.maxChars, startBlock: args.startBlock })) ||
 						(await evaluateInTab(tab.id, read.expression, read.options));
-					content = await maybeGetDebuggerFrameReadableContent(tab, content, {
-						maxChars: args.maxChars,
-						query: args.query,
-					});
+					// The end of a document can be a few words, or nothing. A search of
+					// the tab's frames for more would bring back its first part.
+					if (!(content?.source === "google-docs-export" && content.startBlock > 0)) {
+						content = await maybeGetDebuggerFrameReadableContent(tab, content, {
+							maxChars: args.maxChars,
+							query: args.query,
+						});
+					}
 				} catch (error) {
 					if (isUnreadableTabError(tab, error)) content = unsupportedTabPayload(tab, error);
 					else throw error;
