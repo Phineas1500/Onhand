@@ -1,7 +1,7 @@
 // Regressions for the connector prototype: the MCP server logic, the
 // extension's tab choice and tools, pairing, and a full round trip between
 // the local program and the extension's connection code. No browser needed.
-import "./lib/skip-idle-time.mjs"; // first, so everything after it uses the test clock
+import { passTime } from "./lib/skip-idle-time.mjs"; // first, so everything after it uses the test clock
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import net from "node:net";
@@ -1674,6 +1674,139 @@ await test("account link: a signed-in browser is routed by its id, sends its key
 	const counted = [];
 	await connector.runTool("list_open_tabs", {}, { countUse: (name) => counted.push(name), queryTabs: async () => [], getFocusedWindowId: async () => 1 }, { client: "Claude Code", via: "account" }).catch(() => {});
 	assert.deepEqual(counted, ["connector_tabs_claude"]);
+});
+
+await test("a tool Onhand does not have is answered in words and touches nothing: the relay asks a quiet connection for a sign of life with one", async () => {
+	const touched = [];
+	const deps = new Proxy({}, { get: (_, name) => () => touched.push(name) });
+	assert.deepEqual(await connector.runTool("ping", {}, deps, { client: "", via: "account" }), { text: "Onhand has no tool called “ping”.", isError: true });
+	assert.deepEqual(touched, []);
+	assert.equal(TOOLS.some((tool) => tool.name === "ping"), false);
+});
+
+// The other end of an account link, on the test clock. `line` says what the
+// network does: `up` is false once it has gone without a word, and `delay` is
+// how long an answer to a ping takes. Closing a connection whose network has
+// gone is reported seconds later, as browsers do.
+function standInRelay(key) {
+	const line = { up: true, delay: () => 0 };
+	const sockets = [];
+	class RelaySocket {
+		constructor() {
+			this.pings = 0;
+			this.results = [];
+			this.closing = false;
+			sockets.push(this);
+			if (line.up) setTimeout(() => this.tell({ type: "challenge", nonce: "aa".repeat(16) }), 1);
+			else setTimeout(() => this.onclose?.({ code: 1006 }), 1);
+		}
+		tell(message) {
+			if (line.up && !this.closing) this.onmessage?.({ data: typeof message === "string" ? message : JSON.stringify(message) });
+		}
+		async send(text) {
+			if (!line.up || this.closing) return;
+			if (text === "ping") {
+				this.pings += 1;
+				setTimeout(() => this.tell("pong"), line.delay());
+				return;
+			}
+			const message = JSON.parse(text);
+			if (message.type === "auth") this.tell({ type: "ready", proof: await hmacHex(key, `onhand-host:${message.nonce}`) });
+			else if (message.type === "result") this.results.push(message);
+		}
+		close() {
+			this.closing = true;
+			setTimeout(() => this.onclose?.({ code: line.up ? 1000 : 1006 }), line.up ? 1 : 10000);
+		}
+	}
+	return { line, sockets, RelaySocket };
+}
+
+async function linkToStandInRelay({ kind = "account", onCall = async () => ({ text: "done", isError: false }), timers } = {}) {
+	const key = connector.generatePairingCode();
+	const relay = standInRelay(key);
+	const closes = [];
+	const link = connector.createLink({ kind, baseUrl: "wss://relay.example", token: key, id: "c4".repeat(16), WebSocketImpl: relay.RelaySocket, onCall, onClosed: (code) => closes.push(code), ...(timers ? { timers } : {}) });
+	link.start();
+	assert.equal(await waitFor(() => link.state() === "connected"), true);
+	return { ...relay, link, closes };
+}
+
+await test("account link: a connection that went away without a word is given up after a minute of unanswered pings, and the browser connects again by itself, once", async () => {
+	const { link, line, sockets, closes } = await linkToStandInRelay();
+	await sleep(50000);
+	assert.equal(sockets[0].pings, 2);
+	line.up = false;
+	const lostAt = Date.now();
+	await sleep(5000);
+	// The network is back, but not for the old connection.
+	sockets[0].send = () => {};
+	sockets[0].tell = () => {};
+	line.up = true;
+	assert.equal(await waitFor(() => sockets.length > 1, 200000), true);
+	assert.equal(await waitFor(() => link.state() === "connected"), true);
+	const ms = Date.now() - lostAt;
+	assert.ok(ms > 60000 && ms < 82000, `working again after ${ms} ms`);
+	assert.equal(sockets[0].closing, true);
+	// The browser reports the old connection's close later: nothing comes of it.
+	await sleep(120000);
+	assert.equal(sockets.length, 2);
+	assert.equal(link.state(), "connected");
+	assert.deepEqual(closes, [0]);
+	link.stop();
+});
+
+await test("account link: slow is not gone. Answers to pings that take up to 55 s, one that is lost, a call of 45 s and timers that run once a minute all keep the connection", async () => {
+	const { link, line, sockets } = await linkToStandInRelay({ onCall: async () => (await sleep(45000), { text: "a long read", isError: false }) });
+	const delays = [0, 20000, 40000, 55000, 0, 55000, 30000, 0];
+	let turn = 0;
+	line.delay = () => delays[turn++ % delays.length];
+	await sleep(600000);
+	// Two pings in a row that are never answered.
+	line.delay = () => (turn++ < 2 ? 2 ** 30 : 0);
+	turn = 0;
+	await sleep(120000);
+	sockets[0].tell({ type: "call", id: "1", tool: "read_open_page", args: {} });
+	line.delay = () => 50000;
+	await sleep(60000);
+	assert.deepEqual(sockets[0].results.map((result) => result.text), ["a long read"]);
+	assert.equal(sockets.length, 1);
+	assert.equal(link.state(), "connected");
+	link.stop();
+
+	const late = await linkToStandInRelay({ timers: { setTimeout, clearTimeout, clearInterval, setInterval: (run) => setInterval(run, 60000) } });
+	late.line.delay = () => 30000;
+	await sleep(1800000);
+	assert.equal(late.sockets.length, 1);
+	late.link.stop();
+});
+
+await test("account link: time the computer spent asleep is not held against a connection that lasted", async () => {
+	const { link, line, sockets } = await linkToStandInRelay();
+	const NIGHT_MS = 8 * 3600 * 1000;
+	for (let night = 0; night < 5; night += 1) {
+		// It goes to sleep with a ping on its way. In the morning the next ping is
+		// overdue at once, and the answer to the last one comes only after it.
+		line.delay = () => NIGHT_MS + 15000;
+		const { pings } = sockets[0];
+		assert.equal(await waitFor(() => sockets[0].pings > pings, 60000), true);
+		line.delay = () => 15000;
+		passTime(NIGHT_MS);
+		await sleep(120000);
+	}
+	assert.equal(sockets.length, 1);
+	assert.equal(link.state(), "connected");
+	link.stop();
+});
+
+await test("local link: a program on this computer that is paused keeps its connection, however long", async () => {
+	const { link, line, sockets } = await linkToStandInRelay({ kind: "local" });
+	line.up = false;
+	await sleep(600000);
+	line.up = true;
+	assert.equal(sockets.length, 1);
+	assert.equal(link.state(), "connected");
+	link.stop();
 });
 
 await test("stdio: an agent's handshake, tool list and call go through line by line", async () => {

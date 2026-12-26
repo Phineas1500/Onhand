@@ -39,6 +39,14 @@ const EXTENSION_WAIT_MS = 5000;
 // extension has used gets its answer at once, so a caller making codes up
 // cannot keep objects running.
 const EXTENSION_RECENT_MS = 60000;
+// A connection can go away without either end being told: a network change, a
+// computer put to sleep. The extension pings every 20 s, so one that has been
+// quiet this long has missed two. It may still be there (a computer that just
+// woke, a busy browser, a slow line), so it is asked before it is given a
+// call. It has until a minute after it was last heard to answer, and never
+// less than a reconnecting browser gets.
+const QUIET_SOCKET_MS = 50000;
+const SILENT_SOCKET_MS = 60000;
 // What takes a pasted link's place, for the model to pass on.
 const ADD_AGAIN_STEPS =
 	"remove this connector from this app and add Onhand again with the address https://connect.useonhand.com/mcp, signing in to the same Onhand account when asked. Steps: https://useonhand.com/use-onhand-with-chatgpt-and-claude.html";
@@ -53,6 +61,14 @@ const NOT_CONNECTED_TEXT = `Onhand's browser extension is not connected through 
 const LINK_RETIRED_TEXT = `This Onhand connector uses a private link, and private links no longer work: Onhand now connects chat apps through an Onhand account. Ask the person to update the Onhand extension, then ${SIGN_IN_STEPS}`;
 // True once pasted links are switched off (PASTED_LINKS in wrangler.toml).
 const pastedLinksRetired = (env) => String(env?.PASTED_LINKS || "on").toLowerCase() === "retired";
+// A call that was sent and not answered may have been carried out. Reading
+// again changes nothing. The same highlights sent again are the ones already
+// made (reuseExisting and recordConnectorMarks in the extension), while
+// reworded ones would be made beside them, so the app is told which to send.
+const unansweredText = (what, tool) =>
+	tool === "highlight_on_page"
+		? `The browser ${what}, so these highlights may have been made already. Sending exactly the same ones again right away gives their links and does not make them twice.`
+		: `The browser ${what}. Try again.`;
 const ACCOUNT_NOT_CONNECTED_TEXT =
 	"No browser is connected to this Onhand account right now. Ask the person to open the browser where Onhand is installed, open Onhand's menu and check that its Account row shows them signed in, then try again.";
 
@@ -221,6 +237,17 @@ export class ConnectorRelay extends DurableObject {
 		try {
 			socket.close(code, reason);
 		} catch {}
+		this.dropPending(socket);
+	}
+
+	// Ends the calls waiting on a connection that has ended or that this
+	// object has closed: nothing it still says is listened to.
+	dropPending(socket) {
+		for (const [id, pending] of this.pending) {
+			if (pending.socket !== socket) continue;
+			this.pending.delete(id);
+			pending.resolve({ text: unansweredText("disconnected before it answered", pending.tool), isError: true, outcome: "disconnected" });
+		}
 	}
 
 	// The extension connecting. With a pasted link it proves it holds the
@@ -315,50 +342,64 @@ export class ConnectorRelay extends DurableObject {
 		// The other side went away before proving itself. (One this object
 		// closed was counted then.)
 		else if (!state.closed) count(this.env, { kind: "socket", outcome: "unproven_closed", country: state.country, via: state.mode, ms: Date.now() - (Number(state.openedAt) || Date.now()) });
-		for (const [id, pending] of this.pending) {
-			if (pending.socket !== socket) continue;
-			this.pending.delete(id);
-			pending.resolve({ text: "The browser disconnected before it answered. Try again.", isError: true, outcome: "disconnected" });
+		this.dropPending(socket);
+	}
+
+	// The connections that can take a call, the newest first.
+	readySockets() {
+		const readyAt = (socket) => Number(socket.deserializeAttachment()?.readyAt) || 0;
+		return this.openSockets()
+			.filter((socket) => socket.deserializeAttachment()?.ready)
+			.sort((left, right) => readyAt(right) - readyAt(left));
+	}
+
+	// How long ago a connection was last heard: its latest ping (answered
+	// without waking this object), or when it proved itself.
+	quietMs(socket) {
+		return Date.now() - Math.max(Number(this.ctx.getWebSocketAutoResponseTimestamp(socket)) || 0, Number(socket.deserializeAttachment()?.readyAt) || 0);
+	}
+
+	isQuiet(socket) {
+		return this.quietMs(socket) > QUIET_SOCKET_MS;
+	}
+
+	// Asks a quiet connection for a sign of life. Every version of the
+	// extension answers a tool it does not have by saying so, and does
+	// nothing else.
+	async isThere(socket) {
+		try {
+			const { outcome } = await this.sendCall(socket, "ping", {}, "", Math.max(SILENT_SOCKET_MS - this.quietMs(socket), EXTENSION_WAIT_MS));
+			return !outcome || (outcome === "timeout" && !this.isQuiet(socket));
+		} catch {
+			return false;
 		}
 	}
 
-	// The connection a call goes to. An account with several browsers open is
-	// answered by the one that connected most recently.
-	readySocket() {
-		let best = null;
-		let bestAt = -1;
-		for (const socket of this.openSockets()) {
-			const state = socket.deserializeAttachment();
-			if (!state?.ready) continue;
-			const at = Number(state.readyAt) || 0;
-			if (at > bestAt) {
-				best = socket;
-				bestAt = at;
-			}
+	// The connection a call goes to, or null. An account with several browsers
+	// open is answered by the one that connected most recently.
+	async answeringSocket() {
+		const answers = new Map();
+		for (;;) {
+			const sockets = this.readySockets().filter((socket) => answers.get(socket) !== false);
+			if (!sockets.length || !this.isQuiet(sockets[0])) return sockets[0] || null;
+			// All the quiet ones at once, so that several take no longer than one.
+			for (const socket of sockets) if (this.isQuiet(socket) && !answers.has(socket)) answers.set(socket, this.isThere(socket));
+			if (await answers.get(sockets[0])) return sockets[0];
+			answers.set(sockets[0], false);
 		}
-		return best;
 	}
 
-	// Called by the Worker for each tools/call.
-	// `client` is the name the calling app gave for itself, for display.
-	// The answer's `outcome`, when set, says why there is no answer from the
-	// browser; the Worker counts it and does not pass it on.
-	async callExtension(tool, args, client = "", { account = false } = {}) {
-		let socket = this.readySocket();
-		const waitMs = Date.now() - this.lastReadyAt < EXTENSION_RECENT_MS ? EXTENSION_WAIT_MS : 0;
-		for (let waited = 0; !socket && waited < waitMs; waited += 250) {
-			await new Promise((resolve) => setTimeout(resolve, 250));
-			socket = this.readySocket();
-		}
-		if (!socket) return { text: account ? ACCOUNT_NOT_CONNECTED_TEXT : NOT_CONNECTED_TEXT, isError: true, outcome: "not_connected" };
+	// Sends a call down a connection and waits for its answer.
+	sendCall(socket, tool, args, client, waitMs) {
 		const id = crypto.randomUUID();
-		return await new Promise((resolve) => {
+		return new Promise((resolve) => {
 			const timer = setTimeout(() => {
 				this.pending.delete(id);
-				resolve({ text: "The browser took too long to answer. Try again.", isError: true, outcome: "timeout" });
-			}, CALL_TIMEOUT_MS);
+				resolve({ text: unansweredText("took too long to answer", tool), isError: true, outcome: "timeout" });
+			}, waitMs);
 			this.pending.set(id, {
 				socket,
+				tool,
 				resolve: (value) => {
 					clearTimeout(timer);
 					resolve(value);
@@ -366,6 +407,21 @@ export class ConnectorRelay extends DurableObject {
 			});
 			socket.send(JSON.stringify({ type: "call", id, tool, args, client }));
 		});
+	}
+
+	// Called by the Worker for each tools/call.
+	// `client` is the name the calling app gave for itself, for display.
+	// The answer's `outcome`, when set, says why there is no answer from the
+	// browser; the Worker counts it and does not pass it on.
+	async callExtension(tool, args, client = "", { account = false } = {}) {
+		let socket = await this.answeringSocket();
+		const waitMs = Date.now() - this.lastReadyAt < EXTENSION_RECENT_MS ? EXTENSION_WAIT_MS : 0;
+		for (let waited = 0; !socket && waited < waitMs; waited += 250) {
+			await new Promise((resolve) => setTimeout(resolve, 250));
+			socket = this.readySockets().find((candidate) => !this.isQuiet(candidate));
+		}
+		if (!socket) return { text: account ? ACCOUNT_NOT_CONNECTED_TEXT : NOT_CONNECTED_TEXT, isError: true, outcome: "not_connected" };
+		return await this.sendCall(socket, tool, args, client, CALL_TIMEOUT_MS);
 	}
 
 	// Called by the Worker when a browser is signed out or removed from its

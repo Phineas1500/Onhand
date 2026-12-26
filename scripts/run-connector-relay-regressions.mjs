@@ -3,6 +3,7 @@
 // its counters. The Worker's own code runs here against stand-ins for the
 // Cloudflare runtime (objects, sockets, limiters, the counters' dataset); no
 // network, no wrangler.
+import "./lib/skip-idle-time.mjs"; // first, so everything after it uses the test clock
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { EXTENSION_PROOF_PREFIX, HOST_PROOF_PREFIX, TOOLS, hmacHex } from "../connector/mcp-core.mjs";
@@ -100,6 +101,7 @@ function fakeObjectContext() {
 		setWebSocketAutoResponse(pair) {
 			this.autoResponse = pair;
 		},
+		getWebSocketAutoResponseTimestamp: (socket) => (socket.pingedAt ? new Date(socket.pingedAt) : null),
 		storage: {
 			getAlarm: async () => alarmAt,
 			setAlarm: async (at) => {
@@ -239,18 +241,7 @@ async function connectBrowser(world, code, { prove = true, address = BROWSER_ADD
 	const client = response.webSocket;
 	const server = client.peer;
 	const object = [...world.objects.values()].find((entry) => entry.ctx.sockets.includes(server));
-	const browser = {
-		response,
-		client,
-		server,
-		ctx: object.ctx,
-		instance: object.instance,
-		calls: [],
-		answer: (tool) => ({ text: `${tool} done`, isError: false }),
-		say: (message) => object.instance.webSocketMessage(server, JSON.stringify(message)),
-		// The runtime telling the object that this connection has ended.
-		gone: () => object.instance.webSocketClose(server),
-	};
+	const browser = Object.assign(browserEnd(object, client), { response });
 	const challenge = JSON.parse(client.inbox.shift());
 	assert.equal(challenge.type, "challenge");
 	browser.challenge = challenge;
@@ -260,15 +251,56 @@ async function connectBrowser(world, code, { prove = true, address = BROWSER_ADD
 	const ready = JSON.parse(client.inbox.shift());
 	assert.equal(ready.type, "ready");
 	assert.equal(ready.proof, await hmacHex(code, `${HOST_PROOF_PREFIX}${nonce}`), "the relay proves the code back");
-	client.onmessage = (raw) => {
-		const message = JSON.parse(raw);
-		if (message.type !== "call") return;
-		browser.calls.push(message);
-		const answer = browser.answer(message.tool, message.args);
-		if (answer) void browser.say({ type: "result", id: message.id, ...answer });
+	browser.takeCalls();
+	return browser;
+}
+
+// The browser's side of a connection to one relay object.
+function browserEnd(object, client) {
+	const server = client.peer;
+	const browser = {
+		client,
+		server,
+		ctx: object.ctx,
+		instance: object.instance,
+		calls: [],
+		answer: (tool) => ({ text: `${tool} done`, isError: false }),
+		say: (message) => object.instance.webSocketMessage(server, JSON.stringify(message)),
+		// The runtime answers a ping by itself and keeps the time.
+		ping: () => {
+			server.pingedAt = Date.now();
+		},
+		// The runtime telling the object that this connection has ended.
+		gone: () => object.instance.webSocketClose(server),
+		takeCalls: () => {
+			client.onmessage = async (raw) => {
+				const message = JSON.parse(raw);
+				if (message.type !== "call") return;
+				browser.calls.push(message);
+				const answer = await browser.answer(message.tool, message.args);
+				if (answer) void browser.say({ type: "result", id: message.id, ...answer });
+			};
+			// A call can be right behind the answer that it is ready.
+			for (const raw of client.inbox.splice(0)) void client.onmessage(raw);
+		},
 	};
 	return browser;
 }
+
+// A signed-in browser connecting to its account's object, as the Worker
+// passes it on once it has looked the browser up.
+async function connectAccountBrowser(world, account, id) {
+	const key = await newPairingCode();
+	const headers = { "x-onhand-mode": "account", "x-onhand-browser": id, "x-onhand-key-hash": await sha256Hex(key) };
+	const { webSocket: client } = await world.env.CONNECTOR_RELAY.get(account).fetch(new Request(`https://relay.test/socket/a/${id}`, { headers }));
+	const browser = browserEnd(world.objects.get(account), client);
+	await browser.say({ type: "auth", key, nonce: "0123456789abcdef0123456789abcdef" });
+	assert.deepEqual(client.inbox.splice(0).map((raw) => JSON.parse(raw).type), ["challenge", "ready"]);
+	browser.takeCalls();
+	return browser;
+}
+
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // The alarm's time comes: the clock moves there and the runtime fires it.
 async function fireAlarm(browser) {
@@ -590,13 +622,225 @@ await test("a newer proven connection replaces the older one, which takes no mor
 	const newer = await connectBrowser(world, code);
 	assert.deepEqual(older.server.closed, { code: 4000, reason: "Replaced by a newer connection" });
 	assert.equal(newer.server.closed, null);
-	// The call the older one was holding ends when its connection is reported closed.
+	// The call the older one was holding ends there and then. Its connection may
+	// have gone without a word, and then it is not reported closed for minutes.
+	const replacedAt = Date.now();
+	assert.match(toolText(await (await pending).json()), /^The browser disconnected before it answered\. Try again\.$/);
+	assert.ok(Date.now() - replacedAt < 1000, "the call did not wait for the connection that is gone");
+	// What the older one still says, and its close when it is reported, change nothing.
+	await older.say({ type: "result", id: older.calls[0].id, text: "too late", isError: false });
 	await older.gone();
-	assert.match(toolText(await (await pending).json()), /disconnected before it answered/);
 	assert.equal(toolText(await (await relay.fetch(mcpRequest(code, legacyCall("list_open_tabs")), world.env)).json()), "list_open_tabs done");
 	assert.equal(newer.calls.length, 1);
 	assert.equal(older.calls.length, 1, "the replaced connection was not asked again");
 	assert.deepEqual(outcomes(world, "socket"), ["connected", "connected", "replaced"]);
+});
+
+await test("a browser that reconnects several times in a row: each call its last connection was holding ends at once and is answered once, and the newest connection answers", async () => {
+	const world = fakeEnv();
+	const code = await newPairingCode();
+	const started = Date.now();
+	const held = [];
+	let browser = await connectBrowser(world, code);
+	for (let round = 0; round < 4; round += 1) {
+		browser.answer = () => null;
+		const { calls } = browser;
+		held.push(relay.fetch(mcpRequest(code, legacyCall("read_open_page", {}, round)), world.env));
+		while (!calls.length) await wait(5);
+		browser = await connectBrowser(world, code);
+	}
+	for (const response of held) assert.match(toolText(await (await response).json()), /disconnected before it answered/);
+	assert.ok(Date.now() - started < 1000);
+	assert.equal(toolText(await (await relay.fetch(mcpRequest(code, legacyCall("read_open_page")), world.env)).json()), "read_open_page done");
+	assert.deepEqual(outcomes(world, "mcp"), ["disconnected", "disconnected", "disconnected", "disconnected", "ok"]);
+});
+
+await test("highlights that were sent and not answered: the app is told they may have been made, and that the same ones can be sent again", async () => {
+	const world = fakeEnv();
+	const code = await newPairingCode();
+	const mark = () => relay.fetch(mcpRequest(code, legacyCall("highlight_on_page", { highlights: [{ quote: "a passage" }] })), world.env);
+	const browser = await connectBrowser(world, code);
+	browser.answer = () => null;
+	const says = /may have been made already\. Sending exactly the same ones again right away gives their links and does not make them twice\.$/;
+	const slow = toolText(await (await mark()).json());
+	assert.match(slow, /^The browser took too long to answer, so/);
+	assert.match(slow, says);
+	const cutOff = mark();
+	while (browser.calls.length < 2) await wait(5);
+	await browser.gone();
+	const cut = toolText(await (await cutOff).json());
+	assert.match(cut, /^The browser disconnected before it answered, so/);
+	assert.match(cut, says);
+});
+
+// --- Connections that went away without a word ------------------------------------
+//
+// The extension pings every 20 s and the runtime keeps the time of the last
+// one. `calls` is everything the relay sent down a connection.
+
+const callsOf = (browser) => browser.calls.map((call) => call.tool);
+// One tool call: what came back, and how long it took on the test clock.
+async function timedCall(world, code, tool = "read_open_page") {
+	const started = Date.now();
+	const text = toolText(await (await relay.fetch(mcpRequest(code, legacyCall(tool)), world.env)).json());
+	return { text, ms: Date.now() - started };
+}
+
+await test("a connection nothing was heard from for a while is asked before it is given a call; with no answer the app is told no browser is connected within seconds, and the call is not sent", async () => {
+	const world = fakeEnv();
+	const code = await newPairingCode();
+	const browser = await connectBrowser(world, code);
+	browser.answer = () => null;
+	clockOffset += 25000;
+	browser.ping();
+	clockOffset += 55000;
+	const first = await timedCall(world, code);
+	assert.match(first.text, /extension is not connected/);
+	assert.ok(first.ms >= 4900 && first.ms < 10500, `it had until a minute after its last ping (${first.ms} ms)`);
+	clockOffset += 3600000;
+	const later = await timedCall(world, code, "list_open_tabs");
+	assert.match(later.text, /extension is not connected/);
+	assert.ok(later.ms >= 4900 && later.ms < 5500, `${later.ms} ms`);
+	assert.deepEqual(callsOf(browser), ["ping", "ping"], "neither call was sent, so neither can be carried out later");
+	assert.equal(browser.server.closed, null, "the connection is left alone, in case the computer is only asleep");
+	assert.deepEqual(outcomes(world, "mcp"), ["not_connected", "not_connected"]);
+	// The computer wakes, and the connection turns out to have lasted.
+	browser.answer = (tool) => ({ text: `${tool} done`, isError: false });
+	assert.equal((await timedCall(world, code)).text, "read_open_page done");
+});
+
+await test("a connection that is quiet but there takes the call once and at once: a computer that just woke, and timers that run late", async () => {
+	for (const quiet of [51000, 60000, 90000, 3600000]) {
+		const world = fakeEnv();
+		const code = await newPairingCode();
+		const browser = await connectBrowser(world, code);
+		clockOffset += quiet;
+		const { text, ms } = await timedCall(world, code);
+		assert.equal(text, "read_open_page done");
+		assert.ok(ms < 100, `${ms} ms after ${quiet} ms of quiet`);
+		assert.deepEqual(callsOf(browser), ["ping", "read_open_page"]);
+	}
+});
+
+await test("a connection that pings is never asked: a call goes straight to it, up to two missed pings", async () => {
+	const world = fakeEnv();
+	const code = await newPairingCode();
+	const browser = await connectBrowser(world, code);
+	for (const quiet of [0, 20000, 40000, 49000]) {
+		browser.ping();
+		clockOffset += quiet;
+		assert.equal((await timedCall(world, code)).text, "read_open_page done");
+	}
+	// A call may take its whole 45 seconds while no ping arrives.
+	browser.answer = () => wait(44000).then(() => ({ text: "a long read", isError: false }));
+	clockOffset += 49000;
+	browser.ping();
+	assert.equal((await timedCall(world, code)).text, "a long read");
+	assert.deepEqual(callsOf(browser), Array(5).fill("read_open_page"));
+});
+
+await test("a slow line or a busy browser: a ping held up for 40 s, or an answer that takes seconds, still counts as being there", async () => {
+	// Pings are sent 20 s apart, so one held up for 40 s arrives 60 s after the last.
+	for (const calledAt of [50500, 55000, 59000]) {
+		const world = fakeEnv();
+		const code = await newPairingCode();
+		const browser = await connectBrowser(world, code);
+		browser.answer = (tool) => (tool === "ping" ? null : { text: `${tool} done`, isError: false });
+		// Connected long ago, so the wait for a browser that is reconnecting plays no part.
+		clockOffset += 600000;
+		browser.ping();
+		clockOffset += calledAt;
+		setTimeout(browser.ping, 59900 - calledAt);
+		const { text, ms } = await timedCall(world, code);
+		assert.equal(text, "read_open_page done", `called after ${calledAt} ms`);
+		assert.ok(ms < 10000);
+		assert.deepEqual(callsOf(browser), ["ping", "read_open_page"]);
+	}
+	const world = fakeEnv();
+	const code = await newPairingCode();
+	const browser = await connectBrowser(world, code);
+	browser.answer = (tool) => wait(4500).then(() => ({ text: `${tool} done`, isError: false }));
+	clockOffset += 600000;
+	assert.equal((await timedCall(world, code)).text, "read_open_page done");
+	assert.deepEqual(callsOf(browser), ["ping", "read_open_page"]);
+});
+
+await test("a browser that comes back while its old connection is being asked gets the call on the new one", async () => {
+	const world = fakeEnv();
+	const code = await newPairingCode();
+	const older = await connectBrowser(world, code);
+	older.answer = () => null;
+	clockOffset += 120000;
+	const call = timedCall(world, code);
+	await wait(1000);
+	const newer = await connectBrowser(world, code);
+	const { text, ms } = await call;
+	assert.equal(text, "read_open_page done");
+	assert.ok(ms < 2000, `${ms} ms`);
+	assert.deepEqual([callsOf(older), callsOf(newer)], [["ping"], ["read_open_page"]]);
+});
+
+await test("several browsers on an account: the newest connection still answers when it is there, and one that went away without a word no longer keeps the others from answering", async () => {
+	const world = fakeEnv({ bare: true });
+	const call = async () => {
+		const started = Date.now();
+		const { text } = await world.env.CONNECTOR_RELAY.get("account:1").callExtension("list_open_tabs", {}, "Claude", { account: true });
+		return { text, ms: Date.now() - started };
+	};
+	const named = (name) => (tool) => ({ text: `${name}: ${tool}`, isError: false });
+	const desktop = await connectAccountBrowser(world, "account:1", "desktop");
+	desktop.answer = named("desktop");
+	clockOffset += 1000;
+	const old = await connectAccountBrowser(world, "account:1", "old");
+	clockOffset += 1000;
+	const laptop = await connectAccountBrowser(world, "account:1", "laptop");
+	laptop.answer = named("laptop");
+	assert.equal(desktop.server.closed, null, "one browser does not replace another");
+	assert.equal((await call()).text, "laptop: list_open_tabs");
+
+	// The laptop has only just woken: its tabs are still the ones answered for.
+	clockOffset += 300000;
+	desktop.ping();
+	const woken = await call();
+	assert.equal(woken.text, "laptop: list_open_tabs");
+	assert.ok(woken.ms < 100);
+
+	// Two of the three are gone, and are asked together.
+	laptop.answer = old.answer = () => null;
+	const other = await call();
+	assert.equal(other.text, "desktop: list_open_tabs");
+	assert.ok(other.ms < 5500, `${other.ms} ms`);
+	assert.deepEqual(callsOf(desktop), ["list_open_tabs"]);
+
+	// The laptop reconnects: its tabs again, and only its own old connection is closed.
+	const back = await connectAccountBrowser(world, "account:1", "laptop");
+	back.answer = named("laptop again");
+	assert.equal((await call()).text, "laptop again: list_open_tabs");
+	assert.deepEqual([laptop.server.closed?.code, old.server.closed, desktop.server.closed], [4000, null, null]);
+});
+
+await test("an object the runtime put to sleep and made anew knows from its connections alone which can take a call", async () => {
+	const world = fakeEnv();
+	const code = await newPairingCode();
+	const browser = await connectBrowser(world, code);
+	const object = [...world.objects.values()][0];
+	const wakeObject = () => {
+		object.instance = new ConnectorRelay(object.ctx, world.env);
+	};
+	clockOffset += 3600000;
+	browser.ping();
+	wakeObject();
+	assert.equal((await timedCall(world, code)).text, "read_open_page done");
+	clockOffset += 70000;
+	wakeObject();
+	assert.equal((await timedCall(world, code)).text, "read_open_page done");
+	browser.answer = () => null;
+	clockOffset += 70000;
+	wakeObject();
+	const gone = await timedCall(world, code);
+	assert.match(gone.text, /extension is not connected/);
+	assert.ok(gone.ms < 5500);
+	assert.deepEqual(callsOf(browser), ["read_open_page", "ping", "read_open_page", "ping"]);
 });
 
 await test("a request that is not a connection, or does not come from an extension, is turned away and counted", async () => {
