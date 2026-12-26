@@ -92,3 +92,6 @@ try {
 	for (const version of [baseline, current]) version?.forgetLinkedPdfText?.();
 	globalThis.fetch = originalFetch;
 }
+
+// Text is forgotten above, but its ten-minute timers would keep Node waiting.
+process.exit();
