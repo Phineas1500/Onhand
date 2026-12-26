@@ -15622,7 +15622,8 @@ async function assertMarksDroppedByAPageAreMadeAgain() {
 
 // A browser whose pages load when the test says so. `pages`: by address, what
 // the page says before it has loaded (`early`) and after (`text`), whether its
-// scripts draw it again at the end (`redraws`), where a script sends the tab
+// scripts draw it again at the end (`redraws`), take the notes away
+// (`dropsNotes`) or hide the marks (`hidesMarks`), where a script sends the tab
 // (`movesTo`), and where a passage's mark stands then (`top`).
 function createLoadingPagesHost(pages, options = {}) {
 	const log = [];
@@ -15638,6 +15639,8 @@ function createLoadingPagesHost(pages, options = {}) {
 		const page = pages[url];
 		state.loaded = true;
 		if (page.redraws || page.movesTo) state.marks.clear();
+		if (page.dropsNotes) for (const mark of state.marks.values()) mark.note = null;
+		if (page.hidesMarks) for (const mark of state.marks.values()) mark.hidden = true;
 		if (page.movesTo) state.tab.url = page.movesTo;
 		state.tab.title = page.title || `Title of ${url}`;
 		state.tab.status = "complete";
@@ -15693,7 +15696,7 @@ function createLoadingPagesHost(pages, options = {}) {
 		if (name === "clear_annotations") state.marks.clear();
 		if (name === "remove_annotations") for (const id of args.annotationIds) state.marks.delete(id);
 		if (name === "capture_state") {
-			const marks = [...state.marks.values()].map((mark) => ({ ...mark, rect: { top: page.top ?? 300, bottom: (page.top ?? 300) + 20 } }));
+			const marks = [...state.marks.values()].map(({ hidden, ...mark }) => ({ ...mark, rect: hidden ? { top: 0, bottom: 0, height: 0 } : { top: page.top ?? 300, bottom: (page.top ?? 300) + 20, height: 20 } }));
 			return { tab: { ...state.tab }, page: { url: state.tab.url, title: state.tab.title, viewport: { width: 1200, height: 800 }, annotations: marks } };
 		}
 		if (name === "run_js") return { tab: { ...state.tab }, result: options.runJsResult ?? true };
@@ -15759,7 +15762,8 @@ async function assertMarksLandBeforeThePageHasLoaded() {
 
 	// A citation whose page was closed: marked, and scrolled to, before the load ends.
 	{
-		const { savedIds } = seedMarkedSession({ [bees]: [{ text: nectar }] });
+		const anchor = { textQuote: { exact: nectar, prefix: "In spring", suffix: "They" } };
+		const { savedIds } = seedMarkedSession({ [bees]: [{ text: nectar, anchor }] });
 		const browser = createLoadingPagesHost({ [bees]: { early: [nectar], text: [nectar] } });
 		const runtime = await configureSmokeRuntime(browser.host);
 		const following = runtime.activateAction("highlight:old-0", { sessionPath: "marked" });
@@ -15767,13 +15771,14 @@ async function assertMarksLandBeforeThePageHasLoaded() {
 		await new Promise((resolve) => setTimeout(resolve, 20));
 		assert.deepEqual(browser.marksOn(bees), [[nectar, ""]], "the mark is on the page while its pictures load");
 		const [mark] = early(browser.host.calls);
-		assert.deepEqual([mark.args.scrollIntoView, mark.args.exactOnly, mark.args.allowApproximate, mark.args.clearExisting], [true, true, false, false]);
+		assert.deepEqual([mark.args.scrollIntoView, mark.args.exactOnly, mark.args.allowApproximate, mark.args.clearExisting, mark.args.anchor], [true, true, false, false, anchor]);
 		assert.deepEqual(savedIds(), ["old-0"], "nothing is saved until the page has loaded");
 		browser.load(bees);
 		await following;
 		assert.equal(usual(browser.host.calls).length, 0, "a mark that is still there is not looked for again");
 		assert.equal(names(browser.host.calls).filter((name) => name === "capture_state").length, 1);
 		assert.ok(!browser.host.calls.some((call) => call.name === "scroll_to_annotation" && /^live-/.test(call.args.annotationId)), "a mark in view is not scrolled to twice");
+		assert.ok(!names(browser.host.calls).includes("activate_tab"), "the reader may be in another tab by now: they are not brought back");
 		const [saved] = getStoredStore().sessions.marked.pageActions;
 		assert.deepEqual([saved.annotationId, saved.title], ["live-1", `Title of ${bees}`]);
 	}
@@ -15793,6 +15798,24 @@ async function assertMarksLandBeforeThePageHasLoaded() {
 		const again = browser.host.calls.filter((call) => call.name === "scroll_to_annotation" && call.args.pageMove);
 		assert.equal(again.length, another ? 0 : 1);
 		if (!another) assert.ok(again[0].args.annotationId === "live-1" && again[0].args.pageMove.turn && again[0].args.pageMove.since >= openedAt && again[0].args.pageMove.since <= Date.now());
+	}
+
+	// The reader follows a second link while the first page loads, and stays on the
+	// second page, also when the first one could not be marked early. A chat app's
+	// links do the same.
+	for (const chat of [false, true]) for (const another of [false, true]) {
+		const other = "https://garden.example.org/wax";
+		seedMarkedSession(chat ? {} : { [bees]: [{ text: nectar }], [other]: [{ text: wax }] });
+		const browser = createLoadingPagesHost({ [bees]: { early: [], text: [nectar] }, [other]: { early: [wax], text: [wax], loadsAfterMs: 0 } });
+		const runtime = await configureSmokeRuntime(browser.host);
+		const kept = chat ? await runtime.recordConnectorMarks({ client: "Claude", question: "What do bees make?", marks: [{ saved: { url: bees, quote: nectar } }, { saved: { url: other, quote: wax } }] }) : { sessionId: "marked", actionKeys: ["highlight:old-0", "highlight:old-1"] };
+		const following = runtime.activateAction(kept.actionKeys[0], { sessionPath: kept.sessionId });
+		await waitForCondition(() => browser.log.includes(`opened ${bees}`), "the first page");
+		if (another) await runtime.activateAction(kept.actionKeys[1], { sessionPath: kept.sessionId });
+		browser.load(bees);
+		await following;
+		assert.deepEqual(browser.host.calls.filter((call) => call.name === "activate_tab").map((call) => call.args.tabId), another ? [] : [70]);
+		assert.deepEqual(browser.marksOn(bees), [[nectar, ""]]);
 	}
 
 	// A note's link: the note is there early too, and is not drawn twice.
@@ -15877,6 +15900,8 @@ async function assertMarksLandBeforeThePageHasLoaded() {
 	const plainCalls = (calls) => calls.filter((call) => !["snapshot_state", "navigate", "wait_for_tab_load", "remove_annotations"].includes(call.name) && !call.args.pageOnly).map((call) => [call.name, call.args]);
 	for (const [what, page] of [
 		["the page draws itself again", { early: [nectar, wax], redraws: true }],
+		["the page takes the note away", { early: [nectar, wax], dropsNotes: true }],
+		["the page hides the passages", { early: [nectar, wax], hidesMarks: true }],
 		["a script sends the tab to another page", { early: [nectar, wax], movesTo: "https://garden.example.org/sign-in" }],
 		["only words around the passage were found", { early: [nectar, wax], earlyResult: { fallback: "context" } }],
 		["the words stand in another place", { early: [nectar, wax], earlyResult: { anchor: { textQuote: { exact: nectar, prefix: "In autumn", suffix: "They" } } } }],
@@ -15912,6 +15937,15 @@ async function assertMarksLandBeforeThePageHasLoaded() {
 		browser.load(urls[1]);
 		const restored = await restoring;
 		assert.deepEqual(restored.restoredPages.map((page) => page.restoredAnnotations).sort(), [0, 1]);
+	}
+	{
+		seedMarkedSession({ [bees]: [{ text: nectar }] });
+		const browser = createLoadingPagesHost({ [bees]: { early: [nectar], text: [nectar] } });
+		const runtime = await configureSmokeRuntime(browser.host);
+		const following = runtime.activateAction("highlight:old-0", { sessionPath: "marked" });
+		await settle(browser, 1);
+		browser.close(bees);
+		await assert.rejects(following, /No matching browser tab is open for that citation/);
 	}
 
 	// Pages whose passages are not in their HTML are opened as before.

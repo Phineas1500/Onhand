@@ -101410,7 +101410,7 @@ function createOnhandBrowserRuntime(host) {
     let made = null;
     if (!tab) ({ tab, made } = await openPageForMarks(savedHighlightAddress(highlight), savedPageMarks(session, [highlight]), { scroll }));
     if (typeof tab?.id !== "number" || !isRestorablePageTab(tab)) return { tab: null, made: null };
-    if (made) return { tab, made };
+    if (made || !scroll()) return { tab, made };
     try {
       const activated = await host.runCommand("activate_tab", { tabId: tab.id });
       return { tab: activated?.tab || tab, made };
@@ -104541,7 +104541,7 @@ ${notice}` : text;
     }
     if (!kept) return { tab: loadedTab, made: null };
     const page = (await host.runCommand("capture_state", { tabId }).catch(() => null))?.page;
-    const onPage = new Map((page?.annotations || []).map((entry) => [entry.annotationId, entry]));
+    const onPage = new Map((page?.annotations || []).filter((entry) => entry.rect?.height > 0).map((entry) => [entry.annotationId, entry]));
     if (!marks.every((mark) => onPage.has(idOf(mark)) && (!mark.note || onPage.get(idOf(mark)).note))) {
       await options.turn?.again();
       await takeOff();
@@ -104549,7 +104549,7 @@ ${notice}` : text;
     }
     const annotationId = idOf(marks[0]);
     const rect = onPage.get(annotationId).rect;
-    if (options.scroll?.() && rect && (rect.bottom <= 0 || rect.top >= page.viewport?.height)) {
+    if (options.scroll?.() && (rect.bottom <= 0 || rect.top >= page.viewport?.height)) {
       await host.runCommand("scroll_to_annotation", { tabId, annotationId, pageMove: { turn: annotationId, since: openedAt } }).catch(() => {
       });
     }
@@ -104625,7 +104625,7 @@ ${notice}` : text;
     }
     const tabId = tab?.id;
     if (typeof tabId !== "number" || !isRestorablePageTab(tab)) return { tab: null, made: null };
-    if (made) return { tab, made };
+    if (made || params.scroll?.() === false) return { tab, made };
     try {
       const activated = await host.runCommand("activate_tab", { tabId });
       return { tab: activated?.tab || tab, made };

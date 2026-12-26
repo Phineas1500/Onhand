@@ -13744,10 +13744,13 @@ async function mountOnhandPdfViewerForBackgroundPdf(navigation, blocked) {
 // loading while a script's promise is open.
 //
 // A mark is an element around the page's own words. A framework that takes over
-// HTML made on the server (React, Vue) would find it there, and may throw the
-// HTML away and draw it all again. So the page's scripts have come first, and
-// have left the page nothing to do. Raw TeX is still to be typeset.
-function lookForPassagesInPage(passages) {
+// HTML made on the server (React, Vue, Svelte) would find it there, and may throw
+// the HTML away and draw it all again. So the page's scripts have come first, and
+// have left the page nothing to do. That is not enough where the framework waits
+// for something else: until "takenOver" (see frameworkHasTakenOver), "texts" says
+// which of the page's texts the passages are in, by their numbers. Raw TeX is
+// still to be typeset, and an element whose script is to come may redraw itself.
+function lookForPassagesInPage(passages, takenOver) {
 	if (document.contentType !== "text/html" || document.readyState === "complete") return null;
 	const startedAt = performance.now();
 	const plain = (text) => text.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}\p{M}]+/gu, "");
@@ -13757,28 +13760,73 @@ function lookForPassagesInPage(passages) {
 		const modules = [...document.querySelectorAll('link[rel="modulepreload"]')];
 		return scripts.every((script) => come.has(script.src)) && modules.every((link) => come.has(link.href));
 	};
-	const holdsPassages = () => {
+	// The numbers of the texts that hold a passage, every time it occurs; null if
+	// one is missing.
+	const findPassages = () => {
 		const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+		const ends = [];
 		let text = "";
 		while (walker.nextNode()) {
 			const { data, parentElement } = walker.currentNode;
-			if (parentElement?.closest("script, style, noscript, textarea")) continue;
-			if (/\$\$|\\\(|\\\[|\\begin\b/.test(data) && !parentElement?.closest("pre, code")) return false;
-			text += data;
+			if (!parentElement?.closest("script, style, noscript, textarea, :not(:defined)")) {
+				if (/\$\$|\\\(|\\\[|\\begin\b/.test(data) && !parentElement?.closest("pre, code")) return null;
+				text += plain(data);
+			}
+			ends.push(text.length);
 		}
-		text = plain(text);
-		return passages.every((passage) => text.includes(plain(passage)));
+		const found = new Set();
+		for (const passage of passages.map(plain)) {
+			let at = text.indexOf(passage);
+			if (at < 0) return null;
+			for (let index = 0; at >= 0; at = text.indexOf(passage, at + passage.length)) {
+				while (ends[index] <= at) index += 1;
+				found.add(index);
+				while (ends[index] < at + passage.length) found.add((index += 1));
+			}
+		}
+		return [...found];
+	};
+	// What React, Vue, Svelte, Solid, Angular, Lit and Astro leave in HTML made on
+	// the server: ids, attributes, data, and comments that say nothing to a person.
+	const isForFramework = () => {
+		if (document.querySelector("#__next, #___gatsby, #__nuxt, #__docusaurus, #root, #app, #react-root, [data-reactroot], [data-server-rendered], [data-svelte-h], [data-hk], [ngh], astro-island[ssr]")) return true;
+		const comments = document.createTreeWalker(document, NodeFilter.SHOW_COMMENT);
+		while (comments.nextNode()) if (/^(?:[^\p{L}]{0,3}|\$.*|\/?lit-.*)$/su.test(comments.currentNode.data)) return true;
+		return [...document.scripts].some((script) => !script.src && /__next_f|__remixContext|__reactRouterContext/.test(script.text));
 	};
 	// Kept from look to look. "idle": the page has had nothing to do since the
 	// look that found the passages.
 	const page = (globalThis.__onhandPassagesLook ??= { holds: false, idle: false });
+	let texts = null;
 	if (!scriptsHaveCome()) page.holds = false;
-	else if (!page.holds && holdsPassages()) {
+	else if (!page.holds && (texts = findPassages()) && (takenOver || !isForFramework())) {
+		texts = null;
 		page.holds = true;
 		page.idle = false;
 		requestIdleCallback(() => (page.idle = true));
 	}
-	return { holds: page.holds, ready: page.holds && page.idle, tookMs: performance.now() - startedAt };
+	return { holds: page.holds, ready: page.holds && page.idle, texts, tookMs: performance.now() - startedAt };
+}
+
+// Runs in the page's own world, where React and Vue leave their traces: React on
+// each element it has taken over, Vue on the one it was given. "texts": see
+// lookForPassagesInPage.
+function frameworkHasTakenOver(texts) {
+	const wanted = new Set(texts);
+	const isTaken = (element) => {
+		for (let at = element; at; at = at.parentElement) {
+			if (at.__vue_app__) return true;
+			const key = Object.keys(at).find((name) => /^__react(?:Props|EventHandlers)\$/.test(name));
+			// React does not look into HTML that an element was given as a whole.
+			if (key) return at === element || Boolean(at[key].dangerouslySetInnerHTML);
+		}
+		return false;
+	};
+	const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+	for (let index = 0; walker.nextNode(); index += 1) {
+		if (wanted.has(index) && !isTaken(walker.currentNode.parentElement)) return false;
+	}
+	return true;
 }
 
 // Resolves with the tab when its page is ready for marks on these passages, or
@@ -13791,12 +13839,15 @@ async function waitForTabReadyForMarks(tabId, tabLoaded, commits, passages) {
 	});
 	const lookUntilReady = async () => {
 		await commits.firstCommit(tabId);
+		let takenOver = false;
 		while (!over) {
-			const results = await chrome.scripting.executeScript({ target: { tabId }, func: lookForPassagesInPage, args: [passages] });
-			const look = results?.[0]?.result;
+			const looked = await chrome.scripting.executeScript({ target: { tabId }, func: lookForPassagesInPage, args: [passages, takenOver] });
+			const look = looked?.[0]?.result;
 			if (!look) break;
 			if (look.ready) return await chrome.tabs.get(tabId);
-			await new Promise((resolve) => setTimeout(resolve, look.holds ? 30 : Math.max(100, 10 * look.tookMs)));
+			const asked = look.texts && (await chrome.scripting.executeScript({ target: { tabId }, world: "MAIN", func: frameworkHasTakenOver, args: [look.texts] }));
+			takenOver = asked?.[0]?.result === true;
+			if (!takenOver) await new Promise((resolve) => setTimeout(resolve, look.holds ? 30 : Math.max(100, 10 * look.tookMs)));
 		}
 		return await loaded;
 	};

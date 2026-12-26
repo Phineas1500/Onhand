@@ -8009,10 +8009,10 @@ async function assertPagesStillArrivingCanBeRead() {
 
 	// Every script for a page is timed this way. The rest: the question to the
 	// page itself, the wait for it, the check that a page answers at all, the
-	// wait for a passage (it is for pages whose HTML has come), and a notice that
-	// can wait.
+	// wait for a passage and for a framework (they are for pages whose HTML has
+	// come), and a notice that can wait.
 	const untimed = background.split("chrome.scripting.executeScript(").slice(1).map((rest) => rest.slice(0, 160)).filter((rest) => !/^\{\s*\.\.\.(?:\(await injectionTiming\(tabId\)\)|timing),/.test(rest));
-	assert.deepEqual(untimed.map((rest) => /func: (\w+|\(\) => true)/.exec(rest)?.[1]), ["readArrivalInPage", "() => true", "() => true", "lookForPassagesInPage", "showOnhandPageNotice"]);
+	assert.deepEqual(untimed.map((rest) => /func: (\w+|\(\) => true)/.exec(rest)?.[1]), ["readArrivalInPage", "() => true", "() => true", "lookForPassagesInPage", "frameworkHasTakenOver", "showOnhandPageNotice"]);
 	assert.match(background, /if \(changeInfo\?\.status === "loading"\) arrivedTabs\.delete\(tabId\);/, "the next page in the tab is asked again");
 }
 
@@ -8021,7 +8021,7 @@ async function assertPagesStillArrivingCanBeRead() {
 // mark put into HTML that a framework is still to take over could make it
 // throw that HTML away.
 async function assertAPageSaysWhenItIsReadyForMarks() {
-	const names = ["lookForPassagesInPage", "waitForTabReadyForMarks", "waitForTabComplete", "watchMainFrameCommits", "navigateBrowser", "tabNavigationWait", "stripUrlHash"];
+	const names = ["lookForPassagesInPage", "waitForTabReadyForMarks", "frameworkHasTakenOver", "waitForTabComplete", "watchMainFrameCommits", "navigateBrowser", "tabNavigationWait", "stripUrlHash"];
 	const declarations = await Promise.all(names.map((name) => loadBackgroundFunction(name)));
 	const passage = "Limpets hold on to the rock with a strong foot.";
 	const article = `<article><p>At low tide, limpets hold on to the <em>rock</em> with a strong foot.</p></article>`;
@@ -8030,16 +8030,25 @@ async function assertAPageSaysWhenItIsReadyForMarks() {
 		const { window } = new JSDOM(`<html><head>${head}</head><body>${body}</body></html>`, { url: "https://example.test/pools", contentType });
 		const page = { document: window.document, window, come: new Set(come), readyState: "interactive", looks: 0, busy: null };
 		Object.defineProperty(window.document, "readyState", { get: () => page.readyState });
+		// jsdom does not know ":defined".
+		const { closest } = window.Element.prototype;
+		window.Element.prototype.closest = function (selector) {
+			const known = selector.replace(", :not(:defined)", "");
+			const isUndefined = (element) => Boolean(element) && ((element.localName.includes("-") && !window.customElements.get(element.localName)) || isUndefined(element.parentElement));
+			return closest.call(this, known) || (known !== selector && isUndefined(this) ? this : null);
+		};
 		const clock = { now: () => performance.now(), getEntriesByType: () => { page.looks += 1; return [...page.come].map((name) => ({ name })); } };
 		const idle = (callback) => (page.busy || Promise.resolve()).then(() => setTimeout(callback, 0));
 		const look = new Function("document", "NodeFilter", "performance", "requestIdleCallback", "globalThis", `${declarations[0]}\nreturn lookForPassagesInPage;`)(page.document, window.NodeFilter, clock, idle, {});
+		const takenOver = new Function("document", "NodeFilter", `${declarations[2]}\nreturn frameworkHasTakenOver;`)(page.document, window.NodeFilter);
 		// True when marks can go on, false when the load is to be waited for.
 		page.ask = async (passages = ["limpets hold on to the rock with a strong foot"]) => {
 			const chrome = {
 				scripting: {
-					executeScript: async ({ func, args }) => {
-						assert.equal(func, look);
-						const result = look(...args);
+					executeScript: async ({ func, args, world }) => {
+						assert.equal(world, func === takenOver ? "MAIN" : undefined);
+						if (func === takenOver) assert.doesNotMatch(JSON.stringify(args), /[a-z]/i, "the page is not told the passages");
+						const result = func(...args);
 						// Chrome does not let the page finish loading while a script's promise is open.
 						assert.equal(typeof result?.then, "undefined", "a look answers at once");
 						return [{ result }];
@@ -8047,7 +8056,7 @@ async function assertAPageSaysWhenItIsReadyForMarks() {
 				},
 				tabs: { get: async () => true },
 			};
-			const waitForTabReadyForMarks = new Function("chrome", "lookForPassagesInPage", `${declarations[1]}\nreturn waitForTabReadyForMarks;`)(chrome, look);
+			const waitForTabReadyForMarks = new Function("chrome", "lookForPassagesInPage", "frameworkHasTakenOver", `${declarations[1]}\nreturn waitForTabReadyForMarks;`)(chrome, look, takenOver);
 			return await waitForTabReadyForMarks(5, page.loaded, { firstCommit: async () => {} }, passages);
 		};
 		page.loaded = new Promise((resolve) => { page.finishLoading = () => { page.readyState = "complete"; resolve(false); }; });
@@ -8102,6 +8111,59 @@ async function assertAPageSaysWhenItIsReadyForMarks() {
 	assert.equal(await state(asked), "waiting");
 	running.come.add("https://example.test/part.js");
 	assert.equal(await state(asked), true);
+
+	// HTML made on a server for a framework that may still be waiting for its data:
+	// marks go on when it has taken over the passage, or else with the load.
+	const waits = async (page, what) => {
+		const asked = page.ask();
+		assert.equal(await state(asked, 150), "waiting", what);
+		return { asked };
+	};
+	for (const body of [
+		`<div id="__next">${article}</div>`,
+		`<div id="root">${article}</div>`,
+		`<main data-reactroot="">${article}</main>`,
+		`<main data-server-rendered="true">${article}</main>`,
+		`<main><h1 data-svelte-h="svelte-1x">Pools</h1>${article}</main>`,
+		`<astro-island ssr="">${article}</astro-island>`,
+		`<main>${article}<p>Seen by <!-- -->5<!-- --> readers</p></main>`,
+		`<main><!--$-->${article}<!--/$--></main>`,
+		`<main><!--[-->${article}<!--]--></main>`,
+		`<main><!---->${article}</main>`,
+		`<main><!--lit-part abc=-->${article}<!--/lit-part--></main>`,
+		`${article}<script>self.__next_f.push([1, "x"])</script>`,
+	]) {
+		const page = makePage({ body });
+		page.window.customElements.define("astro-island", class extends page.window.HTMLElement {});
+		await waits(page, body);
+	}
+	for (const body of [`<!-- The article --><main id="content">${article}</main><!-- ===== --><!--[if lt IE 9]><![endif]-->`, `${article}<script>const next = 1;</script>`]) assert.equal(await state(makePage({ body }).ask()), true, body);
+	const react = (page, selector, props = {}) => page.document.querySelectorAll(selector).forEach((element) => (element.__reactProps$k3x9 = props));
+	const inReact = `<div id="root"><main>${article}</main></div>`;
+	for (const [what, takeOver] of [
+		["React has taken over the passage's own elements", (page) => react(page, "main, article, p, em")],
+		["the passage is in HTML that React was given as a whole", (page) => react(page, "main", { dangerouslySetInnerHTML: { __html: article } })],
+		["Vue has taken over the page", (page) => (page.document.getElementById("root").__vue_app__ = {})],
+	]) {
+		const page = makePage({ body: inReact });
+		const { asked } = await waits(page, what);
+		takeOver(page);
+		assert.equal(await state(asked), true, what);
+	}
+	for (const [what, body, selector] of [
+		["a part that React is still to take over", inReact, "main"],
+		["a word in it is not React's yet", inReact, "main, article, p"],
+		["the passage stands in a second place", `${inReact}<aside>${passage}</aside>`, "main, article, p, em"],
+	]) {
+		const page = makePage({ body });
+		react(page, selector);
+		await waits(page, what);
+	}
+	// An element that waits for its script may draw its text again.
+	const custom = makePage({ body: `<x-article>${article}</x-article>` });
+	const { asked: drawnByScript } = await waits(custom, "the element's script has not come");
+	custom.window.customElements.define("x-article", class extends custom.window.HTMLElement {});
+	assert.equal(await state(drawnByScript), true);
 
 	// TeX that is still to be typeset (see waitForMathTypesetting), not a listing of it.
 	assert.equal(await state(makePage({ body: `${article}<p>\\(x^2\\)</p>` }).ask()), "waiting");
@@ -8160,7 +8222,7 @@ async function assertAPageSaysWhenItIsReadyForMarks() {
 	const early = openTab({ look: { holds: true, ready: true, tookMs: 0 } });
 	const opened = await state(early.navigate({ passages: [passage] }));
 	assert.equal(opened.tab.status, "loading", "the tab is handed back before its page has loaded");
-	assert.deepEqual(early.calls.scripts, [["lookForPassagesInPage", [[passage]]]]);
+	assert.deepEqual(early.calls.scripts, [["lookForPassagesInPage", [[passage], false]]]);
 	assert.equal(early.committed.size, 0);
 	early.load();
 	const earlyInFirefox = openTab({ look: { holds: true, ready: true, tookMs: 0 }, firefox: true });
@@ -8179,6 +8241,13 @@ async function assertAPageSaysWhenItIsReadyForMarks() {
 		slow.load();
 		assert.equal((await state(waiting)).tab.status, "complete", `${what}: the load is waited for`);
 	}
+	// A page that takes long to look through is left alone for ten times as long.
+	const large = openTab({ look: { holds: false, ready: false, texts: null, tookMs: 40 } });
+	const lookedAt = large.navigate({ passages: [passage] });
+	assert.equal(await state(lookedAt, 300), "waiting");
+	assert.equal(large.calls.scripts.length, 1);
+	large.load();
+	await lookedAt;
 	// Without passages, as every other navigation: nothing is asked.
 	const plain = openTab({ look: { holds: true, ready: true, tookMs: 0 } });
 	const waiting = plain.navigate({});

@@ -17527,7 +17527,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		let made: OpenedPage["made"] = null;
 		if (!tab) ({ tab, made } = await openPageForMarks(savedHighlightAddress(highlight), savedPageMarks(session, [highlight]), { scroll }));
 		if (typeof tab?.id !== "number" || !isRestorablePageTab(tab)) return { tab: null, made: null };
-		if (made) return { tab, made };
+		// The reader may have followed another link while the page loaded.
+		if (made || !scroll()) return { tab, made };
 		try {
 			const activated = await host.runCommand("activate_tab", { tabId: tab.id });
 			return { tab: activated?.tab || tab, made };
@@ -21159,7 +21160,8 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		}
 		if (!kept) return { tab: loadedTab, made: null };
 		const page = (await host.runCommand("capture_state", { tabId }).catch(() => null))?.page;
-		const onPage = new Map<string, any>((page?.annotations || []).map((entry: any) => [entry.annotationId, entry]));
+		// A mark in a part of the page that is hidden by now is not one the reader sees.
+		const onPage = new Map<string, any>((page?.annotations || []).filter((entry: any) => entry.rect?.height > 0).map((entry: any) => [entry.annotationId, entry]));
 		if (!marks.every((mark) => onPage.has(idOf(mark)) && (!mark.note || onPage.get(idOf(mark)).note))) {
 			await options.turn?.again();
 			await takeOff();
@@ -21168,7 +21170,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		// Pictures above the mark can have pushed it out of the window.
 		const annotationId = idOf(marks[0]);
 		const rect = onPage.get(annotationId).rect;
-		if (options.scroll?.() && rect && (rect.bottom <= 0 || rect.top >= page.viewport?.height)) {
+		if (options.scroll?.() && (rect.bottom <= 0 || rect.top >= page.viewport?.height)) {
 			await host.runCommand("scroll_to_annotation", { tabId, annotationId, pageMove: { turn: annotationId, since: openedAt } }).catch(() => {});
 		}
 		return { tab: loadedTab, made };
@@ -21247,7 +21249,8 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		}
 		const tabId = tab?.id;
 		if (typeof tabId !== "number" || !isRestorablePageTab(tab)) return { tab: null, made: null };
-		if (made) return { tab, made };
+		// The reader may have followed another link while the page loaded.
+		if (made || params.scroll?.() === false) return { tab, made };
 		try {
 			const activated = await host.runCommand("activate_tab", { tabId });
 			return { tab: activated?.tab || tab, made };
