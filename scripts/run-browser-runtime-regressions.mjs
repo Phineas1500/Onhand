@@ -22,12 +22,15 @@ import { runHighlightRefusalRegressions } from "./lib/highlight-refusal-regressi
 import { runStalledTurnRegressions } from "./lib/stalled-turn-regressions.mjs";
 import { runTurnLengthRegressions } from "./lib/turn-length-regressions.mjs";
 import { runModelCallTimingRegressions } from "./lib/model-call-timing-regressions.mjs";
+import { runLostConnectionRegressions } from "./lib/lost-connection-regressions.mjs";
 import { runFreeUploadRegressions } from "./lib/free-upload-regressions.mjs";
 import { runStaleHighlightRegressions } from "./lib/stale-highlight-regressions.mjs";
 import { runChangedPageRegressions } from "./lib/changed-page-regressions.mjs";
 import { runMissedQuoteRegressions } from "./lib/missed-quote-regressions.mjs";
 import { runMissingMarkRegressions } from "./lib/missing-mark-regressions.mjs";
+import { runLinkedPdfRegressions } from "./lib/linked-pdf-regressions.mjs";
 import { runRepeatedTextWorkRegressions } from "./lib/repeated-text-work-regressions.mjs";
+import { runGoogleDocsReadRegressions } from "./lib/google-docs-read-regressions.mjs";
 import assert from "node:assert/strict";
 import { getModels } from "@earendil-works/pi-ai/compat";
 import { startFixtureServer } from "./serve-browser-runtime-fixture.mjs";
@@ -1588,6 +1591,205 @@ async function assertFreeTierVisualContextBudgeting() {
 	assert.equal(compressedBlocks[0].mimeType, "image/jpeg", "free-tier image blocks should be rewritten to compressed JPEG");
 	assert.equal(compressedBlocks[0].data, "SMALL_DATA");
 	assert.equal(compressedBlocks[1].image_url.url, "data:image/jpeg;base64,SMALL_URL");
+}
+
+// Enough of a canvas to tell what a JPEG does to a picture: a picture is a function from a place
+// to its red, green, blue and opacity, and a JPEG of a quality below 1 mixes the colours of each
+// 2 x 2 pixels but keeps their brightness.
+function installPictureStubs(state) {
+	const saved = { createImageBitmap: globalThis.createImageBitmap, OffscreenCanvas: globalThis.OffscreenCanvas };
+	const jpegs = new WeakMap();
+	const over = (layers) => (x, y) => {
+		let [red, green, blue, opacity] = [0, 0, 0, 0];
+		for (const { at, mode } of layers) {
+			const [r, g, b, a] = at(x, y);
+			const mix = (under, top) => {
+				const blended = mode === "difference" ? opacity * Math.abs(under - top) + (1 - opacity) * top : top;
+				return a * blended + (1 - a) * under;
+			};
+			[red, green, blue, opacity] = [mix(red, r), mix(green, g), mix(blue, b), a + opacity * (1 - a)];
+		}
+		return [red, green, blue, opacity];
+	};
+	const brightness = ([r, g, b]) => 0.3 * r + 0.59 * g + 0.11 * b;
+	const asJpeg = (at, quality) => (x, y) => {
+		const own = at(x, y);
+		if (quality === 1) return [own[0], own[1], own[2], 1];
+		const left = x - (x % 2);
+		const top = y - (y % 2);
+		const block = [at(left, top), at(left + 1, top), at(left, top + 1), at(left + 1, top + 1)];
+		return [0, 1, 2].map((channel) => Math.min(255, Math.max(0, brightness(own) + block.reduce((sum, pixel) => sum + pixel[channel] - brightness(pixel), 0) / 4))).concat(1);
+	};
+	globalThis.createImageBitmap = async (blob) => {
+		if (jpegs.has(blob)) return { ...jpegs.get(blob), close() {} };
+		state.decoded += 1;
+		state.open += 1;
+		state.mostOpen = Math.max(state.mostOpen, state.open);
+		state.onOpen?.();
+		if (!state.size) throw new Error("The source image could not be decoded.");
+		return { ...state.size, at: state.paint, close() { state.open -= 1; } };
+	};
+	globalThis.OffscreenCanvas = class {
+		constructor(width, height) {
+			Object.assign(this, { width, height });
+			let layers = [];
+			const context = {
+				fillStyle: "#000",
+				globalCompositeOperation: "source-over",
+				clearRect: () => { layers = []; },
+				fillRect: () => {
+					assert.equal(context.fillStyle, "#fff");
+					layers[context.globalCompositeOperation === "destination-over" ? "unshift" : "push"]({ at: () => [255, 255, 255, 1] });
+				},
+				drawImage: (image) => { layers.push({ at: image.at, mode: context.globalCompositeOperation }); },
+				getImageData: () => {
+					const at = over(layers);
+					const data = new Uint8ClampedArray(width * height * 4);
+					for (let pixel = 0; pixel < width * height; pixel += 1) data.set(at(pixel % width, Math.floor(pixel / width)).map((value, channel) => (channel === 3 ? value * 255 : value)), pixel * 4);
+					return { data };
+				},
+			};
+			this.getContext = () => context;
+			this.convertToBlob = async ({ type, quality }) => {
+				const at = over([...layers]);
+				state.encoded.push({ width, height, corner: at(0, 0), type, quality });
+				const blob = new Blob([new Uint8Array(state.bytes(type, quality))], { type });
+				if (type === "image/jpeg") jpegs.set(blob, { width, height, at: asJpeg(at, quality) });
+				return blob;
+			};
+		}
+	};
+	return () => Object.assign(globalThis, saved);
+}
+
+// A page's picture is captured as a PNG of up to 10 MB and goes out with every model call
+// of an answer. Only Onhand Free made it smaller; every other provider got it as captured.
+async function assertPicturesGoOutSmall() {
+	installChromeStorageStub();
+	const { __browserRuntimeTest } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+	const { transformContextForModelForTest: transform } = __browserRuntimeTest || {};
+	assert.equal(typeof transform, "function", "context transform export is missing");
+	const picture = (chars, mimeType = "image/png") => ({ type: "image", data: "A".repeat(chars), mimeType });
+	const photo = (x, y) => [40 + (x % 160), 90 + (y % 120), 160 - (x % 100), 1];
+	const state = { size: { width: 320, height: 200 }, paint: photo, bytes: () => 60000, open: 0 };
+	const restore = installPictureStubs(state);
+	const send = async (model, blocks, signal) => {
+		Object.assign(state, { decoded: 0, mostOpen: 0, encoded: [] });
+		const messages = [{ role: "toolResult", content: [{ type: "text", text: "Captured." }, ...blocks] }];
+		const sent = await transform(model, messages, signal);
+		assert.deepEqual(messages[0].content.slice(1), blocks, "the conversation should keep its pictures as captured");
+		assert.equal(state.open, 0, "every opened picture should be closed");
+		return sent[0].content.slice(1);
+	};
+	const openai = { provider: "openai", id: "gpt-6-luna" };
+	const others = [openai, { provider: "openai-codex", id: "gpt-6.2-sol" }, { provider: "google", id: "gemini-3.8-flash" }, { provider: "openrouter", id: "qwen/qwen-vl" }];
+	const claude = { provider: "anthropic", id: "claude-opus-5-5" };
+	const routedClaude = { provider: "openrouter", id: "anthropic/claude-opus-5.5" };
+	try {
+		for (const model of [...others, claude, routedClaude]) {
+			const [scan] = await send(model, [picture(3_000_000)]);
+			assert.deepEqual([scan.mimeType, scan.data.length], ["image/jpeg", 80000], `${model.id}: a photo should go out as a JPEG`);
+			const [{ width, height, quality }, ...more] = state.encoded;
+			assert.deepEqual([width, height, more.length], [320, 200, 0], `${model.id}: one JPEG with every pixel`);
+			assert.ok(quality >= 0.9, `${model.id}: small print needs a high JPEG quality, got ${quality}`);
+		}
+
+		// An answer of three model calls, with a second picture after the first call.
+		const first = picture(3_000_000);
+		const second = picture(3_000_000);
+		const [once] = await send(openai, [first]);
+		const again = await send(openai, [first, second]);
+		const last = await send(openai, [first, second]);
+		assert.equal(state.encoded.length + state.decoded, 0, "a picture should be made smaller once per answer");
+		assert.equal(again[0].data, once.data);
+		assert.deepEqual(last, again, "every call should carry the same bytes, or the provider's prompt cache misses");
+
+		// Each open picture takes tens of megabytes. After a Stop no other is opened.
+		await send(openai, [picture(3_000_000), picture(3_000_000), picture(3_000_000)]);
+		assert.deepEqual([state.decoded, state.mostOpen], [3, 1], "pictures should be opened one after the other");
+		const stop = new AbortController();
+		state.onOpen = () => stop.abort();
+		const stopped = [picture(3_000_000), picture(3_000_000)];
+		assert.equal((await send(openai, stopped, stop.signal))[1], stopped[1], "after a Stop a picture should be left as it is");
+		assert.equal(state.decoded, 1, "after a Stop no further picture should be opened");
+		state.onOpen = null;
+
+		for (const [label, block] of [
+			["a small PNG", picture(600_000)],
+			["a reader's photo", picture(6_000_000, "image/jpeg")],
+			["an animated GIF", picture(3_000_000, "image/gif")],
+			["a WebP picture", picture(3_000_000, "image/webp")],
+		]) {
+			assert.equal((await send(openai, [block]))[0], block, `${label} should go out untouched`);
+			assert.equal(state.decoded, 0, `${label} should not be opened`);
+		}
+
+		// What a JPEG would spoil stays exact, however large it is, unless the provider refuses it.
+		const line = (x, y) => (y === 41 && x < 200 ? [214, 39, 40, 1] : [255, 255, 255, 1]);
+		const words = (x, y) => (x >= 70 && x < 85 && y >= 82 && y < 86 && x % 3 === 0 ? [0, 220, 120, 1] : [60, 100, 170, 1]);
+		const seeThrough = (x, y) => [255, 255, 255, y % 20 < 8 && x % 3 === 1 ? 1 : 0];
+		for (const [label, paint] of [
+			["a thin red line", line],
+			["one small green word on blue", words],
+			["white text on a see-through ground", seeThrough],
+		]) {
+			state.paint = paint;
+			for (const [model, chars] of [[openai, 3_000_000], [openai, 12_000_000], [claude, 9_000_000], [routedClaude, 4_500_000]]) {
+				const exact = picture(chars);
+				assert.equal((await send(model, [exact]))[0], exact, `${label} should go out as it is to ${model.provider}, at ${chars} characters`);
+			}
+		}
+		const print = (x, y) => [...Array(3).fill(y % 20 < 8 && x % 3 === 0 ? 20 : 255), 1];
+		state.paint = print;
+		assert.equal((await send(openai, [picture(3_000_000)]))[0].mimeType, "image/jpeg", "a JPEG keeps black print");
+
+		// Over Claude's limit: a PNG of fewer pixels or a JPEG of full colours if it fits, or else the usual JPEG.
+		state.paint = line;
+		state.size = { width: 4000, height: 100 };
+		const bytes = { png: 900_000, full: 900_000, usual: 60_000 };
+		state.bytes = (type, quality) => bytes[type === "image/png" ? "png" : quality === 1 ? "full" : "usual"];
+		const tooLarge = async (model) => {
+			const [sent] = await send(model, [picture(12_000_000)]);
+			assert.equal(state.encoded.at(-1).width, 3000);
+			return [sent.mimeType, sent.data.length];
+		};
+		assert.deepEqual(await tooLarge(claude), ["image/png", 1_200_000]);
+		bytes.png = 8_000_000;
+		assert.deepEqual(await tooLarge(routedClaude), ["image/jpeg", 1_200_000]);
+		bytes.full = 6_000_000;
+		assert.deepEqual(await tooLarge(claude), ["image/jpeg", 8_000_000]);
+		assert.deepEqual(await tooLarge(routedClaude), ["image/jpeg", 80_000]);
+		state.paint = seeThrough;
+		assert.deepEqual(await tooLarge(routedClaude), ["image/jpeg", 80_000]);
+		assert.deepEqual(state.encoded.at(-1).corner, [255, 255, 255, 1], "a see-through picture should get a white ground, not a black one");
+
+		// 300,000 bytes are 400,000 characters.
+		Object.assign(state, { size: { width: 320, height: 200 }, paint: photo, bytes: () => 300_000 });
+		const page = picture(700_000);
+		assert.equal((await send(openai, [page]))[0], page, "a PNG that a JPEG would not halve should go out as it is");
+		state.size = null;
+		state.open = -1;
+		const broken = picture(3_000_000);
+		assert.equal((await send(openai, [broken]))[0], broken, "a picture that cannot be opened should go out as it is");
+
+		// Claude scales pictures down itself, to 2,576 px or less, but refuses a file of over 10 MB.
+		state.bytes = () => 900_000;
+		for (const model of [claude, routedClaude]) {
+			state.size = { width: 4032, height: 3024 };
+			const [attached] = await send(model, [picture(12_000_000, "image/jpeg")]);
+			assert.deepEqual([state.encoded[0].width, state.encoded[0].height, attached.data.length], [3000, 2250, 1_200_000], `${model.id}: a large photo should fit`);
+			state.size = { width: 2576, height: 1932 };
+			const fits = picture(2_000_000, "image/jpeg");
+			assert.equal((await send(model, [fits]))[0], fits, `${model.id}: a JPEG that already fits should go out untouched`);
+		}
+
+		// Onhand Free keeps its own smaller pictures, on white.
+		Object.assign(state, { size: { width: 2572, height: 3328 }, paint: seeThrough, bytes: () => 60000 });
+		await send({ provider: "onhand-free", id: "gpt-6-luna" }, [picture(3_000_000)]);
+		assert.deepEqual(state.encoded, [{ width: 1113, height: 1440, corner: [255, 255, 255, 1], type: "image/jpeg", quality: 0.76 }]);
+	} finally {
+		restore();
+	}
 }
 
 // On Onhand Free a transcript that carries a screenshot is shortened. The cut once took
@@ -4148,6 +4350,8 @@ async function assertPdfViewerFrameWaitsHaveTimeoutFallback() {
 		corpusTabCommandEnd >= 0 && corpusSearchStart > corpusTabCommandEnd,
 		"linked-PDF fetch, parse, and ranking must run after the tab-command timeout scope ends",
 	);
+	assert.match(corpusCommandCase, /privateWindow: tab\.incognito === true/, "text from a private window is not kept for later questions");
+	assert.match(background, /runtime\.deleteSession\([\s\S]{0,300}forgetLinkedPdfText\(\);[\s\S]{0,40}sendResponse/, "deleting a session drops the kept text of linked PDFs");
 	for (const [toolName, commandName] of [
 		["browser_list_tabs", "list_tabs"],
 		["browser_activate_tab", "activate_tab"],
@@ -4481,7 +4685,7 @@ async function assertConstitutionPromptContract() {
 	);
 	assert.match(
 		runtimeSourceForHighlightPolicy,
-		/transientProviderRetry = true;[\s\S]{0,1200}queueBlankReplyRetry/,
+		/transientProviderRetry = true;[\s\S]{0,2200}queueBlankReplyRetry/,
 		"transient provider failures should retry once before the raw error becomes the visible reply",
 	);
 	assert.match(
@@ -5162,7 +5366,7 @@ async function assertConstitutionPromptContract() {
 			assert.equal(isConnectionErrorForTest(null), false);
 			assert.match(
 				runtimeSourceForHighlightPolicy,
-				/connectionRetries < CONNECTION_RETRY_DELAYS_MS\.length && !lastConnectionRetryHung[\s\S]{0,900}activeRequest\.connectionRetryCount = connectionRetries \+ 1;[\s\S]{0,1400}Connection lost — trying again\.\.\.[\s\S]{0,500}activeRequest\.connectionRetryStartedAt = Date\.now\(\);\s+queueBlankReplyRetry/,
+				/connectionRetries < CONNECTION_RETRY_DELAYS_MS\.length && !lastConnectionRetryHung[\s\S]{0,900}activeRequest\.connectionRetryCount = connectionRetries \+ 1;[\s\S]{0,1400}Connection lost — trying again\.\.\.[\s\S]{0,1600}activeRequest\.connectionRetryStartedAt = Date\.now\(\);\s+queueBlankReplyRetry/,
 				"a dropped connection is tried again, twice at most, before the reader sees an error",
 			);
 			assert.match(
@@ -8560,6 +8764,7 @@ async function assertAnswerMarksCarryPageMoveDetails() {
 			for (const call of marks) {
 				assert.equal(call.args.scrollIntoView !== false, true, "the runtime still asks for the move; the page decides");
 				assert.equal(typeof call.args.pageMove.turn, "string");
+				if (call.name === "highlight_text") assert.equal(call.args.searchOnce, true, "one clear no is enough for an answer's quote");
 				assert.ok(call.args.pageMove.turn, "every mark names the answer it belongs to");
 				assert.ok(call.args.pageMove.since >= asked - 5 && call.args.pageMove.since <= Date.now(), "and when its question was asked");
 			}
@@ -9172,6 +9377,157 @@ async function assertArtifactRestoreScrollsBeforeHighlightForVirtualizedPage() {
 	assert.equal(highlightIndex > preScrollIndex, true);
 }
 
+// "Restore pages" on an open page that was left at 600 px. "holds" says whether
+// the page shows a quote now, "mark" what its mark is when not just the quote,
+// "scrolled" runs when the page is scrolled away from there. A quote inside a
+// mark is taken for marked, and a mark made later may be around an earlier one,
+// so the latest is asked first.
+async function restoreOntoPage({ quotes, more = [], holds, mark = () => ({}), scrolled = () => {}, removeFails = false, copy }) {
+	installChromeStorageStub();
+	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+	const url = "https://example.test/saved-page";
+	const tab = replaySmokeTab({ id: 36, title: "Saved page", url });
+	const page = { places: 0, looseSearches: 0, tries: [], marks: new Map(), kinds: new Map(), notes: new Map(), made: 0 };
+	const host = createReplayHost({
+		tabs: [tab],
+		runJsResult: ({ expression = "" }) => {
+			const targetY = /targetY = (\d+)/.exec(expression);
+			if (targetY && Number(targetY[1]) !== 600) {
+				page.places += 1;
+				scrolled(page);
+			}
+			if (/visible-replay-text-candidates/.test(expression)) {
+				page.looseSearches += 1;
+				return { candidates: [] };
+			}
+			if (/replay-source-presence/.test(expression)) return { present: false };
+			if (/maxY/.test(expression)) return { scrollX: 0, scrollY: 600, innerHeight: 800, scrollHeight: 5600, maxY: 4800 };
+			return true;
+		},
+	});
+	const runCommand = host.runCommand.bind(host);
+	host.runCommand = async (name, args) => {
+		if (name === "remove_annotations") {
+			if (removeFails) throw new Error("The page did not answer.");
+			return { removedCount: args.annotationIds.filter((id) => page.marks.delete(id)).length };
+		}
+		if (name === "show_note") page.notes.set(args.annotationId, args.note);
+		if (name !== "highlight_text") return await runCommand(name, args);
+		await new Promise((resolve) => setTimeout(resolve, 4));
+		page.tries.push({ ...args, early: !page.looseSearches && !page.places });
+		const standing = [...page.marks].reverse().find(([, text]) => text.includes(args.text));
+		if (standing) return { tab, annotation: { annotationId: standing[0], kind: page.kinds.get(standing[0]), matchedText: standing[1], reusedExisting: true } };
+		if (!holds(args.text, page)) throw new Error(`No visible text matched: ${args.text}`);
+		const annotation = { annotationId: `made-${(page.made += 1)}`, kind: "inline", matchedText: args.text, ...mark(args.text, page) };
+		page.marks.set(annotation.annotationId, annotation.matchedText);
+		page.kinds.set(annotation.annotationId, annotation.kind);
+		return { tab, annotation };
+	};
+	const runtime = createOnhandBrowserRuntime(host);
+	await runtime.updateSettings({ aiProvider: "onhand-smoke", aiModel: "onhand-smoke-1", aiApiKey: "test", authMode: "api-key" });
+	const store = getStoredStore();
+	const session = store.sessions[store.currentSessionId];
+	const now = new Date().toISOString();
+	session.pageActions = quotes.map((quote, index) => ({ key: `highlight:saved-${index}`, type: "annotation", label: "Highlighted text", detail: quote, citationText: quote, annotationId: `saved-${index}`, tabId: 36, title: tab.title, url, ...more[index] }));
+	if (copy) session.artifactIds = ["artifact_saved_page"];
+	await globalThis.chrome.storage.local.set({
+		...storedStoreEntries(store),
+		onhandBrowserArtifacts: {
+			artifact_saved_page: {
+				id: "artifact_saved_page",
+				createdAt: now,
+				updatedAt: now,
+				sessionId: session.id,
+				label: "saved page",
+				tab,
+				page: { title: tab.title, url, scrollX: 0, scrollY: 600, annotations: quotes.map((quote, index) => ({ annotationId: `saved-${index}`, kind: "inline", matchedText: quote, note: { text: `Note ${index}` }, ...more[index] })) },
+			},
+		},
+	});
+	const { restoredPages } = await runtime.restoreSession();
+	return { restoredPages, page };
+}
+
+// Looking for a passage that is gone takes seconds, so the marks that are on
+// the page stand before it starts. After its turn a passage has the mark that
+// it would have had without that, and no second one.
+async function assertRestoreMarksWhatIsOnThePageFirst() {
+	const HERONS = "The herons wait beside the weir until the lamps along the river go out, and the first boats leave the harbour.";
+	const SWALLOWS = "Swallows nest under the northern arch, where the stone keeps the warmth of the afternoon until morning.";
+	const OTTERS = "Otters sleep on the slipway below the boathouse in the first light of the day.";
+	const GONE = "Nobody has painted the harbour office since the new council was elected.";
+	const OTHER = "Tickets for the ferry are sold at the kiosk.";
+	for (const copy of [true, false]) {
+		const early = (page) => page.tries.filter((attempt) => attempt.early && !HERONS.includes(attempt.text));
+		const standing = (page) => [...page.marks.values()];
+		const onPage = (text) => text === SWALLOWS;
+
+		const usual = await restoreOntoPage({ copy, quotes: [HERONS, SWALLOWS], holds: onPage });
+		assert.deepEqual(early(usual.page).map((attempt) => attempt.text), [SWALLOWS], "the passage that is on the page is marked before the other is looked for");
+		assert.deepEqual([standing(usual.page), usual.page.made], [[SWALLOWS], 1], "once: its turn finds the mark");
+		assert.equal(usual.restoredPages.at(-1).restoredAnnotations, 1);
+		assert.equal(usual.restoredPages.at(-1).failedCount, copy ? 2 : 1);
+		if (copy) assert.deepEqual([...usual.page.notes], [["made-1", "Note 1"]]);
+		assert.ok(usual.page.places > 6 && usual.page.looseSearches > 8, "the other is then looked for on the whole page, as before");
+
+		// While the page is scrolled for the lost passage: it drops the mark, puts
+		// other text under it, or loses the passage.
+		const redrawn = await restoreOntoPage({ copy, quotes: [HERONS, SWALLOWS], holds: onPage, scrolled: (page) => page.made === 1 && page.marks.clear() });
+		assert.deepEqual([standing(redrawn.page), redrawn.page.made], [[SWALLOWS], 2], "a mark that the page dropped is made again");
+		const reused = await restoreOntoPage({ copy, quotes: [HERONS, SWALLOWS], holds: onPage, scrolled: (page) => page.marks.has("made-1") && page.marks.set("made-1", OTHER) });
+		assert.deepEqual([standing(reused.page), reused.page.made], [[SWALLOWS], 2], "a mark that is on other text by now is taken away");
+		const stuck = await restoreOntoPage({ copy, quotes: [HERONS, SWALLOWS], holds: onPage, removeFails: true, scrolled: (page) => page.marks.has("made-1") && page.marks.set("made-1", OTHER) });
+		assert.equal(stuck.restoredPages.at(-1).restoredAnnotations, 1, "a passage is back also when its early mark cannot be taken away");
+		const lostLater = await restoreOntoPage({
+			copy,
+			quotes: [HERONS, SWALLOWS],
+			holds: (text, page) => onPage(text) && !page.places,
+			scrolled: (page) => page.marks.has("made-1") && page.marks.set("made-1", OTHER),
+		});
+		assert.deepEqual(standing(lostLater.page), [], "also when the passage is gone at its turn");
+
+		// A mark of more than the quote (a table row, a formula) could hold another passage.
+		// A saved copy tells which mark that is.
+		const row = await restoreOntoPage({ copy, quotes: [HERONS, OTTERS, SWALLOWS], more: [{}, {}, copy ? { kind: "block" } : {}], holds: (text) => text === OTTERS || onPage(text), mark: (text) => (text === SWALLOWS ? { kind: "block", matchedText: `${SWALLOWS} ${OTTERS}` } : {}) });
+		assert.deepEqual([standing(row.page), row.page.made], [[OTTERS, `${SWALLOWS} ${OTTERS}`], copy ? 2 : 3], "it waits for its turn, and the passage before it keeps a mark of its own");
+		// Such a mark of a passage before the missing one is not the early round's to take away.
+		const rowBefore = await restoreOntoPage({ copy, quotes: [OTTERS, HERONS, SWALLOWS], more: [{ kind: "block" }], holds: (text) => text === OTTERS, mark: () => ({ kind: "block", matchedText: `${OTTERS} ${SWALLOWS}` }) });
+		assert.deepEqual([standing(rowBefore.page), rowBefore.page.made], [[`${OTTERS} ${SWALLOWS}`], 1]);
+
+		// Two passages share a sentence. The first is found by it: it was edited, or
+		// the mark of the second cuts it in two. Each has a mark and a note.
+		const [EDITED, WHOLE] = [`${GONE} ${SWALLOWS}`, `${OTTERS} ${SWALLOWS}`];
+		const shares = await restoreOntoPage({ copy, quotes: [HERONS, EDITED, WHOLE], holds: (text) => text === WHOLE || onPage(text) });
+		assert.deepEqual([standing(shares.page), shares.page.notes.size], [[SWALLOWS, WHOLE], copy ? 2 : 0], "the edited one does not take the other's mark");
+		const [BEFORE, AFTER] = [`${OTTERS} ${SWALLOWS}`, `${SWALLOWS} ${OTHER}`];
+		const overlaps = await restoreOntoPage({ copy, quotes: [HERONS, BEFORE, AFTER], holds: (text, page) => text === AFTER || onPage(text) || (text === BEFORE && !standing(page).includes(AFTER)) });
+		assert.deepEqual([standing(overlaps.page), overlaps.page.notes.size], [[BEFORE, AFTER], copy ? 2 : 0]);
+
+		// A passage that took a mark keeps it, whoever it was made for.
+		const shared = await restoreOntoPage({ copy, quotes: [HERONS, OTTERS, SWALLOWS], holds: (text) => text === OTTERS || onPage(text), mark: (text, page) => (text === SWALLOWS && page.made === 2 ? { matchedText: `The swifts have gone. ${OTTERS}` } : {}) });
+		assert.deepEqual(standing(shared.page), [`The swifts have gone. ${OTTERS}`, SWALLOWS]);
+
+		// Two passages are gone. Of the others, the early round takes the ones that
+		// share no words with another and are not a PDF's, whole, and only once.
+		const anchor = { exact: SWALLOWS, prefix: "In spring ", suffix: " Then they fly." };
+		const INNER = "“the last ferry” crosses";
+		const OUTER = "On Sundays \"the last ferry\" crosses an hour before the tide turns, and the island is quiet.";
+		const pdfAnchor = { pageNumber: 2, textQuote: { exact: OTTERS } };
+		const several = await restoreOntoPage({
+			copy,
+			quotes: [HERONS, GONE, SWALLOWS, INNER, OUTER, OTTERS],
+			more: [{}, {}, { anchor }, {}, {}, { pdfAnchor }],
+			holds: (text) => text === OTTERS || onPage(text) || OUTER.includes(text),
+		});
+		assert.deepEqual(early(several.page).map((attempt) => [attempt.text, attempt.scrollIntoView, attempt.anchor]), [[GONE, false, undefined], [SWALLOWS, false, anchor]]);
+		assert.deepEqual(several.page.tries.filter((attempt) => attempt.text === SWALLOWS).map((attempt) => attempt.anchor), [anchor, anchor], "its turn makes the second");
+
+		const piece = await restoreOntoPage({ copy, quotes: [HERONS, SWALLOWS], holds: (text) => onPage(text) || (HERONS.startsWith(text) && text.length < HERONS.length) });
+		assert.equal(piece.restoredPages[0].restoredAnnotations, 2, "a passage of which only a part is left is still marked");
+		assert.deepEqual([piece.page.places, piece.page.made], [0, 2]);
+	}
+}
+
 async function assertArtifactRestoreUsesSavedScrollContainerForVirtualizedPage() {
 	installChromeStorageStub();
 	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
@@ -9554,6 +9910,7 @@ async function assertArtifactRestoreUsesStrictReusableMatchingForShortMath() {
 	assert.equal(highlightCalls.at(-1)?.args.exactOnly, true);
 	assert.equal(highlightCalls.at(-1)?.args.allowApproximate, false);
 	assert.equal(highlightCalls.at(-1)?.args.reuseExisting, true);
+	assert.equal(highlightCalls.at(-1)?.args.searchOnce, undefined, "a mark being put back is looked for on every route");
 	assert.equal(restoreCalls.some((call) => call.name === "show_note" && call.args.annotationId === "replay-highlight"), true);
 }
 
@@ -11127,6 +11484,179 @@ async function assertSuccessfulAnnotatedTurnAutoPersistsReviewSnapshot() {
 
 	const replay = await runtime.getSessionReplay(session.id);
 	assert.equal(replay.session.artifactCount, 1);
+}
+
+// The reader may be anywhere by the time the answer is complete. The saved copy
+// is of a page that the answer marked, or there is none.
+async function assertSavedCopyIsOfAMarkedPage() {
+	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+	const ARTICLE = "https://example.test/article";
+	// Asks on the article, runs afterMark on the browser once the passage is marked, and returns the saved copies.
+	// noteOn: the answer also puts a note on this tab, after the passage. Tab 14 is opened only during the answer.
+	const ask = async (afterMark, { beforeSave, noteOn, url = ARTICLE } = {}) => {
+		installChromeStorageStub();
+		const tabs = [
+			{ id: 11, windowId: 3, active: true, title: "Article", url },
+			{ id: 12, windowId: 3, active: false, title: "Private mail", url: "https://mail.example.test/#inbox" },
+			{ id: 13, windowId: 3, active: false, title: "Second source", url: "https://example.test/second" },
+			{ id: 21, windowId: 9, active: true, title: "Another window", url: "https://example.test/window" },
+		];
+		const browser = {
+			tab: (id) => tabs.find((tab) => tab.id === id),
+			front: (id) => tabs.forEach((tab) => { if (tab.windowId === browser.tab(id).windowId) tab.active = tab.id === id; }),
+			window: 3,
+			close: (id) => { tabs.splice(tabs.findIndex((tab) => tab.id === id), 1); tabs[0].active = true; },
+			marks: new Map([[11, ["replay-highlight"]], [noteOn, ["replay-note"]]]),
+		};
+		const target = (args) => {
+			const tab = typeof args.tabId === "number" ? browser.tab(args.tabId) : tabs.find((entry) => entry.active);
+			if (!tab) throw new Error(`No tab with id: ${args.tabId}.`);
+			return { ...tab };
+		};
+		const host = createReplayHost();
+		const saving = [];
+		const runtime = createOnhandBrowserRuntime({
+			...host,
+			async runCommand(name, args = {}) {
+				const tab = target(args);
+				if (["capture_state", "get_dom", "capture_screenshot"].includes(name)) saving.push({ name, tabId: tab.id, args });
+				if (/^chrome:/.test(tab.url)) throw new Error(`Onhand cannot read ${tab.url}`);
+				if (name === "highlight_text") {
+					if (noteOn === 14) tabs.push({ id: 14, windowId: 3, active: false, title: "Opened later", url: "https://example.test/later" });
+					if (!noteOn) await afterMark(browser);
+					return { tab, annotation: { annotationId: "replay-highlight", matchedText: args.text } };
+				}
+				if (name === "show_note") {
+					const noted = { ...browser.tab(noteOn) };
+					await afterMark(browser);
+					return { tab: noted, note: { annotationId: "replay-note", note: args.note } };
+				}
+				if (name === "capture_state") {
+					return { tab, page: { title: tab.title, url: tab.url, annotations: (browser.marks.get(tab.id) || []).map((annotationId) => ({ annotationId, matchedText: "Alpha" })) } };
+				}
+				if (name === "get_dom") {
+					const outerHTML = tab.html || `<h1>${tab.title}</h1>`;
+					beforeSave?.(browser);
+					return { tab, outerHTML };
+				}
+				if (name === "capture_screenshot") {
+					if (args.bringToFront !== false) browser.front(tab.id);
+					if (!browser.tab(tab.id).active) throw new Error("The reader is on another tab.");
+					return { tab, dataUrl: "data:image/png;base64,UkVQTEFZ" };
+				}
+				return { ...await host.runCommand(name, args), tab };
+			},
+			async snapshotState() {
+				return { windows: [3, 9].map((id) => ({ id, focused: id === browser.window, tabs: tabs.filter((tab) => tab.windowId === id).map((tab) => ({ ...tab })) })) };
+			},
+		});
+		await runtime.updateSettings({ aiProvider: "onhand-smoke", aiModel: noteOn ? "onhand-smoke-learning-1" : "onhand-smoke-1", aiApiKey: "test", authMode: "api-key" });
+		await runtime.submitPrompt({ prompt: "Highlight Alpha smoke content and answer briefly.", displayPrompt: "saved copy", attachments: [], learningMode: Boolean(noteOn), targetWindowId: 3 });
+		saving.length = 0;
+		await waitForRuntimeCompletion(runtime);
+		const store = getStoredStore();
+		const session = store.sessions[store.currentSessionId];
+		const kept = globalThis.chrome.storage.local.data.onhandBrowserArtifacts || {};
+		const copies = session.artifactIds.map((id) => kept[id]);
+		assert.equal(Object.keys(kept).length, copies.length, "nothing is stored that the session does not know");
+		assert.equal(session.turns[0].pageActions.filter((action) => action.type === "artifact").length, copies.length);
+		return { copies, saving, inFront: tabs.find((tab) => tab.active)?.id, tabId: copies[0]?.tab?.id, title: copies[0]?.tab?.title, html: copies[0]?.outerHTML, picture: copies[0]?.screenshotDataUrl };
+	};
+
+	const stays = await ask(() => {});
+	assert.deepEqual([stays.copies.length, stays.title, Boolean(stays.picture)], [1, "Article", true]);
+	assert.ok(stays.saving.filter((call) => call.name === "capture_screenshot").every((call) => call.args.bringToFront === false), "its picture never brings a window to the front");
+
+	const elsewhere = await ask((browser) => browser.front(12));
+	assert.deepEqual([elsewhere.copies.length, elsewhere.title, elsewhere.html], [1, "Article", "<h1>Article</h1>"], "the copy is of the marked page, not of the tab the reader went to");
+	assert.equal(elsewhere.picture, null, "a page behind another tab has no picture");
+	assert.equal(elsewhere.inFront, 12, "the reader stays where they are");
+	assert.equal(elsewhere.saving.some((call) => call.tabId === 12), false, "the other tab is not even read");
+
+	const embed = '<embed width="100%" src="about:blank" type="application/pdf">';
+	const behind = (address, html) => ask((browser) => { browser.front(12); Object.assign(browser.tab(11), { url: address, html }); });
+	for (const [address, html] of [
+		["https://example.test/paper", `<html data-onhand-inline-pdf-viewer="true"><head></head><body style="margin: 0">${embed}<p>A note</p></body></html>`],
+		["https://example.test/paper", `<html><head></head><body style="margin: 0">${embed}</body></html>`],
+		["chrome-extension://onhand-test/pdf-viewer.html?url=https%3A%2F%2Fexample.test%2Fpaper.pdf", "<html><body>Loading...</body></html>"],
+	]) {
+		const pdf = await behind(address, html);
+		assert.deepEqual([pdf.copies.length, pdf.html, pdf.picture], [1, null, null], "a PDF behind another tab keeps its marks, not the viewer's empty HTML");
+		assert.equal(pdf.copies[0].page.annotations.length, 1);
+	}
+	for (const [address, html] of [
+		[`${ARTICLE}?src=paper.pdf`, "<html><body><h1>Article</h1></body></html>"],
+		["https://example.test/pdf/notes", `<html><body>${embed}<p>What the paper says</p></body></html>`],
+	]) {
+		assert.equal((await behind(address, html)).html, html, `a site's own page keeps its HTML: ${address}`);
+	}
+
+	const closed = await ask((browser) => browser.close(11));
+	assert.deepEqual([closed.copies.length, closed.saving.length], [0, 0], "the marked tab was closed: there is no copy");
+
+	const navigated = await ask((browser) => { Object.assign(browser.tab(11), { title: "Next page", url: "https://example.test/next" }); browser.marks.clear(); });
+	assert.deepEqual([navigated.copies.length, navigated.saving.map((call) => call.name)], [0, ["capture_state"]], "the tab shows another page: there is no copy");
+
+	const otherView = await ask((browser) => { browser.tab(11).url = `${ARTICLE}#inbox/2`; browser.marks.clear(); });
+	assert.equal(otherView.copies.length, 0, "another view of an app is another page");
+
+	const leaving = await ask(() => {}, { beforeSave: (browser) => { Object.assign(browser.tab(11), { title: "Next page", url: "https://example.test/next" }); browser.marks.clear(); } });
+	assert.equal(leaving.copies.length, 0, "a link followed while the copy is taken: there is no copy");
+
+	const leavingSlowly = await ask(() => {}, { beforeSave: (browser) => { Object.assign(browser.tab(11), { title: "Next page", url: "https://example.test/next", status: "loading" }); browser.marks.clear(); } });
+	assert.deepEqual([leavingSlowly.copies.length, leavingSlowly.saving.map((call) => call.name)], [0, ["capture_state", "get_dom", "capture_screenshot"]], "that page is still loading: it is not asked for marks, which would wait for it");
+
+	const closing = await ask(() => {}, { beforeSave: (browser) => browser.close(11) });
+	assert.equal(closing.copies.length, 0, "the tab closed while the copy is taken: there is no copy");
+
+	const scrolling = await ask(() => {}, { beforeSave: (browser) => { browser.tab(11).url = `${ARTICLE}/part-2?at=2`; } });
+	assert.deepEqual([scrolling.copies.length, scrolling.title, Boolean(scrolling.picture)], [1, "Article", true], "a site that changes its own address while the copy is taken still holds the marks");
+
+	const ownAddress = await ask((browser) => { browser.tab(11).url = `${ARTICLE}?part=2`; });
+	assert.equal(ownAddress.copies.length, 1, "a site that changes its own address still holds the marks");
+
+	const reloaded = await ask((browser) => { browser.tab(11).url = `${ARTICLE}#methods`; browser.marks.clear(); });
+	assert.equal(reloaded.copies.length, 1, "a page that lost its marks at the same address is still the page");
+
+	const viewer = (page) => `chrome-extension://onhand-test/pdf-viewer.html?url=${encodeURIComponent("https://example.test/paper.pdf")}&page=${page}`;
+	const otherPdfPage = await ask((browser) => { browser.tab(11).url = viewer(5); browser.marks.clear(); }, { url: viewer(1) });
+	assert.equal(otherPdfPage.copies.length, 1, "another page in view in the PDF viewer is still the same PDF");
+
+	const both = await ask(() => {}, { noteOn: 13 });
+	assert.deepEqual([both.copies.length, both.tabId, Boolean(both.picture)], [1, 11, true], "two pages were marked: one copy, of the one in front");
+
+	for (const noteOn of [13, 14]) {
+		const lastMarked = await ask((browser) => browser.front(12), { noteOn });
+		assert.deepEqual([lastMarked.copies.length, lastMarked.tabId, lastMarked.picture], [1, noteOn, null], `neither is in front: the one marked last, tab ${noteOn}`);
+	}
+
+	const lastGone = await ask((browser) => { browser.front(12); browser.tab(13).url = "https://example.test/next"; browser.marks.delete(13); }, { noteOn: 13 });
+	assert.deepEqual([lastGone.copies.length, lastGone.tabId], [1, 11], "that one shows another page by now: the other marked page");
+
+	const lastUnreadable = await ask((browser) => { browser.front(12); browser.tab(13).url = "chrome://newtab/"; browser.marks.delete(13); }, { noteOn: 13 });
+	assert.deepEqual([lastUnreadable.copies.length, lastUnreadable.tabId], [1, 11], "that one shows a page Onhand cannot read: the other marked page");
+
+	const sameAddress = await ask((browser) => { browser.front(12); browser.tab(13).url = ARTICLE; browser.marks.delete(13); }, { noteOn: 13 });
+	assert.deepEqual([sameAddress.copies.length, sameAddress.tabId], [1, 11], "a tab counts by its own marks, not by those of another tab");
+
+	const otherWindow = await ask((browser) => { browser.window = 9; }, { noteOn: 21 });
+	assert.deepEqual([otherWindow.copies.length, otherWindow.tabId], [1, 11], "in front means in the window the question was asked in");
+}
+
+// Of several marked pages, the one in front is saved, else the one marked last.
+async function assertSavedCopyOfSeveralMarkedPages() {
+	const { __browserRuntimeTest } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+	const mark = (tabId) => ({ key: `highlight:${tabId}`, type: "annotation", label: "Highlighted text", tabId });
+	const order = (front, marked, open = [1, 2, 3, 4]) => __browserRuntimeTest.markedTabsForTest(
+		{ windows: [{ id: 3, focused: true, tabs: open.map((id) => ({ id, windowId: 3, active: id === front })) }] },
+		marked.map(mark),
+		3,
+	).map((tab) => tab.id);
+	assert.deepEqual(order(1, [1, 2, 3]), [1, 3, 2]);
+	assert.deepEqual(order(4, [1, 2, 3]), [3, 2, 1]);
+	assert.deepEqual(order(4, [3, 1, 3, 2, 1]), [1, 2, 3]);
+	assert.deepEqual(order(1, [1, 2], [2, 4]), [2], "a closed tab is left out");
+	assert.deepEqual(order(4, []), []);
 }
 
 // The answer is complete before its review snapshot is taken. The panel is told
@@ -15632,6 +16162,7 @@ async function main() {
 	await assertLiveTranscriptPersistence();
 	await runSleepingTabReuseRegressions();
 	await runPdfViewerTabRegressions();
+	await runLinkedPdfRegressions();
 	await runSkipIdleTimeRegressions();
 	await runTabWakeRegressions();
 	await runWelcomeOpenRegressions();
@@ -15644,12 +16175,14 @@ async function main() {
 	await runHighlightRefusalRegressions({ installChromeStorageStub });
 	await runTurnLengthRegressions({ installChromeStorageStub });
 	await runModelCallTimingRegressions({ installChromeStorageStub });
+	await runLostConnectionRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
 	await runStalledTurnRegressions({ installChromeStorageStub });
 	await runStaleHighlightRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion, getStoredStore });
 	await runChangedPageRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion, getStoredStore });
 	await runMissedQuoteRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
 	await runMissingMarkRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
 	await runRepeatedTextWorkRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
+	await runGoogleDocsReadRegressions({ installChromeStorageStub });
 	await assertPreparationCanBeStoppedWithoutLateContinuation();
 	await assertColdSubmissionAndSessionTransitionsAreExclusive();
 	await assertStorageFailuresDoNotWedgeRequests();
@@ -15673,6 +16206,7 @@ async function main() {
 	await assertAssistantStreamingTextBlocksStaySeparated();
 	await assertDestinationNavigationDefaultsToNewTab();
 	await assertFreeTierVisualContextBudgeting();
+	await assertPicturesGoOutSmall();
 	await assertFreeTierVisualRouteKeepsRules();
 	await assertSentryDiagnosticsGateAndScrub();
 	// After the Sentry gate check: choosing Onhand Free turns diagnostics on,
@@ -15734,6 +16268,7 @@ async function main() {
 	await assertSnapshotFallbackWhenContentGone();
 	await assertArtifactRestoreDoesNotReuseSameTitleWrongUrl();
 	await assertArtifactRestoreScrollsBeforeHighlightForVirtualizedPage();
+	await assertRestoreMarksWhatIsOnThePageFirst();
 	await assertArtifactRestoreUsesSavedScrollContainerForVirtualizedPage();
 	await assertArtifactRestoreUsesVisibleFallbackForSplitChatText();
 	await assertArtifactRestoreReportsAbsentLiveSourceText();
@@ -15758,6 +16293,8 @@ async function main() {
 	await assertSavedPictureIsSmall();
 	await assertSessionReplaySnapshotPayload();
 	await assertSuccessfulAnnotatedTurnAutoPersistsReviewSnapshot();
+	await assertSavedCopyIsOfAMarkedPage();
+	await assertSavedCopyOfSeveralMarkedPages();
 	await assertNextQuestionWaitsForTheReviewSnapshot();
 	await assertWaitingQuestionKeepsItsPage();
 	await assertCompleteAnswerCanBeUsedBeforeItIsRecorded();

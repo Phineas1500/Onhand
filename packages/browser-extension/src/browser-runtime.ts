@@ -650,6 +650,14 @@ const ONHAND_FREE_VISUAL_IMAGE_SMALL_BASE64_CHARS = 180000;
 const ONHAND_FREE_VISUAL_IMAGE_MAX_EDGE_PX = 1440;
 const ONHAND_FREE_VISUAL_IMAGE_EDGE_STEPS = [1440, 1200, 960];
 const ONHAND_FREE_VISUAL_IMAGE_QUALITY_STEPS = [0.76, 0.66, 0.56];
+// The other providers get every pixel, in a smaller file. A file up to this size is not worth the work.
+const MODEL_IMAGE_SMALL_BASE64_CHARS = 600000;
+const MODEL_IMAGE_JPEG_QUALITY = 0.9;
+// Claude scales a picture to 2,576 px or less itself, and refuses one of over 10 MB. OpenRouter
+// may send it by way of Bedrock, which refuses one of over 5 MB.
+const CLAUDE_IMAGE_MAX_EDGE_PX = 3000;
+const CLAUDE_IMAGE_MAX_BASE64_CHARS = 10000000;
+const CLAUDE_ROUTED_IMAGE_MAX_BASE64_CHARS = 5000000;
 // The hosted workers/free-tier proxy is injected only into packaged store builds
 // (npm run package:chrome), so tracked source and the tracked bundle never carry
 // it. Other builds leave Onhand Free unconfigured unless a profile sets the
@@ -1568,6 +1576,13 @@ function isConnectionError(error: unknown) {
 // Waits before asking again after a dropped connection: long enough for Wi-Fi
 // or a VPN to come back, and twice at most.
 const CONNECTION_RETRY_DELAYS_MS = [2500, 8000];
+// On Onhand Free each of those waits goes on until the service can be reached
+// again, or for this long. The two alone gave an answer up after 10.5 seconds.
+const CONNECTION_WAIT_MS = 30_000;
+// Pauses between looks at whether it can, the last one repeated, and how long
+// one look may take.
+const CONNECTION_CHECK_PAUSES_MS = [1000, 1500, 2000, 3000];
+const CONNECTION_CHECK_TIMEOUT_MS = 5000;
 // A retry that fails later than this was waiting on a network that answers nothing.
 const CONNECTION_RETRY_HUNG_MS = 15000;
 
@@ -1666,6 +1681,71 @@ function sleepUnlessAborted(delayMs: number, signal?: AbortSignal | null) {
 	});
 }
 
+// Whether a lost connection to Onhand Free is waited for: the service has
+// answered a call since the extension's worker started, or the browser itself
+// is offline. On a network that never let one through, the reader is told
+// sooner.
+let freeTierHasAnswered = false;
+
+function freeTierConnectionMayReturn() {
+	return freeTierHasAnswered || !browserIsOnline();
+}
+
+// Whether anything answers at Onhand Free's address: a request with no token
+// and no body, which the service turns down without counting it. While the line
+// is down none of them reach it.
+async function freeTierAnswers(timeoutMs: number, signal?: AbortSignal | null) {
+	try {
+		const timeout = AbortSignal.timeout(timeoutMs);
+		// Reading the address from storage also keeps the extension's worker
+		// awake: with the panel closed nothing else might for 30 seconds.
+		await fetch(`${await getFreeTierBaseUrl()}/reachable`, {
+			method: "HEAD",
+			cache: "no-store",
+			signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+		});
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+// Waits for a lost connection. The time is added up from the waits, not read
+// from the clock, so a laptop that slept meanwhile still gets the rest of it.
+async function waitForConnection(signal?: AbortSignal | null) {
+	let leftMs = CONNECTION_WAIT_MS;
+	let online = browserIsOnline();
+	let wasDown = !online;
+	for (let look = 0; leftMs > 0 && !signal?.aborted; look += 1) {
+		let pauseMs = Math.min(leftMs, CONNECTION_CHECK_PAUSES_MS[Math.min(look, CONNECTION_CHECK_PAUSES_MS.length - 1)]);
+		while (pauseMs > 0 && !signal?.aborted) {
+			const stepMs = Math.min(250, pauseMs);
+			await sleepUnlessAborted(stepMs, signal);
+			pauseMs -= stepMs;
+			leftMs -= stepMs;
+			const wasOnline = online;
+			online = browserIsOnline();
+			wasDown ||= !online;
+			if (online && !wasOnline) break;
+		}
+		if (signal?.aborted) break;
+		const startedAt = Date.now();
+		if (await freeTierAnswers(CONNECTION_CHECK_TIMEOUT_MS, signal)) {
+			// The line was down, so a packed request that got no reply says
+			// nothing about packing (fetchFreeTierPacked).
+			if (wasDown) freeTierPackingDoubted = false;
+			return true;
+		}
+		wasDown = true;
+		leftMs -= Math.min(Date.now() - startedAt, CONNECTION_CHECK_TIMEOUT_MS);
+	}
+	return false;
+}
+
+function browserIsOnline() {
+	return globalThis.navigator?.onLine !== false;
+}
+
 function nowIso() {
 	return new Date().toISOString();
 }
@@ -1714,14 +1794,15 @@ function pageReadableExcerptForModel(content: any, text: string, startBlock: num
 	// resume at that block rather than skipping the rest of it.
 	const lastShownWasCut = shown === blocks.length && shown > 1 && Boolean(content?.truncated) && /…$/.test(String(blocks[shown - 1]?.text || ""));
 	const nextBlock = startBlock + shown - (lastShownWasCut ? 1 : 0);
+	const total = Number(content?.totalBlocks) > 0 ? ` of ${content.totalBlocks}` : "";
 	return {
 		// Blocks are already normalized by extraction; collapsing spaces again
 		// would flatten the indentation of extracted code.
 		text: body.length <= READABLE_EXCERPT_MODEL_CHARS ? body.trim() : truncateStructuredText(body, READABLE_EXCERPT_MODEL_CHARS),
 		note: more
-			? `\n\n(Showing blocks ${startBlock}-${lastBlock}; the page continues. To read on, call browser_extract_content again with startBlock ${nextBlock}.)`
+			? `\n\n(Showing blocks ${startBlock}-${lastBlock}${total}; the page continues. To read on, call browser_extract_content again with startBlock ${nextBlock}.)`
 			: startBlock > 0
-				? `\n\n(Showing blocks ${startBlock}-${lastBlock}: this is the end of the page.)`
+				? `\n\n(Showing blocks ${startBlock}-${lastBlock}${total}: this is the end of the page.)`
 				: "",
 	};
 }
@@ -7425,6 +7506,11 @@ function isNoModelReply(error: unknown) {
 	return String((error as any)?.message || error || "").trim().startsWith(NO_MODEL_REPLY);
 }
 
+// A reply that began and then stopped (withModelStreamIdleTimeout).
+function isStalledModelReply(error: unknown) {
+	return String((error as any)?.message || error || "").trim().startsWith("The model stopped responding");
+}
+
 function describeNoModelReply(rawMessage: unknown, settings: any) {
 	if (!isNoModelReply(rawMessage)) return "";
 	return `${readerModelServiceName(settings).service} did not reply. Check your internet connection, then ask again.`;
@@ -9329,7 +9415,81 @@ async function compressImageDataUrlForFreeTier(dataUrl: string) {
 	}
 }
 
-async function compressFreeTierVisualImageBlock(block: any, compressDataUrl = compressImageDataUrlForFreeTier) {
+// JPEG stores colours at half the resolution. Thin coloured lines and small coloured text lose
+// theirs that way, and the text also its shape. True when that shows: when in one tile of 64 x 16
+// pixels, about a word, 12 pixels are off by more than 96 in red, green and blue together.
+// In photos, scans and black print hardly any is. The context holds the picture.
+async function jpegLosesColors(context: any, width: number, height: number, blob: Blob) {
+	const jpeg = await createImageBitmap(blob);
+	context.globalCompositeOperation = "difference";
+	context.drawImage(jpeg, 0, 0);
+	context.globalCompositeOperation = "source-over";
+	jpeg.close();
+	const { data } = context.getImageData(0, 0, width, height);
+	const columns = Math.ceil(width / 64);
+	const changed = new Uint16Array(columns * Math.ceil(height / 16));
+	for (let pixel = 0; pixel < width * height; pixel += 1) {
+		if (data[pixel * 4] + data[pixel * 4 + 1] + data[pixel * 4 + 2] <= 96) continue;
+		const tile = Math.floor(pixel / width / 16) * columns + Math.floor((pixel % width) / 64);
+		changed[tile] += 1;
+		if (changed[tile] === 12) return true;
+	}
+	return false;
+}
+
+// The same picture in a smaller file: a large PNG as a JPEG with every pixel. A picture that is a
+// JPEG already changes only when it is over the provider's limits. Everything else stays as it is.
+async function shrinkImageDataUrl(dataUrl: string, maxEdge = Infinity, maxChars = Infinity) {
+	const png = /^data:image\/png;/i.test(dataUrl);
+	if (!png && !(Number.isFinite(maxEdge) && /^data:image\/jpe?g;/i.test(dataUrl))) return dataUrl;
+	const size = dataUrlBase64Length(dataUrl);
+	if (size <= MODEL_IMAGE_SMALL_BASE64_CHARS) return dataUrl;
+	const image = await loadImageForFreeTierCompression(dataUrl);
+	try {
+		const dimensions = scaledImageDimensions(image?.width, image?.height, maxEdge);
+		if (!dimensions || (!png && dimensions.width === image.width && size <= maxChars)) return dataUrl;
+		const { width, height } = dimensions;
+		const canvas = new OffscreenCanvas(width, height);
+		const context: any = canvas.getContext("2d", { willReadFrequently: true });
+		const putOnWhite = () => {
+			context.globalCompositeOperation = "destination-over";
+			context.fillStyle = "#fff";
+			context.fillRect(0, 0, width, height);
+			context.globalCompositeOperation = "source-over";
+		};
+		const chars = (blob: Blob) => (blob.size * 4) / 3;
+		context.drawImage(image, 0, 0, width, height);
+		const jpeg = await canvas.convertToBlob({ type: "image/jpeg", quality: MODEL_IMAGE_JPEG_QUALITY });
+		if (size <= maxChars && chars(jpeg) > (png ? size / 2 : size)) return dataUrl;
+		// See-through pixels are black in a JPEG. Compared with white they count as lost as well.
+		if (png) putOnWhite();
+		if (!png || !(await jpegLosesColors(context, width, height, jpeg))) return await blobToDataUrl(jpeg);
+		if (size <= maxChars) return dataUrl;
+		// Too large for the provider. A PNG of fewer pixels keeps the colours, and so does a JPEG of quality 1.
+		for (const type of ["image/png", "image/jpeg"]) {
+			context.clearRect(0, 0, width, height);
+			context.drawImage(image, 0, 0, width, height);
+			if (type === "image/jpeg") putOnWhite();
+			const exact = await canvas.convertToBlob({ type, quality: 1 });
+			if (chars(exact) <= maxChars) return await blobToDataUrl(exact, type);
+		}
+		return await blobToDataUrl(await canvas.convertToBlob({ type: "image/jpeg", quality: MODEL_IMAGE_JPEG_QUALITY }));
+	} finally {
+		image?.close?.();
+	}
+}
+
+// Kept while the answer that holds the picture runs. Made once, a picture costs its work once,
+// and every model call carries the same bytes, so the provider's prompt cache still matches.
+const compressedImageBlocks = new WeakMap<object, Promise<any>>();
+
+function compressVisualImageBlock(block: any, compressDataUrl: (dataUrl: string) => Promise<string>) {
+	const compressed = compressedImageBlocks.get(block) || compressVisualImageBlockOnce(block, compressDataUrl);
+	compressedImageBlocks.set(block, compressed);
+	return compressed;
+}
+
+async function compressVisualImageBlockOnce(block: any, compressDataUrl: (dataUrl: string) => Promise<string>) {
 	const dataUrl = imageDataUrlFromBlock(block);
 	if (!dataUrl) return block;
 	try {
@@ -9341,20 +9501,23 @@ async function compressFreeTierVisualImageBlock(block: any, compressDataUrl = co
 	}
 }
 
-async function compressFreeTierVisualContextMessages(messages: any[] = [], compressDataUrl = compressImageDataUrlForFreeTier) {
+// One picture after the other: each takes tens of megabytes while it is open, and after a Stop
+// the rest are left as they are.
+async function compressVisualContextMessages(messages: any[] = [], compressDataUrl = compressImageDataUrlForFreeTier, signal?: AbortSignal) {
 	if (!messagesContainImage(messages)) return messages;
-	return await Promise.all(
-		messages.map(async (message) => {
-			const content = message?.content;
-			if (!Array.isArray(content)) return message;
-			const nextContent = await Promise.all(
-				content.map((block: any) =>
-					contentBlockIsImage(block) ? compressFreeTierVisualImageBlock(block, compressDataUrl) : block,
-				),
-			);
-			return { ...message, content: nextContent };
-		}),
-	);
+	const next: any[] = [];
+	for (const message of messages) {
+		if (!Array.isArray(message?.content)) {
+			next.push(message);
+			continue;
+		}
+		const content: any[] = [];
+		for (const block of message.content) {
+			content.push(contentBlockIsImage(block) && !signal?.aborted ? await compressVisualImageBlock(block, compressDataUrl) : block);
+		}
+		next.push({ ...message, content });
+	}
+	return next;
 }
 
 function contextContainsImage(context: any) {
@@ -9454,7 +9617,7 @@ function compactMessageForFreeTierVisualRoute(
 	if (!Array.isArray(content)) return message;
 	const nextContent = content.flatMap((block: any, blockIndex: number) => {
 		if (contentBlockIsImage(block)) {
-			if (imageKeysToKeep.has(imageKeyForMessageBlock(messageIndex, blockIndex))) return [{ ...block }];
+			if (imageKeysToKeep.has(imageKeyForMessageBlock(messageIndex, blockIndex))) return [block];
 			return [{ type: "text", text: "(older visual capture omitted from compacted Onhand Free image context)" }];
 		}
 		if (contentBlockIsText(block)) {
@@ -9555,10 +9718,15 @@ function compactFreeTierVisualContextMessages(messages: AgentMessage[] = [], lau
 	return enforceFreeTierVisualTextBudget(compacted, latestImageIndex, settled) as AgentMessage[];
 }
 
-async function transformFreeTierContextForModel(model: any, messages: AgentMessage[], launcherParts: LauncherPromptPart[] | null = null) {
-	if (model?.provider !== ONHAND_FREE_PROVIDER) return messages;
+async function transformContextForModel(model: any, messages: AgentMessage[], signal?: AbortSignal, launcherParts: LauncherPromptPart[] | null = null) {
+	if (model?.provider !== ONHAND_FREE_PROVIDER) {
+		const claude = /claude/i.test(String(model?.id || ""));
+		const maxEdge = claude ? CLAUDE_IMAGE_MAX_EDGE_PX : Infinity;
+		const maxChars = !claude ? Infinity : model.provider === ANTHROPIC_API_PROVIDER ? CLAUDE_IMAGE_MAX_BASE64_CHARS : CLAUDE_ROUTED_IMAGE_MAX_BASE64_CHARS;
+		return (await compressVisualContextMessages(messages, (dataUrl) => shrinkImageDataUrl(dataUrl, maxEdge, maxChars), signal)) as AgentMessage[];
+	}
 	const compacted = compactFreeTierVisualContextMessages(messages, launcherParts);
-	return (await compressFreeTierVisualContextMessages(compacted)) as AgentMessage[];
+	return (await compressVisualContextMessages(compacted, compressImageDataUrlForFreeTier, signal)) as AgentMessage[];
 }
 
 function imageAttachmentFromDataUrl(dataUrl: unknown, name = "visible-region.png") {
@@ -13701,8 +13869,10 @@ export const __browserRuntimeTest = {
 	compactFreeTierVisualContextMessagesForTest: compactFreeTierVisualContextMessages,
 	buildLauncherPromptForTest: buildLauncherPrompt,
 	buildLauncherPromptPartsForTest: buildLauncherPromptParts,
-	compressFreeTierVisualContextMessagesForTest: compressFreeTierVisualContextMessages,
+	compressFreeTierVisualContextMessagesForTest: compressVisualContextMessages,
+	transformContextForModelForTest: transformContextForModel,
 	messagesContainImageForTest: messagesContainImage,
+	markedTabsForTest: markedTabs,
 	getMissingApiKeyError,
 	getApiKeyForProvider,
 	getProviderModelOptions,
@@ -14140,6 +14310,7 @@ function withModelStreamIdleTimeout(
 			},
 			onResponse: (response: any, eventModel: any) => {
 				reply = { status: Number(response?.status) || 0, contentType: String(response?.headers?.["content-type"] || "") };
+				if (model?.provider === ONHAND_FREE_PROVIDER) freeTierHasAnswered = true;
 				// Something answered: from here the stalled-reply limit applies.
 				resetTimer();
 				return onResponse?.(response, eventModel);
@@ -14162,7 +14333,8 @@ function withModelStreamIdleTimeout(
 		try {
 			for await (const event of input) {
 				if (finished) break;
-				heard = true;
+				// How a call that never got through ends is no reply.
+				if (event?.type !== "error") heard = true;
 				resetTimer();
 				const described = event?.type === "error" && event.error ? describeModelReplyFailure(event.error.errorMessage, reply) : "";
 				output.push(described && described !== event.error.errorMessage ? { ...event, error: { ...event.error, errorMessage: described } } : event);
@@ -15543,6 +15715,38 @@ function isReviewableAnnotationAction(action: PageAction | null | undefined) {
 	return action.type === "annotation" && (String(action.key || "").startsWith("highlight:") || action.label === "Highlighted text");
 }
 
+// Which page a tab shows. A place in it (#part) and the page in view of a PDF, which Onhand's viewer
+// writes into its address, are the same page. An app's view (#inbox/2) is another one.
+function pageAddress(url: unknown) {
+	return (onhandPdfViewerSourceUrl(url) || String(url || "")).replace(/#[^/]*$/, "");
+}
+
+// The open tabs that an answer marked, the one to keep a copy of first: the tab in front if it is one of
+// them, else the tab marked last.
+function markedTabs(state: any, marks: PageAction[], targetWindowId?: number) {
+	const tabIds = marks.map((mark) => mark.tabId);
+	const inFront = pickActiveTab(state, targetWindowId)?.id;
+	const rank = (tab: any) => (tab.id === inFront ? tabIds.length : tabIds.lastIndexOf(tab.id));
+	return flattenTabs(state).filter((tab: any) => tabIds.includes(tab.id)).sort((a: any, b: any) => rank(b) - rank(a));
+}
+
+function holdsMarks(page: any, marks: PageAction[]) {
+	const markIds = new Set((page?.annotations || []).map((annotation: any) => annotation?.annotationId));
+	return marks.some((mark) => mark.annotationId && markIds.has(mark.annotationId));
+}
+
+// Whether a tab's HTML is Onhand's PDF viewer or the browser's. Seen in the HTML, as a site's own page can
+// have an address like a PDF's.
+function holdsOnlyPdfViewer(tab: any, html: string | null) {
+	return Boolean(onhandPdfViewerSourceUrl(tab?.url))
+		|| /^<html\b[^>]*\sdata-onhand-inline-pdf-viewer=|<body\b[^>]*>\s*<embed\b[^>]*\stype="application\/pdf"[^>]*>\s*<\/body>/i.test(html || "");
+}
+
+// Its marks or its address: a site may change its own address under the marks, and a reload loses the marks.
+function showsMarkedPage(tab: any, page: any, marks: PageAction[]) {
+	return holdsMarks(page, marks) || marks.some((mark) => mark.url && pageAddress(mark.url) === pageAddress(tab?.url));
+}
+
 function getPublicActivities(activities: UiActivity[] = []) {
 	return activities.filter((activity) => activity?.kind === "tool" && !isInternalToolName(activity.toolName || ""));
 }
@@ -15684,8 +15888,10 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	// older of the two, saved last, would undo what was added to the other.
 	let storePromise: Promise<any> | null = null;
 	// Deleted since the background started. A read that began before that must
-	// not bring one back.
+	// not bring one back, nor a save by an action that was still running on it.
 	const deletedSessions = new Set<string>();
+	// Until this ends, the last of them may still turn out not to be deleted.
+	let deletion: Promise<void> = Promise.resolve();
 	let uiState: any | null = null;
 	// A worker-local epoch prevents a sidebar's cached history from matching a
 	// different runtime after MV3 suspension/restart. Only the most recent input
@@ -16019,8 +16225,16 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		// state may already have changed, even when a subsequent disk write fails.
 		persistedStateRevision += 1;
 		invalidateDueReviewCache();
+		const isDeleted = (session: RuntimeSession) => deletedSessions.has(session.id);
+		let sessions = changed?.sessions || [];
+		if (sessions.some(isDeleted)) {
+			// Before the wait: another deletion would open it as the next session, and wait for itself.
+			for (const session of sessions.filter(isDeleted)) delete store.sessions[session.id];
+			await deletion;
+			sessions = sessions.filter((session) => !isDeleted(session));
+		}
 		try {
-			await putSessionRecords(changed?.sessions || []);
+			await putSessionRecords(sessions);
 			await deleteSessionRecords(changed?.deletedSessionIds || [], { ...store.summaries, ...store.sessions });
 			await chrome.storage.local.set({ [STORAGE_KEY]: { settings: store.settings, currentSessionId: store.currentSessionId } });
 		} catch (error: any) {
@@ -16737,8 +16951,10 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	async function replaceCurrentSession(session: RuntimeSession) {
 		const store = await loadStore();
 		session.updatedAt = nowIso();
-		store.sessions[session.id] = session;
-		store.currentSessionId = session.id;
+		if (!deletedSessions.has(session.id)) {
+			store.sessions[session.id] = session;
+			store.currentSessionId = session.id;
+		}
 		await saveStore(store, { sessions: [session] });
 		return session;
 	}
@@ -16759,7 +16975,10 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	}
 
 	async function publishState(partial: Record<string, unknown> = {}) {
+		const store = await loadStore();
 		const state = await ensureUiState();
+		// From an action that ended after its session was deleted or left: the panel shows another one by now.
+		if (partial.currentSession && (partial.currentSession as any).sessionId !== store.currentSessionId) return state;
 		uiState = {
 			...state,
 			...partial,
@@ -16911,8 +17130,12 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			request.reply = String(input.reply || "");
 			if (input.prompt) {
 				request.prompt = String(input.prompt).slice(0, 20000); request.displayPrompt = `[Voice] ${request.prompt}`;
-				const user = uiState?.messages?.find((message: UiMessage) => message.id === `user:${request.id}`);
-				if (user) user.text = request.displayPrompt;
+				// A new list: a panel is sent only the last message while the others stay the same.
+				const text = request.displayPrompt;
+				const asked = (message: UiMessage) => message.id === `user:${request.id}`;
+				if (uiState?.messages?.some((message: UiMessage) => asked(message) && message.text !== text)) {
+					uiState.messages = uiState.messages.map((message: UiMessage) => asked(message) ? { ...message, text } : message);
+				}
 			}
 			request.learningMode = learningMode;
 			updateAssistantDraft(request.id, request.reply, { pending: true });
@@ -17886,7 +18109,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				thinkingLevel: "off",
 			},
 			sessionId: telemetry.sessionId || telemetry.turnId,
-			transformContext: (messages) => transformFreeTierContextForModel(model, messages),
+			transformContext: (messages, signal) => transformContextForModel(model, messages, signal),
 			getApiKey: (provider) => resolveApiKey(provider),
 			streamFn: (streamModel: any, streamContext: any, streamOptions: any = {}) =>
 				streamOnhandFast(streamModel, streamContext, {
@@ -18213,13 +18436,24 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		if (finalError || !shouldAutoPersistReviewSnapshot(request)) return;
 		try {
 			const labelBase = session.name || request.displayPrompt || "Onhand review snapshot";
-			const result = await captureArtifact({
-				persist: true,
-				includeHtml: true,
-				includeScreenshot: true,
-				label: `Review snapshot: ${truncate(labelBase, 96)}`,
-			});
-			appendUniquePageAction(request.pageActions, buildPageAction("browser_capture_state", { details: result }));
+			const marks: PageAction[] = request.pageActions.filter(isReviewableAnnotationAction);
+			for (const tab of markedTabs(await host.snapshotState(), marks, request.targetWindowId)) {
+				const result = await captureArtifact({
+					persist: true,
+					includeHtml: true,
+					includeScreenshot: true,
+					label: `Review snapshot: ${truncate(labelBase, 96)}`,
+					tabId: tab.id,
+					windowId: tab.windowId,
+					bringToFront: false,
+				}, marks.filter((mark) => mark.tabId === tab.id)).catch((error) => {
+					// Closed by now, or on a page Onhand cannot read: the next marked page may still be there.
+					host.log?.("automatic review snapshot of one tab failed", error);
+				});
+				if (!result?.persistedArtifact) continue;
+				appendUniquePageAction(request.pageActions, buildPageAction("browser_capture_state", { details: result }));
+				return;
+			}
 		} catch (error) {
 			host.log?.("automatic review snapshot capture failed", error);
 		}
@@ -18664,16 +18898,26 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		await restoreLearningRequestFocus(activeRequest);
 				const agentMessages = messagesOverride || activeAgent?.state.messages || [];
 				let finalError = activeRequest.aborted ? null : error || extractAssistantFailure(agentMessages);
-				let assistantText = activeRequest.reply.trim() || extractAssistantText(agentMessages).trim();
+				// The one call made after a wait in which nothing answered (below).
+				const onLastCall = Boolean(activeRequest.connectionLastCall) && modelCallTiming(activeRequest).calls <= activeRequest.connectionLastCall;
+				let assistantText = activeRequest.reply.trim() || extractAssistantText(agentMessages).trim()
+					|| (onLastCall && (finalError || activeRequest.aborted) ? String(activeRequest.replyBeforeLastCall || "") : "");
 				const toolsAreOff = turnLengthToolsAreOff(activeRequest);
 				// A dropped connection is tried again twice, with time for the network
 				// to come back; any other temporary provider failure once.
 				const connectionLost = Boolean(finalError) && isConnectionError(finalError);
 				const connectionRetries = Number(activeRequest.connectionRetryCount || 0);
+				const waitsForConnection = connectionLost && activeAgent?.state.model?.provider === ONHAND_FREE_PROVIDER && freeTierConnectionMayReturn() && !activeRequest.connectionLastCall;
 				// A retry that itself took long to fail means requests are hanging,
-				// not being refused: a second one would only add the same wait.
-				const lastConnectionRetryHung = connectionRetries > 0 && Date.now() - Number(activeRequest.connectionRetryStartedAt || 0) > CONNECTION_RETRY_HUNG_MS;
-				const mayRetryFailure = connectionLost
+				// not being refused: a second one would only add the same wait. But
+				// when the last call got a reply, or failed soon, nothing hung: the
+				// line was lost again.
+				const lastCall: ModelCallRecord | null = modelCallTiming(activeRequest).last;
+				const lastConnectionRetryHung = connectionRetries > 0 && Date.now() - Number(activeRequest.connectionRetryStartedAt || 0) > CONNECTION_RETRY_HUNG_MS
+					&& !(waitsForConnection && lastCall && (lastCall.replied || lastCall.durationMs <= CONNECTION_RETRY_HUNG_MS));
+				const mayRetryFailure = onLastCall && (connectionLost || isNoModelReply(finalError))
+					? false
+					: connectionLost
 					? connectionRetries < CONNECTION_RETRY_DELAYS_MS.length && !lastConnectionRetryHung
 					: !activeRequest.transientProviderRetry && isTransientProviderError(finalError);
 				if (finalError && !activeRequest.aborted && activeAgent && mayRetryFailure) {
@@ -18682,19 +18926,39 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					// Without the reset, the retry generation appends to the failed
 					// call's partial reply blocks and the stale prefix survives into
 					// the final answer.
-					resetAssistantDraftText(activeRequest);
-					blankSupersededAssistantDraft(requestId);
+					const startOver = () => {
+						resetAssistantDraftText(activeRequest);
+						blankSupersededAssistantDraft(requestId);
+					};
+					// What was written so far stays to be read while Onhand waits.
+					if (!waitsForConnection) startOver();
 					const providerDelayMs = providerRetryDelayMs(String((finalError as any)?.message || finalError));
 					const retryDelayMs = connectionLost ? CONNECTION_RETRY_DELAYS_MS[connectionRetries] : providerDelayMs !== null ? providerDelayMs + 1000 : 1500;
 					await publishState({
-						status: connectionLost
+						status: waitsForConnection
+							? "Connection lost — waiting for it to come back..."
+							: connectionLost
 							? "Connection lost — trying again..."
 							: isNoModelReply(finalError) ? "No reply yet — trying again..."
+							: isStalledModelReply(finalError) ? "The answer stopped coming in — trying again..."
 							: retryDelayMs > 5000 ? `Model provider rate limit — retrying in ${Math.ceil(retryDelayMs / 1000)} s...` : "Model provider is busy — retrying...",
 					});
-					await sleepUnlessAborted(retryDelayMs, activeRequest.abortController?.signal);
+					const pausedAt = Date.now();
+					const pauseSignal = activeRequest.abortController?.signal;
+					const [connectionIsBack] = await Promise.all([
+						waitsForConnection ? waitForConnection(pauseSignal) : true,
+						sleepUnlessAborted(retryDelayMs, pauseSignal),
+					]);
 					if (!activeRequest.aborted) {
-					noteModelRetry(activeRequest, finalError, retryDelayMs);
+					// No look was answered, but a model call may be: something on the
+					// way can block the looks, or take longer than they are given. So
+					// the model is asked once more, and that is not waited for again.
+					if (!connectionIsBack) {
+						activeRequest.connectionLastCall = modelCallTiming(activeRequest).calls + 1;
+						activeRequest.replyBeforeLastCall = assistantText;
+					}
+					if (waitsForConnection) startOver();
+					noteModelRetry(activeRequest, finalError, Date.now() - pausedAt);
 					if (connectionLost) activeRequest.connectionRetryStartedAt = Date.now();
 					queueBlankReplyRetry(activeAgent, connectionLost
 						? "The previous model call was cut off by a lost connection. Continue now and answer the user's question."
@@ -19462,6 +19726,9 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		const highlightParams = {
 			...(targetedParams || {}),
 			reuseExisting: targetedParams?.reuseExisting !== false,
+			// The answer quotes a page it has read. A mark being put back may
+			// come before its text does, and is looked for on every route.
+			searchOnce: true,
 			// The model does not choose whether a source highlight moves the
 			// page (its scrollIntoView:false is not honored): the page going to
 			// the first mark is the reader's live sign that Onhand is working.
@@ -19589,13 +19856,15 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		return `artifact_${stamp}_${title}_${crypto.randomUUID().slice(0, 8)}`;
 	}
 
-	async function captureArtifact(params: any = {}) {
-		const captureParams = withDefaultBrowserTarget(params);
+	// marks: only for the copy Onhand makes by itself. Nothing is saved unless the tab in params
+	// shows the page they were made on.
+	async function captureArtifact(params: any = {}, marks: PageAction[] | null = null) {
+		const captureParams = marks ? params : withDefaultBrowserTarget(params);
 		const capture = await host.runCommand("capture_state", captureParams);
 		const tab = capture?.tab || null;
 		const page = capture?.page || null;
 		let persistedArtifact: any = null;
-		if (params?.persist) {
+		if (params?.persist && (!marks || showsMarkedPage(tab, page, marks))) {
 			let outerHTML: string | null = null;
 			let screenshotDataUrl: string | null = null;
 			if (params.includeHtml === true) {
@@ -19616,6 +19885,14 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					host.log?.("artifact screenshot capture failed", error);
 				}
 			}
+			if (marks) {
+				// The reader may have followed a link in the meantime. A site that only changed its own address
+				// still holds the marks. A page that is still loading is not asked: the answer would wait for it.
+				const shown = flattenTabs(await host.snapshotState()).find((entry: any) => entry.id === tab.id);
+				const samePage = shown && (pageAddress(shown.url) === pageAddress(tab.url)
+					|| (shown.status !== "loading" && holdsMarks((await host.runCommand("capture_state", captureParams))?.page, marks)));
+				if (!samePage) return { tab, page, persistedArtifact };
+			}
 			const now = nowIso();
 			const artifact: BrowserArtifact = {
 				id: buildArtifactId(tab, page),
@@ -19628,6 +19905,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				outerHTML,
 				screenshotDataUrl,
 			};
+			// A PDF viewer's HTML holds no page of the PDF: alone, Review would show it as a PDF that never loads.
+			if (marks && !screenshotDataUrl && holdsOnlyPdfViewer(tab, outerHTML)) artifact.outerHTML = null;
 			await putBrowserArtifact(artifact);
 			if (activeRequest) {
 				activeRequest.artifactIds = Array.from(new Set([...(activeRequest.artifactIds || []), artifact.id]));
@@ -19827,16 +20106,12 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			let restoredNotes = 0;
 			const restoredTargets: any[] = [];
 			const annotationResults: any[] = [];
+			const markSavedPassage = savedPassageMarker(tabId, annotations);
 			for (const annotation of annotations) {
 				const text = String(annotation?.matchedText || "").trim();
 				if (!text) continue;
 				try {
-					const highlighted = await highlightTextWithReplayCandidates(tabId, text, {
-						scrollIntoView: false,
-						pdfAnchor: annotation?.pdfAnchor,
-						anchor: annotation?.anchor,
-						scanPage: true,
-					});
+					const highlighted = await markSavedPassage(annotation);
 				restoredAnnotations += 1;
 				// "context" is the anchored-recovery fallback on both surfaces: the
 				// saved text drifted and the highlight was re-anchored from its
@@ -20571,6 +20846,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			lastError = initialAttempt.lastError || lastError;
 		}
 		if (options.scanPage) {
+			await options.beforeLook?.();
 			// "visibleFirst: false": the page holds none of the passage, so
 			// whatever the window shows that reads like it is other text.
 			if (options.visibleFirst !== false) {
@@ -20585,6 +20861,59 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			if (missingSourceError) throw missingSourceError;
 		}
 		throw lastError || new Error(`No visible text matched: ${text}`);
+	}
+
+	// Puts one page's saved passages back, each in its turn. Looking for one that
+	// is not on the page takes seconds, and held up the marks after it. So before
+	// the first look, the passages after it that are on the page as they were saved
+	// are marked. Their turn still comes: it finds the mark, or makes another (the
+	// page has drawn itself anew, say) and takes the early one away.
+	// Inside a mark a passage is taken for marked, and so is any part by which it
+	// is looked for when it is not there whole. So passages that share such a part
+	// wait for their turn, and so does one whose mark is a whole row, list item
+	// or formula.
+	function savedPassageMarker(tabId: number, annotations: any[]) {
+		const early = new Map<any, string>();
+		const used = new Set<string>();
+		let looked = false;
+		const removeMark = (id: string) => host.runCommand("remove_annotations", { tabId, annotationIds: [id] }).catch(() => {});
+		const markThoseInPlace = async (lost: any) => {
+			if (looked) return;
+			looked = true;
+			const texts = annotations.map((annotation) => compactForStillShown(annotation?.matchedText));
+			const parts = annotations.map((annotation) => getReplayHighlightCandidates(annotation?.matchedText).map(compactForStillShown).filter(Boolean));
+			const holdsPartOf = (one: number, other: number) => texts[one].includes(texts[other]) || parts[other].some((part) => texts[one].includes(part));
+			for (let index = annotations.indexOf(lost) + 1; index < annotations.length; index += 1) {
+				const text = texts[index];
+				const { matchedText, kind, pdfAnchor, anchor } = annotations[index] || {};
+				if (!text || pdfAnchor || kind === "block" || texts.some((other, at) => at !== index && other && (holdsPartOf(at, index) || holdsPartOf(index, at)))) continue;
+				const made = await highlightTextWithReplayCandidates(tabId, matchedText, { scrollIntoView: false, anchor, wholeOnly: true }).catch(() => null);
+				const mark = made?.annotation;
+				if (!mark?.annotationId || mark.reusedExisting) continue;
+				if (mark.kind === "inline") early.set(annotations[index], String(mark.annotationId));
+				// Without a saved copy only the mark itself tells that it is a block's.
+				else await removeMark(mark.annotationId);
+			}
+		};
+		return async (annotation: any) => {
+			const text = String(annotation.matchedText || "").trim();
+			let id = "";
+			try {
+				const highlighted = await highlightTextWithReplayCandidates(tabId, text, {
+					scrollIntoView: false,
+					pdfAnchor: annotation.pdfAnchor,
+					anchor: annotation.anchor,
+					scanPage: true,
+					beforeLook: () => markThoseInPlace(annotation),
+				});
+				id = String(highlighted?.annotation?.annotationId || "");
+				used.add(id);
+				return highlighted;
+			} finally {
+				const made = early.get(annotation);
+				if (made && made !== id && !used.has(made)) await removeMark(made);
+			}
+		};
 	}
 
 	async function highlightExactReplaySource(tabId: number, text: string, options: any = {}) {
@@ -20927,14 +21256,10 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			let recoveredAnnotations = 0;
 			let restoredNotes = 0;
 			const restoredIds: string[] = [];
+			const markSavedPassage = savedPassageMarker(tabId, annotations);
 			for (const annotation of annotations) {
 				try {
-					const highlighted = await highlightTextWithReplayCandidates(tabId, annotation.matchedText, {
-						scrollIntoView: false,
-						pdfAnchor: annotation.pdfAnchor,
-						anchor: annotation.anchor,
-						scanPage: true,
-					});
+					const highlighted = await markSavedPassage(annotation);
 					restoredAnnotations += 1;
 					if (String(highlighted?.annotation?.fallback || "") === "context") recoveredAnnotations += 1;
 					const annotationId = highlighted?.annotation?.annotationId;
@@ -21373,21 +21698,24 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			sidebarToldOfChange = false;
 			await notePanelSeen(typeof params.now === "number" ? params.now : Date.now());
 			const state = await getPublicState(params);
-			const inputs = [state.currentSession?.sessionId, state.turns, state.messages, persistedStateRevision, assistantDraftRevision];
+			const inputs = [state.currentSession?.sessionId, state.turns, state.messages, persistedStateRevision];
 			if (!sidebarHistoryInputs || inputs.some((value, index) => value !== sidebarHistoryInputs![index])) {
 				sidebarHistoryInputs = inputs;
 				sidebarHistoryRevision += 1;
 			}
-			const historyRevision = `${sidebarHistoryEpoch}:${sidebarHistoryRevision}`;
-			const historyUnchanged = params.knownHistoryRevision === historyRevision;
+			const sameHistory = `${sidebarHistoryEpoch}:${sidebarHistoryRevision}.`;
+			const historyRevision = `${sameHistory}${assistantDraftRevision}`;
+			const historyUnchanged = Boolean(params.knownHistoryRevision?.startsWith(sameHistory));
 			// Goes up when a session appears without the panel asking for one (a
 			// chat app's marks), so an open panel knows to list sessions again.
 			const listed = { sessionListRevision };
 			if (historyUnchanged) {
 				// Keep all live context, page actions, settings and status fields.
 				// The caller may reuse only the two explicitly omitted history arrays.
-				const { turns: _turns, messages: _messages, ...partialState } = state;
-				return { state: { ...partialState, ...listed }, historyRevision, historyUnchanged };
+				const { turns: _turns, messages, ...partialState } = state;
+				// Words added to an answer change only the last message.
+				const lastMessage = params.knownHistoryRevision === historyRevision ? {} : { lastMessage: messages.at(-1) };
+				return { state: { ...partialState, ...listed }, historyRevision, historyUnchanged, ...lastMessage };
 			}
 			return { state: { ...state, ...listed }, historyRevision, historyUnchanged };
 		},
@@ -21970,6 +22298,8 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 					store.sessions[currentSession.id] = currentSession;
 					store.currentSessionId = currentSession.id;
 				}
+				let ended = () => {};
+				deletion = new Promise((resolve) => { ended = resolve; });
 				try {
 					await saveStore(store, { sessions: currentSession ? [currentSession] : [], deletedSessionIds: [targetSessionId] });
 				} catch (error) {
@@ -21986,6 +22316,8 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 					}
 					uiState = null;
 					throw error;
+				} finally {
+					ended();
 				}
 				if (wasCurrentSession) {
 					uiState = createEmptyState(currentSession, store.settings);
@@ -22510,7 +22842,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 							thinkingLevel: "off",
 						},
 						sessionId: session.id,
-						transformContext: (messages) => transformFreeTierContextForModel(model, messages, launcherPromptParts),
+						transformContext: (messages, signal) => transformContextForModel(model, messages, signal, launcherPromptParts),
 						getApiKey: (provider) => resolveApiKey(provider),
 						streamFn: (streamModel: any, streamContext: any, streamOptions: any = {}) => {
 							// The turn this call belongs to, for when it ends: a call the

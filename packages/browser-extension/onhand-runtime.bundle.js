@@ -87995,6 +87995,11 @@ var ONHAND_FREE_VISUAL_IMAGE_SMALL_BASE64_CHARS = 18e4;
 var ONHAND_FREE_VISUAL_IMAGE_MAX_EDGE_PX = 1440;
 var ONHAND_FREE_VISUAL_IMAGE_EDGE_STEPS = [1440, 1200, 960];
 var ONHAND_FREE_VISUAL_IMAGE_QUALITY_STEPS = [0.76, 0.66, 0.56];
+var MODEL_IMAGE_SMALL_BASE64_CHARS = 6e5;
+var MODEL_IMAGE_JPEG_QUALITY = 0.9;
+var CLAUDE_IMAGE_MAX_EDGE_PX = 3e3;
+var CLAUDE_IMAGE_MAX_BASE64_CHARS = 1e7;
+var CLAUDE_ROUTED_IMAGE_MAX_BASE64_CHARS = 5e6;
 var ONHAND_FREE_TIER_DEFAULT_BASE_URL = true ? "" : "";
 var ONHAND_FREE_BASE_URL_STORAGE_KEY = "onhandFreeTierBaseUrl";
 var ONHAND_FREE_TOKEN_STORAGE_KEY = "onhandFreeTierToken";
@@ -88735,6 +88740,9 @@ function isConnectionError2(error2) {
   return Boolean(message) && CONNECTION_ERROR_PATTERN.test(message);
 }
 var CONNECTION_RETRY_DELAYS_MS = [2500, 8e3];
+var CONNECTION_WAIT_MS = 3e4;
+var CONNECTION_CHECK_PAUSES_MS = [1e3, 1500, 2e3, 3e3];
+var CONNECTION_CHECK_TIMEOUT_MS = 5e3;
 var CONNECTION_RETRY_HUNG_MS = 15e3;
 function describeConnectionError(rawMessage) {
   return isConnectionError2(rawMessage) ? "Onhand lost its connection while answering. Check your internet connection, then ask again." : "";
@@ -88789,6 +88797,53 @@ function sleepUnlessAborted(delayMs, signal) {
     signal?.addEventListener("abort", done, { once: true });
   });
 }
+var freeTierHasAnswered = false;
+function freeTierConnectionMayReturn() {
+  return freeTierHasAnswered || !browserIsOnline();
+}
+async function freeTierAnswers(timeoutMs, signal) {
+  try {
+    const timeout = AbortSignal.timeout(timeoutMs);
+    await fetch(`${await getFreeTierBaseUrl()}/reachable`, {
+      method: "HEAD",
+      cache: "no-store",
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+async function waitForConnection(signal) {
+  let leftMs = CONNECTION_WAIT_MS;
+  let online = browserIsOnline();
+  let wasDown = !online;
+  for (let look = 0; leftMs > 0 && !signal?.aborted; look += 1) {
+    let pauseMs = Math.min(leftMs, CONNECTION_CHECK_PAUSES_MS[Math.min(look, CONNECTION_CHECK_PAUSES_MS.length - 1)]);
+    while (pauseMs > 0 && !signal?.aborted) {
+      const stepMs = Math.min(250, pauseMs);
+      await sleepUnlessAborted(stepMs, signal);
+      pauseMs -= stepMs;
+      leftMs -= stepMs;
+      const wasOnline = online;
+      online = browserIsOnline();
+      wasDown ||= !online;
+      if (online && !wasOnline) break;
+    }
+    if (signal?.aborted) break;
+    const startedAt = Date.now();
+    if (await freeTierAnswers(CONNECTION_CHECK_TIMEOUT_MS, signal)) {
+      if (wasDown) freeTierPackingDoubted = false;
+      return true;
+    }
+    wasDown = true;
+    leftMs -= Math.min(Date.now() - startedAt, CONNECTION_CHECK_TIMEOUT_MS);
+  }
+  return false;
+}
+function browserIsOnline() {
+  return globalThis.navigator?.onLine !== false;
+}
 function nowIso() {
   return (/* @__PURE__ */ new Date()).toISOString();
 }
@@ -88821,15 +88876,16 @@ function pageReadableExcerptForModel(content, text, startBlock) {
   const lastBlock = startBlock + shown - 1;
   const lastShownWasCut = shown === blocks.length && shown > 1 && Boolean(content?.truncated) && /…$/.test(String(blocks[shown - 1]?.text || ""));
   const nextBlock = startBlock + shown - (lastShownWasCut ? 1 : 0);
+  const total = Number(content?.totalBlocks) > 0 ? ` of ${content.totalBlocks}` : "";
   return {
     // Blocks are already normalized by extraction; collapsing spaces again
     // would flatten the indentation of extracted code.
     text: body.length <= READABLE_EXCERPT_MODEL_CHARS ? body.trim() : truncateStructuredText(body, READABLE_EXCERPT_MODEL_CHARS),
     note: more ? `
 
-(Showing blocks ${startBlock}-${lastBlock}; the page continues. To read on, call browser_extract_content again with startBlock ${nextBlock}.)` : startBlock > 0 ? `
+(Showing blocks ${startBlock}-${lastBlock}${total}; the page continues. To read on, call browser_extract_content again with startBlock ${nextBlock}.)` : startBlock > 0 ? `
 
-(Showing blocks ${startBlock}-${lastBlock}: this is the end of the page.)` : ""
+(Showing blocks ${startBlock}-${lastBlock}${total}: this is the end of the page.)` : ""
   };
 }
 function truncateStructuredText(value, maxChars = 1200) {
@@ -93315,6 +93371,9 @@ var NO_MODEL_REPLY = "The model did not reply";
 function isNoModelReply(error2) {
   return String(error2?.message || error2 || "").trim().startsWith(NO_MODEL_REPLY);
 }
+function isStalledModelReply(error2) {
+  return String(error2?.message || error2 || "").trim().startsWith("The model stopped responding");
+}
 function describeNoModelReply(rawMessage, settings2) {
   if (!isNoModelReply(rawMessage)) return "";
   return `${readerModelServiceName(settings2).service} did not reply. Check your internet connection, then ask again.`;
@@ -94776,7 +94835,67 @@ async function compressImageDataUrlForFreeTier(dataUrl) {
     }
   }
 }
-async function compressFreeTierVisualImageBlock(block, compressDataUrl = compressImageDataUrlForFreeTier) {
+async function jpegLosesColors(context, width, height, blob) {
+  const jpeg = await createImageBitmap(blob);
+  context.globalCompositeOperation = "difference";
+  context.drawImage(jpeg, 0, 0);
+  context.globalCompositeOperation = "source-over";
+  jpeg.close();
+  const { data } = context.getImageData(0, 0, width, height);
+  const columns = Math.ceil(width / 64);
+  const changed = new Uint16Array(columns * Math.ceil(height / 16));
+  for (let pixel = 0; pixel < width * height; pixel += 1) {
+    if (data[pixel * 4] + data[pixel * 4 + 1] + data[pixel * 4 + 2] <= 96) continue;
+    const tile = Math.floor(pixel / width / 16) * columns + Math.floor(pixel % width / 64);
+    changed[tile] += 1;
+    if (changed[tile] === 12) return true;
+  }
+  return false;
+}
+async function shrinkImageDataUrl(dataUrl, maxEdge = Infinity, maxChars = Infinity) {
+  const png = /^data:image\/png;/i.test(dataUrl);
+  if (!png && !(Number.isFinite(maxEdge) && /^data:image\/jpe?g;/i.test(dataUrl))) return dataUrl;
+  const size = dataUrlBase64Length(dataUrl);
+  if (size <= MODEL_IMAGE_SMALL_BASE64_CHARS) return dataUrl;
+  const image = await loadImageForFreeTierCompression(dataUrl);
+  try {
+    const dimensions = scaledImageDimensions(image?.width, image?.height, maxEdge);
+    if (!dimensions || !png && dimensions.width === image.width && size <= maxChars) return dataUrl;
+    const { width, height } = dimensions;
+    const canvas = new OffscreenCanvas(width, height);
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    const putOnWhite = () => {
+      context.globalCompositeOperation = "destination-over";
+      context.fillStyle = "#fff";
+      context.fillRect(0, 0, width, height);
+      context.globalCompositeOperation = "source-over";
+    };
+    const chars = (blob) => blob.size * 4 / 3;
+    context.drawImage(image, 0, 0, width, height);
+    const jpeg = await canvas.convertToBlob({ type: "image/jpeg", quality: MODEL_IMAGE_JPEG_QUALITY });
+    if (size <= maxChars && chars(jpeg) > (png ? size / 2 : size)) return dataUrl;
+    if (png) putOnWhite();
+    if (!png || !await jpegLosesColors(context, width, height, jpeg)) return await blobToDataUrl(jpeg);
+    if (size <= maxChars) return dataUrl;
+    for (const type of ["image/png", "image/jpeg"]) {
+      context.clearRect(0, 0, width, height);
+      context.drawImage(image, 0, 0, width, height);
+      if (type === "image/jpeg") putOnWhite();
+      const exact = await canvas.convertToBlob({ type, quality: 1 });
+      if (chars(exact) <= maxChars) return await blobToDataUrl(exact, type);
+    }
+    return await blobToDataUrl(await canvas.convertToBlob({ type: "image/jpeg", quality: MODEL_IMAGE_JPEG_QUALITY }));
+  } finally {
+    image?.close?.();
+  }
+}
+var compressedImageBlocks = /* @__PURE__ */ new WeakMap();
+function compressVisualImageBlock(block, compressDataUrl) {
+  const compressed = compressedImageBlocks.get(block) || compressVisualImageBlockOnce(block, compressDataUrl);
+  compressedImageBlocks.set(block, compressed);
+  return compressed;
+}
+async function compressVisualImageBlockOnce(block, compressDataUrl) {
   const dataUrl = imageDataUrlFromBlock(block);
   if (!dataUrl) return block;
   try {
@@ -94787,20 +94906,21 @@ async function compressFreeTierVisualImageBlock(block, compressDataUrl = compres
     return block;
   }
 }
-async function compressFreeTierVisualContextMessages(messages = [], compressDataUrl = compressImageDataUrlForFreeTier) {
+async function compressVisualContextMessages(messages = [], compressDataUrl = compressImageDataUrlForFreeTier, signal) {
   if (!messagesContainImage(messages)) return messages;
-  return await Promise.all(
-    messages.map(async (message) => {
-      const content = message?.content;
-      if (!Array.isArray(content)) return message;
-      const nextContent = await Promise.all(
-        content.map(
-          (block) => contentBlockIsImage(block) ? compressFreeTierVisualImageBlock(block, compressDataUrl) : block
-        )
-      );
-      return { ...message, content: nextContent };
-    })
-  );
+  const next = [];
+  for (const message of messages) {
+    if (!Array.isArray(message?.content)) {
+      next.push(message);
+      continue;
+    }
+    const content = [];
+    for (const block of message.content) {
+      content.push(contentBlockIsImage(block) && !signal?.aborted ? await compressVisualImageBlock(block, compressDataUrl) : block);
+    }
+    next.push({ ...message, content });
+  }
+  return next;
 }
 function contextContainsImage(context) {
   const messages = Array.isArray(context?.messages) ? context.messages : [];
@@ -94874,7 +94994,7 @@ function compactMessageForFreeTierVisualRoute(message, messageIndex, latestImage
   if (!Array.isArray(content)) return message;
   const nextContent = content.flatMap((block, blockIndex) => {
     if (contentBlockIsImage(block)) {
-      if (imageKeysToKeep.has(imageKeyForMessageBlock(messageIndex, blockIndex))) return [{ ...block }];
+      if (imageKeysToKeep.has(imageKeyForMessageBlock(messageIndex, blockIndex))) return [block];
       return [{ type: "text", text: "(older visual capture omitted from compacted Onhand Free image context)" }];
     }
     if (contentBlockIsText(block)) {
@@ -94965,10 +95085,15 @@ function compactFreeTierVisualContextMessages(messages = [], launcherParts = nul
   });
   return enforceFreeTierVisualTextBudget(compacted, latestImageIndex, settled);
 }
-async function transformFreeTierContextForModel(model2, messages, launcherParts = null) {
-  if (model2?.provider !== ONHAND_FREE_PROVIDER) return messages;
+async function transformContextForModel(model2, messages, signal, launcherParts = null) {
+  if (model2?.provider !== ONHAND_FREE_PROVIDER) {
+    const claude = /claude/i.test(String(model2?.id || ""));
+    const maxEdge = claude ? CLAUDE_IMAGE_MAX_EDGE_PX : Infinity;
+    const maxChars = !claude ? Infinity : model2.provider === ANTHROPIC_API_PROVIDER ? CLAUDE_IMAGE_MAX_BASE64_CHARS : CLAUDE_ROUTED_IMAGE_MAX_BASE64_CHARS;
+    return await compressVisualContextMessages(messages, (dataUrl) => shrinkImageDataUrl(dataUrl, maxEdge, maxChars), signal);
+  }
   const compacted = compactFreeTierVisualContextMessages(messages, launcherParts);
-  return await compressFreeTierVisualContextMessages(compacted);
+  return await compressVisualContextMessages(compacted, compressImageDataUrlForFreeTier, signal);
 }
 function imageAttachmentFromDataUrl(dataUrl, name = "visible-region.png") {
   const text = String(dataUrl || "").trim();
@@ -98236,8 +98361,10 @@ var __browserRuntimeTest = {
   compactFreeTierVisualContextMessagesForTest: compactFreeTierVisualContextMessages,
   buildLauncherPromptForTest: buildLauncherPrompt,
   buildLauncherPromptPartsForTest: buildLauncherPromptParts,
-  compressFreeTierVisualContextMessagesForTest: compressFreeTierVisualContextMessages,
+  compressFreeTierVisualContextMessagesForTest: compressVisualContextMessages,
+  transformContextForModelForTest: transformContextForModel,
   messagesContainImageForTest: messagesContainImage,
+  markedTabsForTest: markedTabs,
   getMissingApiKeyError,
   getApiKeyForProvider,
   getProviderModelOptions,
@@ -98586,6 +98713,7 @@ function withModelStreamIdleTimeout(model2, options, startStream, idleTimeoutMs 
       },
       onResponse: (response, eventModel) => {
         reply = { status: Number(response?.status) || 0, contentType: String(response?.headers?.["content-type"] || "") };
+        if (model2?.provider === ONHAND_FREE_PROVIDER) freeTierHasAnswered = true;
         resetTimer();
         return onResponse?.(response, eventModel);
       },
@@ -98606,7 +98734,7 @@ function withModelStreamIdleTimeout(model2, options, startStream, idleTimeoutMs 
     try {
       for await (const event of input) {
         if (finished) break;
-        heard = true;
+        if (event?.type !== "error") heard = true;
         resetTimer();
         const described = event?.type === "error" && event.error ? describeModelReplyFailure(event.error.errorMessage, reply) : "";
         output.push(described && described !== event.error.errorMessage ? { ...event, error: { ...event.error, errorMessage: described } } : event);
@@ -99795,6 +99923,25 @@ function isReviewableAnnotationAction(action) {
   if (action.type === "note") return true;
   return action.type === "annotation" && (String(action.key || "").startsWith("highlight:") || action.label === "Highlighted text");
 }
+function pageAddress(url) {
+  return (onhandPdfViewerSourceUrl(url) || String(url || "")).replace(/#[^/]*$/, "");
+}
+function markedTabs(state2, marks, targetWindowId) {
+  const tabIds = marks.map((mark) => mark.tabId);
+  const inFront = pickActiveTab(state2, targetWindowId)?.id;
+  const rank = (tab) => tab.id === inFront ? tabIds.length : tabIds.lastIndexOf(tab.id);
+  return flattenTabs(state2).filter((tab) => tabIds.includes(tab.id)).sort((a, b) => rank(b) - rank(a));
+}
+function holdsMarks(page, marks) {
+  const markIds = new Set((page?.annotations || []).map((annotation) => annotation?.annotationId));
+  return marks.some((mark) => mark.annotationId && markIds.has(mark.annotationId));
+}
+function holdsOnlyPdfViewer(tab, html) {
+  return Boolean(onhandPdfViewerSourceUrl(tab?.url)) || /^<html\b[^>]*\sdata-onhand-inline-pdf-viewer=|<body\b[^>]*>\s*<embed\b[^>]*\stype="application\/pdf"[^>]*>\s*<\/body>/i.test(html || "");
+}
+function showsMarkedPage(tab, page, marks) {
+  return holdsMarks(page, marks) || marks.some((mark) => mark.url && pageAddress(mark.url) === pageAddress(tab?.url));
+}
 function getPublicActivities(activities = []) {
   return activities.filter((activity) => activity?.kind === "tool" && !isInternalToolName(activity.toolName || ""));
 }
@@ -99906,6 +100053,7 @@ function createOnhandBrowserRuntime(host) {
   freeTierAccountHeaderSource = typeof host.getFreeTierAccountHeader === "function" ? host.getFreeTierAccountHeader : null;
   let storePromise = null;
   const deletedSessions = /* @__PURE__ */ new Set();
+  let deletion = Promise.resolve();
   let uiState = null;
   const sidebarHistoryEpoch = crypto.randomUUID();
   let sidebarHistoryRevision = 0;
@@ -100179,8 +100327,15 @@ function createOnhandBrowserRuntime(host) {
   async function saveStore(store2, changed) {
     persistedStateRevision += 1;
     invalidateDueReviewCache();
+    const isDeleted = (session) => deletedSessions.has(session.id);
+    let sessions = changed?.sessions || [];
+    if (sessions.some(isDeleted)) {
+      for (const session of sessions.filter(isDeleted)) delete store2.sessions[session.id];
+      await deletion;
+      sessions = sessions.filter((session) => !isDeleted(session));
+    }
     try {
-      await putSessionRecords(changed?.sessions || []);
+      await putSessionRecords(sessions);
       await deleteSessionRecords(changed?.deletedSessionIds || [], { ...store2.summaries, ...store2.sessions });
       await chrome.storage.local.set({ [STORAGE_KEY]: { settings: store2.settings, currentSessionId: store2.currentSessionId } });
     } catch (error2) {
@@ -100737,8 +100892,10 @@ function createOnhandBrowserRuntime(host) {
   async function replaceCurrentSession(session) {
     const store2 = await loadStore();
     session.updatedAt = nowIso();
-    store2.sessions[session.id] = session;
-    store2.currentSessionId = session.id;
+    if (!deletedSessions.has(session.id)) {
+      store2.sessions[session.id] = session;
+      store2.currentSessionId = session.id;
+    }
     await saveStore(store2, { sessions: [session] });
     return session;
   }
@@ -100756,7 +100913,9 @@ function createOnhandBrowserRuntime(host) {
     host.onSidebarStateChanged?.({ now });
   }
   async function publishState(partial = {}) {
+    const store2 = await loadStore();
     const state2 = await ensureUiState();
+    if (partial.currentSession && partial.currentSession.sessionId !== store2.currentSessionId) return state2;
     uiState = {
       ...state2,
       ...partial,
@@ -100937,8 +101096,11 @@ function createOnhandBrowserRuntime(host) {
       if (input.prompt) {
         request2.prompt = String(input.prompt).slice(0, 2e4);
         request2.displayPrompt = `[Voice] ${request2.prompt}`;
-        const user = uiState?.messages?.find((message) => message.id === `user:${request2.id}`);
-        if (user) user.text = request2.displayPrompt;
+        const text = request2.displayPrompt;
+        const asked = (message) => message.id === `user:${request2.id}`;
+        if (uiState?.messages?.some((message) => asked(message) && message.text !== text)) {
+          uiState.messages = uiState.messages.map((message) => asked(message) ? { ...message, text } : message);
+        }
       }
       request2.learningMode = learningMode;
       updateAssistantDraft(request2.id, request2.reply, { pending: true });
@@ -101755,7 +101917,7 @@ function createOnhandBrowserRuntime(host) {
         thinkingLevel: "off"
       },
       sessionId: telemetry.sessionId || telemetry.turnId,
-      transformContext: (messages) => transformFreeTierContextForModel(model2, messages),
+      transformContext: (messages, signal2) => transformContextForModel(model2, messages, signal2),
       getApiKey: (provider2) => resolveApiKey3(provider2),
       streamFn: (streamModel, streamContext, streamOptions = {}) => streamOnhandFast(streamModel, streamContext, {
         ...streamOptions,
@@ -102047,13 +102209,23 @@ function createOnhandBrowserRuntime(host) {
     if (finalError || !shouldAutoPersistReviewSnapshot(request2)) return;
     try {
       const labelBase = session.name || request2.displayPrompt || "Onhand review snapshot";
-      const result = await captureArtifact({
-        persist: true,
-        includeHtml: true,
-        includeScreenshot: true,
-        label: `Review snapshot: ${truncate2(labelBase, 96)}`
-      });
-      appendUniquePageAction(request2.pageActions, buildPageAction("browser_capture_state", { details: result }));
+      const marks = request2.pageActions.filter(isReviewableAnnotationAction);
+      for (const tab of markedTabs(await host.snapshotState(), marks, request2.targetWindowId)) {
+        const result = await captureArtifact({
+          persist: true,
+          includeHtml: true,
+          includeScreenshot: true,
+          label: `Review snapshot: ${truncate2(labelBase, 96)}`,
+          tabId: tab.id,
+          windowId: tab.windowId,
+          bringToFront: false
+        }, marks.filter((mark) => mark.tabId === tab.id)).catch((error2) => {
+          host.log?.("automatic review snapshot of one tab failed", error2);
+        });
+        if (!result?.persistedArtifact) continue;
+        appendUniquePageAction(request2.pageActions, buildPageAction("browser_capture_state", { details: result }));
+        return;
+      }
     } catch (error2) {
       host.log?.("automatic review snapshot capture failed", error2);
     }
@@ -102394,25 +102566,41 @@ ${notice}` : text;
     await restoreLearningRequestFocus(activeRequest);
     const agentMessages = messagesOverride || activeAgent?.state.messages || [];
     let finalError = activeRequest.aborted ? null : error2 || extractAssistantFailure(agentMessages);
-    let assistantText = activeRequest.reply.trim() || extractAssistantText(agentMessages).trim();
+    const onLastCall = Boolean(activeRequest.connectionLastCall) && modelCallTiming(activeRequest).calls <= activeRequest.connectionLastCall;
+    let assistantText = activeRequest.reply.trim() || extractAssistantText(agentMessages).trim() || (onLastCall && (finalError || activeRequest.aborted) ? String(activeRequest.replyBeforeLastCall || "") : "");
     const toolsAreOff = turnLengthToolsAreOff(activeRequest);
     const connectionLost = Boolean(finalError) && isConnectionError2(finalError);
     const connectionRetries = Number(activeRequest.connectionRetryCount || 0);
-    const lastConnectionRetryHung = connectionRetries > 0 && Date.now() - Number(activeRequest.connectionRetryStartedAt || 0) > CONNECTION_RETRY_HUNG_MS;
-    const mayRetryFailure = connectionLost ? connectionRetries < CONNECTION_RETRY_DELAYS_MS.length && !lastConnectionRetryHung : !activeRequest.transientProviderRetry && isTransientProviderError(finalError);
+    const waitsForConnection = connectionLost && activeAgent?.state.model?.provider === ONHAND_FREE_PROVIDER && freeTierConnectionMayReturn() && !activeRequest.connectionLastCall;
+    const lastCall = modelCallTiming(activeRequest).last;
+    const lastConnectionRetryHung = connectionRetries > 0 && Date.now() - Number(activeRequest.connectionRetryStartedAt || 0) > CONNECTION_RETRY_HUNG_MS && !(waitsForConnection && lastCall && (lastCall.replied || lastCall.durationMs <= CONNECTION_RETRY_HUNG_MS));
+    const mayRetryFailure = onLastCall && (connectionLost || isNoModelReply(finalError)) ? false : connectionLost ? connectionRetries < CONNECTION_RETRY_DELAYS_MS.length && !lastConnectionRetryHung : !activeRequest.transientProviderRetry && isTransientProviderError(finalError);
     if (finalError && !activeRequest.aborted && activeAgent && mayRetryFailure) {
       if (connectionLost) activeRequest.connectionRetryCount = connectionRetries + 1;
       else activeRequest.transientProviderRetry = true;
-      resetAssistantDraftText(activeRequest);
-      blankSupersededAssistantDraft(requestId);
+      const startOver = () => {
+        resetAssistantDraftText(activeRequest);
+        blankSupersededAssistantDraft(requestId);
+      };
+      if (!waitsForConnection) startOver();
       const providerDelayMs = providerRetryDelayMs(String(finalError?.message || finalError));
       const retryDelayMs = connectionLost ? CONNECTION_RETRY_DELAYS_MS[connectionRetries] : providerDelayMs !== null ? providerDelayMs + 1e3 : 1500;
       await publishState({
-        status: connectionLost ? "Connection lost \u2014 trying again..." : isNoModelReply(finalError) ? "No reply yet \u2014 trying again..." : retryDelayMs > 5e3 ? `Model provider rate limit \u2014 retrying in ${Math.ceil(retryDelayMs / 1e3)} s...` : "Model provider is busy \u2014 retrying..."
+        status: waitsForConnection ? "Connection lost \u2014 waiting for it to come back..." : connectionLost ? "Connection lost \u2014 trying again..." : isNoModelReply(finalError) ? "No reply yet \u2014 trying again..." : isStalledModelReply(finalError) ? "The answer stopped coming in \u2014 trying again..." : retryDelayMs > 5e3 ? `Model provider rate limit \u2014 retrying in ${Math.ceil(retryDelayMs / 1e3)} s...` : "Model provider is busy \u2014 retrying..."
       });
-      await sleepUnlessAborted(retryDelayMs, activeRequest.abortController?.signal);
+      const pausedAt = Date.now();
+      const pauseSignal = activeRequest.abortController?.signal;
+      const [connectionIsBack] = await Promise.all([
+        waitsForConnection ? waitForConnection(pauseSignal) : true,
+        sleepUnlessAborted(retryDelayMs, pauseSignal)
+      ]);
       if (!activeRequest.aborted) {
-        noteModelRetry(activeRequest, finalError, retryDelayMs);
+        if (!connectionIsBack) {
+          activeRequest.connectionLastCall = modelCallTiming(activeRequest).calls + 1;
+          activeRequest.replyBeforeLastCall = assistantText;
+        }
+        if (waitsForConnection) startOver();
+        noteModelRetry(activeRequest, finalError, Date.now() - pausedAt);
         if (connectionLost) activeRequest.connectionRetryStartedAt = Date.now();
         queueBlankReplyRetry(activeAgent, connectionLost ? "The previous model call was cut off by a lost connection. Continue now and answer the user's question." : "The previous model call failed with a temporary provider error. Continue now and answer the user's question.", (retryError) => {
           void finalizeRequest(session, requestId, retryError);
@@ -103081,6 +103269,9 @@ ${notice}` : text;
     const highlightParams = {
       ...targetedParams || {},
       reuseExisting: targetedParams?.reuseExisting !== false,
+      // The answer quotes a page it has read. A mark being put back may
+      // come before its text does, and is looked for on every route.
+      searchOnce: true,
       // The model does not choose whether a source highlight moves the
       // page (its scrollIntoView:false is not honored): the page going to
       // the first mark is the reader's live sign that Onhand is working.
@@ -103194,13 +103385,13 @@ ${notice}` : text;
     const title = String(page?.title || tab?.title || "page").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "page";
     return `artifact_${stamp}_${title}_${crypto.randomUUID().slice(0, 8)}`;
   }
-  async function captureArtifact(params = {}) {
-    const captureParams = withDefaultBrowserTarget(params);
+  async function captureArtifact(params = {}, marks = null) {
+    const captureParams = marks ? params : withDefaultBrowserTarget(params);
     const capture = await host.runCommand("capture_state", captureParams);
     const tab = capture?.tab || null;
     const page = capture?.page || null;
     let persistedArtifact = null;
-    if (params?.persist) {
+    if (params?.persist && (!marks || showsMarkedPage(tab, page, marks))) {
       let outerHTML = null;
       let screenshotDataUrl = null;
       if (params.includeHtml === true) {
@@ -103220,6 +103411,11 @@ ${notice}` : text;
           host.log?.("artifact screenshot capture failed", error2);
         }
       }
+      if (marks) {
+        const shown = flattenTabs(await host.snapshotState()).find((entry) => entry.id === tab.id);
+        const samePage = shown && (pageAddress(shown.url) === pageAddress(tab.url) || shown.status !== "loading" && holdsMarks((await host.runCommand("capture_state", captureParams))?.page, marks));
+        if (!samePage) return { tab, page, persistedArtifact };
+      }
       const now = nowIso();
       const artifact = {
         id: buildArtifactId(tab, page),
@@ -103232,6 +103428,7 @@ ${notice}` : text;
         outerHTML,
         screenshotDataUrl
       };
+      if (marks && !screenshotDataUrl && holdsOnlyPdfViewer(tab, outerHTML)) artifact.outerHTML = null;
       await putBrowserArtifact(artifact);
       if (activeRequest) {
         activeRequest.artifactIds = Array.from(/* @__PURE__ */ new Set([...activeRequest.artifactIds || [], artifact.id]));
@@ -103407,16 +103604,12 @@ ${notice}` : text;
     let restoredNotes = 0;
     const restoredTargets = [];
     const annotationResults = [];
+    const markSavedPassage = savedPassageMarker(tabId, annotations);
     for (const annotation of annotations) {
       const text = String(annotation?.matchedText || "").trim();
       if (!text) continue;
       try {
-        const highlighted = await highlightTextWithReplayCandidates(tabId, text, {
-          scrollIntoView: false,
-          pdfAnchor: annotation?.pdfAnchor,
-          anchor: annotation?.anchor,
-          scanPage: true
-        });
+        const highlighted = await markSavedPassage(annotation);
         restoredAnnotations += 1;
         const restoredFallback = String(highlighted?.annotation?.fallback || "");
         const recovered = restoredFallback === "context";
@@ -104087,6 +104280,7 @@ ${notice}` : text;
       lastError = initialAttempt.lastError || lastError;
     }
     if (options.scanPage) {
+      await options.beforeLook?.();
       if (options.visibleFirst !== false) {
         const visibleAttempt = await tryVisibleReplayTextCandidates(tabId, text, options);
         if (visibleAttempt.result) return visibleAttempt.result;
@@ -104099,6 +104293,49 @@ ${notice}` : text;
       if (missingSourceError) throw missingSourceError;
     }
     throw lastError || new Error(`No visible text matched: ${text}`);
+  }
+  function savedPassageMarker(tabId, annotations) {
+    const early = /* @__PURE__ */ new Map();
+    const used = /* @__PURE__ */ new Set();
+    let looked = false;
+    const removeMark = (id) => host.runCommand("remove_annotations", { tabId, annotationIds: [id] }).catch(() => {
+    });
+    const markThoseInPlace = async (lost) => {
+      if (looked) return;
+      looked = true;
+      const texts = annotations.map((annotation) => compactForStillShown(annotation?.matchedText));
+      const parts = annotations.map((annotation) => getReplayHighlightCandidates(annotation?.matchedText).map(compactForStillShown).filter(Boolean));
+      const holdsPartOf = (one, other) => texts[one].includes(texts[other]) || parts[other].some((part) => texts[one].includes(part));
+      for (let index = annotations.indexOf(lost) + 1; index < annotations.length; index += 1) {
+        const text = texts[index];
+        const { matchedText, kind, pdfAnchor, anchor } = annotations[index] || {};
+        if (!text || pdfAnchor || kind === "block" || texts.some((other, at) => at !== index && other && (holdsPartOf(at, index) || holdsPartOf(index, at)))) continue;
+        const made = await highlightTextWithReplayCandidates(tabId, matchedText, { scrollIntoView: false, anchor, wholeOnly: true }).catch(() => null);
+        const mark = made?.annotation;
+        if (!mark?.annotationId || mark.reusedExisting) continue;
+        if (mark.kind === "inline") early.set(annotations[index], String(mark.annotationId));
+        else await removeMark(mark.annotationId);
+      }
+    };
+    return async (annotation) => {
+      const text = String(annotation.matchedText || "").trim();
+      let id = "";
+      try {
+        const highlighted = await highlightTextWithReplayCandidates(tabId, text, {
+          scrollIntoView: false,
+          pdfAnchor: annotation.pdfAnchor,
+          anchor: annotation.anchor,
+          scanPage: true,
+          beforeLook: () => markThoseInPlace(annotation)
+        });
+        id = String(highlighted?.annotation?.annotationId || "");
+        used.add(id);
+        return highlighted;
+      } finally {
+        const made = early.get(annotation);
+        if (made && made !== id && !used.has(made)) await removeMark(made);
+      }
+    };
   }
   async function highlightExactReplaySource(tabId, text, options = {}) {
     const sourceText = stripReplayCitationMarkers(compactActionText(text));
@@ -104389,14 +104626,10 @@ ${notice}` : text;
       let recoveredAnnotations = 0;
       let restoredNotes = 0;
       const restoredIds = [];
+      const markSavedPassage = savedPassageMarker(tabId, annotations);
       for (const annotation of annotations) {
         try {
-          const highlighted = await highlightTextWithReplayCandidates(tabId, annotation.matchedText, {
-            scrollIntoView: false,
-            pdfAnchor: annotation.pdfAnchor,
-            anchor: annotation.anchor,
-            scanPage: true
-          });
+          const highlighted = await markSavedPassage(annotation);
           restoredAnnotations += 1;
           if (String(highlighted?.annotation?.fallback || "") === "context") recoveredAnnotations += 1;
           const annotationId = highlighted?.annotation?.annotationId;
@@ -104720,17 +104953,19 @@ ${requestHeldText(request2, tab)}`);
       sidebarToldOfChange = false;
       await notePanelSeen(typeof params.now === "number" ? params.now : Date.now());
       const state2 = await getPublicState(params);
-      const inputs = [state2.currentSession?.sessionId, state2.turns, state2.messages, persistedStateRevision, assistantDraftRevision];
+      const inputs = [state2.currentSession?.sessionId, state2.turns, state2.messages, persistedStateRevision];
       if (!sidebarHistoryInputs || inputs.some((value, index) => value !== sidebarHistoryInputs[index])) {
         sidebarHistoryInputs = inputs;
         sidebarHistoryRevision += 1;
       }
-      const historyRevision = `${sidebarHistoryEpoch}:${sidebarHistoryRevision}`;
-      const historyUnchanged = params.knownHistoryRevision === historyRevision;
+      const sameHistory = `${sidebarHistoryEpoch}:${sidebarHistoryRevision}.`;
+      const historyRevision = `${sameHistory}${assistantDraftRevision}`;
+      const historyUnchanged = Boolean(params.knownHistoryRevision?.startsWith(sameHistory));
       const listed = { sessionListRevision };
       if (historyUnchanged) {
-        const { turns: _turns, messages: _messages, ...partialState } = state2;
-        return { state: { ...partialState, ...listed }, historyRevision, historyUnchanged };
+        const { turns: _turns, messages, ...partialState } = state2;
+        const lastMessage = params.knownHistoryRevision === historyRevision ? {} : { lastMessage: messages.at(-1) };
+        return { state: { ...partialState, ...listed }, historyRevision, historyUnchanged, ...lastMessage };
       }
       return { state: { ...state2, ...listed }, historyRevision, historyUnchanged };
     },
@@ -105260,6 +105495,11 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
           store2.sessions[currentSession.id] = currentSession;
           store2.currentSessionId = currentSession.id;
         }
+        let ended = () => {
+        };
+        deletion = new Promise((resolve) => {
+          ended = resolve;
+        });
         try {
           await saveStore(store2, { sessions: currentSession ? [currentSession] : [], deletedSessionIds: [targetSessionId] });
         } catch (error2) {
@@ -105274,6 +105514,8 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
           }
           uiState = null;
           throw error2;
+        } finally {
+          ended();
         }
         if (wasCurrentSession) {
           uiState = createEmptyState(currentSession, store2.settings);
@@ -105707,7 +105949,7 @@ Mark and answer from this text. Call browser_extract_content again only to conti
               thinkingLevel: "off"
             },
             sessionId: session.id,
-            transformContext: (messages) => transformFreeTierContextForModel(model2, messages, launcherPromptParts),
+            transformContext: (messages, signal) => transformContextForModel(model2, messages, signal, launcherPromptParts),
             getApiKey: (provider2) => resolveApiKey3(provider2),
             streamFn: (streamModel, streamContext, streamOptions = {}) => {
               const callRequest = activeRequest;
