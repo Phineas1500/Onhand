@@ -101096,8 +101096,11 @@ function createOnhandBrowserRuntime(host) {
       if (input.prompt) {
         request2.prompt = String(input.prompt).slice(0, 2e4);
         request2.displayPrompt = `[Voice] ${request2.prompt}`;
-        const user = uiState?.messages?.find((message) => message.id === `user:${request2.id}`);
-        if (user) user.text = request2.displayPrompt;
+        const text = request2.displayPrompt;
+        const asked = (message) => message.id === `user:${request2.id}`;
+        if (uiState?.messages?.some((message) => asked(message) && message.text !== text)) {
+          uiState.messages = uiState.messages.map((message) => asked(message) ? { ...message, text } : message);
+        }
       }
       request2.learningMode = learningMode;
       updateAssistantDraft(request2.id, request2.reply, { pending: true });
@@ -104950,17 +104953,19 @@ ${requestHeldText(request2, tab)}`);
       sidebarToldOfChange = false;
       await notePanelSeen(typeof params.now === "number" ? params.now : Date.now());
       const state2 = await getPublicState(params);
-      const inputs = [state2.currentSession?.sessionId, state2.turns, state2.messages, persistedStateRevision, assistantDraftRevision];
+      const inputs = [state2.currentSession?.sessionId, state2.turns, state2.messages, persistedStateRevision];
       if (!sidebarHistoryInputs || inputs.some((value, index) => value !== sidebarHistoryInputs[index])) {
         sidebarHistoryInputs = inputs;
         sidebarHistoryRevision += 1;
       }
-      const historyRevision = `${sidebarHistoryEpoch}:${sidebarHistoryRevision}`;
-      const historyUnchanged = params.knownHistoryRevision === historyRevision;
+      const sameHistory = `${sidebarHistoryEpoch}:${sidebarHistoryRevision}.`;
+      const historyRevision = `${sameHistory}${assistantDraftRevision}`;
+      const historyUnchanged = Boolean(params.knownHistoryRevision?.startsWith(sameHistory));
       const listed = { sessionListRevision };
       if (historyUnchanged) {
-        const { turns: _turns, messages: _messages, ...partialState } = state2;
-        return { state: { ...partialState, ...listed }, historyRevision, historyUnchanged };
+        const { turns: _turns, messages, ...partialState } = state2;
+        const lastMessage = params.knownHistoryRevision === historyRevision ? {} : { lastMessage: messages.at(-1) };
+        return { state: { ...partialState, ...listed }, historyRevision, historyUnchanged, ...lastMessage };
       }
       return { state: { ...state2, ...listed }, historyRevision, historyUnchanged };
     },

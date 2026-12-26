@@ -17130,8 +17130,12 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			request.reply = String(input.reply || "");
 			if (input.prompt) {
 				request.prompt = String(input.prompt).slice(0, 20000); request.displayPrompt = `[Voice] ${request.prompt}`;
-				const user = uiState?.messages?.find((message: UiMessage) => message.id === `user:${request.id}`);
-				if (user) user.text = request.displayPrompt;
+				// A new list: a panel is sent only the last message while the others stay the same.
+				const text = request.displayPrompt;
+				const asked = (message: UiMessage) => message.id === `user:${request.id}`;
+				if (uiState?.messages?.some((message: UiMessage) => asked(message) && message.text !== text)) {
+					uiState.messages = uiState.messages.map((message: UiMessage) => asked(message) ? { ...message, text } : message);
+				}
 			}
 			request.learningMode = learningMode;
 			updateAssistantDraft(request.id, request.reply, { pending: true });
@@ -21694,21 +21698,24 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			sidebarToldOfChange = false;
 			await notePanelSeen(typeof params.now === "number" ? params.now : Date.now());
 			const state = await getPublicState(params);
-			const inputs = [state.currentSession?.sessionId, state.turns, state.messages, persistedStateRevision, assistantDraftRevision];
+			const inputs = [state.currentSession?.sessionId, state.turns, state.messages, persistedStateRevision];
 			if (!sidebarHistoryInputs || inputs.some((value, index) => value !== sidebarHistoryInputs![index])) {
 				sidebarHistoryInputs = inputs;
 				sidebarHistoryRevision += 1;
 			}
-			const historyRevision = `${sidebarHistoryEpoch}:${sidebarHistoryRevision}`;
-			const historyUnchanged = params.knownHistoryRevision === historyRevision;
+			const sameHistory = `${sidebarHistoryEpoch}:${sidebarHistoryRevision}.`;
+			const historyRevision = `${sameHistory}${assistantDraftRevision}`;
+			const historyUnchanged = Boolean(params.knownHistoryRevision?.startsWith(sameHistory));
 			// Goes up when a session appears without the panel asking for one (a
 			// chat app's marks), so an open panel knows to list sessions again.
 			const listed = { sessionListRevision };
 			if (historyUnchanged) {
 				// Keep all live context, page actions, settings and status fields.
 				// The caller may reuse only the two explicitly omitted history arrays.
-				const { turns: _turns, messages: _messages, ...partialState } = state;
-				return { state: { ...partialState, ...listed }, historyRevision, historyUnchanged };
+				const { turns: _turns, messages, ...partialState } = state;
+				// Words added to an answer change only the last message.
+				const lastMessage = params.knownHistoryRevision === historyRevision ? {} : { lastMessage: messages.at(-1) };
+				return { state: { ...partialState, ...listed }, historyRevision, historyUnchanged, ...lastMessage };
 			}
 			return { state: { ...state, ...listed }, historyRevision, historyUnchanged };
 		},

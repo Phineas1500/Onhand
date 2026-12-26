@@ -2737,7 +2737,10 @@ async function assertActiveComposerButtonStopsCurrentRequest() {
 	assert.match(helper.textContent, /press Stop to cancel/);
 
 	composer.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+	assert.equal(sendButton.textContent, "Stopping...", "the button says that the press was heard");
+	assert.equal(sendButton.disabled, true);
 	await waitForSidebarTick(dom);
+	assert.match(sendButton.textContent, /^Ask/);
 
 	assert.equal(
 		runtimeMessages.some((message) => message?.type === "sidebar:stop"),
