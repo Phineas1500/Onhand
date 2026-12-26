@@ -17337,8 +17337,8 @@ async function handleCommandInner(name, args = {}) {
 			};
 		}
 		case "wait_for_tab_load": {
-			const tab = await resolveTargetTab(args);
-			return { tab: simplifyTab(await waitForTabComplete(tab.id, clampNumber(args.timeoutMs, 15000, { min: 1, max: 120000 }))) };
+			// Not resolveTargetTab: it waits longer for a site that has not answered.
+			return { tab: simplifyTab(await waitForTabComplete(args.tabId, clampNumber(args.timeoutMs, 15000, { min: 1, max: 120000 }))) };
 		}
 			case "close_scaffolding_tabs": {
 				const requested = (Array.isArray(args.tabIds) ? args.tabIds : [])

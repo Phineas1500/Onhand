@@ -104480,7 +104480,9 @@ ${notice}` : text;
     return navigated?.tab || navigated;
   }
   const PAGE_LOAD_WAIT_MS = 15e3;
+  const SITE_PAGE_PAUSE_MS = 1e3;
   async function openPageForMarks(url, marks, options = {}) {
+    await options.turn?.opens(url);
     const openedAt = Date.now();
     const passages = marks.map((mark) => stripReplayCitationMarkers(mark.text));
     const plainPage = /^https?:/i.test(url) && !artifactLooksLikePdfViewer({ page: { url } }) && !isGoogleDocsDocumentUrlForContext(url);
@@ -104488,9 +104490,9 @@ ${notice}` : text;
     const tab = await openRestoredSourceTab(url, canBeEarly ? { passages } : {});
     const waitForLoad = async (opened) => {
       while (opened?.status === "loading") {
-        const timeoutMs = (options.turn ? options.turn.timeIsUp(openedAt) : openedAt + PAGE_LOAD_WAIT_MS) - Date.now();
+        const timeoutMs = options.turn ? options.turn.timeLeft() : openedAt + PAGE_LOAD_WAIT_MS - Date.now();
         if (timeoutMs <= 0) break;
-        opened = (await host.runCommand("wait_for_tab_load", { tabId: opened.id, timeoutMs }))?.tab || opened;
+        opened = (await host.runCommand("wait_for_tab_load", { tabId: opened.id, timeoutMs: Math.max(Math.ceil(timeoutMs), 100) }))?.tab || opened;
       }
       options.turn?.hasLoaded();
       return opened;
@@ -104533,12 +104535,9 @@ ${notice}` : text;
       });
     };
     if (!kept) await takeOff();
-    let loadedTab;
-    try {
-      loadedTab = await waitForLoad(tab);
-    } catch {
-      return { tab: null, made: null };
-    }
+    const loadedTab = await waitForLoad(tab).catch(() => {
+      throw new Error("The tab was closed before its page had loaded.");
+    });
     if (!kept) return { tab: loadedTab, made: null };
     const page = (await host.runCommand("capture_state", { tabId }).catch(() => null))?.page;
     const onPage = new Map((page?.annotations || []).filter((entry) => entry.rect?.height > 0).map((entry) => [entry.annotationId, entry]));
@@ -104557,8 +104556,13 @@ ${notice}` : text;
   }
   async function restoreInTurn(pages, restorePage) {
     const restoring = [];
-    const startedAt = Date.now();
-    const loads = /* @__PURE__ */ new Map();
+    const loading = /* @__PURE__ */ new Map();
+    let countedAt = 0;
+    const countTime = () => {
+      const now = Date.now();
+      for (const page of loading.values()) page.leftMs -= (now - countedAt) / loading.size;
+      countedAt = now;
+    };
     const markedTabs2 = /* @__PURE__ */ new Map();
     let allOpened = () => {
     };
@@ -104569,19 +104573,30 @@ ${notice}` : text;
     for (const [index, page] of pages.entries()) {
       await new Promise((next) => {
         const turn = {
+          // Some servers refuse a page when they are asked for too many. So one
+          // site has at most two pages loading, the second a second after the first.
+          opens: async (url) => {
+            const site = URL.canParse(url) ? new URL(url).host : url;
+            for (; ; ) {
+              const beside = [...loading.values()].filter((other) => other.site === site);
+              if (!beside.length || beside.length === 1 && Date.now() - beside[0].openedAt >= SITE_PAGE_PAUSE_MS) break;
+              await new Promise((resolve) => setTimeout(resolve, 50));
+            }
+            countTime();
+            loading.set(index, { site, openedAt: Date.now(), leftMs: PAGE_LOAD_WAIT_MS });
+          },
           hasMarks: (tabId) => {
             markedTabs2.set(tabId, index);
             next();
           },
-          // Pages that load side by side slow each other down. So a page's 15 s
-          // begin when no other one loads beside it, and end at the latest when
-          // they would have if these pages had loaded one after another.
-          timeIsUp: (openedAt) => {
-            const others = [...loads].filter(([other]) => other !== index).map(([, loadedAt]) => loadedAt ?? Date.now());
-            return Math.min(Math.max(openedAt, ...others) + PAGE_LOAD_WAIT_MS, startedAt + loads.size * PAGE_LOAD_WAIT_MS);
+          // The soonest its time can be up: when the others have loaded by now.
+          timeLeft: () => {
+            countTime();
+            return loading.get(index)?.leftMs ?? 0;
           },
           hasLoaded: () => {
-            loads.set(index, loads.get(index) ?? Date.now());
+            countTime();
+            loading.delete(index);
           },
           again: () => {
             const before = lastAgain;
@@ -104593,12 +104608,12 @@ ${notice}` : text;
           reuses: async (tabId) => {
             const first = markedTabs2.get(tabId);
             if (first === void 0) return;
+            turn.hasLoaded();
             allOpened();
             await restoring[first].catch(() => {
             });
           }
         };
-        loads.set(index, null);
         const finished = () => {
           turn.hasLoaded();
           next();

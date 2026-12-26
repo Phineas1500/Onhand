@@ -491,8 +491,9 @@ interface PageMark {
 
 // A page's place among the pages of one restore (restoreInTurn).
 interface RestoreTurn {
+	opens: (url: string) => Promise<void>;
 	hasMarks: (tabId: number) => void;
-	timeIsUp: (openedAt: number) => number;
+	timeLeft: () => number;
 	hasLoaded: () => void;
 	again: () => Promise<unknown>;
 	reuses: (tabId: number) => Promise<unknown>;
@@ -21098,7 +21099,9 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 	// "scroll": the reader followed a link to the first mark. It says whether
 	// that is still the last link they followed. "marked": the page has its marks.
 	const PAGE_LOAD_WAIT_MS = 15000;
+	const SITE_PAGE_PAUSE_MS = 1000;
 	async function openPageForMarks(url: string, marks: PageMark[], options: { scroll?: () => boolean; turn?: RestoreTurn; marked?: (tabId: number) => Promise<void> } = {}): Promise<OpenedPage> {
+		await options.turn?.opens(url);
 		const openedAt = Date.now();
 		const passages = marks.map((mark) => stripReplayCitationMarkers(mark.text));
 		const plainPage = /^https?:/i.test(url) && !artifactLooksLikePdfViewer({ page: { url } } as any) && !isGoogleDocsDocumentUrlForContext(url);
@@ -21106,9 +21109,9 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		const tab = await openRestoredSourceTab(url, canBeEarly ? { passages } : {});
 		const waitForLoad = async (opened: any) => {
 			while (opened?.status === "loading") {
-				const timeoutMs = (options.turn ? options.turn.timeIsUp(openedAt) : openedAt + PAGE_LOAD_WAIT_MS) - Date.now();
+				const timeoutMs = options.turn ? options.turn.timeLeft() : openedAt + PAGE_LOAD_WAIT_MS - Date.now();
 				if (timeoutMs <= 0) break;
-				opened = (await host.runCommand("wait_for_tab_load", { tabId: opened.id, timeoutMs }))?.tab || opened;
+				opened = (await host.runCommand("wait_for_tab_load", { tabId: opened.id, timeoutMs: Math.max(Math.ceil(timeoutMs), 100) }))?.tab || opened;
 			}
 			options.turn?.hasLoaded();
 			return opened;
@@ -21151,13 +21154,9 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			if (annotationIds.length) await host.runCommand("remove_annotations", { tabId, annotationIds }).catch(() => {});
 		};
 		if (!kept) await takeOff();
-		let loadedTab: any;
-		try {
-			loadedTab = await waitForLoad(tab);
-		} catch {
-			// The reader closed the tab.
-			return { tab: null, made: null };
-		}
+		const loadedTab = await waitForLoad(tab).catch(() => {
+			throw new Error("The tab was closed before its page had loaded.");
+		});
 		if (!kept) return { tab: loadedTab, made: null };
 		const page = (await host.runCommand("capture_state", { tabId }).catch(() => null))?.page;
 		// A mark in a part of the page that is hidden by now is not one the reader sees.
@@ -21182,9 +21181,16 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 	// ever, so it waits until all pages have been opened (again).
 	async function restoreInTurn<T>(pages: T[], restorePage: (page: T, turn: RestoreTurn, index: number) => Promise<any>): Promise<any[]> {
 		const restoring: Promise<any>[] = [];
-		const startedAt = Date.now();
-		// When each page opened so far has loaded; null while it loads.
-		const loads = new Map<number, number | null>();
+		// The pages that still load. Side by side they slow each other down, so they
+		// share the time: with three of them the 15 s of each run at a third of the
+		// speed. In all that takes no longer than one after another.
+		const loading = new Map<number, { site: string; openedAt: number; leftMs: number }>();
+		let countedAt = 0;
+		const countTime = () => {
+			const now = Date.now();
+			for (const page of loading.values()) page.leftMs -= (now - countedAt) / loading.size;
+			countedAt = now;
+		};
 		const markedTabs = new Map<number, number>();
 		let allOpened = () => {};
 		const opened = new Promise<void>((resolve) => {
@@ -21194,19 +21200,30 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		for (const [index, page] of pages.entries()) {
 			await new Promise<void>((next) => {
 				const turn: RestoreTurn = {
+					// Some servers refuse a page when they are asked for too many. So one
+					// site has at most two pages loading, the second a second after the first.
+					opens: async (url) => {
+						const site = URL.canParse(url) ? new URL(url).host : url;
+						for (;;) {
+							const beside = [...loading.values()].filter((other) => other.site === site);
+							if (!beside.length || (beside.length === 1 && Date.now() - beside[0].openedAt >= SITE_PAGE_PAUSE_MS)) break;
+							await new Promise((resolve) => setTimeout(resolve, 50));
+						}
+						countTime();
+						loading.set(index, { site, openedAt: Date.now(), leftMs: PAGE_LOAD_WAIT_MS });
+					},
 					hasMarks: (tabId) => {
 						markedTabs.set(tabId, index);
 						next();
 					},
-					// Pages that load side by side slow each other down. So a page's 15 s
-					// begin when no other one loads beside it, and end at the latest when
-					// they would have if these pages had loaded one after another.
-					timeIsUp: (openedAt) => {
-						const others = [...loads].filter(([other]) => other !== index).map(([, loadedAt]) => loadedAt ?? Date.now());
-						return Math.min(Math.max(openedAt, ...others) + PAGE_LOAD_WAIT_MS, startedAt + loads.size * PAGE_LOAD_WAIT_MS);
+					// The soonest its time can be up: when the others have loaded by now.
+					timeLeft: () => {
+						countTime();
+						return loading.get(index)?.leftMs ?? 0;
 					},
 					hasLoaded: () => {
-						loads.set(index, loads.get(index) ?? Date.now());
+						countTime();
+						loading.delete(index);
 					},
 					again: () => {
 						const before = lastAgain;
@@ -21217,11 +21234,11 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 					reuses: async (tabId) => {
 						const first = markedTabs.get(tabId);
 						if (first === undefined) return;
+						turn.hasLoaded();
 						allOpened();
 						await restoring[first].catch(() => {});
 					},
 				};
-				loads.set(index, null);
 				const finished = () => {
 					turn.hasLoaded();
 					next();
