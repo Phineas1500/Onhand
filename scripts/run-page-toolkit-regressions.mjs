@@ -8008,11 +8008,204 @@ async function assertPagesStillArrivingCanBeRead() {
 	assert.match(background, /if \(await pageArrival\(tab\.id\)\) return unknown;[^;]*const top = await runPageToolkitMethod\(tab\.id, "checkStillShown"/);
 
 	// Every script for a page is timed this way. The rest: the question to the
-	// page itself, the wait for it, the check that a page answers at all, and a
-	// notice that can wait.
+	// page itself, the wait for it, the check that a page answers at all, the
+	// wait for a passage (it is for pages whose HTML has come), and a notice that
+	// can wait.
 	const untimed = background.split("chrome.scripting.executeScript(").slice(1).map((rest) => rest.slice(0, 160)).filter((rest) => !/^\{\s*\.\.\.(?:\(await injectionTiming\(tabId\)\)|timing),/.test(rest));
-	assert.deepEqual(untimed.map((rest) => /func: (\w+|\(\) => true)/.exec(rest)?.[1]), ["readArrivalInPage", "() => true", "() => true", "showOnhandPageNotice"]);
+	assert.deepEqual(untimed.map((rest) => /func: (\w+|\(\) => true)/.exec(rest)?.[1]), ["readArrivalInPage", "() => true", "() => true", "lookForPassagesInPage", "showOnhandPageNotice"]);
 	assert.match(background, /if \(changeInfo\?\.status === "loading"\) arrivedTabs\.delete\(tabId\);/, "the next page in the tab is asked again");
+}
+
+// A page opened for its marks says when they can go on: when it holds the
+// passages and its scripts have run, not when its last picture has come. A
+// mark put into HTML that a framework is still to take over could make it
+// throw that HTML away.
+async function assertAPageSaysWhenItIsReadyForMarks() {
+	const names = ["lookForPassagesInPage", "waitForTabReadyForMarks", "waitForTabComplete", "watchMainFrameCommits", "navigateBrowser", "tabNavigationWait", "stripUrlHash"];
+	const declarations = await Promise.all(names.map((name) => loadBackgroundFunction(name)));
+	const passage = "Limpets hold on to the rock with a strong foot.";
+	const article = `<article><p>At low tide, limpets hold on to the <em>rock</em> with a strong foot.</p></article>`;
+	const pages = [];
+	const makePage = ({ body = article, head = "", contentType = "text/html", come = [] } = {}) => {
+		const { window } = new JSDOM(`<html><head>${head}</head><body>${body}</body></html>`, { url: "https://example.test/pools", contentType });
+		const page = { document: window.document, window, come: new Set(come), readyState: "interactive", looks: 0, busy: null };
+		Object.defineProperty(window.document, "readyState", { get: () => page.readyState });
+		const clock = { now: () => performance.now(), getEntriesByType: () => { page.looks += 1; return [...page.come].map((name) => ({ name })); } };
+		const idle = (callback) => (page.busy || Promise.resolve()).then(() => setTimeout(callback, 0));
+		const look = new Function("document", "NodeFilter", "performance", "requestIdleCallback", "globalThis", `${declarations[0]}\nreturn lookForPassagesInPage;`)(page.document, window.NodeFilter, clock, idle, {});
+		// True when marks can go on, false when the load is to be waited for.
+		page.ask = async (passages = ["limpets hold on to the rock with a strong foot"]) => {
+			const chrome = {
+				scripting: {
+					executeScript: async ({ func, args }) => {
+						assert.equal(func, look);
+						const result = look(...args);
+						// Chrome does not let the page finish loading while a script's promise is open.
+						assert.equal(typeof result?.then, "undefined", "a look answers at once");
+						return [{ result }];
+					},
+				},
+				tabs: { get: async () => true },
+			};
+			const waitForTabReadyForMarks = new Function("chrome", "lookForPassagesInPage", `${declarations[1]}\nreturn waitForTabReadyForMarks;`)(chrome, look);
+			return await waitForTabReadyForMarks(5, page.loaded, { firstCommit: async () => {} }, passages);
+		};
+		page.loaded = new Promise((resolve) => { page.finishLoading = () => { page.readyState = "complete"; resolve(false); }; });
+		pages.push(page);
+		return page;
+	};
+	const state = async (promise, ms = 260) => await Promise.race([promise, new Promise((resolve) => setTimeout(resolve, ms, "waiting"))]);
+
+	assert.equal(await state(makePage().ask()), true, "the words are there, across elements and whatever their case and stops");
+	const otherKind = makePage({ contentType: "application/xhtml+xml", body: "<p>x</p>" });
+	assert.equal(await state(otherKind.ask(["x"])), "waiting", "only an HTML page is marked early");
+	assert.equal(otherKind.looks, 0);
+	const loadedPage = makePage({ body: "<p>Menu</p>" });
+	const lookedFor = loadedPage.ask();
+	assert.equal(await state(lookedFor), "waiting");
+	loadedPage.finishLoading();
+	assert.equal(await state(lookedFor), false);
+	const { looks } = loadedPage;
+	await new Promise((resolve) => setTimeout(resolve, 250));
+	assert.equal(loadedPage.looks, looks, "nobody looks any more once the page has loaded");
+
+	// Text that a script draws later; words that only a script or a hidden copy has.
+	const drawn = makePage({ body: `<main></main><script type="application/json">${passage}</script><noscript>${passage}</noscript><textarea>${passage}</textarea>` });
+	const drawing = drawn.ask();
+	assert.equal(await state(drawing), "waiting");
+	drawn.document.querySelector("main").innerHTML = article;
+	assert.equal(await state(drawing), true);
+	assert.equal(await state(makePage().ask([passage, "A passage this page has not got."])), "waiting", "one passage is not enough");
+
+	// Scripts still on their way, by a tag or as a module's parts.
+	for (const [head, url] of [
+		[`<script src="/app.js" defer></script>`, "https://example.test/app.js"],
+		[`<script type="module" src="/app.mjs"></script>`, "https://example.test/app.mjs"],
+		[`<link rel="modulepreload" href="/chunk.mjs">`, "https://example.test/chunk.mjs"],
+	]) {
+		const page = makePage({ head });
+		const asked = page.ask();
+		assert.equal(await state(asked), "waiting", `${url} has not come`);
+		page.come.add(url);
+		assert.equal(await state(asked), true, `${url} has come`);
+	}
+	assert.equal(await state(makePage({ head: `<script nomodule src="/old.js"></script><script type="text/template" src="/row.html"></script><script>1</script>` }).ask()), true, "scripts this browser does not run are not waited for");
+	// It has come and is running: a page is ready when it has nothing left to do,
+	// and has asked for no other script by then.
+	const running = makePage({ head: `<script src="/app.js"></script>`, come: ["https://example.test/app.js"] });
+	let rest;
+	running.busy = new Promise((resolve) => { rest = resolve; });
+	const asked = running.ask();
+	assert.equal(await state(asked), "waiting");
+	running.document.head.insertAdjacentHTML("beforeend", `<script src="/part.js"></script>`);
+	rest();
+	assert.equal(await state(asked), "waiting");
+	running.come.add("https://example.test/part.js");
+	assert.equal(await state(asked), true);
+
+	// TeX that is still to be typeset (see waitForMathTypesetting), not a listing of it.
+	assert.equal(await state(makePage({ body: `${article}<p>\\(x^2\\)</p>` }).ask()), "waiting");
+	assert.equal(await state(makePage({ body: `${article}<pre>\\(x^2\\)</pre>` }).ask()), true);
+
+	for (const page of pages) page.finishLoading();
+
+	// navigate: the tab is handed back at whichever comes first.
+	const openTab = ({ look = { holds: false, ready: false, tookMs: 0 }, commits = true, refuses = false, firefox = false }) => {
+		const updated = new Set();
+		const committed = new Set();
+		// Firefox shows a new tab as a loaded empty page before it sets off.
+		const tab = { id: 5, windowId: 1, ...(firefox ? { status: "complete", url: "about:blank" } : { status: "loading", url: "https://example.test/pools" }) };
+		const calls = { scripts: [] };
+		const chrome = {
+			tabs: {
+				query: async () => [{ id: 1, windowId: 1 }],
+				create: async () => {
+					if (commits) setTimeout(() => {
+						Object.assign(tab, { status: "loading", url: "https://example.test/pools" });
+						committed.forEach((listener) => listener({ tabId: 5, frameId: 0 }));
+					}, 5);
+					return { ...tab };
+				},
+				get: async () => ({ ...tab }),
+				onUpdated: { addListener: (listener) => updated.add(listener), removeListener: (listener) => updated.delete(listener) },
+			},
+			scripting: {
+				executeScript: async ({ func, args }) => {
+					calls.scripts.push([func.name, args]);
+					if (refuses) throw new Error("Cannot access contents of url");
+					return [{ result: look }];
+				},
+			},
+			webNavigation: { onCommitted: { addListener: (listener) => committed.add(listener), removeListener: (listener) => committed.delete(listener) } },
+		};
+		const deps = {
+			chrome,
+			IS_FIREFOX: firefox,
+			TAB_COMPLETE_POLL_MS: 20,
+			TAB_NAVIGATION_START_GRACE_MS: 3000,
+			assertSafeBrowserNavigationUrl: () => {},
+			clampNumber: (value, fallback) => (Number.isFinite(value) ? value : fallback),
+			findExistingNavigationTab: async () => null,
+			isMissingTabError: () => false,
+			tabWasHandedAFile: () => false,
+			resolveTargetTab: async () => ({ id: 1, windowId: 1 }),
+		};
+		const { navigateBrowser } = new Function(...Object.keys(deps), `${declarations.join("\n")}\nreturn { navigateBrowser };`)(...Object.values(deps));
+		const load = () => {
+			tab.status = "complete";
+			for (const listener of [...updated]) listener(5, { status: "complete" }, { ...tab });
+		};
+		return { navigate: (args) => navigateBrowser({ url: "https://example.test/pools", newTab: true, ...args }), load, calls, committed };
+	};
+	const early = openTab({ look: { holds: true, ready: true, tookMs: 0 } });
+	const opened = await state(early.navigate({ passages: [passage] }));
+	assert.equal(opened.tab.status, "loading", "the tab is handed back before its page has loaded");
+	assert.deepEqual(early.calls.scripts, [["lookForPassagesInPage", [[passage]]]]);
+	assert.equal(early.committed.size, 0);
+	early.load();
+	const earlyInFirefox = openTab({ look: { holds: true, ready: true, tookMs: 0 }, firefox: true });
+	assert.deepEqual((await state(earlyInFirefox.navigate({ passages: [passage] }))).tab, { id: 5, windowId: 1, status: "loading", url: "https://example.test/pools" });
+	earlyInFirefox.load();
+	for (const [what, page] of [
+		["the page never says so", {}],
+		["there is nothing to look for", { look: null }],
+		["the page is closed to Onhand", { refuses: true }],
+		["the page does not answer", { commits: false }],
+		["in Firefox", { firefox: true }],
+	]) {
+		const slow = openTab(page);
+		const waiting = slow.navigate({ passages: [passage] });
+		assert.equal(await state(waiting, 60), "waiting", what);
+		slow.load();
+		assert.equal((await state(waiting)).tab.status, "complete", `${what}: the load is waited for`);
+	}
+	// Without passages, as every other navigation: nothing is asked.
+	const plain = openTab({ look: { holds: true, ready: true, tookMs: 0 } });
+	const waiting = plain.navigate({});
+	assert.equal(await state(waiting, 60), "waiting");
+	plain.load();
+	assert.equal((await waiting).tab.status, "complete");
+	assert.deepEqual(plain.calls.scripts, []);
+
+	// Early marks ask the page's own document once: the other routes wait for
+	// frames, and a miss for the rest of the page.
+	const background = await readSourceFile("packages/browser-extension/background.js");
+	const highlight = background.slice(background.indexOf('case "highlight_text": {'), background.indexOf('case "scroll_to_annotation": {'));
+	assert.match(highlight, /const place = \(\) => \(args\.pageOnly === true \? askPageOnce : runPdfViewerToolkitMethod\)\(tab, "highlightText"/);
+	assert.match(highlight, /args\.pageOnly === true \|\| !\(await waitForRestOfPage/);
+	const asks = [];
+	const askPageOnce = new Function("withOperationTimeout", "executePageToolkitMethodViaScripting", "getPageToolkitOptions", "pageToolkitExecutionTimeoutMs", `${await loadBackgroundFunction("askPageOnce")}\nreturn askPageOnce;`)(
+		async (promise) => await promise,
+		async (...call) => {
+			asks.push(call);
+			throw new Error("No visible text matched: x");
+		},
+		async () => ({ theme: "light" }),
+		() => 1000,
+	);
+	await assert.rejects(askPageOnce({ id: 5 }, "highlightText", "x", { exactOnly: true }), /No visible text matched/);
+	assert.deepEqual(asks, [[5, "highlightText", ["x", { exactOnly: true }], { theme: "light" }]], "one question, and no second route");
+	console.log("Page ready for marks passed");
 }
 
 // A read of such a page says so, for the model (unfinishedPageNote in the runtime).
@@ -8042,6 +8235,7 @@ async function assertReadsOfAnUnfinishedPageSaySo() {
 async function main() {
 	await assertPdfViewerHandoffHelpers();
 	await assertPagesStillArrivingCanBeRead();
+	await assertAPageSaysWhenItIsReadyForMarks();
 	await assertReadsOfAnUnfinishedPageSaySo();
 	await assertViewerWaitsForASlowSite();
 	await assertFrozenTabIsWokenBeforeItsCommand();
