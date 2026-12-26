@@ -22,6 +22,8 @@ const PAGE_IMAGE_MIN_PAGES = 6;
 // A page rendered on request (a jump, a mark, a capture) is about to be used.
 const PAGE_IMAGE_RELEASE_GRACE_MS = 3000;
 const BACKGROUND_FILL_DELAY_MS = 250;
+const IDLE_CLEANUP_DELAY_MS = 30000;
+const HIDDEN_TAB_RELEASE_DELAY_MS = 180000;
 const PAGE_TEXT_READS_AT_ONCE = 8;
 const TOOLKIT_QUIET_MS = 400;
 const PDF_LOAD_TIMEOUT_MS = 20000;
@@ -4084,9 +4086,28 @@ function ensurePageRendered(pageNumber: number, sequence = renderSequence, optio
 		}
 	})().finally(() => {
 		if (pageRenderPromises.get(pageNumber) === promise) pageRenderPromises.delete(pageNumber);
+		scheduleIdleCleanup();
 	});
 	pageRenderPromises.set(pageNumber, promise);
 	return promise;
+}
+
+// PDF.js keeps what it drew the pages from (decoded pictures, fonts, the canvas
+// it measures text with) until it is told to let go. Its own viewer does that
+// when nothing has been drawn for 30 seconds, and so does this one.
+let idleCleanupTimer: number | null = null;
+
+function scheduleIdleCleanup() {
+	if (idleCleanupTimer !== null) window.clearTimeout(idleCleanupTimer);
+	idleCleanupTimer = window.setTimeout(() => {
+		idleCleanupTimer = null;
+		if (pageRenderPromises.size || pageTextReads.size || textFillSequence !== null || activeToolkitCommands > 0) {
+			scheduleIdleCleanup();
+			return;
+		}
+		// Refused if a page began to draw meanwhile. That page then sets the next one.
+		void Promise.resolve(pdfDocument?.cleanup()).catch(() => {});
+	}, IDLE_CLEANUP_DELAY_MS);
 }
 
 function currentReadingPageNumber() {
@@ -4105,8 +4126,31 @@ function renderedPageImages() {
 	return images;
 }
 
+// Smaller in a tab that has been hidden for a while.
+let pageImageLimit = PAGE_IMAGE_MAX_PAGES;
+
 function pageImagesExceedBudget(pageCount: number, bytes: number) {
-	return pageCount > PAGE_IMAGE_MAX_PAGES || bytes > PAGE_IMAGE_BUDGET_BYTES;
+	return pageCount > pageImageLimit || bytes > PAGE_IMAGE_BUDGET_BYTES;
+}
+
+// A PDF left open behind another tab held its page images for as long as the
+// tab existed. After a while only those around the reading position stay, which
+// are what the reader comes back to; the fill then draws the others again.
+let hiddenTabReleaseTimer: number | null = null;
+
+function limitPageImagesWhileHidden() {
+	if (hiddenTabReleaseTimer !== null) window.clearTimeout(hiddenTabReleaseTimer);
+	hiddenTabReleaseTimer = null;
+	if (document.hidden) {
+		hiddenTabReleaseTimer = window.setTimeout(() => {
+			hiddenTabReleaseTimer = null;
+			pageImageLimit = PAGE_IMAGE_MIN_PAGES;
+			scheduleBackgroundFill();
+		}, HIDDEN_TAB_RELEASE_DELAY_MS);
+	} else if (pageImageLimit !== PAGE_IMAGE_MAX_PAGES) {
+		pageImageLimit = PAGE_IMAGE_MAX_PAGES;
+		scheduleBackgroundFill();
+	}
 }
 
 // A page keeps its image while it is on screen or beside the reading position,
@@ -4133,6 +4177,9 @@ function releasePageImage(pageElement: HTMLElement, pageNumber: number) {
 	pageElement.querySelector(".canvasWrapper")?.remove();
 	pageElement.setAttribute("data-onhand-pdf-pending", "true");
 	pageElement.setAttribute("data-onhand-pdf-raster-scale", "0");
+	// Its text stays laid out too (see pdf-viewer.html): pages come and go while
+	// the reader scrolls, and laying them out each time slowed that down.
+	pageElement.setAttribute("data-onhand-pdf-text-laid-out", "true");
 	pageRenderedAt.delete(pageNumber);
 	// PDF.js keeps a rendered page's fonts and images until it is told to drop them.
 	void Promise.resolve(pdfDocument?.getPage(pageNumber))
@@ -4926,6 +4973,8 @@ window.addEventListener(
 );
 
 installHiddenTabAnimationFrames();
+document.addEventListener("visibilitychange", limitPageImagesWhileHidden);
+limitPageImagesWhileHidden();
 loadPdf().catch((error) => {
 	showError(error?.message || String(error));
 });

@@ -8,6 +8,7 @@ import { JSDOM } from "jsdom";
 
 const source = await readFile(new URL("../packages/browser-extension/src/pdf-viewer.ts", import.meta.url), "utf8");
 const { code } = await transform(source, { loader: "ts", target: "es2022" });
+const viewerPage = await readFile(new URL("../packages/browser-extension/pdf-viewer.html", import.meta.url), "utf8");
 
 function declaration(name, sourceCode = code) {
 	const match = [...sourceCode.matchAll(/^[ \t]*(?:async )?function ([\w$]+)\(/gm)].find((entry) => entry[1] === name);
@@ -302,11 +303,13 @@ async function assertLongPdfsKeepOnlyNearbyPageImages() {
 		statusElement: { get textContent() { return statuses.at(-1) || ""; } },
 		scheduleViewportRender() { sharpenPasses += 1; },
 		fillPendingPageText: async () => { warmed += 1; },
+		pageImageLimit: constants.PAGE_IMAGE_MAX_PAGES, hiddenTabReleaseTimer: null, HIDDEN_TAB_RELEASE_DELAY_MS: 40,
+		backgroundFillTimer: null, BACKGROUND_FILL_DELAY_MS: 1, hasTransientZoom: () => false,
 	};
 	const names = [
 		"getPdfPages", "getPageNumber", "isPendingPage", "currentReadingPageNumber", "renderedPageImages", "pageImagesExceedBudget", "canReleasePageImage",
 		"releasePageImage", "trimPageImages", "backgroundFillHasRoomFor", "backgroundFillRunning", "nextPendingPageNumber", "countPendingPages",
-		"waitForToolkitIdle", "renderRemainingPages",
+		"waitForToolkitIdle", "renderRemainingPages", "scheduleBackgroundFill", "limitPageImagesWhileHidden",
 	];
 	const viewer = loadFunctions(names, dependencies);
 	const renderedNumbers = () => viewer.getPdfPages().filter((page) => !viewer.isPendingPage(page)).map((page) => viewer.getPageNumber(page));
@@ -342,6 +345,7 @@ async function assertLongPdfsKeepOnlyNearbyPageImages() {
 	assert.equal(afterJump.includes(1), false, "a far page with nothing on it gives its image back");
 	assert.equal(pageAt(1).querySelector("canvas, .canvasWrapper"), null, "a released page has no image");
 	assert.equal(pageAt(1).querySelector('.textLayer[data-onhand-pdf-text-ready="true"]')?.textContent, "text", "and keeps its text for find-in-page");
+	assert.equal(pageAt(1).querySelector(".textLayer").matches(undrawnTextSelector()), false, "which stays laid out");
 	assert.equal(pageAt(3).contains(mark), true, "the mark is untouched");
 	await new Promise((resolve) => setTimeout(resolve, 0));
 	assert.ok(cleaned.includes(1), "PDF.js is told to drop a released page's fonts and images");
@@ -362,6 +366,35 @@ async function assertLongPdfsKeepOnlyNearbyPageImages() {
 	statuses.push("Zoom 150%");
 	await viewer.renderRemainingPages(1, { quiet: true });
 	assert.equal(statuses.at(-1), "Zoom 150%", "another status is not the fill's to change");
+
+	// The tab goes behind another one. A PDF left open there held all its page
+	// images for as long as the tab existed.
+	let hidden = false;
+	Object.defineProperty(document, "hidden", { get: () => hidden });
+	const setHidden = (value) => { hidden = value; viewer.limitPageImagesWhileHidden(); };
+	const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+	const beforeHiding = renderedNumbers();
+	renders = 0;
+	for (let turn = 0; turn < 3; turn += 1) {
+		setHidden(true);
+		setHidden(false);
+	}
+	await wait(100);
+	assert.deepEqual([renderedNumbers(), renders], [beforeHiding, 0], "a tab that is back soon has kept every image and draws nothing again");
+	setHidden(true);
+	await wait(100);
+	const around = [88, 89, 90, 91, 92];
+	assert.deepEqual(renderedNumbers(), [3, 5, 7, 9, 11, ...around], "a tab that stays hidden keeps the pages around the reading position, and those that never give their image up");
+	assert.equal(pageAt(60).querySelector(".textLayer")?.textContent, "text", "the others keep their text");
+	assert.equal(renders, 0);
+	pageInput.value = "50";
+	await viewer.renderRemainingPages(1, { quiet: true });
+	assert.ok(renderedNumbers().includes(50) && renderedNumbers().length <= 10, "Onhand going to another page of a hidden PDF does not draw everything around it");
+	pageInput.value = "90";
+	setHidden(false);
+	await wait(100);
+	assert.equal(renderedNumbers().length, constants.PAGE_IMAGE_MAX_PAGES, "the pages are drawn again when the reader is back");
+	assert.ok(around.every((pageNumber) => renderedNumbers().includes(pageNumber)));
 
 	// Large page images (a zoomed or scanned PDF) fill the byte budget first.
 	for (const page of viewer.getPdfPages()) {
@@ -394,6 +427,107 @@ async function assertLongPdfsKeepOnlyNearbyPageImages() {
 	for (const pageNumber of [...marked, 48, 49, 50, 51, 52]) assert.ok(renderedNumbers().includes(pageNumber), `page ${pageNumber} is kept over the budget`);
 	assert.equal(renderedNumbers().includes(47) || renderedNumbers().includes(53), false, "the unmarked page three away is released");
 	dom.window.close();
+}
+
+// The one rule that leaves the text of undrawn pages without a layout. Firefox
+// lost such pages from a selection, so the rule may not reach it.
+function undrawnTextSelector() {
+	const exceptInFirefox = /@supports not \(-moz-appearance: none\) \{\s*([^{}]+?)\s*\{\s*content-visibility: auto;\s*\}\s*\}/;
+	const [rule, selector] = viewerPage.match(exceptInFirefox) || [];
+	assert.ok(rule, "the text of undrawn pages waits for its layout, but not in Firefox");
+	assert.equal(viewerPage.replace(rule, "").includes("content-visibility"), false, "and no other rule of the page does this");
+	return selector;
+}
+
+function assertOnlyTheTextOfUndrawnPagesWaits() {
+	const { window } = new JSDOM('<section class="page" data-onhand-pdf-pending="true"><div class="textLayer"></div></section>');
+	const text = window.document.querySelector(".textLayer");
+	assert.equal(text.matches(undrawnTextSelector()), true);
+	text.parentElement.removeAttribute("data-onhand-pdf-pending");
+	assert.equal(text.matches(undrawnTextSelector()), false, "the text of a drawn page is laid out");
+	window.close();
+}
+
+// Runs the viewer's own lines that watch the tab, with a clock that the test turns.
+function assertAHiddenTabIsWatchedFromTheStart() {
+	const watchingLines = code.split("\n").filter((line) => /^(?!\s|function ).*\blimitPageImagesWhileHidden\b/.test(line));
+	const openTab = (hidden) => {
+		const { document, Event } = new JSDOM().window;
+		Object.defineProperty(document, "hidden", { get: () => hidden });
+		const timers = new Map();
+		let lastTimer = 0;
+		let fills = 0;
+		const dependencies = {
+			document, scheduleBackgroundFill: () => { fills += 1; },
+			window: { setTimeout(run, delay) { timers.set(++lastTimer, { run, delay }); return lastTimer; }, clearTimeout: (id) => timers.delete(id) },
+			hiddenTabReleaseTimer: null, pageImageLimit: constant("PAGE_IMAGE_MAX_PAGES"),
+			...Object.fromEntries(["PAGE_IMAGE_MAX_PAGES", "PAGE_IMAGE_MIN_PAGES", "HIDDEN_TAB_RELEASE_DELAY_MS"].map((name) => [name, constant(name)])),
+		};
+		const state = new Function(...Object.keys(dependencies), `${declaration("limitPageImagesWhileHidden")}\n${watchingLines.join("\n")}\nreturn () => pageImageLimit;`)(...Object.values(dependencies));
+		return {
+			waits: () => [...timers.values()].map((timer) => timer.delay),
+			limitAndFills: () => [state(), fills],
+			switchTab(value) { hidden = value; document.dispatchEvent(new Event("visibilitychange")); },
+			elapse() { const [[id, timer]] = timers; timers.delete(id); timer.run(); },
+		};
+	};
+
+	const tab = openTab(false);
+	assert.deepEqual(tab.waits(), [], "nothing waits in a tab that is on screen");
+	tab.switchTab(true);
+	assert.deepEqual(tab.waits(), [180000], "a tab that goes behind another one keeps its images for three minutes");
+	tab.switchTab(false);
+	assert.deepEqual([tab.waits(), tab.limitAndFills()], [[], [60, 0]], "and loses none if it is back before that");
+	tab.switchTab(true);
+	tab.elapse();
+	assert.deepEqual(tab.limitAndFills(), [6, 1], "after that it keeps six");
+	tab.switchTab(false);
+	assert.deepEqual(tab.limitAndFills(), [60, 2], "and draws the others again when it is back");
+
+	const openedBehind = openTab(true);
+	assert.deepEqual(openedBehind.waits(), [180000], "a PDF opened in a tab that nobody looks at waits from the start");
+	openedBehind.elapse();
+	assert.deepEqual(openedBehind.limitAndFills(), [6, 1]);
+}
+
+// PDF.js holds on to the decoded pictures and fonts of every page it drew: 330 MB
+// for 40 scanned pages. It is told to let go once drawing has stopped, and never
+// while a page is drawn or read or a command runs.
+async function assertPdfJsLetsGoWhenDrawingStops() {
+	const timers = new Map();
+	let lastTimer = 0;
+	let cleanups = 0;
+	const dependencies = {
+		window: { setTimeout(run, delay) { timers.set(++lastTimer, { run, delay }); return lastTimer; }, clearTimeout: (id) => timers.delete(id) },
+		IDLE_CLEANUP_DELAY_MS: constant("IDLE_CLEANUP_DELAY_MS"),
+		idleCleanupTimer: null, renderSequence: 1, textFillSequence: null,
+		pageRenderPromises: new Map(), pageTextReads: new Map(), pageRenderedAt: new Map(), activeToolkitCommands: 0,
+		getPdfPageByNumber: () => ({ getAttribute: () => "true", removeAttribute() {}, querySelector: () => ({}) }),
+		renderPageContent: async () => {}, pageNeedsSharperRender: () => false,
+		// PDF.js refuses when a page began to draw after it was asked.
+		pdfDocument: { cleanup: async () => { cleanups += 1; throw new Error("Page 1 is currently rendering."); } },
+	};
+	const elapse = async () => {
+		const [[id, timer]] = timers;
+		timers.delete(id);
+		assert.equal(timer.delay, 30000);
+		timer.run();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+	};
+	const names = ["isPendingPage", "ensurePageRendered", "scheduleIdleCleanup"];
+	const viewer = loadFunctions(names, dependencies);
+	await viewer.ensurePageRendered(1);
+	await viewer.ensurePageRendered(2);
+	assert.equal(timers.size, 1, "the time runs from the last page drawn");
+	await elapse();
+	assert.deepEqual([cleanups, timers.size], [1, 0], "then it runs once, and not again until something is drawn");
+
+	for (const busy of [{ pageRenderPromises: new Map([[3, null]]) }, { pageTextReads: new Map([[3, null]]) }, { textFillSequence: 1 }, { activeToolkitCommands: 1 }]) {
+		loadFunctions(names, { ...dependencies, ...busy }).scheduleIdleCleanup();
+		await elapse();
+		assert.deepEqual([cleanups, timers.size], [1, 1], `it is put off while a page is drawn or read, or a tool runs: ${Object.keys(busy)}`);
+		timers.clear();
+	}
 }
 
 // Pages without an image get their text layer, built from one read of the
@@ -1578,6 +1712,9 @@ await assertPagesInViewAreDrawnWhenTheBudgetIsSpent();
 await assertDrawingEndsWithPagesOfDifferentSizes();
 assertPagesInViewAreNamedWithoutTheirText();
 await assertLongPdfsKeepOnlyNearbyPageImages();
+assertOnlyTheTextOfUndrawnPagesWaits();
+assertAHiddenTabIsWatchedFromTheStart();
+await assertPdfJsLetsGoWhenDrawingStops();
 await assertUnrenderedPagesKeepTextWithoutBeingWalked();
 await assertPageTextsAreReadTogetherAndOnce();
 await assertAnimationFramesContinueInAHiddenTab();

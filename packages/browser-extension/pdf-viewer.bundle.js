@@ -25093,6 +25093,8 @@ var PAGE_IMAGE_MAX_PAGES = 60;
 var PAGE_IMAGE_MIN_PAGES = 6;
 var PAGE_IMAGE_RELEASE_GRACE_MS = 3e3;
 var BACKGROUND_FILL_DELAY_MS = 250;
+var IDLE_CLEANUP_DELAY_MS = 3e4;
+var HIDDEN_TAB_RELEASE_DELAY_MS = 18e4;
 var PAGE_TEXT_READS_AT_ONCE = 8;
 var TOOLKIT_QUIET_MS = 400;
 var PDF_LOAD_TIMEOUT_MS = 2e4;
@@ -28427,9 +28429,23 @@ function ensurePageRendered(pageNumber, sequence = renderSequence, options = {})
     }
   })().finally(() => {
     if (pageRenderPromises.get(pageNumber) === promise) pageRenderPromises.delete(pageNumber);
+    scheduleIdleCleanup();
   });
   pageRenderPromises.set(pageNumber, promise);
   return promise;
+}
+var idleCleanupTimer = null;
+function scheduleIdleCleanup() {
+  if (idleCleanupTimer !== null) window.clearTimeout(idleCleanupTimer);
+  idleCleanupTimer = window.setTimeout(() => {
+    idleCleanupTimer = null;
+    if (pageRenderPromises.size || pageTextReads.size || textFillSequence !== null || activeToolkitCommands > 0) {
+      scheduleIdleCleanup();
+      return;
+    }
+    void Promise.resolve(pdfDocument?.cleanup()).catch(() => {
+    });
+  }, IDLE_CLEANUP_DELAY_MS);
 }
 function currentReadingPageNumber() {
   return Number(pageInput.value || 1) || getPageNumber(findViewportPage()) || 1;
@@ -28445,8 +28461,24 @@ function renderedPageImages() {
   }
   return images;
 }
+var pageImageLimit = PAGE_IMAGE_MAX_PAGES;
 function pageImagesExceedBudget(pageCount, bytes) {
-  return pageCount > PAGE_IMAGE_MAX_PAGES || bytes > PAGE_IMAGE_BUDGET_BYTES;
+  return pageCount > pageImageLimit || bytes > PAGE_IMAGE_BUDGET_BYTES;
+}
+var hiddenTabReleaseTimer = null;
+function limitPageImagesWhileHidden() {
+  if (hiddenTabReleaseTimer !== null) window.clearTimeout(hiddenTabReleaseTimer);
+  hiddenTabReleaseTimer = null;
+  if (document.hidden) {
+    hiddenTabReleaseTimer = window.setTimeout(() => {
+      hiddenTabReleaseTimer = null;
+      pageImageLimit = PAGE_IMAGE_MIN_PAGES;
+      scheduleBackgroundFill();
+    }, HIDDEN_TAB_RELEASE_DELAY_MS);
+  } else if (pageImageLimit !== PAGE_IMAGE_MAX_PAGES) {
+    pageImageLimit = PAGE_IMAGE_MAX_PAGES;
+    scheduleBackgroundFill();
+  }
 }
 function canReleasePageImage(image, evenIfJustRendered = false) {
   const { pageElement, pageNumber, distance } = image;
@@ -28464,6 +28496,7 @@ function releasePageImage(pageElement, pageNumber) {
   pageElement.querySelector(".canvasWrapper")?.remove();
   pageElement.setAttribute("data-onhand-pdf-pending", "true");
   pageElement.setAttribute("data-onhand-pdf-raster-scale", "0");
+  pageElement.setAttribute("data-onhand-pdf-text-laid-out", "true");
   pageRenderedAt.delete(pageNumber);
   void Promise.resolve(pdfDocument?.getPage(pageNumber)).then((page) => page?.cleanup?.()).catch(() => {
   });
@@ -29068,6 +29101,8 @@ window.addEventListener(
   { passive: true }
 );
 installHiddenTabAnimationFrames();
+document.addEventListener("visibilitychange", limitPageImagesWhileHidden);
+limitPageImagesWhileHidden();
 loadPdf().catch((error) => {
   showError(error?.message || String(error));
 });
