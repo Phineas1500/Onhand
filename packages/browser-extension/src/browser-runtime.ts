@@ -20087,16 +20087,12 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			let restoredNotes = 0;
 			const restoredTargets: any[] = [];
 			const annotationResults: any[] = [];
+			const markSavedPassage = savedPassageMarker(tabId, annotations);
 			for (const annotation of annotations) {
 				const text = String(annotation?.matchedText || "").trim();
 				if (!text) continue;
 				try {
-					const highlighted = await highlightTextWithReplayCandidates(tabId, text, {
-						scrollIntoView: false,
-						pdfAnchor: annotation?.pdfAnchor,
-						anchor: annotation?.anchor,
-						scanPage: true,
-					});
+					const highlighted = await markSavedPassage(annotation);
 				restoredAnnotations += 1;
 				// "context" is the anchored-recovery fallback on both surfaces: the
 				// saved text drifted and the highlight was re-anchored from its
@@ -20831,6 +20827,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			lastError = initialAttempt.lastError || lastError;
 		}
 		if (options.scanPage) {
+			await options.beforeLook?.();
 			// "visibleFirst: false": the page holds none of the passage, so
 			// whatever the window shows that reads like it is other text.
 			if (options.visibleFirst !== false) {
@@ -20845,6 +20842,59 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			if (missingSourceError) throw missingSourceError;
 		}
 		throw lastError || new Error(`No visible text matched: ${text}`);
+	}
+
+	// Puts one page's saved passages back, each in its turn. Looking for one that
+	// is not on the page takes seconds, and held up the marks after it. So before
+	// the first look, the passages after it that are on the page as they were saved
+	// are marked. Their turn still comes: it finds the mark, or makes another (the
+	// page has drawn itself anew, say) and takes the early one away.
+	// Inside a mark a passage is taken for marked, and so is any part by which it
+	// is looked for when it is not there whole. So passages that share such a part
+	// wait for their turn, and so does one whose mark is a whole row, list item
+	// or formula.
+	function savedPassageMarker(tabId: number, annotations: any[]) {
+		const early = new Map<any, string>();
+		const used = new Set<string>();
+		let looked = false;
+		const removeMark = (id: string) => host.runCommand("remove_annotations", { tabId, annotationIds: [id] }).catch(() => {});
+		const markThoseInPlace = async (lost: any) => {
+			if (looked) return;
+			looked = true;
+			const texts = annotations.map((annotation) => compactForStillShown(annotation?.matchedText));
+			const parts = annotations.map((annotation) => getReplayHighlightCandidates(annotation?.matchedText).map(compactForStillShown).filter(Boolean));
+			const holdsPartOf = (one: number, other: number) => texts[one].includes(texts[other]) || parts[other].some((part) => texts[one].includes(part));
+			for (let index = annotations.indexOf(lost) + 1; index < annotations.length; index += 1) {
+				const text = texts[index];
+				const { matchedText, kind, pdfAnchor, anchor } = annotations[index] || {};
+				if (!text || pdfAnchor || kind === "block" || texts.some((other, at) => at !== index && other && (holdsPartOf(at, index) || holdsPartOf(index, at)))) continue;
+				const made = await highlightTextWithReplayCandidates(tabId, matchedText, { scrollIntoView: false, anchor, wholeOnly: true }).catch(() => null);
+				const mark = made?.annotation;
+				if (!mark?.annotationId || mark.reusedExisting) continue;
+				if (mark.kind === "inline") early.set(annotations[index], String(mark.annotationId));
+				// Without a saved copy only the mark itself tells that it is a block's.
+				else await removeMark(mark.annotationId);
+			}
+		};
+		return async (annotation: any) => {
+			const text = String(annotation.matchedText || "").trim();
+			let id = "";
+			try {
+				const highlighted = await highlightTextWithReplayCandidates(tabId, text, {
+					scrollIntoView: false,
+					pdfAnchor: annotation.pdfAnchor,
+					anchor: annotation.anchor,
+					scanPage: true,
+					beforeLook: () => markThoseInPlace(annotation),
+				});
+				id = String(highlighted?.annotation?.annotationId || "");
+				used.add(id);
+				return highlighted;
+			} finally {
+				const made = early.get(annotation);
+				if (made && made !== id && !used.has(made)) await removeMark(made);
+			}
+		};
 	}
 
 	async function highlightExactReplaySource(tabId: number, text: string, options: any = {}) {
@@ -21187,14 +21237,10 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			let recoveredAnnotations = 0;
 			let restoredNotes = 0;
 			const restoredIds: string[] = [];
+			const markSavedPassage = savedPassageMarker(tabId, annotations);
 			for (const annotation of annotations) {
 				try {
-					const highlighted = await highlightTextWithReplayCandidates(tabId, annotation.matchedText, {
-						scrollIntoView: false,
-						pdfAnchor: annotation.pdfAnchor,
-						anchor: annotation.anchor,
-						scanPage: true,
-					});
+					const highlighted = await markSavedPassage(annotation);
 					restoredAnnotations += 1;
 					if (String(highlighted?.annotation?.fallback || "") === "context") recoveredAnnotations += 1;
 					const annotationId = highlighted?.annotation?.annotationId;
