@@ -34,7 +34,6 @@ const PDF_LOAD_PATIENCE_MAX_BYTES = 512 * 1024 * 1024;
 // A download not done by then is on a slow line, and the browser often still
 // has the copy that the PDF's own tab was drawn from.
 const SAVED_PDF_COPY_AFTER_MS = 5000;
-const PDF_NEARLY_HERE_MS = 10000;
 const PDF_TAB_LOAD_WAIT_MS = 120000;
 // The permission for the ways round a failed download lasts two minutes. A
 // download may take longer, so it asks again in time; more often than that,
@@ -3630,14 +3629,15 @@ function describePdfDownload(download: { loaded: number; total: number }) {
 	return download.total >= download.loaded ? `${megabytes(download.loaded)} of ${megabytes(download.total)} MB` : `${megabytes(download.loaded)} MB`;
 }
 
-// For whoever waits for this viewer: how much is here (empty: nothing), how
-// long ago the last of it came, and how long the rest takes at this pace
-// (null: size unknown).
+// For whoever waits for this viewer: how much is here (empty: nothing), since
+// when it loads, how long ago the last of it came, and how long the rest takes
+// at this pace (null: size unknown).
 function pdfDownloadStatus() {
 	if (!pdfDownload) return null;
 	const { loaded, total, startedAt, lastBytesAt } = pdfDownload;
 	return {
 		progress: loaded ? describePdfDownload(pdfDownload) : "",
+		runningMs: Date.now() - startedAt,
 		quietMs: Date.now() - (lastBytesAt || startedAt),
 		restMs: loaded && total >= loaded ? Math.round(((lastBytesAt - startedAt) * (total - loaded)) / loaded) : null,
 	};
@@ -3711,30 +3711,22 @@ async function openSavedPdfCopy(baseOptions: Record<string, any>) {
 
 // The browser says at once that it has no copy. When the tab is still loading
 // the PDF itself, it waits 20 s for that load first, and only then says no.
-async function savedPdfCopyOnceLoaded(baseOptions: Record<string, any>, tabIsLoading: () => boolean) {
+async function savedPdfCopyOnceLoaded(baseOptions: Record<string, any>, stillWanted: () => boolean) {
 	const until = Date.now() + PDF_TAB_LOAD_WAIT_MS;
 	while (true) {
 		const askedAt = Date.now();
 		const copy = await openSavedPdfCopy(baseOptions).catch(() => null);
-		if (copy || Date.now() - askedAt < 10000 || Date.now() > until || !tabIsLoading()) return copy;
+		if (copy || Date.now() - askedAt < 10000 || Date.now() > until || !stillWanted()) return copy;
 	}
 }
 
 async function downloadPdfOrOpenSavedCopy(baseOptions: Record<string, any>) {
 	if (!isHttpsUrl(baseOptions.url)) return await getPdfDocumentWithTimeout(baseOptions, PDF_LOAD_TIMEOUT_MS);
 	let over = false;
-	let copying: Promise<any> | null = null;
 	let savedCopyTimer: number | null = null;
-	const instead = new Promise((resolve) => {
+	const savedCopy = new Promise((resolve) => {
 		savedCopyTimer = window.setTimeout(async () => {
-			copying = savedPdfCopyOnceLoaded(baseOptions, () => {
-				// The tab's load and this one share a slow line. Unless this one
-				// is nearly here (or can't say), it leaves the line to the tab.
-				const { progress = "", restMs = null } = pdfDownloadStatus() || {};
-				if (!progress || (restMs !== null && restMs > PDF_NEARLY_HERE_MS)) resolve(null);
-				return !over;
-			});
-			const copy = await copying;
+			const copy = await savedPdfCopyOnceLoaded(baseOptions, () => !over);
 			if (copy && over) void copy.destroy();
 			else if (copy) resolve(copy);
 		}, SAVED_PDF_COPY_AFTER_MS);
@@ -3743,16 +3735,9 @@ async function downloadPdfOrOpenSavedCopy(baseOptions: Record<string, any>) {
 		void Promise.resolve(chrome.runtime.sendMessage({ type: "pdf-viewer:authorize-credentialed-source", url: baseOptions.url, stillDownloading: true })).catch(() => {});
 	}, KEEP_PDF_PERMISSION_EVERY_MS);
 	try {
-		const opened = await getPdfDocumentWithTimeout(baseOptions, PDF_LOAD_TIMEOUT_MS, instead);
-		if (opened) return opened;
-		setStatus("Loading PDF...");
-		document.body?.setAttribute(PDF_FETCHING_FROM_SITE_ATTRIBUTE, "true");
-		const copy = await copying;
-		if (!copy) throw new Error("Timed out loading the PDF.");
-		return copy;
+		return await getPdfDocumentWithTimeout(baseOptions, PDF_LOAD_TIMEOUT_MS, savedCopy);
 	} finally {
 		over = true;
-		document.body?.removeAttribute(PDF_FETCHING_FROM_SITE_ATTRIBUTE);
 		if (savedCopyTimer !== null) window.clearTimeout(savedCopyTimer);
 		window.clearInterval(keepPermission);
 	}

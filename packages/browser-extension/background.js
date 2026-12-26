@@ -13483,7 +13483,9 @@ function onhandPdfViewerDeadline(deadline, startedAt, timeoutMs, status, spentMs
 	if (!download?.progress) return deadline;
 	const sizeKnown = typeof download.restMs === "number";
 	const usual = startedAt + timeoutMs;
-	const latest = startedAt + Math.max(0, (sizeKnown ? ONHAND_PDF_DOWNLOADS_WAIT_MS : ONHAND_PDF_DOWNLOADS_OF_UNKNOWN_SIZE_WAIT_MS) - spentMs);
+	let latest = startedAt + Math.max(0, (sizeKnown ? ONHAND_PDF_DOWNLOADS_WAIT_MS : ONHAND_PDF_DOWNLOADS_OF_UNKNOWN_SIZE_WAIT_MS) - spentMs);
+	// Asked about once more, a download of unknown size gets no new 30 s.
+	if (!sizeKnown) latest = Math.min(latest, Date.now() - download.runningMs + ONHAND_PDF_DOWNLOADS_OF_UNKNOWN_SIZE_WAIT_MS);
 	const worthIt = sizeKnown ? Date.now() + download.restMs <= Math.max(usual, latest) : latest >= usual;
 	if (!worthIt) return Math.min(usual, Math.max(latest, startedAt + ONHAND_PDF_DOWNLOAD_LEAST_WAIT_MS));
 	return Math.max(usual, Math.min(latest, Date.now() - download.quietMs + ONHAND_PDF_VIEWER_QUIET_DOWNLOAD_MS));

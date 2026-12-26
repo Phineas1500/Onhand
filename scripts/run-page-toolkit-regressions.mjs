@@ -7917,12 +7917,14 @@ async function assertViewerWaitsForASlowSite() {
 	await assert.rejects(() => failed.wait(7, 15000, "https://grades.example.edu/s/1.pdf"), /failed to load the PDF: Timed out loading/);
 	assert.equal(failed.elapsed(), 12000, "a failure is still reported at once");
 
-	// A PDF whose bytes keep coming, `loaded` of 80 a second, until `stops`.
-	const arriving = (perSecond, { stops = Infinity, sized = true } = {}) => (now) => {
+	// A PDF whose bytes keep coming, `perSecond` of 80, until `stops`. It has
+	// been arriving for `since` when the wait begins.
+	const arriving = (perSecond, { stops = Infinity, sized = true, since = 0 } = {}) => (waited) => {
+		const now = waited + since;
 		const at = Math.min(now, stops);
 		const loaded = (at / 1000) * perSecond;
 		if (loaded >= 80) return { ready: true };
-		return { ready: false, download: loaded ? { progress: `${loaded.toFixed(1)} of 80.0 MB`, quietMs: now - at, restMs: sized ? Math.round((at * (80 - loaded)) / loaded) : null } : null };
+		return { ready: false, download: loaded ? { progress: `${loaded.toFixed(1)} of 80.0 MB`, runningMs: now, quietMs: now - at, restMs: sized ? Math.round((at * (80 - loaded)) / loaded) : null } : null };
 	};
 	const pdf = "https://papers.example.edu/slow.pdf";
 	// Onhand's viewer in a tab of its own, and laid over the PDF's own tab.
@@ -7942,7 +7944,7 @@ async function assertViewerWaitsForASlowSite() {
 		const endless = build(arriving(1, { sized: false }));
 		await assert.rejects(() => endless.wait(7, 15000, pdf), /has not finished downloading/);
 		assert.equal(endless.elapsed(), 30000, "a PDF of unknown size may never be done: 30 s");
-		const silent = build((now) => ({ ready: false, download: { progress: "", quietMs: now, restMs: null } }));
+		const silent = build((now) => ({ ready: false, download: { progress: "", runningMs: now, quietMs: now, restMs: null } }));
 		await assert.rejects(() => silent.wait(7, 15000, pdf), /^Error: The PDF has not finished downloading \(nothing of it has arrived yet\)\.$/);
 		assert.equal(silent.elapsed(), 15000, "a PDF of which nothing comes gets the usual wait");
 		const throughTheTab = () => ({ ready: false, fetchingFromSite: true });
@@ -7966,6 +7968,9 @@ async function assertViewerWaitsForASlowSite() {
 		assert.deepEqual([await answer.next(unknown), await answer.next(unknown)], [[30, false], [30, false]], "opened outside an answer, nothing is counted");
 		const stop = new AbortController();
 		assert.deepEqual(await answer.next((now) => { if (now >= 9000) stop.abort(); return unknown(now); }, { spentMs: 0, signal: stop.signal }), [10, false], "a stopped answer waits no longer, so the next question on that tab does not either");
+		assert.deepEqual(await answer.next(arriving(1, { sized: false, since: 11000 }), { spentMs: 0 }), [19, false], "asked again 11 s into the download, one of unknown size gets the rest of its 30 s, not another 30");
+		assert.deepEqual(await answer.next(arriving(1, { sized: false, since: 60000 }), { spentMs: 0 }), [5, false], "and once they are over a moment");
+		assert.deepEqual(await answer.next(arriving(1.5, { since: 11000 }), { spentMs: 0 }), [43, true], "one of known size is waited for while it can be here in time");
 	}
 
 	const viewer = await readFile(new URL("../packages/browser-extension/src/pdf-viewer.ts", import.meta.url), "utf8");
