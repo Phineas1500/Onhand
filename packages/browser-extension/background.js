@@ -88,6 +88,17 @@ function log(...args) {
 	console.log("[onhand-extension]", ...args);
 }
 
+// For a listener that tidies up what commands left in memory about a tab.
+// Firefox starts a sleeping background for every event that a listener of its
+// start-up takes, and without a filter that is every page load in every tab. A
+// background that has just started remembers no tab, so there the first command
+// adds these.
+const addedByFirstCommand = [];
+function tidyOnTabEvent(event, listener, firefoxFilter) {
+	if (IS_FIREFOX) addedByFirstCommand.push(() => event.addListener(listener, ...(firefoxFilter ? [firefoxFilter] : [])));
+	else event.addListener(listener);
+}
+
 function getOnhandBrowserRuntime() {
 	if (!onhandBrowserRuntime) {
 		onhandBrowserRuntime = createOnhandBrowserRuntime({
@@ -4475,9 +4486,9 @@ const PAGE_REST_WAIT_MS = 4000;
 const arrivedTabs = new Set();
 const injectionTimings = new Map();
 
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+tidyOnTabEvent(chrome.tabs.onUpdated, (tabId, changeInfo) => {
 	if (changeInfo?.status === "loading") arrivedTabs.delete(tabId);
-});
+}, { properties: ["status"] });
 
 // Runs in the page. Null once DOMContentLoaded has fired. document.readyState
 // does not say: it is "loading" for good after a document.write() that was
@@ -11737,7 +11748,9 @@ async function pruneNoteFrames(closedTabId = null) {
 	if (drop.length) await chrome.storage.session.remove(drop);
 }
 
-chrome.tabs.onRemoved.addListener((tabId) => {
+// Framed notes come from chat apps, which Onhand for Firefox does not have, so
+// a tab closed while its background sleeps leaves none behind.
+tidyOnTabEvent(chrome.tabs.onRemoved, (tabId) => {
 	pruneNoteFrames(tabId).catch(() => {});
 });
 
@@ -17141,6 +17154,7 @@ async function collectNetworkEvents(tabId, options = {}) {
 
 async function handleCommand(name, args = {}) {
 	const commandStartedAt = Date.now();
+	for (const addListener of addedByFirstCommand.splice(0)) addListener();
 	try {
 		return await handleCommandInner(name, args);
 	} finally {
@@ -19300,6 +19314,10 @@ async function connectorRelayUrl() {
 	const stored = await chrome.storage.local.get({ [key]: "" });
 	return globalThis.OnhandConnector.relayUrlInUse(stored[key]);
 }
+// What a listener for one of the relay's pages takes in Firefox, so that no
+// other page starts a sleeping background. Any host, because a relay used for
+// development has its own; the listener checks the address. Chrome has no filter.
+const relayPageFilter = (path) => (IS_FIREFOX ? [{ urls: [`*://*${path}`, `*://*${path}?*`], properties: ["url"] }] : []);
 let connectorLinks = [];
 let connectorConfigKey = "";
 let connectorSyncChain = Promise.resolve();
@@ -19489,7 +19507,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 	const address = String(changeInfo?.url || "");
 	if (!globalThis.OnhandConnector.couldBeMarkLink(address)) return;
 	openConnectorMarkLink(tabId, address).catch((error) => log("Could not open a highlight link", error?.message || String(error)));
-});
+}, ...relayPageFilter("/go"));
 
 // --- Connector account --------------------------------------------------------
 //
@@ -19683,7 +19701,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 	const address = String(changeInfo?.url || "");
 	if (!globalThis.OnhandConnector.couldBeAccountLanding(address)) return;
 	finishConnectorAccountSignIn(tabId, address).catch((error) => log("Could not finish signing in to the Onhand account", error?.message || String(error)));
-});
+}, ...relayPageFilter("/account/browser-connected"));
 
 // Brings the open connections in line with the settings. A wake-up with
 // unchanged settings only retries a connection that is down.

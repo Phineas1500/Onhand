@@ -476,7 +476,9 @@ Extension-side events:
 - `feature_used` (the feature's name is the result, `blob3`)
 - `extension_active` (once a UTC day while the browser runs with Onhand
   installed, from 0.5.0; the result is the bucket of answered questions:
-  `answered_0`, `answered_1`, `answered_2_5` or `answered_6_plus`)
+  `answered_0`, `answered_1`, `answered_2_5` or `answered_6_plus`; it is sent
+  when the background starts, which in Firefox after 0.5.6 only opening the
+  browser or using Onhand does: a day with neither sends none)
 
 Every event carries an `event_id` (a random UUID). An event the extension
 could not deliver waits in extension storage and is sent again with the
