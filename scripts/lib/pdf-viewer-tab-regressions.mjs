@@ -5,7 +5,7 @@ import { readFile } from "node:fs/promises";
 // rendering replaced by deterministic fakes. No real browser is controlled.
 export async function runPdfViewerTabRegressions() {
 	const source = await readFile(new URL("../../packages/browser-extension/background.js", import.meta.url), "utf8");
-	const names = ["wakeTabForPageCommand", "resolveTargetTab", "focusTab", "isFileUrl", "isHttpLikeUrl", "isHttpsUrl",
+	const names = ["tabIsAsleep", "waitForOpenTab", "wakeTabForPageCommand", "resolveTargetTab", "focusTab", "isFileUrl", "isHttpLikeUrl", "isHttpsUrl",
 		"isLikelyPdfResourceUrl", "normalizePdfUrlCandidate", "isOwnExtensionPdfViewerUrl", "isOnhandPdfViewerLikeUrl",
 		"extractPdfSourceUrlFromViewerLikeUrl", "resolvePdfSourceUrlForViewer", "stripUrlHash", "normalizePdfPageNumber",
 		"shouldDetachPdfViewerOpenFromSourceTab", "pdfTabMatchesSource", "findExistingPdfViewerTab", "tabNavigationWait",
@@ -35,7 +35,7 @@ export async function runPdfViewerTabRegressions() {
 	// (false: only the slower probe that reaches into the tab finds it).
 	function harness(initialTabs, { existingViewer = null, viewerOverPort = true, isFirefox = false, inlineInstallError = null, webPages = {}, savedAddresses = [], viewerLoadError = "", viewerTitle = "" } = {}) {
 		const tabs = new Map(initialTabs.map((tab) => [tab.id, { status: "complete", ...tab }]));
-		const created = [], installed = [], queues = [], inferred = [], updated = [], removed = [], tabWaits = [], viewerWaits = [], grants = [], selectionProbes = [], viewerProbes = [];
+		const created = [], installed = [], queues = [], inferred = [], updated = [], removed = [], reloaded = [], tabWaits = [], viewerWaits = [], grants = [], selectionProbes = [], viewerProbes = [];
 		const saved = (url) => savedAddresses.includes(String(url || ""));
 		let nextId = 100;
 		const chrome = {
@@ -56,9 +56,12 @@ export async function runPdfViewerTabRegressions() {
 					updated.push({ id, ...args });
 					const { url, ...rest } = args;
 					Object.assign(tabs.get(id), saved(url) || url === undefined ? rest : args);
+					// Showing a sleeping tab loads it.
+					if (args.active && tabs.get(id).status === "unloaded") Object.assign(tabs.get(id), { status: "complete", discarded: false });
 					return { ...tabs.get(id) };
 				},
 				remove: async (id) => { removed.push(id); tabs.delete(id); },
+				reload: async (id) => { reloaded.push(id); Object.assign(tabs.get(id), { status: "complete", discarded: false }); },
 			},
 		};
 		const dependencies = {
@@ -118,7 +121,7 @@ export async function runPdfViewerTabRegressions() {
 		const api = new Function(...Object.keys(dependencies), `${functions}\nreturn {
 			open: async (args) => { switch ("open_pdf_in_onhand_viewer") { ${command} } }
 		};`)(...Object.values(dependencies));
-		return { ...api, created, installed, queues, inferred, tabs, updated, removed, tabWaits, viewerWaits, grants, selectionProbes, viewerProbes };
+		return { ...api, created, installed, queues, inferred, tabs, updated, removed, reloaded, tabWaits, viewerWaits, grants, selectionProbes, viewerProbes };
 	}
 	const native = { id: 1, windowId: 1, active: true, url: `${pdf}#page=7` };
 	const index = "https://example.test/index";
@@ -411,6 +414,20 @@ export async function runPdfViewerTabRegressions() {
 		assert.equal(result.tab.id, 2);
 		assert.deepEqual([result.opened, result.alreadyOpen], [false, true]);
 		assert.equal(h.created.length + h.updated.length, 0);
+	}
+	for (const active of [false, true]) {
+		// ...also when that tab is asleep. It was waited for twice, 31 s in all, without being loaded.
+		const h = harness([{ ...native, url: coursePage }, { id: 2, windowId: 1, active: false, status: "unloaded", discarded: true, url: viewerFor(downloadLink) }], { savedAddresses: [downloadLink] });
+		const result = await h.open({ tabId: 1, pdfUrl: downloadLink, active });
+		assert.deepEqual([result.tab.id, result.tab.status, result.alreadyOpen], [2, "complete", true]);
+		assert.deepEqual(h.reloaded, active ? [] : [2], "showing the tab loads it; in the background it is reloaded");
+		assert.deepEqual(h.grants, [{ id: 2, url: downloadLink }], "and may ask for the file as the reader again");
+	}
+	{
+		// In Firefox such a viewer is left as it is.
+		const h = harness([{ ...native, url: coursePage }, { id: 2, windowId: 1, active: false, status: "complete", discarded: true, url: viewerFor(downloadLink) }], { isFirefox: true, savedAddresses: [downloadLink] });
+		await h.open({ tabId: 1, pdfUrl: downloadLink, active: false });
+		assert.deepEqual([h.reloaded, h.updated, h.grants], [[], [], []]);
 	}
 	{
 		// With no source tab the blank tab Onhand opened for the PDF becomes the viewer: one tab, not two.
