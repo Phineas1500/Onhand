@@ -11,7 +11,9 @@
 // only the widest page. No model calls or personal/local PDF files are needed.
 //
 // A second generated PDF has many pages of text and no pictures: a zoom may lay
-// out the text of the pages in view, not of every page.
+// out the text of the pages in view, not of every page. A third has more pages
+// than stay drawn: the text of the others is not laid out until something needs it,
+// and in a tab hidden for three minutes only the pages around the reader stay drawn.
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
@@ -161,13 +163,14 @@ function generateScannedPdf() {
 }
 
 const TEXT_PAGES = 40;
+const LONG_TEXT_PAGES = 90;
 const TEXT_LINES = 40;
 const textLine = (pageNumber, line) => `Page ${pageNumber} line ${line} holds words that a zoom need not lay out again`;
 
-function generateTextPdf() {
+function generateTextPdf(pageCount) {
 	const objects = ["<< /Type /Catalog /Pages 2 0 R >>", "", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"];
 	const kids = [];
-	for (let pageNumber = 1; pageNumber <= TEXT_PAGES; pageNumber += 1) {
+	for (let pageNumber = 1; pageNumber <= pageCount; pageNumber += 1) {
 		const lines = Array.from({ length: TEXT_LINES }, (_, line) => `BT /F1 11 Tf 60 ${740 - line * 17} Td (${textLine(pageNumber, line + 1)}) Tj ET`).join("\n");
 		objects.push(`<< /Length ${lines.length} >>\nstream\n${lines}\nendstream`);
 		objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${objects.length} 0 R >>`);
@@ -612,6 +615,116 @@ async function assertZoomLaysOutNearPages(viewer) {
 	console.log(`Real PDF zoom over ${TEXT_PAGES} pages of text: PASS (${work.laidOut} boxes laid out, ${work.restyled} elements restyled, for ${runs} runs of text)`);
 }
 
+// Every page has its text for find-in-page and selection. Laying it out for the
+// pages that are not drawn took 500 MB in a 900-page book.
+async function assertUndrawnTextIsLaidOutWhenNeeded(viewer) {
+	await waitForViewerCondition(viewer,
+		`document.querySelector('#onhand-pdf-status')?.textContent === 'Ready' && document.querySelectorAll('.textLayer[data-onhand-pdf-text-ready="true"]').length === ${LONG_TEXT_PAGES}`,
+		"every page of the long PDF should have its text");
+	const undrawn = JSON.parse(await viewer.evaluate(`JSON.stringify([...document.querySelectorAll('.page[data-onhand-pdf-pending]')].map((page) => Number(page.dataset.pageNumber)))`));
+	assert.ok(undrawn.length >= 20, `some pages should not be drawn (${undrawn.length} are not)`);
+	const runsNotLaidOut = async () => JSON.parse(await viewer.evaluate(`JSON.stringify([...document.querySelectorAll('.textLayer span')].filter((run) => !run.checkVisibility({ contentVisibilityAuto: true })).map((run) => Number(run.closest('.page').dataset.pageNumber)))`));
+	const skipped = await runsNotLaidOut();
+	assert.deepEqual([...new Set(skipped)], undrawn, "the text of the pages that are not drawn, and no other, waits for its layout");
+	assert.equal(skipped.length, undrawn.length * TEXT_LINES, "with all of its runs");
+
+	// A selection that ends on a page that is not drawn has all its words, and a
+	// place for each of them.
+	const [firstUndrawn] = undrawn;
+	await viewer.evaluate(`(() => {
+		const line = (pageNumber, index) => document.querySelectorAll('.page[data-page-number="' + pageNumber + '"] .textLayer span')[index].firstChild;
+		const end = line(${firstUndrawn}, 1);
+		getSelection().setBaseAndExtent(line(${firstUndrawn - 1}, ${TEXT_LINES - 2}), 0, end, end.length);
+	})()`);
+	const selection = await pdfToolkit(viewer, "getSelectionInfo");
+	const selectedLines = [[firstUndrawn - 1, TEXT_LINES - 1], [firstUndrawn - 1, TEXT_LINES], [firstUndrawn, 1], [firstUndrawn, 2]];
+	for (const [pageNumber, line] of selectedLines) assert.ok(selection.text.includes(textLine(pageNumber, line)), `the selection should hold line ${line} of page ${pageNumber}`);
+	const widths = [firstUndrawn - 1, firstUndrawn].map((pageNumber) => selection.pdfAnchor.rects.filter((rect) => rect.pageNumber === pageNumber).map((rect) => Math.round(rect.width)));
+	assert.equal(widths[1].length, 2, "two lines of the undrawn page have their place");
+	assert.ok(widths.flat().every((width) => width > 200), `and their width: ${JSON.stringify(widths)}`);
+
+	// The browser's own search goes to a page that is not drawn, which is drawn then.
+	const lastPage = undrawn.at(-1);
+	const found = JSON.parse(await viewer.evaluate(`(() => {
+		getSelection().removeAllRanges();
+		const found = window.find(${JSON.stringify(textLine(lastPage, 20))});
+		const rect = getSelection().rangeCount ? getSelection().getRangeAt(0).getBoundingClientRect() : null;
+		return JSON.stringify({ found, inView: Boolean(rect && rect.width > 200 && rect.top > 0 && rect.bottom < innerHeight) });
+	})()`));
+	assert.deepEqual(found, { found: true, inView: true });
+	await waitForViewerCondition(viewer, `Boolean(document.querySelector('.page[data-page-number="${lastPage}"]:not([data-onhand-pdf-pending]) canvas'))`, "the page that was found should be drawn");
+
+	// The first page gives its image up for those around the last one. Its text
+	// stays laid out, or scrolling back would lay it out again. An image is kept
+	// for three seconds after it was drawn, and the next scroll lets it go.
+	await delay(3100);
+	await viewer.evaluate("scrollBy(0, -300)");
+	await waitForViewerCondition(viewer, `Boolean(document.querySelector('.page[data-page-number="1"][data-onhand-pdf-pending]'))`, "the first page should give its image up");
+	const neverDrawn = new Set(undrawn);
+	assert.deepEqual((await runsNotLaidOut()).filter((pageNumber) => !neverDrawn.has(pageNumber)), [], "a page that was drawn once keeps its text laid out");
+	console.log(`Real PDF text of ${undrawn.length} undrawn pages: PASS (${skipped.length} of ${LONG_TEXT_PAGES * TEXT_LINES} runs of text not laid out)`);
+}
+
+// Hides the tab for real, behind another one. Only the three minutes are not
+// waited for: the page's own timer is kept, and the test ends it.
+async function assertHiddenTabKeepsTheReadersPages(viewer) {
+	const holdThreeMinuteTimers = `(() => {
+		const { setTimeout } = window;
+		window.threeMinuteTimers = [];
+		window.setTimeout = (run, ms, ...rest) => {
+			if (ms === 180000) window.threeMinuteTimers.push(run);
+			return setTimeout(run, ms, ...rest);
+		};
+	})()`;
+	const drawnPages = async () => JSON.parse(await viewer.evaluate(`JSON.stringify([...document.querySelectorAll('.page:not([data-onhand-pdf-pending])')].map((page) => Number(page.dataset.pageNumber)))`));
+	const place = async () => JSON.parse(await viewer.evaluate(`JSON.stringify({
+		top: scrollY,
+		inView: [...document.querySelectorAll('.page')].filter((page) => { const rect = page.getBoundingClientRect(); return rect.bottom > 0 && rect.top < innerHeight; })
+			.map((page) => ({ page: Number(page.dataset.pageNumber), drawn: Boolean(page.querySelector('canvas')?.width) })),
+	})`));
+	await viewer.evaluate(`document.querySelector('.page[data-page-number="45"]').scrollIntoView(); scrollBy(0, 200)`);
+	await waitForViewerCondition(viewer, `Boolean(document.querySelector('.page[data-page-number="45"] canvas') && document.querySelector('.page[data-page-number="46"] canvas'))`, "the pages in view should be drawn");
+	// A page keeps its image for three seconds after it was drawn, so hide the tab
+	// once no page has come or gone for that long.
+	for (let earlier = "", now = String(await drawnPages()); now !== earlier; now = String(await drawnPages())) {
+		earlier = now;
+		await delay(3100);
+	}
+	assert.equal((await drawnPages()).length, 60, "60 pages should be drawn while the tab is on screen");
+	const before = await place();
+	assert.ok(before.inView.length > 0 && before.inView.every((entry) => entry.drawn));
+
+	await viewer.evaluate(holdThreeMinuteTimers);
+	const other = await viewer.cdp.send("Target.createTarget", { url: "about:blank" });
+	await viewer.cdp.send("Target.activateTarget", { targetId: other.targetId });
+	await waitForViewerCondition(viewer, "document.hidden", "the tab should be hidden");
+	await waitForViewerCondition(viewer, "window.threeMinuteTimers.length === 1", "a tab that was just hidden should wait three minutes");
+	assert.equal((await drawnPages()).length, 60, "and keep its images until then");
+	await viewer.evaluate("window.threeMinuteTimers[0]()");
+	await waitForViewerCondition(viewer, `document.querySelectorAll('.page:not([data-onhand-pdf-pending])').length < 60`, "a tab hidden for three minutes should give page images up");
+	const kept = await drawnPages();
+	assert.equal(kept.length, 6, `six pages stay drawn: ${kept}`);
+	for (const { page } of before.inView) assert.ok(kept.includes(page), `page ${page}, where the reader was, stays drawn: ${kept}`);
+
+	const viewerTarget = (await viewer.cdp.send("Target.getTargetInfo", {}, viewer.sessionId)).targetInfo.targetId;
+	await viewer.cdp.send("Target.activateTarget", { targetId: viewerTarget });
+	await waitForViewerCondition(viewer, "!document.hidden", "the tab should be back");
+	assert.deepEqual(await place(), before, "the reader comes back to the same place, and nothing there is blank");
+	await waitForViewerCondition(viewer, `document.querySelectorAll('.page:not([data-onhand-pdf-pending])').length === 60`, "the other pages should be drawn again");
+
+	// A PDF opened in a tab that the reader has not looked at yet.
+	const { targetId } = await viewer.cdp.send("Target.createTarget", { url: "about:blank", background: true });
+	const { sessionId } = await viewer.cdp.send("Target.attachToTarget", { targetId, flatten: true });
+	await viewer.cdp.send("Page.enable", {}, sessionId);
+	await viewer.cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: holdThreeMinuteTimers }, sessionId);
+	await viewer.cdp.send("Page.navigate", { url: viewer.viewerUrl }, sessionId);
+	const behind = { evaluate: async (expression) => (await viewer.cdp.send("Runtime.evaluate", { expression, returnByValue: true }, sessionId)).result?.value };
+	await waitForViewerCondition(behind, `document.querySelectorAll('.page').length === ${LONG_TEXT_PAGES}`, "the PDF should open behind the other tab");
+	assert.equal(await behind.evaluate("document.hidden"), true, "without being shown");
+	assert.equal(await behind.evaluate("window.threeMinuteTimers.length"), 1, "it should wait three minutes from the start");
+	console.log(`Real PDF in a hidden tab: PASS (pages ${kept.join(", ")} of 60 stay drawn)`);
+}
+
 async function main() {
 	if (!findBrowser()) {
 		console.log("Real PDF zoom regressions: SKIP (no Chromium/Helium binary found; set ONHAND_TEST_BROWSER)");
@@ -619,7 +732,7 @@ async function main() {
 	}
 	const fixture = generateScannedPdf();
 	assert.ok(fixture.length > 250_000, "scan fixture should contain a substantial raster image");
-	const fixtures = { "/scanned-mixed-pages.pdf": fixture, "/many-text-pages.pdf": generateTextPdf() };
+	const fixtures = { "/scanned-mixed-pages.pdf": fixture, "/many-text-pages.pdf": generateTextPdf(TEXT_PAGES), "/long-text.pdf": generateTextPdf(LONG_TEXT_PAGES) };
 	const fixtureServer = http.createServer((request, response) => {
 		const body = fixtures[new URL(request.url || "/", "http://localhost").pathname];
 		if (body) {
@@ -652,6 +765,10 @@ async function main() {
 		viewer.cdp.close();
 		viewer = await openViewer(port, `${fixtureOrigin}/many-text-pages.pdf`);
 		await assertZoomLaysOutNearPages(viewer);
+		viewer.cdp.close();
+		viewer = await openViewer(port, `${fixtureOrigin}/long-text.pdf`);
+		await assertUndrawnTextIsLaidOutWhenNeeded(viewer);
+		await assertHiddenTabKeepsTheReadersPages(viewer);
 		console.log("Real PDF zoom regressions: PASS");
 		console.log(`Fixture: full-page raster image, mixed page sizes, ${Math.round(fixture.length / 1024)} KiB`);
 		console.log(

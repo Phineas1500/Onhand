@@ -22,10 +22,25 @@ const PAGE_IMAGE_MIN_PAGES = 6;
 // A page rendered on request (a jump, a mark, a capture) is about to be used.
 const PAGE_IMAGE_RELEASE_GRACE_MS = 3000;
 const BACKGROUND_FILL_DELAY_MS = 250;
+const IDLE_CLEANUP_DELAY_MS = 30000;
+const HIDDEN_TAB_RELEASE_DELAY_MS = 180000;
 const PAGE_TEXT_READS_AT_ONCE = 8;
 const TOOLKIT_QUIET_MS = 400;
 const PDF_LOAD_TIMEOUT_MS = 20000;
 const CREDENTIALED_PDF_LOAD_RETRY_TIMEOUT_MS = 12000;
+// A download starts its time limit again with every 20 KB, so a server that
+// only sends a byte now and then still runs into it. Past 512 MB it no longer
+// does: an address that never stops sending must not fill the memory.
+const PDF_LOAD_PROGRESS_BYTES = 20 * 1024;
+const PDF_LOAD_PATIENCE_MAX_BYTES = 512 * 1024 * 1024;
+// A download not done by then is on a slow line, and the browser often still
+// has the copy that the PDF's own tab was drawn from.
+const SAVED_PDF_COPY_AFTER_MS = 5000;
+const PDF_TAB_LOAD_WAIT_MS = 120000;
+// The permission for the ways round a failed download lasts two minutes. A
+// download may take longer, so it asks again in time; more often than that,
+// so that the extension's worker stays awake to hand over a copy.
+const KEEP_PDF_PERMISSION_EVERY_MS = 20000;
 const PDF_FETCHING_FROM_SITE_ATTRIBUTE = "data-onhand-pdf-fetching-from-site";
 const PDF_SLOW_SITE_NOTICE_MS = 5000;
 const PDF_VIEWER_ANNOTATION_THEME = "light";
@@ -40,6 +55,7 @@ const zoomOutButton = document.getElementById("onhand-pdf-zoom-out") as HTMLButt
 const zoomValueButton = document.getElementById("onhand-pdf-zoom-value") as HTMLButtonElement;
 
 let pdfDocument: any = null;
+let pdfDownload: { loaded: number; total: number; startedAt: number; lastBytesAt: number } | null = null;
 let sourceUrl = "";
 let currentScale = DEFAULT_SCALE;
 let committedScale = DEFAULT_SCALE;
@@ -1494,6 +1510,7 @@ async function pdfHighlightText(query: string, options: Record<string, any> = {}
 	}
 	// On a scan no quote can match. Said in the error, so the caller stops
 	// trying other wordings and is sent to a region mark instead.
+	if (!pdfDocument) throw new Error(`No visible text matched: ${rawQuery} (${pdfNotLoadedMessage()})`);
 	const textLayer = await describePdfTextLayer().catch(() => null);
 	if (textLayer?.likelyScanned === true) throw new Error(`No visible text matched: ${rawQuery} (${PDF_SCAN_MISS_NOTE})`);
 	throw new Error(`No visible text matched: ${rawQuery}`);
@@ -3398,6 +3415,7 @@ async function pdfRestoreScrollPosition(options: Record<string, any> = {}) {
 }
 
 async function runPdfToolkitMethod(methodName: string, args: any[] = []) {
+	if (["searchPdf", "readPdfPages", "capturePdfPageImage"].includes(methodName) && !pdfDocument) throw new Error(pdfNotLoadedMessage());
 	switch (methodName) {
 		case "restoreScrollPosition":
 			return await pdfRestoreScrollPosition(args[0] || {});
@@ -3449,6 +3467,7 @@ async function runViewerCommand(data: any) {
 			pageCount: Number(pdfDocument?.numPages || 0),
 			sections: pdfSections,
 			fetchingFromSite: document.body?.getAttribute(PDF_FETCHING_FROM_SITE_ATTRIBUTE) === "true",
+			download: pdfDownloadStatus(),
 			pageNumber: Number.parseInt(pageInput?.value || "1", 10) || 1,
 			sourceUrl,
 		};
@@ -3604,14 +3623,71 @@ function isHttpsUrl(value: string) {
 	}
 }
 
-async function getPdfDocumentWithTimeout(options: Record<string, any>, timeoutMs: number) {
+function megabytes(bytes: number) {
+	return (bytes / 1e6).toFixed(1);
+}
+
+function describePdfDownload(download: { loaded: number; total: number }) {
+	return download.total >= download.loaded ? `${megabytes(download.loaded)} of ${megabytes(download.total)} MB` : `${megabytes(download.loaded)} MB`;
+}
+
+// For whoever waits for this viewer: how much is here (empty: nothing), since
+// when it loads, how long ago the last of it came, and how long the rest takes
+// at this pace (null: size unknown).
+function pdfDownloadStatus() {
+	if (!pdfDownload) return null;
+	const { loaded, total, startedAt, lastBytesAt } = pdfDownload;
+	return {
+		progress: loaded ? describePdfDownload(pdfDownload) : "",
+		runningMs: Date.now() - startedAt,
+		quietMs: Date.now() - (lastBytesAt || startedAt),
+		restMs: loaded && total >= loaded ? Math.round(((lastBytesAt - startedAt) * (total - loaded)) / loaded) : null,
+	};
+}
+
+// An empty search or read says the PDF holds nothing, and the model told
+// readers that a PDF which had not arrived yet was a scan.
+function pdfNotLoadedMessage() {
+	const failure = document.querySelector(".onhand-pdf-error")?.textContent || "";
+	if (failure) return `Onhand PDF viewer failed to load the PDF: ${failure}`;
+	return `This PDF has not finished downloading${pdfDownload?.loaded ? ` (${describePdfDownload(pdfDownload)} so far)` : ""}, so nothing in it can be read, searched or marked yet. Do not call PDF tools on it again this turn: tell the user it is still downloading, and to ask again once the viewer shows it.`;
+}
+
+// instead: another way to the same PDF. Whichever is first ends the other.
+async function getPdfDocumentWithTimeout(options: Record<string, any>, timeoutMs: number, instead: Promise<any> | null = null) {
 	const loadingTask = getDocument(options);
 	let timeoutId: number | null = null;
+	let download: typeof pdfDownload = null;
 	try {
 		return await Promise.race([
 			loadingTask.promise,
+			...(instead ? [instead.then((other) => {
+				void loadingTask.destroy().catch(() => {});
+				return other;
+			})] : []),
 			new Promise((_, reject) => {
-				timeoutId = window.setTimeout(() => reject(new Error("Timed out loading the PDF.")), timeoutMs);
+				const startTimeLimit = () => {
+					if (timeoutId !== null) window.clearTimeout(timeoutId);
+					timeoutId = window.setTimeout(() => reject(new Error("Timed out loading the PDF.")), timeoutMs);
+				};
+				startTimeLimit();
+				if (!options.url) return;
+				// Counted from the last bytes, not from the start: from a server
+				// that sends a file only whole, 8 MB at 300 KB a second take 27 s
+				// and could never be opened, however often the reader tried.
+				const current = { loaded: 0, total: 0, startedAt: Date.now(), lastBytesAt: 0 };
+				pdfDownload = download = current;
+				let counted = 0;
+				loadingTask.onProgress = (progress: any) => {
+					const loaded = Number(progress?.loaded) || 0;
+					if (loaded <= current.loaded) return;
+					Object.assign(current, { loaded, total: Number(progress?.total) || 0, lastBytesAt: Date.now() });
+					const status = `Loading PDF... ${describePdfDownload(current)}`;
+					if (statusElement.textContent !== status) setStatus(status);
+					if (loaded - counted < PDF_LOAD_PROGRESS_BYTES || loaded > PDF_LOAD_PATIENCE_MAX_BYTES) return;
+					counted = loaded;
+					startTimeLimit();
+				};
 			}),
 		]);
 	} catch (error) {
@@ -3621,6 +3697,51 @@ async function getPdfDocumentWithTimeout(options: Record<string, any>, timeoutMs
 		throw error;
 	} finally {
 		if (timeoutId !== null) window.clearTimeout(timeoutId);
+		loadingTask.onProgress = null;
+		if (pdfDownload === download) pdfDownload = null;
+	}
+}
+
+// The file as its own tab got it, if the browser kept it: read without a
+// request leaving the browser. Null when there is no such copy.
+async function openSavedPdfCopy(baseOptions: Record<string, any>) {
+	const saved: any = await chrome.runtime.sendMessage({ type: "pdf-viewer:load-authorized-source", url: baseOptions.url, savedCopyOnly: true });
+	if (!saved?.ok || !saved.dataBase64) return null;
+	const { url: _url, ...optionsWithoutUrl } = baseOptions;
+	return await getPdfDocumentWithTimeout({ ...optionsWithoutUrl, data: decodeBase64PdfBytes(String(saved.dataBase64)) }, PDF_LOAD_TIMEOUT_MS);
+}
+
+// The browser says at once that it has no copy. When the tab is still loading
+// the PDF itself, it waits 20 s for that load first, and only then says no.
+async function savedPdfCopyOnceLoaded(baseOptions: Record<string, any>, stillWanted: () => boolean) {
+	const until = Date.now() + PDF_TAB_LOAD_WAIT_MS;
+	while (true) {
+		const askedAt = Date.now();
+		const copy = await openSavedPdfCopy(baseOptions).catch(() => null);
+		if (copy || Date.now() - askedAt < 10000 || Date.now() > until || !stillWanted()) return copy;
+	}
+}
+
+async function downloadPdfOrOpenSavedCopy(baseOptions: Record<string, any>) {
+	if (!isHttpsUrl(baseOptions.url)) return await getPdfDocumentWithTimeout(baseOptions, PDF_LOAD_TIMEOUT_MS);
+	let over = false;
+	let savedCopyTimer: number | null = null;
+	const savedCopy = new Promise((resolve) => {
+		savedCopyTimer = window.setTimeout(async () => {
+			const copy = await savedPdfCopyOnceLoaded(baseOptions, () => !over);
+			if (copy && over) void copy.destroy();
+			else if (copy) resolve(copy);
+		}, SAVED_PDF_COPY_AFTER_MS);
+	});
+	const keepPermission = window.setInterval(() => {
+		void Promise.resolve(chrome.runtime.sendMessage({ type: "pdf-viewer:authorize-credentialed-source", url: baseOptions.url, stillDownloading: true })).catch(() => {});
+	}, KEEP_PDF_PERMISSION_EVERY_MS);
+	try {
+		return await getPdfDocumentWithTimeout(baseOptions, PDF_LOAD_TIMEOUT_MS, savedCopy);
+	} finally {
+		over = true;
+		if (savedCopyTimer !== null) window.clearTimeout(savedCopyTimer);
+		window.clearInterval(keepPermission);
 	}
 }
 
@@ -3745,7 +3866,7 @@ async function loadPdfDocumentFromUrl(value: string) {
 		}
 	}
 	try {
-		return await getPdfDocumentWithTimeout(baseOptions, PDF_LOAD_TIMEOUT_MS);
+		return await downloadPdfOrOpenSavedCopy(baseOptions);
 	} catch (initialError) {
 		if (!isHttpsUrl(value)) throw initialError;
 		let authorized = false;
@@ -4084,9 +4205,28 @@ function ensurePageRendered(pageNumber: number, sequence = renderSequence, optio
 		}
 	})().finally(() => {
 		if (pageRenderPromises.get(pageNumber) === promise) pageRenderPromises.delete(pageNumber);
+		scheduleIdleCleanup();
 	});
 	pageRenderPromises.set(pageNumber, promise);
 	return promise;
+}
+
+// PDF.js keeps what it drew the pages from (decoded pictures, fonts, the canvas
+// it measures text with) until it is told to let go. Its own viewer does that
+// when nothing has been drawn for 30 seconds, and so does this one.
+let idleCleanupTimer: number | null = null;
+
+function scheduleIdleCleanup() {
+	if (idleCleanupTimer !== null) window.clearTimeout(idleCleanupTimer);
+	idleCleanupTimer = window.setTimeout(() => {
+		idleCleanupTimer = null;
+		if (pageRenderPromises.size || pageTextReads.size || textFillSequence !== null || activeToolkitCommands > 0) {
+			scheduleIdleCleanup();
+			return;
+		}
+		// Refused if a page began to draw meanwhile. That page then sets the next one.
+		void Promise.resolve(pdfDocument?.cleanup()).catch(() => {});
+	}, IDLE_CLEANUP_DELAY_MS);
 }
 
 function currentReadingPageNumber() {
@@ -4105,18 +4245,41 @@ function renderedPageImages() {
 	return images;
 }
 
+// Smaller in a tab that has been hidden for a while.
+let pageImageLimit = PAGE_IMAGE_MAX_PAGES;
+
 function pageImagesExceedBudget(pageCount: number, bytes: number) {
-	return pageCount > PAGE_IMAGE_MAX_PAGES || bytes > PAGE_IMAGE_BUDGET_BYTES;
+	return pageCount > pageImageLimit || bytes > PAGE_IMAGE_BUDGET_BYTES;
+}
+
+// A PDF left open behind another tab held its page images for as long as the
+// tab existed. After a while only those around the reading position stay, which
+// are what the reader comes back to; the fill then draws the others again.
+let hiddenTabReleaseTimer: number | null = null;
+
+function limitPageImagesWhileHidden() {
+	if (hiddenTabReleaseTimer !== null) window.clearTimeout(hiddenTabReleaseTimer);
+	hiddenTabReleaseTimer = null;
+	if (document.hidden) {
+		hiddenTabReleaseTimer = window.setTimeout(() => {
+			hiddenTabReleaseTimer = null;
+			pageImageLimit = PAGE_IMAGE_MIN_PAGES;
+			scheduleBackgroundFill();
+		}, HIDDEN_TAB_RELEASE_DELAY_MS);
+	} else if (pageImageLimit !== PAGE_IMAGE_MAX_PAGES) {
+		pageImageLimit = PAGE_IMAGE_MAX_PAGES;
+		scheduleBackgroundFill();
+	}
 }
 
 // A page keeps its image while it is on screen or beside the reading position,
-// while it holds a mark or a note, while it renders, and for a moment after
-// it rendered.
-function canReleasePageImage(image: { pageElement: HTMLElement; pageNumber: number; distance: number }) {
+// while it holds a mark or a note, while it renders, and, unless a page in view
+// needs its place, for a moment after it rendered.
+function canReleasePageImage(image: { pageElement: HTMLElement; pageNumber: number; distance: number }, evenIfJustRendered = false) {
 	const { pageElement, pageNumber, distance } = image;
 	if (!pageNumber || distance <= 2) return false;
 	if (pageRenderPromises.has(pageNumber)) return false;
-	if (Date.now() - (pageRenderedAt.get(pageNumber) || 0) < PAGE_IMAGE_RELEASE_GRACE_MS) return false;
+	if (!evenIfJustRendered && Date.now() - (pageRenderedAt.get(pageNumber) || 0) < PAGE_IMAGE_RELEASE_GRACE_MS) return false;
 	if (pageElement.querySelector("[data-onhand-annotation-id], [data-onhand-note-for]")) return false;
 	return !visibleEnough(pageElement.getBoundingClientRect());
 }
@@ -4133,6 +4296,9 @@ function releasePageImage(pageElement: HTMLElement, pageNumber: number) {
 	pageElement.querySelector(".canvasWrapper")?.remove();
 	pageElement.setAttribute("data-onhand-pdf-pending", "true");
 	pageElement.setAttribute("data-onhand-pdf-raster-scale", "0");
+	// Its text stays laid out too (see pdf-viewer.html): pages come and go while
+	// the reader scrolls, and laying them out each time slowed that down.
+	pageElement.setAttribute("data-onhand-pdf-text-laid-out", "true");
 	pageRenderedAt.delete(pageNumber);
 	// PDF.js keeps a rendered page's fonts and images until it is told to drop them.
 	void Promise.resolve(pdfDocument?.getPage(pageNumber))
@@ -4142,7 +4308,7 @@ function releasePageImage(pageElement: HTMLElement, pageNumber: number) {
 
 // Releases the images farthest from the reading position until the rendered
 // pages fit the budget again.
-function trimPageImages() {
+function trimPageImages(evenIfJustRendered = false) {
 	const images = renderedPageImages();
 	let pageCount = images.length;
 	let bytes = images.reduce((total, image) => total + image.bytes, 0);
@@ -4150,7 +4316,7 @@ function trimPageImages() {
 	let released = 0;
 	for (const image of images.sort((left, right) => right.distance - left.distance)) {
 		if (pageCount <= PAGE_IMAGE_MIN_PAGES || !pageImagesExceedBudget(pageCount, bytes)) break;
-		if (!canReleasePageImage(image)) continue;
+		if (!canReleasePageImage(image, evenIfJustRendered)) continue;
 		releasePageImage(image.pageElement, image.pageNumber);
 		pageCount -= 1;
 		bytes -= image.bytes;
@@ -4161,13 +4327,13 @@ function trimPageImages() {
 
 // The background fill renders a page when its image fits the budget, or when
 // a page farther from the reading position can give its place up.
-function backgroundFillHasRoomFor(pageNumber: number) {
+function backgroundFillHasRoomFor(pageNumber: number, evenIfJustRendered = false) {
 	const images = renderedPageImages();
 	const bytes = images.reduce((total, image) => total + image.bytes, 0);
 	const typicalBytes = images.length ? bytes / images.length : 0;
 	if (!pageImagesExceedBudget(images.length + 1, bytes + typicalBytes)) return true;
 	const distance = Math.abs(pageNumber - currentReadingPageNumber());
-	return images.some((image) => image.distance > distance && canReleasePageImage(image));
+	return images.some((image) => image.distance > distance && canReleasePageImage(image, evenIfJustRendered));
 }
 
 function backgroundFillRunning(sequence = renderSequence) {
@@ -4195,6 +4361,11 @@ function countPendingPages() {
 	return getPdfPages().filter((pageElement) => isPendingPage(pageElement)).length;
 }
 
+// The pages the fill has drawn since the reader last scrolled or zoomed. Pages of
+// different sizes can push each other out: a large sheet takes the places of
+// small pages, which then take them back. No page is drawn twice, so that ends.
+const filledPages = new Set<number>();
+
 // Renders the pending pages nearest the reading position, nearest first, while
 // their images fit the budget; once it is full, a nearer page takes the place
 // of the farthest one. Runs after the document opens and again when the
@@ -4208,7 +4379,13 @@ async function renderRemainingPages(sequence: number, options: { quiet?: boolean
 			if (sequence !== renderSequence) return;
 			trimPageImages();
 			const pageNumber = nextPendingPageNumber();
-			if (!pageNumber || !backgroundFillHasRoomFor(pageNumber)) break;
+			if (!pageNumber || filledPages.has(pageNumber)) break;
+			if (!backgroundFillHasRoomFor(pageNumber)) {
+				// If only pages that were just rendered are in the way, go on when they may go.
+				if (backgroundFillTimer === null && backgroundFillHasRoomFor(pageNumber, true)) scheduleBackgroundFill(PAGE_IMAGE_RELEASE_GRACE_MS);
+				break;
+			}
+			filledPages.add(pageNumber);
 			await ensurePageRendered(pageNumber, sequence);
 			if (sequence !== renderSequence) return;
 			if (options.quiet) continue;
@@ -4234,15 +4411,16 @@ async function renderRemainingPages(sequence: number, options: { quiet?: boolean
 	if (countPendingPages()) void fillPendingPageText(sequence);
 }
 
-function scheduleBackgroundFill() {
+function scheduleBackgroundFill(delay = BACKGROUND_FILL_DELAY_MS) {
 	if (!pdfDocument) return;
+	if (delay !== PAGE_IMAGE_RELEASE_GRACE_MS) filledPages.clear();
 	if (backgroundFillTimer !== null) window.clearTimeout(backgroundFillTimer);
 	const sequence = renderSequence;
 	backgroundFillTimer = window.setTimeout(() => {
 		backgroundFillTimer = null;
 		if (sequence !== renderSequence || hasTransientZoom()) return;
 		void renderRemainingPages(sequence, { quiet: true });
-	}, BACKGROUND_FILL_DELAY_MS);
+	}, delay);
 }
 
 // Resolves once no tool command is running and none has just ended (at most a
@@ -4345,6 +4523,7 @@ async function renderDocument(options: { preserveView?: boolean } = {}) {
 	viewer.replaceChildren();
 	pageRenderPromises.clear();
 	pageRenderedAt.clear();
+	filledPages.clear();
 	pageCountElement.textContent = `/ ${pdfDocument.numPages}`;
 	pageInput.max = String(pdfDocument.numPages);
 	setStatus(`Preparing ${pdfDocument.numPages} pages...`);
@@ -4401,11 +4580,21 @@ function layOutTextInView() {
 }
 
 async function renderSharpPagesNearViewport(sequence = renderSequence, expectedZoomRevision = zoomRevision) {
-	const nearPages = pagesNearViewport();
-	for (const pageElement of nearPages) {
+	const nearPages = pagesNearViewport(Infinity);
+	let filledBlankPage = false;
+	for (const [index, pageElement] of nearPages.entries()) {
 		if (sequence !== renderSequence || expectedZoomRevision !== zoomRevision) return;
 		const pageNumber = getPageNumber(pageElement);
 		if (!pageNumber) continue;
+		const isBlank = isPendingPage(pageElement) && visibleEnough(pageElement.getBoundingClientRect());
+		filledBlankPage ||= isBlank;
+		// Only the two nearest are made sharper. The others in view are drawn if
+		// they are blank, also when the image budget is spent: after a zoom out it
+		// can be, on the large images from before, and they stayed blank.
+		if (index >= 2) {
+			if (isBlank) await ensurePageRendered(pageNumber, sequence);
+			continue;
+		}
 		await ensurePageRendered(pageNumber, sequence, { sharpen: true });
 		// A page that was already rendering when zoom began is allowed to
 		// finish at its old scale. Upgrade it once more at the latest scale
@@ -4415,6 +4604,9 @@ async function renderSharpPagesNearViewport(sequence = renderSequence, expectedZ
 			await ensurePageRendered(pageNumber, sequence, { sharpen: true });
 		}
 	}
+	// They take the place of the images farthest away. A running command may be
+	// about to use one it just had rendered.
+	if (filledBlankPage && trimPageImages(activeToolkitCommands === 0)) scheduleBackgroundFill();
 }
 
 function settleZoomRender(sequence: number, expectedZoomRevision: number) {
@@ -4883,6 +5075,8 @@ window.addEventListener(
 	{ passive: true },
 );
 window.addEventListener("resize", scheduleResizeRender, { passive: true });
+// A larger window can bring pages into view that have no image.
+window.addEventListener("resize", scheduleViewportRender, { passive: true });
 // Width changes can open or close the space beside the page that margin notes use.
 let notePositionFrame = 0;
 window.addEventListener(
@@ -4898,6 +5092,8 @@ window.addEventListener(
 );
 
 installHiddenTabAnimationFrames();
+document.addEventListener("visibilitychange", limitPageImagesWhileHidden);
+limitPageImagesWhileHidden();
 loadPdf().catch((error) => {
 	showError(error?.message || String(error));
 });
