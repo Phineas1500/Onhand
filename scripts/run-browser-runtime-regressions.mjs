@@ -9690,6 +9690,22 @@ async function assertRestoreMarksTextThatComesLater() {
 	});
 	assert.deepEqual([restoredPages[0].restoredAnnotations, restoredPages[0].snapshotFallback], [1, null], "text that comes while the page is waited for is marked");
 	assert.equal(page.went.filter((place) => place === 4800).length, 1);
+	// Not in the turn of the first one: the next may be there, only changed.
+	const next = await restoreOntoPage({
+		quotes: [HERONS, `Nobody has painted the harbour office. ${SWALLOWS}`],
+		holds: (text, page) => text === SWALLOWS && Boolean((page.foundAt ??= Date.now())),
+		answer: (name) => (name === "page_text_mark" ? textMark("same") : undefined),
+	});
+	assert.equal(next.restoredPages[0].restoredAnnotations, 1);
+	assert.ok(next.page.foundAt - next.page.restoredAt < 7 * 780, `a changed passage does not wait for the missing one before it (${next.page.foundAt - next.page.restoredAt} ms)`);
+	// Text that comes for the first one when all have had their turn.
+	const firstLate = await restoreOntoPage({
+		quotes: [HERONS, SWALLOWS],
+		height: 1500,
+		holds: (text, page) => text === HERONS && page.late,
+		answer: (name, _args, page) => (name === "page_text_mark" ? textMark((page.late ||= Date.now() - page.restoredAt > 4500)) : undefined),
+	});
+	assert.deepEqual([firstLate.restoredPages[0].restoredAnnotations, firstLate.restoredPages[0].failedCount, firstLate.restoredPages[0].snapshotFallback], [1, 2, null], "all of them are tried again");
 	const short = await restoreOntoPage({ quotes: [HERONS], height: 1500, holds: () => false, answer: (name) => (name === "page_text_mark" ? textMark("sign in") : undefined) });
 	assert.ok(short.restoredPages[0].failedCount && short.page.restoredIn < 7 * 780 + 2500, `but a short page not as long as a long one (${short.page.restoredIn} ms)`);
 }

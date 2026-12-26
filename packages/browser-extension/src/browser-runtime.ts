@@ -20007,58 +20007,65 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			const restoredTargets: any[] = [];
 			const annotationResults: any[] = [];
 			const seen = pages && pageTextSeen(pages, tabId);
-			const lateText = { since: Date.now(), marks: Math.min(3, annotations.length) };
-			const markSavedPassage = savedPassageMarker(tabId, annotations, { readerSince, seen, stayWhereFound: true, lateText });
-			for (const annotation of annotations) {
-				const text = String(annotation?.matchedText || "").trim();
-				if (!text) continue;
-				try {
-					const highlighted = await markSavedPassage(annotation);
-				restoredAnnotations += 1;
-				// "context" is the anchored-recovery fallback on both surfaces: the
-				// saved text drifted and the highlight was re-anchored from its
-				// stored surrounding context rather than matched verbatim.
-				const restoredFallback = String(highlighted?.annotation?.fallback || "");
-				const recovered = restoredFallback === "context";
-				if (recovered) recoveredAnnotations += 1;
-				annotationResults.push({
-					annotationId: String(annotation?.annotationId || ""),
-					matchedText: truncate(text, 200),
-					status: recovered ? "recovered" : "restored",
-					...(restoredFallback ? { fallback: restoredFallback } : {}),
-				});
-				const noteText = String(annotation?.note?.text || "").trim();
-				const annotationId = highlighted?.annotation?.annotationId;
-				restoredTargets.push({
-					annotationId: String(annotation?.annotationId || ""),
-					matchedText: text,
-					noteText,
-					title: artifact.page?.title || artifact.tab?.title || tab?.title || "",
-					url: artifact.page?.url || artifact.tab?.url || tab?.url || "",
-					pdfAnchor: annotation?.pdfAnchor || highlighted?.annotation?.pdfAnchor || null,
-					restoredAnnotation: highlighted?.annotation || null,
-				});
-				if (noteText && annotationId) {
-					await host.runCommand("show_note", {
-						tabId,
-						annotationId,
-						note: noteText,
-						label: annotation?.note?.label || "Onhand",
-						scrollIntoView: false,
-					});
-					restoredNotes += 1;
-				}
-			} catch (error: any) {
-					host.log?.("artifact restore highlight failed", artifactEffectiveUrl(artifact), String(text).slice(0, 60), error?.message || String(error));
-					failures.push(error?.message || String(error));
+			const triedSince = Date.now();
+			const failuresBefore = failures.length;
+			// Once every passage has had its turn and none is there, the page may
+			// still bring its text. Then all of them are tried again.
+			do {
+				failures.length = failuresBefore;
+				annotationResults.length = 0;
+				const markSavedPassage = savedPassageMarker(tabId, annotations, { readerSince, seen, stayWhereFound: true });
+				for (const annotation of annotations) {
+					const text = String(annotation?.matchedText || "").trim();
+					if (!text) continue;
+					try {
+						const highlighted = await markSavedPassage(annotation);
+					restoredAnnotations += 1;
+					// "context" is the anchored-recovery fallback on both surfaces: the
+					// saved text drifted and the highlight was re-anchored from its
+					// stored surrounding context rather than matched verbatim.
+					const restoredFallback = String(highlighted?.annotation?.fallback || "");
+					const recovered = restoredFallback === "context";
+					if (recovered) recoveredAnnotations += 1;
 					annotationResults.push({
 						annotationId: String(annotation?.annotationId || ""),
 						matchedText: truncate(text, 200),
-						status: "failed",
-						error: error?.message || String(error),
+						status: recovered ? "recovered" : "restored",
+						...(restoredFallback ? { fallback: restoredFallback } : {}),
 					});
+					const noteText = String(annotation?.note?.text || "").trim();
+					const annotationId = highlighted?.annotation?.annotationId;
+					restoredTargets.push({
+						annotationId: String(annotation?.annotationId || ""),
+						matchedText: text,
+						noteText,
+						title: artifact.page?.title || artifact.tab?.title || tab?.title || "",
+						url: artifact.page?.url || artifact.tab?.url || tab?.url || "",
+						pdfAnchor: annotation?.pdfAnchor || highlighted?.annotation?.pdfAnchor || null,
+						restoredAnnotation: highlighted?.annotation || null,
+					});
+					if (noteText && annotationId) {
+						await host.runCommand("show_note", {
+							tabId,
+							annotationId,
+							note: noteText,
+							label: annotation?.note?.label || "Onhand",
+							scrollIntoView: false,
+						});
+						restoredNotes += 1;
+					}
+				} catch (error: any) {
+						host.log?.("artifact restore highlight failed", artifactEffectiveUrl(artifact), String(text).slice(0, 60), error?.message || String(error));
+						failures.push(error?.message || String(error));
+						annotationResults.push({
+							annotationId: String(annotation?.annotationId || ""),
+							matchedText: truncate(text, 200),
+							status: "failed",
+							error: error?.message || String(error),
+						});
+					}
 				}
-			}
+			} while (!restoredAnnotations && seen?.still && (await moreTextCame(tabId, seen, triedSince + Math.min(3, annotations.length) * seen.places * REPLAY_LATE_PLACE_MS)));
 			if (annotations.length > 0 && (typeof artifact.page?.scrollY === "number" || typeof artifact.page?.scrollX === "number" || artifact.page?.scrollContainer) && !(await readerUsedPage(tabId, readerSince))) {
 				await restoreReplayScrollPosition(tabId, artifact.page?.scrollX, artifact.page?.scrollY, artifact.page?.scrollContainer, pdfScroll).catch((error) => {
 					host.log?.("artifact scroll restore failed", error);
@@ -20479,7 +20486,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	}
 
 	// Waits for a page to bring more text, without moving it.
-	async function moreTextCame(tabId: number, seen: PageTextSeen, until = 0) {
+	async function moreTextCame(tabId: number, seen: PageTextSeen, until: number) {
 		while (seen.mark && !seen.marked && Date.now() < until) {
 			await new Promise((resolve) => setTimeout(resolve, REPLAY_LATE_TEXT_EVERY_MS));
 			if ((await pageTextChanged(tabId, seen)) || seen.unsure) return true;
@@ -20853,10 +20860,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				if (visibleAttempt.result) return visibleAttempt.result;
 				lastError = preferredHighlightMissError(lastError, visibleAttempt.lastError);
 			}
-			const scan = () => scanPageForReplayHighlight(tabId, candidates, { ...options, fallbackText: options.wholeOnly ? "" : text });
-			let scannedAttempt = await scan();
-			const until = options.lateText ? options.lateText.since + options.lateText.marks * options.seen?.places * REPLAY_LATE_PLACE_MS : 0;
-			while (!scannedAttempt.result && options.seen?.still && (await moreTextCame(tabId, options.seen, until))) scannedAttempt = await scan();
+			const scannedAttempt = await scanPageForReplayHighlight(tabId, candidates, { ...options, fallbackText: options.wholeOnly ? "" : text });
 			if (scannedAttempt.result) return scannedAttempt.result;
 			lastError = preferredHighlightMissError(lastError, scannedAttempt.lastError);
 			const missingSourceError = await replayMissingSourceError(tabId, text);

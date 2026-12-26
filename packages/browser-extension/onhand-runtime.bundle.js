@@ -103541,55 +103541,60 @@ ${notice}` : text;
     const restoredTargets = [];
     const annotationResults = [];
     const seen = pages && pageTextSeen(pages, tabId);
-    const lateText = { since: Date.now(), marks: Math.min(3, annotations.length) };
-    const markSavedPassage = savedPassageMarker(tabId, annotations, { readerSince, seen, stayWhereFound: true, lateText });
-    for (const annotation of annotations) {
-      const text = String(annotation?.matchedText || "").trim();
-      if (!text) continue;
-      try {
-        const highlighted = await markSavedPassage(annotation);
-        restoredAnnotations += 1;
-        const restoredFallback = String(highlighted?.annotation?.fallback || "");
-        const recovered = restoredFallback === "context";
-        if (recovered) recoveredAnnotations += 1;
-        annotationResults.push({
-          annotationId: String(annotation?.annotationId || ""),
-          matchedText: truncate2(text, 200),
-          status: recovered ? "recovered" : "restored",
-          ...restoredFallback ? { fallback: restoredFallback } : {}
-        });
-        const noteText = String(annotation?.note?.text || "").trim();
-        const annotationId = highlighted?.annotation?.annotationId;
-        restoredTargets.push({
-          annotationId: String(annotation?.annotationId || ""),
-          matchedText: text,
-          noteText,
-          title: artifact.page?.title || artifact.tab?.title || tab?.title || "",
-          url: artifact.page?.url || artifact.tab?.url || tab?.url || "",
-          pdfAnchor: annotation?.pdfAnchor || highlighted?.annotation?.pdfAnchor || null,
-          restoredAnnotation: highlighted?.annotation || null
-        });
-        if (noteText && annotationId) {
-          await host.runCommand("show_note", {
-            tabId,
-            annotationId,
-            note: noteText,
-            label: annotation?.note?.label || "Onhand",
-            scrollIntoView: false
+    const triedSince = Date.now();
+    const failuresBefore = failures.length;
+    do {
+      failures.length = failuresBefore;
+      annotationResults.length = 0;
+      const markSavedPassage = savedPassageMarker(tabId, annotations, { readerSince, seen, stayWhereFound: true });
+      for (const annotation of annotations) {
+        const text = String(annotation?.matchedText || "").trim();
+        if (!text) continue;
+        try {
+          const highlighted = await markSavedPassage(annotation);
+          restoredAnnotations += 1;
+          const restoredFallback = String(highlighted?.annotation?.fallback || "");
+          const recovered = restoredFallback === "context";
+          if (recovered) recoveredAnnotations += 1;
+          annotationResults.push({
+            annotationId: String(annotation?.annotationId || ""),
+            matchedText: truncate2(text, 200),
+            status: recovered ? "recovered" : "restored",
+            ...restoredFallback ? { fallback: restoredFallback } : {}
           });
-          restoredNotes += 1;
+          const noteText = String(annotation?.note?.text || "").trim();
+          const annotationId = highlighted?.annotation?.annotationId;
+          restoredTargets.push({
+            annotationId: String(annotation?.annotationId || ""),
+            matchedText: text,
+            noteText,
+            title: artifact.page?.title || artifact.tab?.title || tab?.title || "",
+            url: artifact.page?.url || artifact.tab?.url || tab?.url || "",
+            pdfAnchor: annotation?.pdfAnchor || highlighted?.annotation?.pdfAnchor || null,
+            restoredAnnotation: highlighted?.annotation || null
+          });
+          if (noteText && annotationId) {
+            await host.runCommand("show_note", {
+              tabId,
+              annotationId,
+              note: noteText,
+              label: annotation?.note?.label || "Onhand",
+              scrollIntoView: false
+            });
+            restoredNotes += 1;
+          }
+        } catch (error2) {
+          host.log?.("artifact restore highlight failed", artifactEffectiveUrl(artifact), String(text).slice(0, 60), error2?.message || String(error2));
+          failures.push(error2?.message || String(error2));
+          annotationResults.push({
+            annotationId: String(annotation?.annotationId || ""),
+            matchedText: truncate2(text, 200),
+            status: "failed",
+            error: error2?.message || String(error2)
+          });
         }
-      } catch (error2) {
-        host.log?.("artifact restore highlight failed", artifactEffectiveUrl(artifact), String(text).slice(0, 60), error2?.message || String(error2));
-        failures.push(error2?.message || String(error2));
-        annotationResults.push({
-          annotationId: String(annotation?.annotationId || ""),
-          matchedText: truncate2(text, 200),
-          status: "failed",
-          error: error2?.message || String(error2)
-        });
       }
-    }
+    } while (!restoredAnnotations && seen?.still && await moreTextCame(tabId, seen, triedSince + Math.min(3, annotations.length) * seen.places * REPLAY_LATE_PLACE_MS));
     if (annotations.length > 0 && (typeof artifact.page?.scrollY === "number" || typeof artifact.page?.scrollX === "number" || artifact.page?.scrollContainer) && !await readerUsedPage(tabId, readerSince)) {
       await restoreReplayScrollPosition(tabId, artifact.page?.scrollX, artifact.page?.scrollY, artifact.page?.scrollContainer, pdfScroll).catch((error2) => {
         host.log?.("artifact scroll restore failed", error2);
@@ -103956,7 +103961,7 @@ ${notice}` : text;
     seen.mark = now?.mark || "";
     return changed;
   }
-  async function moreTextCame(tabId, seen, until = 0) {
+  async function moreTextCame(tabId, seen, until) {
     while (seen.mark && !seen.marked && Date.now() < until) {
       await new Promise((resolve) => setTimeout(resolve, REPLAY_LATE_TEXT_EVERY_MS));
       if (await pageTextChanged(tabId, seen) || seen.unsure) return true;
@@ -104290,10 +104295,7 @@ ${notice}` : text;
         if (visibleAttempt.result) return visibleAttempt.result;
         lastError = preferredHighlightMissError(lastError, visibleAttempt.lastError);
       }
-      const scan = () => scanPageForReplayHighlight(tabId, candidates, { ...options, fallbackText: options.wholeOnly ? "" : text });
-      let scannedAttempt = await scan();
-      const until = options.lateText ? options.lateText.since + options.lateText.marks * options.seen?.places * REPLAY_LATE_PLACE_MS : 0;
-      while (!scannedAttempt.result && options.seen?.still && await moreTextCame(tabId, options.seen, until)) scannedAttempt = await scan();
+      const scannedAttempt = await scanPageForReplayHighlight(tabId, candidates, { ...options, fallbackText: options.wholeOnly ? "" : text });
       if (scannedAttempt.result) return scannedAttempt.result;
       lastError = preferredHighlightMissError(lastError, scannedAttempt.lastError);
       const missingSourceError = await replayMissingSourceError(tabId, text);
