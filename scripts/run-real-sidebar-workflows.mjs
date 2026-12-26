@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { findBrowser, pickAvailablePort, launchBrowser, openContext } from "./run-real-browser-anchoring.mjs";
 import { createPerformanceState, installPerformanceFixture } from "./run-sidebar-performance.mjs";
@@ -500,7 +500,6 @@ try {
 	process.exitCode = 1;
 } finally {
 	cancelled = true;
-	await mkdir(dirname(join(OUTPUT, "results.json")), { recursive: true });
 	await writeFile(join(OUTPUT, "results.json"), `${JSON.stringify(results, null, 2)}\n`);
 	await stopBrowser().catch((error) => { console.error(error); process.exitCode = 1; });
 	if (server) { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); }

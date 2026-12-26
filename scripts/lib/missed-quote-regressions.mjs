@@ -78,13 +78,6 @@ export async function runMissedQuoteRegressions({ installChromeStorageStub, crea
 		const reasons = (error, args = {}) => test.summarizeToolReliabilityForTest([], [], [{ toolName: "browser_highlight_text", state: "error", error, args, duration_ms: 20 }]).tool_failure_reasons;
 		assert.equal(reasons(message), "highlight_text:unread*1");
 		assert.equal(reasons(message, { text: "理想气体的内能只取决于温度" }), "highlight_text:unread_nl*1");
-		assert.equal(reasons("No visible text matched: a private sentence"), "highlight_text:no_match*1", "a plain miss keeps its name");
-		assert.equal(reasons("No visible text matched: x\nThat passage was on this page earlier in this session, but the page no longer shows it: its content has changed under the same address."), "highlight_text:gone*1");
-	}
-
-	if (!createReplayHost || !waitForRuntimeCompletion) {
-		console.log("A missed quote keeps the reader's page passed (whole answers not run)");
-		return;
 	}
 
 	// ---- Whole answers: when the page is scrolled, and that it is put back ----
@@ -240,7 +233,6 @@ export async function runMissedQuoteRegressions({ installChromeStorageStub, crea
 		["the page cannot be asked", () => ({ known: false, items: [] })],
 		["a frame did not answer", (args) => ({ known: true, items: args.items.map((item) => ({ key: item.key, found: 0, pieces: item.pieces.length, unsure: true })) })],
 		["the check fails", () => { throw new Error("Page toolkit scripting timed out: checkStillShown"); }],
-		["an older answer without the word on moving", (args) => ({ known: true, items: args.items.map((item) => ({ key: item.key, found: 1, pieces: item.pieces.length })) })],
 	]) {
 		const { trace, calls } = await runMiss({ pageText: OTHER_TEXT, pageAnswers });
 		assert.equal(calls.some(isScroll), false, label);

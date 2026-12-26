@@ -68,14 +68,12 @@ export async function runVoiceTranscriptRegressions({ createOnhandBrowserRuntime
 		const updatedReload = await createOnhandBrowserRuntime(host).getState();
 		assert.equal(updatedReload.turns[0].reply, updatedReply);
 
-		{
-			const turns = Array.from({ length: 7 }, (_, index) => ({ id: `voice-${index}`, userPrompt: `Prompt ${index}\n${userPrompt}`,
-				reply: `Answer ${index} [[cite:${citationId}]]\n${reply}`, pending: false, error: false }));
-			const context = buildRecentConversationContext({ turns });
-			assert.doesNotMatch(context, /Prompt [012]\b|\[\[cite:|TRANSCRIPT_END/);
-			for (const index of [3, 4, 5, 6]) assert.match(context, new RegExp(`Prompt ${index}\\b`));
-			assert.ok(context.length < 4_000, "long permanent transcripts must not enlarge the four-turn model context");
-		}
+		const turns = Array.from({ length: 7 }, (_, index) => ({ id: `voice-${index}`, userPrompt: `Prompt ${index}\n${userPrompt}`,
+			reply: `Answer ${index} [[cite:${citationId}]]\n${reply}`, pending: false, error: false }));
+		const context = buildRecentConversationContext({ turns });
+		assert.doesNotMatch(context, /Prompt [012]\b|\[\[cite:|TRANSCRIPT_END/);
+		for (const index of [3, 4, 5, 6]) assert.match(context, new RegExp(`Prompt ${index}\\b`));
+		assert.ok(context.length < 4_000, "long permanent transcripts must not enlarge the four-turn model context");
 		console.log(`Voice transcript regressions: PASS (${userPrompt.length}-character prompt, ${reply.length}-character reply, exact formatting/citations, durable reload/upsert, bounded model history)`);
 	} finally { globalThis.chrome = previousChrome; }
 }
