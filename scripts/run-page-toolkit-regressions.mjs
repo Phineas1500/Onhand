@@ -7871,9 +7871,9 @@ async function assertPagesStillArrivingCanBeRead() {
 	};
 	const patienceMs = constant("PAGE_ARRIVAL_PATIENCE_MS");
 	const restWaitMs = constant("PAGE_REST_WAIT_MS");
-	const names = ["PAGE_ARRIVAL_PATIENCE_MS", "PAGE_ARRIVAL_POLL_MS", "PAGE_REST_WAIT_MS", "PAGE_TOOLKIT_ANNOTATION_TIMEOUT_MS", "TAB_COMMAND_TIMEOUT_MS"];
+	const names = ["PAGE_ARRIVAL_PATIENCE_MS", "PAGE_ARRIVAL_POLL_MS", "PAGE_REST_WAIT_MS", "PAGE_GROWTH_MAX_AGE_MS", "SCRIPT_EXECUTION_TIMEOUT_MS", "PAGE_TOOLKIT_ANNOTATION_TIMEOUT_MS", "TAB_COMMAND_TIMEOUT_MS"];
 	const declarations = await Promise.all(
-		["delay", "readArrivalInPage", "pageArrival", "pageArrived", "injectionTiming", "findInjectionTiming", "waitForRestOfPage", "executeScriptInTab", "executeScriptInTabMainWorld", "executeScriptInFramesWithFallback", "injectPageToolkitFactoryFile", "ensurePageToolkitFactoryFileInFrames"].map(loadBackgroundFunction),
+		["delay", "readArrivalInPage", "pageArrival", "pageArrived", "injectionTiming", "findInjectionTiming", "waitForRestOfPage", "readWhilePageGrows", "executeScriptInTab", "executeScriptInTabMainWorld", "executeScriptInFramesWithFallback", "injectPageToolkitFactoryFile", "ensurePageToolkitFactoryFileInFrames"].map(loadBackgroundFunction),
 	);
 	const sentence = "Tide pools are small bodies of seawater left behind on rocky shores when the tide goes out. ";
 	const article = `<p>${sentence.repeat(4)}</p>`;
@@ -7884,7 +7884,7 @@ async function assertPagesStillArrivingCanBeRead() {
 		const document = window.document;
 		const startedAt = performance.now() - age;
 		const tab = { status };
-		const page = { arrived: false, left: false, readyState, waiting: [], document };
+		const page = { arrived: false, left: false, readyState, waiting: [], document, answers: Infinity };
 		Object.defineProperty(document, "readyState", { get: () => page.readyState });
 		const pageClock = {
 			now: () => performance.now() - startedAt + 300,
@@ -7912,8 +7912,8 @@ async function assertPagesStillArrivingCanBeRead() {
 				executeScript: async (injection) => {
 					if (refused) throw new Error("Cannot access contents of url");
 					const probe = injection.func?.name === "readArrivalInPage";
-					if (probe) seen.probes += 1;
-					else if (injection.func?.name !== "func") seen.scripts.push(injection.injectImmediately === true ? "at once" : "held back");
+					if (probe && ++seen.probes > page.answers) await new Promise(() => {});
+					else if (!probe && injection.func?.name !== "func") seen.scripts.push(injection.injectImmediately === true ? "at once" : "held back");
 					if (!injection.injectImmediately && !page.arrived) {
 						seen.held += 1;
 						// An error in the end: a test left waiting for good would pass unseen.
@@ -7929,7 +7929,7 @@ async function assertPagesStillArrivingCanBeRead() {
 		};
 		const api = new Function(
 			"chrome", "performance", "document", "NodeFilter", "isRestrictedScriptingError", "getInjectableFrameIds",
-			`${names.map((name) => `const ${name} = ${constant(name)};`).join("\n")}\nconst arrivedTabs = new Set();\nconst injectionTimings = new Map();\n${declarations.join("\n")}\nreturn { arrivedTabs, injectionTiming, waitForRestOfPage, readArrivalInPage, executeScriptInTab, executeScriptInTabMainWorld, executeScriptInFramesWithFallback, injectPageToolkitFactoryFile, ensurePageToolkitFactoryFileInFrames };`,
+			`${names.map((name) => `const ${name} = ${constant(name)};`).join("\n")}\nconst arrivedTabs = new Set();\nconst injectionTimings = new Map();\n${declarations.join("\n")}\nreturn { arrivedTabs, injectionTiming, waitForRestOfPage, readWhilePageGrows, readArrivalInPage, executeScriptInTab, executeScriptInTabMainWorld, executeScriptInFramesWithFallback, injectPageToolkitFactoryFile, ensurePageToolkitFactoryFileInFrames };`,
 		)(chrome, pageClock, document, window.NodeFilter, () => false, async () => [0]);
 		return { ...api, page, tab, seen };
 	};
@@ -8003,6 +8003,50 @@ async function assertPagesStillArrivingCanBeRead() {
 	assert.deepEqual(await took(() => makeTab({ age: 3000, finishesAt: 12000 }).waitForRestOfPage(7, true)), { value: true, ms: 9000 }, "an earlier mark is still put back when the page has come");
 	assert.deepEqual(await took(() => makeTab({ age: 5000, status: "complete" }).waitForRestOfPage(7)), { value: false, ms: 0 }, "nothing more comes over a broken connection");
 	assert.match(background, /await place\(\)\.catch\(async \(error\) => \{\s*if \(!\/No visible text matched\/i[^\n]*!\(await waitForRestOfPage\(tab\.id, args\.exactOnly\)\)\) throw error;\s*return await place\(\);/);
+
+	// Its first part is not answered from while more of it comes.
+	const maxAgeMs = constant("PAGE_GROWTH_MAX_AGE_MS");
+	const pollMs = constant("PAGE_ARRIVAL_POLL_MS");
+	const readGrowing = async ({ growsUntil = Infinity, enoughChars = Infinity, truncated = false, ...shape }) => {
+		const growing = makeTab(shape);
+		const { document } = growing.page;
+		const growth = setInterval(() => {
+			if (performance.now() - openedAt >= Math.min(growsUntil, shape.finishesAt ?? Infinity)) clearInterval(growth);
+			else document.body.insertAdjacentHTML("beforeend", article);
+		}, 100);
+		const openedAt = performance.now() - shape.age;
+		let reads = 0;
+		shape.during?.(growing);
+		const result = await took(() =>
+			growing.readWhilePageGrows(7, enoughChars, async () => {
+				reads += 1;
+				const text = await growing.executeScriptInTab(7, () => document.body.textContent);
+				return { content: { text, truncated, ...(growing.page.arrived ? {} : { unfinished: true }) } };
+			}),
+		);
+		clearInterval(growth);
+		return { ms: result.ms, reads, unfinished: result.value.content.unfinished === true, whole: result.value.content.text === document.body.textContent, probes: growing.seen.probes };
+	};
+	assert.deepEqual(await readGrowing({ age: 2500, finishesAt: 4300 }), { ms: 1800, reads: 5, unfinished: false, whole: true, probes: 9 }, "read whole as soon as it has come");
+	const long = await readGrowing({ age: 2500, finishesAt: 12000 });
+	assert.deepEqual([long.ms, long.unfinished], [maxAgeMs - 2500, true], "and not waited for longer than this");
+	for (const [why, ms, shape] of [
+		["what does not grow is looked at once", pollMs, { age: 2500, growsUntil: 0 }],
+		["what stops growing is not waited for", 3 * pollMs, { age: 2500, growsUntil: 3500 }],
+		["an old page that never ends", 0, { age: maxAgeMs }],
+		["a connection that broke off", 0, { age: 2500, status: "complete" }],
+		["a read that holds all it may", 0, { age: 2500, truncated: true }],
+		["and one that holds all the model is given", pollMs, { age: 2500, enoughChars: 4 * article.length }],
+		["a page that no longer answers", constant("SCRIPT_EXECUTION_TIMEOUT_MS"), { age: 2500, during: (growing) => (growing.page.answers = 1) }],
+		["the reader has gone to another page", 700, { age: 2500, during: (growing) => setTimeout(growing.page.leave, 700) }],
+	]) {
+		const read = await readGrowing(shape);
+		assert.deepEqual([read.ms, read.unfinished], [ms, true], why);
+	}
+	const finished = await readGrowing({ age: 40, growsUntil: 0, during: (growing) => growing.page.finish() });
+	assert.deepEqual(finished, { ms: 0, reads: 1, unfinished: false, whole: true, probes: 1 }, "a finished page is read as before");
+	assert.match(background, /case "extract_content": \{\s*const tab = await resolveReadTargetTab\(args\);\s*return await readWhilePageGrows\(tab\.id, args\.maxChars \|\| PAGE_READ_MODEL_CHARS, \(\) => withTabCommand\(tab\.id, /);
+	assert.ok((await readSourceFile("packages/browser-extension/src/browser-runtime.ts")).includes(`const READABLE_EXCERPT_MODEL_CHARS = ${constant("PAGE_READ_MODEL_CHARS")};`), "what the model is given of a read, on both sides");
 
 	// What such a page lacks may only be late, so nothing is called gone there.
 	assert.match(background, /if \(await pageArrival\(tab\.id\)\) return unknown;[^;]*const top = await runPageToolkitMethod\(tab\.id, "checkStillShown"/);
