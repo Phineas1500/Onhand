@@ -1208,6 +1208,110 @@ async function assertExpiredChatGPTSignInAsksToSignInAgain() {
 	console.log("An expired ChatGPT sign-in asks to sign in again passed");
 }
 
+// A refresh token works once. Stop, then ask again while the first question's
+// renewal was still on its way sent the token twice; the second was refused as
+// already used, and Onhand signed the reader out (ONH-119).
+async function assertOverlappingQuestionsRenewTheSignInOnce() {
+	const claims = Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acct-test" } })).toString("base64url");
+	const renewed = `h.${claims}.s`;
+	const originalFetch = globalThis.fetch;
+	const originalWebSocket = globalThis.WebSocket;
+	const originalTimeout = AbortSignal.timeout;
+	const tokenRequests = [];
+	let answerRenewal;
+	globalThis.WebSocket = class {
+		constructor() {
+			throw new Error("no network in this test");
+		}
+	};
+	globalThis.fetch = async (url, init = {}) => {
+		if (!String(url).startsWith("https://auth.openai.com/oauth/token")) throw new Error("no network in this test");
+		tokenRequests.push(new URLSearchParams(String(init.body)).get("refresh_token"));
+		if (tokenRequests.length > 1) return Response.json({ error: { code: "refresh_token_reused", message: "Your refresh token has already been used." } }, { status: 401 });
+		return await new Promise((resolve) => {
+			answerRenewal = () => resolve(Response.json({ access_token: renewed, refresh_token: "rt-second", expires_in: 3600 }));
+		});
+	};
+	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+	const start = () => {
+		tokenRequests.length = 0;
+		installChromeStorageStub();
+		const settings = globalThis.chrome.storage.local.data.onhandBrowserRuntime.settings;
+		// The intent check asks for the key first, and Stop ends it at once,
+		// while the renewal it started goes on.
+		Object.assign(settings, { authMode: "oauth", aiProvider: "openai-codex", aiModel: "gpt-6-luna", experimentalModelLaneClassifier: true, oauthCredentials: { "openai-codex": { refresh: "rt-first", access: "at-first", expires: 1, accountId: "acct-test" } } });
+		return createOnhandBrowserRuntime(createReplayHost());
+	};
+	// Ends once the intent check has, so a test that stops first does not wait.
+	const ask = (runtime, prompt) => runtime.submitPrompt({ prompt, displayPrompt: prompt, attachments: [] }).catch((error) => error);
+	const askAndStop = async (runtime) => {
+		const asked = ask(runtime, "Summarize this page.");
+		await waitForCondition(() => tokenRequests.length === 1, "the question renews the sign-in");
+		await runtime.stop();
+		await asked;
+		assert.equal((await waitForRuntimeCompletion(runtime)).activeRequestId || null, null, "Stop ends the turn while the renewal goes on");
+	};
+	const savedSignIn = () => globalThis.chrome.storage.local.data.onhandBrowserRuntime.settings.oauthCredentials["openai-codex"];
+	try {
+		const runtime = start();
+		await askAndStop(runtime);
+		const again = ask(runtime, "Summarize this page again.");
+		await new Promise((resolve) => setTimeout(resolve, 150));
+		assert.deepEqual(tokenRequests, ["rt-first"], "the second question waits for the renewal under way");
+		answerRenewal();
+		await waitForCondition(() => savedSignIn()?.refresh === "rt-second", "the renewed sign-in is saved");
+		await runtime.stop().catch(() => {});
+		await again;
+		const state = await waitForRuntimeCompletion(runtime);
+		assert.equal(tokenRequests.length, 1);
+		assert.equal(state.preferences.hasOAuthCredentials, true, "the reader is still signed in");
+		assert.doesNotMatch(state.turns.at(-1).reply, /sign-in expired/i);
+
+		// A renewal that takes longer than the intent check waits: the answer
+		// asks for the key next, with no Stop in between.
+		const slow = start();
+		await ask(slow, "Summarize this page.");
+		await new Promise((resolve) => setTimeout(resolve, 150));
+		assert.deepEqual(tokenRequests, ["rt-first"], "the answer waits for the renewal its intent check started");
+		answerRenewal();
+		await waitForCondition(() => savedSignIn()?.refresh === "rt-second", "the renewed sign-in is saved");
+		await slow.stop().catch(() => {});
+		assert.equal((await waitForRuntimeCompletion(slow)).preferences.hasOAuthCredentials, true);
+
+		// A setting saved while the renewal is on its way is kept, and so is the
+		// renewed sign-in.
+		const other = start();
+		await askAndStop(other);
+		await other.updateSettings({ codexSpeed: "fast" });
+		answerRenewal();
+		await waitForCondition(() => savedSignIn()?.refresh === "rt-second", "the renewed sign-in is saved");
+		assert.equal(globalThis.chrome.storage.local.data.onhandBrowserRuntime.settings.codexSpeed, "fast");
+
+		// Signed out meanwhile: the renewal does not sign the reader in again.
+		const left = start();
+		await askAndStop(left);
+		await left.signOut("openai-codex");
+		answerRenewal();
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		assert.equal(savedSignIn(), undefined);
+		assert.equal((await left.getState()).preferences.hasOAuthCredentials, false);
+
+		// A renewal that gets no reply ends, says so, and keeps the sign-in.
+		const silent = start();
+		AbortSignal.timeout = (ms) => (ms === 30_000 ? AbortSignal.abort(new DOMException("The operation timed out.", "TimeoutError")) : originalTimeout.call(AbortSignal, ms));
+		globalThis.fetch = async (_url, init = {}) => { init.signal?.throwIfAborted(); throw new Error("no network in this test"); };
+		await ask(silent, "Summarize this page.");
+		const ended = await waitForRuntimeCompletion(silent);
+		assert.match(ended.turns.at(-1).reply, /Renewing your ChatGPT sign-in took too long\. Check your connection and ask again\./);
+		assert.equal(ended.preferences.hasOAuthCredentials, true);
+	} finally {
+		AbortSignal.timeout = originalTimeout;
+		globalThis.fetch = originalFetch;
+		globalThis.WebSocket = originalWebSocket;
+	}
+	console.log("Overlapping questions renew the ChatGPT sign-in once passed");
+}
+
 // Spoken page commands Live hands off ("next page", "show me the next
 // highlight", "turn on Learning Mode") run directly instead of as an agent
 // turn. Decisions picks among the actions valid right now; anything else,
@@ -16225,6 +16329,7 @@ async function main() {
 	await assertTurnsUseDecisionsWhenConfident();
 	await assertVoiceCommandsRunDirectly();
 	await assertExpiredChatGPTSignInAsksToSignInAgain();
+	await assertOverlappingQuestionsRenewTheSignInOnce();
 	await assertAssistantStreamingTextBlocksStaySeparated();
 	await assertDestinationNavigationDefaultsToNewTab();
 	await assertFreeTierVisualContextBudgeting();

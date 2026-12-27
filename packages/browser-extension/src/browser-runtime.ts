@@ -15913,6 +15913,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	// a session read into one of two stores would be in memory twice, and the
 	// older of the two, saved last, would undo what was added to the other.
 	let storePromise: Promise<any> | null = null;
+	// Sign-ins being renewed, by the refresh token each one spends.
+	const signInRenewals = new Map<string, Promise<string>>();
 	// Deleted since the background started. A read that began before that must
 	// not bring one back, nor a save by an action that was still running on it.
 	const deletedSessions = new Set<string>();
@@ -19569,6 +19571,37 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		if (settings.authMode !== "oauth") return undefined;
 		const credentials = settings.oauthCredentials?.[provider];
 		if (!credentials) return undefined;
+		// A refresh token works once. A question asked while the last one's
+		// renewal is still on its way (Stop, then ask again) waits for that
+		// renewal: a second one would be refused as already used, which reads
+		// as an expired sign-in.
+		let renewal = signInRenewals.get(credentials.refresh);
+		if (!renewal) {
+			renewal = keyFromSignIn(store, provider, credentials).finally(() => signInRenewals.delete(credentials.refresh));
+			signInRenewals.set(credentials.refresh, renewal);
+		}
+		return await renewal;
+	}
+
+	async function keyFromSignIn(store: any, provider: string, credentials: any) {
+		// Stores what became of the sign-in, unless the reader has signed out or
+		// in again meanwhile. Other settings may have changed too, so it goes
+		// into the settings as they are now.
+		const replaceSignIn = async (next: any) => {
+			const settings = store.settings as RuntimeSettings;
+			if (settings.oauthCredentials?.[provider]?.refresh !== credentials.refresh) return;
+			const oauthCredentials = { ...settings.oauthCredentials };
+			if (next) oauthCredentials[provider] = next;
+			else delete oauthCredentials[provider];
+			settings.oauthCredentials = oauthCredentials;
+			await saveStore(store, {});
+			await publishState({
+				preferences: {
+					runtime: "browser-extension",
+					...buildPublicSettings(settings),
+				},
+			});
+		};
 		let result: Awaited<ReturnType<typeof getBrowserOAuthApiKey>>;
 		try {
 			result = await getBrowserOAuthApiKey(provider, credentials, {
@@ -19577,35 +19610,10 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		} catch (error) {
 			// A dead refresh token can't be retried, so drop it: the sidebar then
 			// shows the sign-in choices again instead of failing every turn.
-			if (error instanceof BrowserOAuthSignInExpiredError) {
-				const nextOAuthCredentials = { ...(settings.oauthCredentials || {}) };
-				delete nextOAuthCredentials[provider];
-				settings.oauthCredentials = nextOAuthCredentials;
-				store.settings = settings;
-				await saveStore(store, {});
-				await publishState({
-					preferences: {
-						runtime: "browser-extension",
-						...buildPublicSettings(settings),
-					},
-				});
-			}
+			if (error instanceof BrowserOAuthSignInExpiredError) await replaceSignIn(null);
 			throw error;
 		}
-		if (JSON.stringify(result.credentials) !== JSON.stringify(credentials)) {
-			settings.oauthCredentials = {
-				...(settings.oauthCredentials || {}),
-				[provider]: result.credentials,
-			};
-			store.settings = settings;
-			await saveStore(store, {});
-			await publishState({
-				preferences: {
-					runtime: "browser-extension",
-					...buildPublicSettings(settings),
-				},
-			});
-		}
+		if (JSON.stringify(result.credentials) !== JSON.stringify(credentials)) await replaceSignIn(result.credentials);
 		return result.apiKey;
 	}
 
@@ -22032,10 +22040,6 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			const store = await loadStore();
 			const nextPartial = partial || {};
 			const wasDiagnosticsEnabled = Boolean(store.settings.diagnosticsEnabled);
-			const nextOAuthCredentials =
-				nextPartial.oauthCredentials && typeof nextPartial.oauthCredentials === "object"
-					? normalizeOAuthCredentials(nextPartial.oauthCredentials)
-					: store.settings.oauthCredentials;
 			const authMode = normalizeAuthMode(nextPartial.authMode ?? store.settings.authMode);
 			const aiProvider = normalizeProviderForAuthMode(
 				String(nextPartial.aiProvider || store.settings.aiProvider || DEFAULT_SETTINGS.aiProvider).trim(),
@@ -22072,7 +22076,12 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 				aiApiKey: typeof nextPartial.aiApiKey === "string" ? nextPartial.aiApiKey.trim() : store.settings.aiApiKey,
 				aiApiKeys: normalizeApiKeys((nextPartial as any).aiApiKeys ?? store.settings.aiApiKeys, typeof nextPartial.aiApiKey === "string" ? nextPartial.aiApiKey : store.settings.aiApiKey),
 				authMode,
-				oauthCredentials: nextOAuthCredentials,
+				// Read here, after the wait above: a sign-in may have been renewed
+				// during it, and the old one no longer works.
+				oauthCredentials:
+					nextPartial.oauthCredentials && typeof nextPartial.oauthCredentials === "object"
+						? normalizeOAuthCredentials(nextPartial.oauthCredentials)
+						: store.settings.oauthCredentials,
 				diagnosticsEnabled: normalizeDiagnosticsEnabled(nextPartial.diagnosticsEnabled ?? store.settings.diagnosticsEnabled, authMode, aiProvider),
 				diagnosticsClientId: typeof nextPartial.diagnosticsClientId === "string" ? nextPartial.diagnosticsClientId : store.settings.diagnosticsClientId,
 				advancedRuntimeInspectionEnabled: RUNTIME_JS_ALLOWED && (nextPartial.advancedRuntimeInspectionEnabled ?? store.settings.advancedRuntimeInspectionEnabled) !== false,
