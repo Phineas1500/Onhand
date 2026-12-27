@@ -88,15 +88,19 @@ function log(...args) {
 	console.log("[onhand-extension]", ...args);
 }
 
-// For a listener that tidies up what commands left in memory about a tab.
-// Firefox starts a sleeping background for every event that a listener of its
-// start-up takes, and without a filter that is every page load in every tab. A
-// background that has just started remembers no tab, so there the first command
-// adds these.
-const addedByFirstCommand = [];
+// For a listener that tidies up what is kept in memory about a tab. Firefox
+// starts a sleeping background for every event that a listener of its start-up
+// takes, and without a filter that is every page load in every tab. A background
+// that has just started remembers no tab, so there these are added before it
+// first does: by the first command, or by the first page asked whether it has
+// loaded (pageArrival), which a change of theme and the PDF viewer also do.
+const tidyListenersToAdd = [];
 function tidyOnTabEvent(event, listener, firefoxFilter) {
-	if (IS_FIREFOX) addedByFirstCommand.push(() => event.addListener(listener, ...(firefoxFilter ? [firefoxFilter] : [])));
+	if (IS_FIREFOX) tidyListenersToAdd.push(() => event.addListener(listener, ...(firefoxFilter ? [firefoxFilter] : [])));
 	else event.addListener(listener);
+}
+function addTidyListeners() {
+	for (const addListener of tidyListenersToAdd.splice(0)) addListener();
 }
 
 function getOnhandBrowserRuntime() {
@@ -4555,6 +4559,7 @@ function readArrivalInPage() {
 
 // Null also for a page that cannot be asked: the real script then reports why.
 async function pageArrival(tabId) {
+	addTidyListeners();
 	if (arrivedTabs.has(tabId)) return null;
 	const results = await chrome.scripting.executeScript({ target: { tabId }, func: readArrivalInPage, injectImmediately: true }).catch(() => null);
 	const arrival = results?.[0]?.result || null;
@@ -17434,7 +17439,7 @@ async function collectNetworkEvents(tabId, options = {}) {
 
 async function handleCommand(name, args = {}) {
 	const commandStartedAt = Date.now();
-	for (const addListener of addedByFirstCommand.splice(0)) addListener();
+	addTidyListeners();
 	try {
 		return await handleCommandInner(name, args);
 	} finally {

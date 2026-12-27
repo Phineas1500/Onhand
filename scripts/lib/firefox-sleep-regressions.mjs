@@ -24,9 +24,15 @@ export async function runFirefoxSleepRegressions() {
 				remove: async (keys) => names(keys).forEach((key) => delete data[key]),
 			};
 		};
+		const tabListeners = () => added.filter(({ event }) => event.startsWith("tabs."));
+		// How many of them there were each time windows were listed or a page was asked something.
+		const listenersAtUse = [];
 		const known = {
 			"storage.local": area(), "storage.session": area(),
-			"tabs.query": async () => tabs, "tabs.get": async (id) => tabs.find((tab) => tab.id === id), "windows.getAll": async () => [],
+			"windows.getAll": async () => (listenersAtUse.push(tabListeners().length), []),
+			// A page that has loaded says so by answering null.
+			"scripting.executeScript": async () => (listenersAtUse.push(tabListeners().length), [{ result: null }]),
+			"tabs.query": async () => tabs, "tabs.get": async (id) => tabs.find((tab) => tab.id === id),
 			"runtime.getURL": (path) => `moz-extension://add-on/${path}`, "runtime.getManifest": () => ({ version: "1.0.0" }),
 		};
 		const api = (path) => new Proxy({}, { get(_, name) {
@@ -53,10 +59,11 @@ export async function runFirefoxSleepRegressions() {
 			"chrome", "globalThis", "navigator", "fetch", "console", "uploadLiveImage", "uploadLiveText", "createPanelPageCapture", "ONHAND_EXTENSION_RUNTIME_REVISION", "createOnhandBrowserRuntime", "searchPdfCorpus",
 			`${source}\nreturn { arrivedTabs, createNoteFrame };`,
 		)(chrome, scope, navigator, fetch, { log() {}, warn() {} }, null, null, () => ({}), "test", (given) => { host = given; return runtime; }, null);
-		const tabListeners = () => added.filter(({ event }) => event.startsWith("tabs."));
 		return {
-			...inside, asked, tabListeners, connector: scope.OnhandConnector, local: known["storage.local"].data, session: known["storage.session"].data,
+			...inside, asked, tabListeners, listenersAtUse, connector: scope.OnhandConnector, local: known["storage.local"].data, session: known["storage.session"].data,
 			command: () => host.runCommand("list_tabs"),
+			settingChanged: (key, newValue) => added.filter(({ event }) => event === "storage.onChanged").forEach(({ args }) => args[0]({ [key]: { newValue } }, "local")),
+			message: (message, sender) => new Promise((resolve) => added.filter(({ event }) => event === "runtime.onMessage").forEach(({ args }) => args[0](message, sender, resolve))),
 			// What the browser tells the listeners of a tab's event, by their filters.
 			tell: (event, tabId, change, url) => tabListeners().filter((entry) => entry.event === event && takes(entry.args[1], change, url)).map(({ args }) => args[0](tabId, change)).length,
 		};
@@ -89,8 +96,10 @@ export async function runFirefoxSleepRegressions() {
 	}
 	assert.equal(firefox.tell("tabs.onRemoved", 5, {}, ""), 0);
 
-	// The first command adds what tidies up after commands, once.
+	// The first command adds what tidies up after commands, once and before it runs.
+	firefox.listenersAtUse.length = 0;
 	await firefox.command();
+	assert.equal(firefox.listenersAtUse[0], 4, "a command's own work comes after the listeners");
 	await firefox.command();
 	assert.deepEqual(firefox.tabListeners().slice(2).map(({ event, args }) => [event, args[1]]), [["tabs.onUpdated", { properties: ["status"] }], ["tabs.onRemoved", undefined]]);
 	firefox.arrivedTabs.add(5).add(6);
@@ -100,8 +109,29 @@ export async function runFirefoxSleepRegressions() {
 	firefox.tell("tabs.onUpdated", 5, { status: "loading" }, "https://example.org/next");
 	assert.deepEqual([...firefox.arrivedTabs], [6], "the next page in a tab is asked again");
 
-	// The two pages a sleeping background is needed for, on every relay there can be.
+	// Two things ask pages without a command: a change of theme, and the PDF
+	// viewer. What they remember of a page is forgotten with it as well.
 	const settle = async () => { for (let turn = 0; turn < 30; turn += 1) await new Promise((resolve) => setImmediate(resolve)); };
+	const pdf = "https://example.org/reading.pdf";
+	const withoutCommand = {
+		"a change of theme": (at) => at.settingChanged("onhandSidebarTheme", "dark"),
+		"the PDF viewer": (at) => {
+			at.session["onhand:pdf-viewer-credential-auth"] = { [`5:${pdf}`]: Date.now() };
+			void at.message({ type: "pdf-viewer:load-authorized-source", url: pdf, savedCopyOnly: true }, { url: "moz-extension://add-on/pdf-viewer.html", tab: { id: 5 } });
+		},
+	};
+	for (const [name, ask] of Object.entries(withoutCommand)) {
+		const at = start({ firefox: true, tabs: [{ id: 5, windowId: 1, url: pdf }] });
+		await settle();
+		at.listenersAtUse.length = 0;
+		ask(at);
+		await settle();
+		assert.deepEqual([[...at.arrivedTabs], at.listenersAtUse[0], at.tabListeners().length], [[5], 4, 4], `${name} asks the page, with the listeners there`);
+		at.tell("tabs.onUpdated", 5, { status: "loading" }, "https://example.org/next");
+		assert.deepEqual([...at.arrivedTabs], [], `${name}: the next page in the tab is asked again`);
+	}
+
+	// The two pages a sleeping background is needed for, on every relay there can be.
 	for (const relay of ["", "ws://127.0.0.1:8898", "ws://localhost:8898", "wss://relay.example.test:8443"]) {
 		const asleep = start({ firefox: true, relay });
 		const { connector } = asleep;
