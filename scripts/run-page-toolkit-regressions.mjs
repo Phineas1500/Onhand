@@ -666,13 +666,13 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	assert.equal((await clearedNoFrames.run(7, "clearAnnotations")).clearedTotal, 3);
 	assert.deepEqual(clearedNoFrames.calls, ["scripting", "frames", "debugger, frames"], "frames that did not answer are still asked through the debugger");
 	// One frame gave no answer: it may hold marks that the debugger put there.
-	const oneSilent = { scripting: { clearedTotal: 2 }, frames: { clearedTotal: 1, pageToolkitFrameFallback: { frameCount: 1 } }, heldPages: new Map([[7, { silent: new Set([4]) }]]) };
+	const oneSilent = { scripting: { clearedTotal: 2 }, frames: { clearedTotal: 1, pageToolkitFrameFallback: { frameCount: 1 } }, heldPages: new Map([[7, { silent: new Map([[4, {}]]) }]]) };
 	const clearedPastSilent = makeToolkit({ ...oneSilent, debuggerFrames: { clearedTotal: 1 } });
 	assert.equal((await clearedPastSilent.run(7, "clearAnnotations")).clearedTotal, 4);
 	assert.deepEqual(clearedPastSilent.calls, ["scripting", "frames", "debugger, frames"]);
 	const clearedWithout = makeToolkit({ ...oneSilent, debuggerFrames: new Error("Cannot attach to this target."), hasDebugger: false });
 	assert.equal((await clearedWithout.run(7, "clearAnnotations")).clearedTotal, 3, "without a debugger, what the other frames cleared is the answer");
-	const lazyOnly = makeToolkit({ ...oneSilent, heldPages: new Map([[7, { silent: new Set() }]]), debuggerFrames: new Error("not wanted") });
+	const lazyOnly = makeToolkit({ ...oneSilent, heldPages: new Map([[7, { silent: new Map() }]]), debuggerFrames: new Error("not wanted") });
 	assert.equal((await lazyOnly.run(7, "clearAnnotations")).clearedTotal, 3, "a frame with no page in it yet has nothing to clear");
 	// The same when the page's own frame would not run the script.
 	const refused = { ...oneSilent, scripting: new Error("the script was refused") };
@@ -8596,8 +8596,8 @@ async function assertReadsOfAnUnfinishedPageSaySo() {
 // panel's look at such a page took 8.6 s each time, a quote that was not there 12 s.
 async function assertASilentFrameDoesNotHoldTheOthers() {
 	const background = await readSourceFile("packages/browser-extension/background.js");
-	const constants = ["FRAME_ANSWER_WAIT_MS", "FRAME_LOAD_WAIT_MS"].map((name) => new RegExp(`^const ${name} = \\d+;`, "m").exec(background)?.[0]);
-	const [answerWaitMs, loadWaitMs] = constants.map((line) => Number(/\d+/.exec(line)[0]));
+	const constants = ["FRAME_ANSWER_WAIT_MS", "FRAME_TEXT_WAIT_MS"].map((name) => new RegExp(`^const ${name} = \\d+;`, "m").exec(background)?.[0]);
+	const [answerWaitMs, textWaitMs] = constants.map((line) => Number(/\d+/.exec(line)[0]));
 	const declarations = await Promise.all(["delay", "getAllFramesForTab", "isInjectableFrameUrl", "getInjectableFrameIds", "isRestrictedScriptingError", "answeringFrameIds", "runInFrames", "executeScriptInFramesWithFallback", "ensurePageToolkitFactoryFileInFrames"].map(loadBackgroundFunction));
 	const FRAME = "https://course.example.test/lesson";
 	const never = Infinity;
@@ -8649,10 +8649,15 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 	assert.deepEqual([ordinary.questions, ordinary.heldPages.size], [2, 0], "the page and all its frames are asked once each");
 
 	// A frame with no page in it yet, and one that is listed and never answers.
-	for (const [silent, firstMs] of [[{ frameId: 5, at: never, listed: false }, answerWaitMs], [{ frameId: 5, at: never }, 2 * answerWaitMs]]) {
+	// Text may be in the second one: a command that looks for it waits longer.
+	for (const [silent, patient, firstMs] of [
+		[{ frameId: 5, at: never, listed: false }, true, answerWaitMs],
+		[{ frameId: 5, at: never }, false, 2 * answerWaitMs],
+		[{ frameId: 5, at: never }, true, textWaitMs],
+	]) {
 		const tab = makeTab([{ frameId: 3, at: 0 }, silent]);
-		assert.deepEqual(await tab.work(), { ran: [0, 3], ms: firstMs }, "the other frames get their work after a short wait");
-		assert.deepEqual(await tab.work(), { ran: [0, 3], ms: 0 }, "and the next command does not wait for it again");
+		assert.deepEqual(await tab.work(patient), { ran: [0, 3], ms: firstMs }, "the other frames get their work after a wait");
+		assert.deepEqual(await tab.work(patient), { ran: [0, 3], ms: 0 }, "and the next command does not wait for it again");
 		// It answers in the end: what it was not there for is not done late.
 		tab.ran = [];
 		tab.frames.find((frame) => frame.frameId === 5).at = 0;
@@ -8661,11 +8666,14 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 		assert.deepEqual(await tab.work(), { ran: [0, 3, 5], ms: 0 }, "from then on it is one of the page's frames");
 	}
 
-	// Another frame falls silent later: that one is waited for, once.
+	// Another frame falls silent later: that one gets its own time, once.
 	const adverts = makeTab([{ frameId: 5, at: never }]);
 	await adverts.work();
 	adverts.frames.push({ frameId: 6, url: FRAME, listed: true, at: never });
-	assert.deepEqual([(await adverts.work()).ms, (await adverts.work()).ms], [answerWaitMs, 0]);
+	assert.deepEqual([(await adverts.work(false)).ms, (await adverts.work(false)).ms], [answerWaitMs, 0]);
+	const restMs = (await adverts.work()).ms;
+	assert.ok(restMs >= textWaitMs - answerWaitMs - 100 && restMs <= textWaitMs - answerWaitMs, `counted from when it fell silent: ${restMs}`);
+	assert.equal((await adverts.work()).ms, 0);
 
 	// One of two comes after all, while the other stays silent.
 	const two = makeTab([{ frameId: 5, at: never }, { frameId: 6, at: never }]);
@@ -8674,9 +8682,17 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 	await new Promise((resolve) => setTimeout(resolve, 100));
 	assert.deepEqual(await two.work(), { ran: [0, 5], ms: 0 });
 
-	// Only busy, for longer than the first wait.
-	const busy = makeTab([{ frameId: 3, at: answerWaitMs + 200 }]);
-	assert.deepEqual(await busy.work(), { ran: [0, 3], ms: answerWaitMs + 200 });
+	// A loaded frame that is only busy may hold all of the page's text.
+	for (const busyMs of [answerWaitMs + 200, 5000]) {
+		assert.deepEqual(await makeTab([{ frameId: 3, at: busyMs }]).work(), { ran: [0, 3], ms: busyMs });
+	}
+	const busy = makeTab([{ frameId: 3, at: 5000 }]);
+	assert.deepEqual(await busy.work(false), { ran: [0], ms: 2 * answerWaitMs });
+	assert.deepEqual(await busy.work(), { ran: [0, 3], ms: 5000 - 2 * answerWaitMs }, "also when a command that did not wait has found it silent");
+	const busyBesideAnAdvert = makeTab([{ frameId: 5, at: never }]);
+	await busyBesideAnAdvert.work();
+	busyBesideAnAdvert.frames.push({ frameId: 3, url: FRAME, listed: true, at: textWaitMs + 4000 });
+	assert.deepEqual((await busyBesideAnAdvert.work()).ran, [0, 3], "and beside one that was given up on");
 
 	// The page's own frame is waited for as long as the command allows.
 	const ownLate = makeTab([{ frameId: 3, at: 0 }]);
@@ -8688,10 +8704,10 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 	await moved.work();
 	moved.page = 2000;
 	moved.frames.splice(1, 1, { frameId: 5, url: FRAME, listed: true, at: 0 });
-	moved.heldPages.get(7).silent.add(5);
+	moved.heldPages.get(7).silent.set(5, { since: 0, answer: new Promise(() => {}) });
 	assert.deepEqual(await moved.work(), { ran: [0, 5], ms: 0 }, "what was known of the last page is not held against this one");
 
-	// Text may be in a frame that still loads; marks are not.
+	// A frame that still loads may hold the text.
 	const loading = () => makeTab([{ frameId: 3, at: 3000 }, { frameId: 4, at: 0 }], "loading");
 	const slow = await loading().work();
 	assert.deepEqual(slow.ran, [0, 3, 4], "a slow frame is waited for");
@@ -8703,7 +8719,7 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 	assert.deepEqual((await besideALazyOne.work()).ran, [0, 3], "also beside one that is not coming");
 	const stuck = makeTab([{ frameId: 5, at: never }], "loading");
 	const first = await stuck.work();
-	assert.ok(first.ms >= loadWaitMs && first.ms <= loadWaitMs + 2 * answerWaitMs + 100, `a frame that never comes is given up on: ${first.ms}`);
+	assert.ok(first.ms >= textWaitMs && first.ms <= textWaitMs + 2 * answerWaitMs + 100, `a frame that never comes is given up on: ${first.ms}`);
 	assert.equal((await stuck.work()).ms, 0, "for good");
 
 	// The browser's own PDF viewer refuses the call for all frames.
@@ -8749,8 +8765,8 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 		})(7, methodName);
 		return seen;
 	};
-	for (const [methodName, patient] of Object.entries({ highlightText: true, getVisibleText: true, showNote: false, scrollToAnnotation: false, removeAnnotations: false, clearAnnotations: false, captureState: false, checkStillShown: false })) {
-		assert.deepEqual(await callWith(methodName), { patient, file: [0, 3], work: [0, 3] }, `${methodName}: a frame that still loads is waited for only for its text`);
+	for (const [methodName, patient] of Object.entries({ highlightText: true, getVisibleText: true, showNote: true, scrollToAnnotation: true, removeAnnotations: true, clearAnnotations: false, captureState: false, checkStillShown: false })) {
+		assert.deepEqual(await callWith(methodName), { patient, file: [0, 3], work: [0, 3] }, `${methodName}: a silent frame is waited for unless the command has another way to it`);
 	}
 	assert.equal(background.split("allFrames: true").length, 2, "all frames are named in one call only, and that one asks a question");
 	console.log("One silent frame does not hold the others passed");

@@ -12023,39 +12023,41 @@ async function getInjectableFrameIds(tabId) {
 	return frames.filter((frame) => typeof frame?.frameId === "number" && isInjectableFrameUrl(frame.url)).map((frame) => frame.frameId);
 }
 
-// How long the frames of a page are waited for once the page itself has
-// answered (twice, for one that is only busy), and how long while the tab still
-// loads.
+// How long a frame that gives no answer is waited for: by a command that can do
+// without it, and by one that looks for text, which a frame that still loads or
+// is busy may hold.
 const FRAME_ANSWER_WAIT_MS = 500;
-const FRAME_LOAD_WAIT_MS = 8000;
+const FRAME_TEXT_WAIT_MS = 8000;
 // By tab: a page that has a frame that does not answer (the document's own start
-// time says which page), since when that is known, and which of the listed ones.
+// time says which page), since when that is known, and the listed frames that
+// were asked and have not answered.
 const heldPages = new Map();
 
 // The frames of a tab that answer a script now. The browser gives no answer for
 // any of them while one has none: a frame that loads once it is scrolled to, an
 // advert whose server never answers or never finishes. So they are asked first,
 // with a question that does nothing: work that has run in some of the frames
-// could not be sent again. "patient" is for text, which a frame that still loads
-// may hold. A frame found silent is not waited for again until it has answered.
+// could not be sent again. A silent frame gets its time once, counted from when
+// it fell silent, and is then left out until it has answered.
 async function answeringFrameIds(tabId, patient = true) {
+	const startedAt = Date.now();
 	const timing = await injectionTiming(tabId);
 	const ask = (target) => chrome.scripting.executeScript({ ...timing, target: { tabId, ...target }, func: () => performance.timeOrigin });
 	const unlessRefused = (error) => {
 		if (!isRestrictedScriptingError(error)) throw error;
 	};
-	const askEach = async (frameIds, silent) => {
-		const answered = [];
-		const asked = new Set(frameIds.filter((frameId) => frameId && !silent.has(frameId)));
-		const answers = [...asked].map(async (frameId) => {
-			const results = await ask({ frameIds: [frameId] }).catch(() => []);
-			if (results.length) answered.push(frameId);
-			asked.delete(frameId);
-			silent.delete(frameId);
+	const askEach = async (frameIds, silent, forText) => {
+		const answers = frameIds.filter(Boolean).map(async (frameId) => {
+			if (!silent.has(frameId)) {
+				const answer = ask({ frameIds: [frameId] }).then((results) => results.length > 0, () => false);
+				silent.set(frameId, { since: Date.now(), answer });
+				answer.then(() => silent.delete(frameId));
+			}
+			const { since, answer } = silent.get(frameId);
+			const until = Math.max(since + FRAME_ANSWER_WAIT_MS, forText ? Math.min(since, startedAt) + FRAME_TEXT_WAIT_MS : 0);
+			return (await Promise.race([answer, delay(until - Date.now())])) ? [frameId] : [];
 		});
-		await Promise.race([Promise.all(answers), delay(FRAME_ANSWER_WAIT_MS)]);
-		for (const frameId of asked) silent.add(frameId);
-		return [...answered];
+		return (await Promise.all(answers)).flat();
 	};
 	let held = heldPages.get(tabId);
 	const all = held ? null : ask({ allFrames: true }).catch(unlessRefused);
@@ -12067,17 +12069,20 @@ async function answeringFrameIds(tabId, patient = true) {
 		if (Array.isArray(answers)) return answers.map((entry) => entry.frameId);
 		// A frame of another extension (the browser's PDF viewer on every PDF
 		// tab) makes Chrome refuse the call for all of them.
-		if (answers !== "late") return [...own, ...(await askEach(await getInjectableFrameIds(tabId), new Set()))];
-		held = { page, since: Date.now(), silent: new Set() };
+		if (answers !== "late") return [...own, ...(await askEach(await getInjectableFrameIds(tabId), new Map(), patient))];
+		held = { page, since: Date.now(), silent: new Map() };
 		heldPages.set(tabId, held);
 		const forget = () => heldPages.get(tabId) === held && heldPages.delete(tabId);
 		all.then(forget, forget);
 	} else if (held.page !== page) heldPages.delete(tabId);
-	while (patient && heldPages.get(tabId) === held && Date.now() - held.since < FRAME_LOAD_WAIT_MS && (await chrome.tabs.get(tabId)).status === "loading") {
-		await delay(100);
+	const askListed = async (forText) => [...own, ...(await askEach((await getAllFramesForTab(tabId)).map((frame) => frame.frameId), held.silent, forText))];
+	if (heldPages.get(tabId) === held) {
+		const answered = await askListed(false);
+		if (!patient) return answered;
 	}
-	if (heldPages.get(tabId) !== held) return await answeringFrameIds(tabId, patient);
-	return [...own, ...(await askEach((await getAllFramesForTab(tabId)).map((frame) => frame.frameId), held.silent))];
+	// A frame with no page in it yet is not in the browser's list.
+	while (heldPages.get(tabId) === held && Date.now() - held.since < FRAME_TEXT_WAIT_MS && (await chrome.tabs.get(tabId)).status === "loading") await delay(100);
+	return heldPages.get(tabId) === held ? await askListed(true) : await answeringFrameIds(tabId, patient);
 }
 
 async function runInFrames(tabId, frameIds, injection) {
@@ -12838,8 +12843,8 @@ async function executePageToolkitMethodViaScriptingFrames(tabId, methodName, arg
 	// only the picked payload afterwards would discard a dominant body frame
 	// whenever a non-dominant embed happens to have longer text.
 	const visibleTextFrameAreas = methodName === "getVisibleText" ? await getFrameViewportAreasForTab(tabId) : null;
-	// A frame that still loads may hold the text; it has none of Onhand's marks yet.
-	const frameIds = await answeringFrameIds(tabId, ["highlightText", "getVisibleText"].includes(methodName));
+	// These three have another way to a frame that gives no answer, or say that they are not sure.
+	const frameIds = await answeringFrameIds(tabId, !["captureState", "clearAnnotations", "checkStillShown"].includes(methodName));
 	await ensurePageToolkitFactoryFileInFrames(tabId, frameIds).catch(() => {});
 	const results = await executeScriptInAllFrames(
 		tabId,
