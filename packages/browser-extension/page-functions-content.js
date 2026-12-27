@@ -1013,8 +1013,9 @@ globalThis.__onhandPageFunctions = {
 			.map((id) => normalize(document.getElementById(id)?.textContent || ""))
 			.filter(Boolean)
 			.join(" ");
+		// Not for a link, which has no such label: this searches the whole page.
 		const labelFor =
-			element.id && document.querySelector(`label[for="${cssEscape(element.id)}"]`)
+			element.id && element.localName !== "a" && document.querySelector(`label[for="${cssEscape(element.id)}"]`)
 				? normalize(document.querySelector(`label[for="${cssEscape(element.id)}"]`)?.textContent || "")
 				: "";
 		const wrappingLabel = normalize(element.closest("label")?.textContent || "");
@@ -1121,12 +1122,10 @@ globalThis.__onhandPageFunctions = {
 		].join(",");
 		return allElements(selector)
 			.filter((element) => hiddenToo || isVisible(element))
-			.map((element, index) => ({
-				element,
-				index,
-				label: elementLabel(element),
-				score: searchIntentScore(elementLabel(element), element),
-			}))
+			.map((element, index) => {
+				const label = elementLabel(element);
+				return { element, index, label, score: searchIntentScore(label, element) };
+			})
 			.filter((entry) => entry.score > 0)
 			.sort((left, right) => right.score - left.score || left.index - right.index);
 	};
