@@ -16631,10 +16631,11 @@ async function assertRestorePagesOpensPagesAhead() {
 	}
 
 	// Some pages draw or fetch their text only when they are shown: it is waited
-	// for, also when the site adds "www." or the page was opened in front and has
-	// loaded behind another one. A text that is gone costs 3 s.
+	// for, also when the site adds "www.", or keeps the page at another address, or
+	// the page was opened in front and has loaded behind another one. A text that is
+	// gone costs 3 s, but not at a sign-in.
 	for (const kind of kinds) {
-		const { found } = await restore([site("a", { loads: 3, drawn: 1 }), site("b", { drawn: 2.5 }), site("c", { drawn: 1, leadsTo: "https://www.c.example.org/c" }), site("d"), site("e", { drawn: 1, movedTo: "https://e.example.org/authors/e" })], { kind });
+		const { found } = await restore([site("a", { loads: 3, drawn: 1 }), site("b", { drawn: 2.5 }), ["https://c.example.org/account/c", { marks: [passage("c")], loads: 1, drawn: 1, leadsTo: "https://www.c.example.org/account/c" }], site("d"), site("e", { drawn: 1, movedTo: "https://e.example.org/authors/e" })], { kind });
 		assert.deepEqual(found, [1, 1, 1, 1, 1], kind);
 		const lacks = await restore([site("a", { loads: 2 }), site("b", { loads: 0.5, rewritten: true }), site("c")], { kind });
 		assert.ok(lacks.at("shows b") > lacks.at("marks a") && lacks.at("marks a") > 0, "a page without its text comes after the others");
