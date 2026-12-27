@@ -16443,15 +16443,16 @@ async function inMadeUpTime(work) {
 
 // "Restore pages" with pages that take their time. `pages`, by address: after
 // how many seconds the page has loaded (`loads`), whether its text is there
-// before that (`hangs`), the address its site sends the tab to (`leadsTo`), how
-// many seconds after it is first shown it has its text (`drawn`; by passage: only
-// that one comes late, or never) or replaces it (`redraws`, only after it loaded
-// behind), and its passages (`marks`, which it has unless it is `rewritten`;
-// `also`: other text that it has from the start). `kind`: the session
-// keeps the pages as they were ("saved", with or without a `copy`), only its
-// marks ("marks"), or a chat app's passages ("chat"). `open`: addresses that are
-// open already. `twice`: restored a second time. `settle`: how many seconds later
-// one looks. `during(event, browser)` can be the reader. Returns what happened, and when.
+// before that (`hangs`), the address its site sends the tab to (`leadsTo`) or
+// keeps the page at by now (`movedTo`), how many seconds after it is first shown
+// it has its text (`drawn`; by passage: only that one comes late, or never) or
+// replaces it (`redraws`, only after it loaded behind), and its passages
+// (`marks`, which it has unless it is `rewritten`; `also`: other text that it
+// has from the start). `kind`: the session keeps the pages as they were
+// ("saved", with or without a `copy`), only its marks ("marks"), or a chat app's
+// passages ("chat"). `open`: addresses that are open already. `twice`: restored
+// a second time. `settle`: how many seconds later one looks.
+// `during(event, browser)` can be the reader. Returns what happened, and when.
 async function restoreSlowPages(pages, { kind = "saved", copy = true, open = [], twice = false, settle = 0, during = () => {} } = {}) {
 	return await inMadeUpTime(async (time) => {
 		installChromeStorageStub();
@@ -16479,7 +16480,7 @@ async function restoreSlowPages(pages, { kind = "saved", copy = true, open = [],
 			shown.behind = false;
 		};
 		const textOf = (state) => {
-			const { rewritten, marks = [], also = [], drawn } = pages[state.tab.url === state.renamed ? state.address : state.tab.url.replace("//www.", "//")] || {};
+			const { rewritten, marks = [], also = [], drawn } = pages[[state.renamed, state.page.movedTo].includes(state.tab.url) ? state.address : state.tab.url.replace("//www.", "//")] || {};
 			const comes = (text) => (typeof drawn === "object" ? drawn[text] : drawn);
 			return rewritten ? [] : [...also, ...marks.filter((text) => comes(text) === undefined || state.seen + comes(text) * 1000 <= Date.now())];
 		};
@@ -16508,7 +16509,7 @@ async function restoreSlowPages(pages, { kind = "saved", copy = true, open = [],
 				happens(args.active === false ? "opens behind" : "opens", address);
 				const until = Date.now() + (args.timeoutMs || 15000);
 				if (page.loads !== undefined) setTimeout(() => {
-					Object.assign(opened.tab, { url: page.leadsTo || address, status: "complete" });
+					Object.assign(opened.tab, { url: page.leadsTo || page.movedTo || address, status: "complete" });
 					draws(opened);
 				}, page.loads * 1000);
 				while (opened.tab.status === "loading" && Date.now() < until && tabs.includes(opened)) await new Promise((resolve) => setTimeout(resolve, 100));
@@ -16659,7 +16660,7 @@ async function assertRestorePagesOpensPagesAhead() {
 	// others, or that begins with words that are there already.
 	for (const kind of kinds) {
 		const start = "The garden of this house has room for twenty hives,";
-		const { tabs } = await restore([site("a"), site("b", { marks: [passage("b"), passage("last")], drawn: { [passage("last")]: 1 } }), site("c", { marks: [`${start} and every one of them is full of bees in summer.`], drawn: 1, also: [`${start} and a pond.`] })], { kind });
+		const { tabs } = await restore([site("a"), site("b", { marks: [passage("b"), passage("last")], drawn: { [passage("last")]: 2.5 } }), site("c", { marks: [`${start} and every one of them is full of bees in summer.`], drawn: 1, also: [`${start} and a pond.`] })], { kind });
 		assert.deepEqual(tabs.map(([, marks]) => marks.length), [1, 2, 1], kind);
 	}
 
@@ -16671,10 +16672,11 @@ async function assertRestorePagesOpensPagesAhead() {
 		assert.deepEqual(tabs.filter(([, marks]) => marks.includes(newer)).length, 1, `${kind}: the marks of the newer state stay\n${events.join("\n")}`);
 	}
 
-	// A page that changes its own address while it waits is not opened again.
+	// A page that changes its own address while it waits is not opened again, and
+	// one that its site keeps at another address waits no longer than the others.
 	for (const kind of kinds) {
-		const { found, navigations } = await restore([site("a", { loads: 3 }), site("b", { loads: 3 }), site("c", { loads: 3 })], { kind, during: (event, browser) => { if (event === "marks a") browser.renames("b", "https://b.example.org/b/all-about-bees"); } });
-		assert.deepEqual([found, navigations.length], [[1, 1, 1], 3], kind);
+		const { found, navigations, marked } = await restore([site("a", { loads: 3 }), site("b", { loads: 3, movedTo: "https://b.example.org/moved" }), site("c", { loads: 3 })], { kind, during: (event, browser) => { if (event === "marks b") setTimeout(() => browser.renames("c", "https://c.example.org/c/all-about-bees"), 50); } });
+		assert.deepEqual([found, navigations.length, marked], [[1, 1, 1], 3, "abc"], kind);
 	}
 
 	// Pages that were set aside go on once nothing else has become ready for 3 s,
