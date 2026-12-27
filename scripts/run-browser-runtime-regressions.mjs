@@ -37,6 +37,12 @@ import { getModels } from "@earendil-works/pi-ai/compat";
 import { startFixtureServer } from "./serve-browser-runtime-fixture.mjs";
 import { rankPdfCorpusTextPages, searchPdfCorpus } from "../packages/browser-extension/pdf-corpus-search.bundle.js";
 
+// The oldest Chrome that Onhand runs in is 116 (minimum_chrome_version), the
+// last one for macOS 10.13 and 10.14. These came with 117 and 120.
+delete URL.canParse;
+delete Object.groupBy;
+delete Map.groupBy;
+
 const GOOGLE_DOCS_FIXTURE_PDF_EXPORT_URL = "https://docs.google.com/document/d/onhand-fixture-doc-id/export?format=pdf";
 
 const sessionSaves = createSessionSaveCheck();

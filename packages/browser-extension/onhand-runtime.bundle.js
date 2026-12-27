@@ -104735,7 +104735,7 @@ ${notice}` : text;
           // Some servers refuse a page when they are asked for too many. So one
           // site has at most two pages loading, the second a second after the first.
           opens: async (url) => {
-            const site = URL.canParse(url) ? new URL(url).host : url;
+            const site = /^https?:\/\/[^/?#]+/i.exec(url)?.[0].toLowerCase() || url;
             const beside = () => [...loading.values()].filter((other) => other.site === site);
             while (beside().length > 1 || beside().some((other) => Date.now() - other.openedAt < SITE_PAGE_PAUSE_MS)) {
               await new Promise((resolve) => setTimeout(resolve, 50));
