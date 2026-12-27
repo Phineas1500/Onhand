@@ -12042,8 +12042,8 @@ const heldPages = new Map();
 // with a question that does nothing: work that has run in some of the frames
 // could not be sent again. A silent frame gets its time once, counted from when
 // it fell silent, and is then left out until it has answered.
-async function answeringFrameIds(tabId, patient = true, markWaitMs = FRAME_MARK_WAIT_MS) {
-	const startedAt = Date.now();
+async function answeringFrameIds(tabId, patient = true, markWaitMs = FRAME_MARK_WAIT_MS, startedAt = Date.now()) {
+	const inTime = () => Date.now() - startedAt < FRAME_TEXT_WAIT_MS;
 	const timing = await injectionTiming(tabId);
 	const ask = (target) => chrome.scripting.executeScript({ ...timing, target: { tabId, ...target }, func: () => performance.timeOrigin });
 	const unlessRefused = (error) => {
@@ -12080,10 +12080,11 @@ async function answeringFrameIds(tabId, patient = true, markWaitMs = FRAME_MARK_
 		all.then(forget, forget);
 	} else if (held.page !== page) heldPages.delete(tabId);
 	// A frame with no page in it yet is not in the browser's list.
-	while (patient && heldPages.get(tabId) === held && Date.now() - held.since < FRAME_TEXT_WAIT_MS && (await chrome.tabs.get(tabId)).status === "loading") {
+	while (patient && inTime() && heldPages.get(tabId) === held && Date.now() - held.since < FRAME_TEXT_WAIT_MS && (await chrome.tabs.get(tabId)).status === "loading") {
 		await delay(100);
 	}
-	if (heldPages.get(tabId) !== held) return await answeringFrameIds(tabId, patient, markWaitMs);
+	// All have answered, or the page is another one: from the start, but in the same time.
+	if (heldPages.get(tabId) !== held && inTime()) return await answeringFrameIds(tabId, patient, markWaitMs, startedAt);
 	return [...own, ...(await askEach((await getAllFramesForTab(tabId)).map((frame) => frame.frameId), held.silent))];
 }
 

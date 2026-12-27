@@ -8754,6 +8754,18 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 	assert.ok(first.ms >= textWaitMs && first.ms <= textWaitMs + 2 * answerWaitMs + 100, `a frame that never comes is given up on: ${first.ms}`);
 	assert.equal((await stuck.work()).ms, 0, "for good");
 
+	// A page that keeps changing, each time with a frame that never answers: one end for the whole command.
+	const changing = makeTab([{ frameId: 5, at: never }], "loading");
+	const changes = setInterval(() => {
+		changing.page += 1;
+		changing.frames[1].leftBehind = true;
+		changing.frames.splice(1, 1, { frameId: changing.page, url: FRAME, listed: true, at: never });
+		changing.heldPages.delete(7);
+	}, 3000);
+	const all = await changing.work();
+	clearInterval(changes);
+	assert.ok(all.ms <= textWaitMs + 2 * answerWaitMs + 100, `the waits of one command do not add up: ${all.ms}`);
+
 	// The browser's own PDF viewer refuses the call for all frames.
 	const pdf = makeTab([{ frameId: 2, at: 0, url: "chrome-extension://other/index.html" }, { frameId: 3, at: 0, url: "chrome-extension://onhand/pdf-viewer.html" }, { frameId: 5, at: never }]);
 	assert.deepEqual((await pdf.work()).ran, [0, 3]);
