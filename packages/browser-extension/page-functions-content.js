@@ -1312,7 +1312,8 @@ globalThis.__onhandPageFunctions = {
 				&& load.name === location.href && history.state == null
 				// Little text: the book is still being fetched, or it is in a frame.
 				&& (document.body?.innerText || "").length >= 600
-				&& !document.querySelector(["type", "role", "id", "class", "name", "title", "aria-label", "placeholder"].map((name) => `[${name}*='search' i]`).join(","));
+				// Named for a search: a hidden box, or a place kept for one.
+				&& !document.querySelector(["type", "role", "id", "class", "name", "title", "aria-label", "placeholder"].map((name) => `[${name}*='search' i], [${name}*='find' i]`).join(","));
 		};
 		const deadline = Date.now() + (!input && !controls.length && hasHadItsTime() ? Math.min(1000, readyTimeoutMs) : readyTimeoutMs);
 		while (!input && !controls.length && Date.now() < deadline) {

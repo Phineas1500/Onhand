@@ -3170,6 +3170,7 @@ async function assertTextbookSearchStopsWhereThereIsNoSearch() {
 		["an app back at the address it was loaded with", { before: (window) => window.history.replaceState({ index: 0 }, "") }],
 		["little text yet", { html: `<main>${"<p>Opening your book</p>".repeat(20)}</main>` }],
 		["a place kept for the box", { html: `<div class="topSearch"></div>${chapter}` }],
+		["a hidden box that says find", { html: `<input hidden aria-label="Find in book">${chapter}` }],
 	]) {
 		assert.equal((await search(page)).found, true, `${label}: a box that comes late is found`);
 	}
