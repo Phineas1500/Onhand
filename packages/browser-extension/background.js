@@ -16907,8 +16907,12 @@ async function searchTextbookReaderInPage(options = {}) {
 				// A hidden box, or a place named for one.
 				&& !document.querySelector("[id*='search' i], [class*='search' i], [role*='search' i]") && !findSearchControls({ hiddenToo: true }).length;
 		};
-		const deadline = !input && !controls.length && hasHadItsTime() ? Date.now() + 1000 : wholeWait;
-		while (!input && !controls.length && Date.now() < wholeWait && (Date.now() < deadline || !hasHadItsTime())) {
+		let deadline = !input && !controls.length && hasHadItsTime() ? Date.now() + 1000 : wholeWait;
+		while (!input && !controls.length && Date.now() < wholeWait) {
+			if (Date.now() >= deadline) {
+				if (hasHadItsTime()) break;
+				deadline = wholeWait;
+			}
 			await wait(250);
 			controls = findSearchControls();
 			input = findSearchInput();

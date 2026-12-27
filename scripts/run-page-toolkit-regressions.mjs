@@ -3172,6 +3172,19 @@ async function assertTextbookSearchStopsWhereThereIsNoSearch() {
 	const huge = await search({ loads: false, before: slowLook, boxMs: 60000 });
 	assert.ok(huge.waited >= 10000 && huge.waited < 10500, `the whole wait is 10 s with the first look (waited ${huge.waited}ms)`);
 
+	// A link has no form label, and looking for one goes through the whole page.
+	const labelsAskedFor = new Set();
+	const noteLabels = (window) => {
+		const { document } = window;
+		const query = document.querySelector.bind(document);
+		document.querySelector = (selector) => {
+			if (selector.startsWith("label[for=")) labelsAskedFor.add(selector);
+			return query(selector);
+		};
+	};
+	await search({ html: `${chapter}<a id="next" href="#next">Next chapter</a><input id="mail" aria-label="Your address">`, before: noteLabels });
+	assert.deepEqual([...labelsAskedFor], ['label[for="mail"]'], "only the field's label is asked for");
+
 	// Pages whose box may still come have as long as ever.
 	for (const [label, page] of [
 		["loaded a moment ago", { loadedAgo: 5000 }],
@@ -3190,6 +3203,14 @@ async function assertTextbookSearchStopsWhereThereIsNoSearch() {
 		["a hidden box named for tests only", { html: `<input hidden data-testid="search-book">${chapter}` }],
 		["a hidden link", { html: `<a hidden href="#q">Search inside</a>${chapter}` }],
 		["a reader site that Onhand knows", { knownReader: true }],
+		["text that goes for a moment in the second that is left", {
+			before: (window) => {
+				const main = window.document.querySelector("main");
+				const text = main.innerHTML;
+				setTimeout(() => { main.textContent = "Loading"; }, 500);
+				setTimeout(() => { main.innerHTML = text; }, 2000);
+			},
+		}],
 		["another chapter in the second that is left", { before: (window) => setTimeout(() => window.history.pushState(null, "", "/salt"), 500) }],
 	]) {
 		const { found, waited } = await search(page);
