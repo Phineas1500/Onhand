@@ -16626,8 +16626,8 @@ async function assertRestorePagesOpensPagesAhead() {
 	// for, also when the site adds "www." or the page was opened in front and has
 	// loaded behind another one. A text that is gone costs 3 s.
 	for (const kind of kinds) {
-		const { found } = await restore([site("a", { loads: 3, drawn: 1 }), site("b", { drawn: 2.5 }), site("c", { drawn: 1, leadsTo: "https://www.c.example.org/c" })], { kind });
-		assert.deepEqual(found, [1, 1, 1], kind);
+		const { found } = await restore([site("a", { loads: 3, drawn: 1 }), site("b", { drawn: 2.5 }), site("c", { drawn: 1, leadsTo: "https://www.c.example.org/c" }), site("d")], { kind });
+		assert.deepEqual(found, [1, 1, 1, 1], kind);
 		const lacks = await restore([site("a", { loads: 2 }), site("b", { loads: 0.5, rewritten: true }), site("c")], { kind });
 		assert.ok(lacks.at("shows b") > lacks.at("marks a") && lacks.at("marks a") > 0, "a page without its text comes after the others");
 		const gone = async (page) => (await restore([site("a"), site("b", page)], { kind })).seconds;

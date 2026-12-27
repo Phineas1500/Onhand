@@ -104626,11 +104626,12 @@ ${notice}` : text;
       return { index, entry, site: alone ? "" : /^https?:\/\/(?!docs\.google\.com\/)([^/?#]+)/i.exec(entry.url)?.[1] };
     });
     const ahead = [];
-    const last = [];
+    const later = [];
     const order = [];
     let opened = 0;
     let someReady = false;
     const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const passageOf = (page) => page.entry.annotations.find((annotation) => annotation?.matchedText)?.matchedText;
     const show = async (tab) => (await host.runCommand("activate_tab", { tabId: tab.id, raiseWindow: false }).catch(() => ({ tab }))).tab;
     const load = async (page) => {
       const since = Date.now();
@@ -104641,7 +104642,8 @@ ${notice}` : text;
         page.tab = flattenTabs(await host.snapshotState()).find(({ id }) => id === page.tab.id);
       }
       page.elsewhere = !restorablePageUrlsMatchRelaxed(page.tab?.url, page.entry.url);
-      someReady ||= !page.elsewhere;
+      page.later = page.elsewhere || page.behind && await pageHoldsNoneOf(page.tab, passageOf(page), true);
+      someReady ||= !page.later;
     };
     const openNext = () => {
       while (ahead.length < 3) {
@@ -104660,20 +104662,19 @@ ${notice}` : text;
       const tab = flattenTabs(state2).find(({ id }) => id === page.tab?.id);
       if (!tab || tab.url !== page.tab.url && !restorablePageUrlsMatchRelaxed(tab.url, page.tab.url)) return await openRestoredSourceTab(page.entry.url);
       if (!isRestorablePageTab(tab)) throw new Error("The page did not answer.");
-      const passage = page.entry.annotations.find((annotation) => annotation?.matchedText)?.matchedText;
       const front = pickActiveTab(state2, tab.windowId)?.id;
-      if (front !== restored.at(-1)?.tab?.id && openBefore.some(({ id }) => id === front) && (page.elsewhere || !await pageHoldsNoneOf(tab, passage, true))) return tab;
+      if (front !== restored.at(-1)?.tab?.id && openBefore.some(({ id }) => id === front) && (page.elsewhere || !await pageHoldsNoneOf(tab, passageOf(page), true))) return tab;
       const shown = await show(tab);
-      for (const until = Date.now() + 3e3; !tab.active && !page.elsewhere && Date.now() < until && await pageHoldsNoneOf(shown, passage, true); ) await pause(150);
+      for (const until = Date.now() + 3e3; !tab.active && !page.elsewhere && Date.now() < until && await pageHoldsNoneOf(shown, passageOf(page), true); ) await pause(150);
       return shown;
     };
-    while (waiting.length || ahead.length || last.length) {
+    while (waiting.length || ahead.length || later.length) {
       openNext();
-      const page = ahead.length ? await Promise.race(ahead.map(({ loading }) => loading)) : waiting.shift() || last.shift();
+      const page = ahead.length ? await Promise.race(ahead.map(({ loading }) => loading)) : waiting.shift() || later.shift();
       if (ahead.includes(page)) {
         ahead.splice(ahead.indexOf(page), 1);
-        if (page.elsewhere) {
-          last.push(page);
+        if (page.later) {
+          later.push(page);
           continue;
         }
         openNext();
