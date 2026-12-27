@@ -17985,7 +17985,7 @@ async function handleCommandInner(name, args = {}) {
 					if (!/No visible text matched/i.test(String(error?.message || error)) || !(await waitForRestOfPage(tab.id, args.exactOnly))) throw error;
 					return await place();
 				}).catch((error) => {
-					if (error instanceof Error && leftOutNote(tab.id).unfinished && /^No visible text matched/.test(error.message)) error.message += "\nA part of this page did not answer in time, so the text may be there: try once more before you say that it is not.";
+					if (error instanceof Error && leftOutNote(tab.id).unfinished && /^No visible text matched/.test(error.message)) error.message += "\nA part of this page did not answer in time, so the text may be in it.";
 					throw error;
 				});
 				return {

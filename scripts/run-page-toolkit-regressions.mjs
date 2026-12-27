@@ -786,7 +786,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	assert.deepEqual(await lookFor({ frames: [top, { ...ad, holds: true }] }), { result: QUOTE, calls: ["frame 0", "frame 0", "frame 5"] }, "a quote in a frame is found there");
 	assert.deepEqual(await lookFor({ frames: [top, { ...ad, holds: true }], tabFrames: [top] }), { result: QUOTE, calls: ["frame 0", "frame 0", "frame 5"] }, "and in a frame the browser does not list");
 	// A miss says so when a frame that may hold the quote did not answer. Other errors, and marks, stay as they are.
-	assert.equal((await lookFor({ frames: [top, ad], leftOut: [6] })).result, `${MISS}\nA part of this page did not answer in time, so the text may be there: try once more before you say that it is not.`);
+	assert.equal((await lookFor({ frames: [top, ad], leftOut: [6] })).result, `${MISS}\nA part of this page did not answer in time, so the text may be in it.`);
 	assert.equal((await lookFor({ frames: [{ ...alone, says: "Something else went wrong" }], leftOut: [6], debuggerRoute: new Error("Something else went wrong") })).result, "Something else went wrong");
 	assert.equal((await lookFor({ frames: [top, { ...ad, holds: true }], leftOut: [6] })).result, QUOTE);
 	// Whatever is not a clear "no" from every frame of the tab goes on to the debugger, as before.
