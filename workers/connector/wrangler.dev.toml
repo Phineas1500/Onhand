@@ -34,6 +34,7 @@ migrations_dir = "migrations"
 name = "SIGNIN_EMAIL"
 
 [vars]
+SOURCE_LINK_WORDING = "on"
 CONNECTOR_ORIGIN = "http://127.0.0.1:8898"
 SIGNIN_FROM = "signin@useonhand.com"
 EMAIL_CODES_PER_DAY = "500"

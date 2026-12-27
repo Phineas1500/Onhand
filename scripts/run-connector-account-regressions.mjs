@@ -213,6 +213,13 @@ const rpc = (method, params = {}, id = 1) => ({ jsonrpc: "2.0", id, method, para
 const toolCall = (name, args = {}) => rpc("tools/call", { name, arguments: args });
 const mcp = (token, message, headers = {}) => call("/mcp", { body: message, headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), "user-agent": "Claude-User", ...headers } });
 const toolText = (body) => String(body?.result?.content?.[0]?.text || "");
+const described = async (token) => {
+	const listed = await mcp(token, rpc("tools/list"));
+	assert.equal(listed.status, 200);
+	const hello = (await (await mcp(token, rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "claude-ai", version: "1" } }))).json()).result;
+	assert.equal(hello.serverInfo.name, "onhand");
+	return { offered: (await listed.json()).result.tools, instructions: hello.instructions };
+};
 
 // The extension's side of connecting a browser: returns its id and key.
 async function connectBrowser(jar, name = "Chrome on macOS") {
@@ -506,6 +513,7 @@ try {
 		assert.match(html, /Try it without the extension/);
 		assert.match(html, /Search the web and use Onhand/);
 		assert.match(html, /Recommended for your own tabs and PDFs/);
+		assert.ok(html.indexOf("Try it without the extension") < html.indexOf("Recommended for your own tabs"));
 		for (const store of ["chromewebstore.google.com", "microsoftedge.microsoft.com"]) {
 			assert.ok(html.includes(`href="https://${store}/`));
 			assert.match(html.split(`href="https://${store}/`)[1].split(">")[0], /target="_blank" rel="noopener noreferrer"/);
@@ -536,7 +544,7 @@ try {
 		assert.match(html, /name="scope" value="pages:highlight" checked/);
 		assert.match(html, /Create highlight links for public sources/);
 		assert.match(html, /Anyone with the link can see them/);
-		assert.ok(html.indexOf("Recommended for your own tabs") < html.indexOf('value="approve"'));
+		assert.ok(html.indexOf('value="approve"') < html.indexOf("Try it without the extension"));
 		checkWelcome(html);
 		assert.match(html, /Signed in as reader@example\.com/);
 
@@ -570,30 +578,22 @@ try {
 		assert.deepEqual(readerTokens.scope.split(" ").sort(), ["pages:highlight", "pages:read"]);
 		neverCounted.push(readerTokens.access_token, readerTokens.refresh_token);
 
-		// What the app is told is what the directories reviewed, word for word:
-		// the wording written for source links waits on the relay's setting.
-		const described = async () => {
-			const listed = await mcp(readerTokens.access_token, rpc("tools/list"));
-			assert.equal(listed.status, 200);
-			const hello = (await (await mcp(readerTokens.access_token, rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "claude-ai", version: "1" } }))).json()).result;
-			assert.equal(hello.serverInfo.name, "onhand");
-			return { offered: (await listed.json()).result.tools, instructions: hello.instructions };
-		};
+		// The switch affects discovery only. Both configurations support URL calls.
 		for (const setting of [{}, { SOURCE_LINK_WORDING: "off" }, { SOURCE_LINK_WORDING: "yes" }]) {
 			await setEnv(setting);
-			const usual = await described();
+			const usual = await described(readerTokens.access_token);
 			assert.deepEqual(usual.offered, JSON.parse(JSON.stringify(TOOLS)));
 			assert.equal(usual.instructions, INSTRUCTIONS);
 		}
 		await setEnv({ SOURCE_LINK_WORDING: "on" });
-		const { offered, instructions: sourceInstructions } = await described();
+		const { offered, instructions: sourceInstructions } = await described(readerTokens.access_token);
 		await setEnv({});
 		assert.deepEqual(offered.map((tool) => tool.name), TOOLS.map((tool) => tool.name));
 		const highlight = offered.find((tool) => tool.name === "highlight_on_page");
 		assert.match(highlight.description, /web search.*without the Onhand extension/);
 		assert.doesNotMatch(highlight.description, /\b(?:you|your|cite|markdown|must|never|always)\b/i);
 		assert.match(highlight.inputSchema.properties.url.description, /Works without an extension/);
-		assert.match(sourceInstructions, /go straight to highlight_on_page, without listing or reading tabs/);
+		assert.match(sourceInstructions, /Skip tab tools for public sources/);
 
 		for (const request of [toolCall("read_open_page"), toolCall("list_open_tabs"), toolCall("highlight_on_page", { tab: 2, highlights: source.highlights })]) {
 			const read = await mcp(readerTokens.access_token, request);
@@ -1272,6 +1272,8 @@ try {
 		const consent = await call(path, { jar });
 		const consentHtml = await consent.text();
 		assert.match(consentHtml, /This is the review account/);
+		assert.match(consentHtml, /Create highlight links for public sources/);
+		assert.match(consentHtml, /Anyone with the link can see them/);
 		assert.doesNotMatch(consentHtml, /Recommended for your own tabs|Try it without the extension/);
 		const approved = await call("/authorize", { jar, form: [["handle", field(consentHtml, "handle")], ["form", field(consentHtml, "form")], ["decision", "approve"], ["scope", "pages:highlight"]] });
 		const back = new URL(approved.headers.get("location"));
@@ -1279,13 +1281,14 @@ try {
 		neverCounted.push(tokens.access_token, tokens.refresh_token);
 		const ask = async (name, args) => (await (await mcp(tokens.access_token, toolCall(name, args))).json()).result;
 
-		// A reviewer's app is told what was reviewed, whatever the relay's setting for source-link wording.
+		// The scanner must see the exact same definitions as a reader.
+		const ordinary = await signIn("ordinary@example.com");
+		const ordinaryTokens = await connectApp(ordinary.jar, client);
+		neverCounted.push(ordinaryTokens.access_token, ordinaryTokens.refresh_token);
 		for (const wording of ["off", "on"]) {
 			await setEnv({ REVIEW_EMAIL: " Review@Example.com ", REVIEW_PASSWORD: password, SOURCE_LINK_WORDING: wording });
-			assert.deepEqual((await (await mcp(tokens.access_token, rpc("tools/list"))).json()).result.tools, JSON.parse(JSON.stringify(TOOLS)));
-			assert.equal((await (await mcp(tokens.access_token, rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {} }))).json()).result.instructions, INSTRUCTIONS);
+			assert.deepEqual(await described(tokens.access_token), await described(ordinaryTokens.access_token));
 		}
-		await setEnv({ REVIEW_EMAIL: " Review@Example.com ", REVIEW_PASSWORD: password });
 
 		const tabs = await ask("list_open_tabs");
 		assert.equal(tabs.isError, false);
@@ -1309,9 +1312,32 @@ try {
 		assert.match(marked.content[0].text, /2\. Not found on the page: /);
 		assert.ok(!/https?:\/\//.test(marked.content[0].text), "no link is made up");
 		assert.equal((await ask("highlight_on_page", { tab: 2, highlights: [{ quote: "nowhere" }] })).isError, true);
-		const searched = await ask("highlight_on_page", { url: "https://en.wikipedia.org/wiki/Sourdough", highlights: [{ quote: "anything" }] });
+		const before = outsideRequests.length;
+		const searched = await ask("highlight_on_page", source);
 		assert.equal(searched.isError, false);
-		assert.match(searched.content[0].text, /saves nothing/);
+		assert.deepEqual(searched, (await (await mcp(ordinaryTokens.access_token, toolCall("highlight_on_page", source))).json()).result);
+		assert.match(searched.content[0].text, /#results:~:text=/);
+		assert.doesNotMatch(searched.content[0].text, /Private note|Private title/);
+		const unsafe = await ask("highlight_on_page", { ...source, url: "https://localhost/secret" });
+		assert.equal(unsafe.isError, true);
+		assert.doesNotMatch(unsafe.content[0].text, /localhost|:~:text=/);
+		assert.equal(outsideRequests.length, before, "neither account fetches the URL");
+
+		// The first example people see during setup should reproduce the
+		// review account's real URL result, without reading anyone's tabs.
+		const plugin = new URL("../connector/onhand-ai/", import.meta.url);
+		const { interface: listing, onboardingSkill } = JSON.parse(readFileSync(new URL("plugin.json", plugin), "utf8")).extensions["com.openai"];
+		const setup = readFileSync(new URL(onboardingSkill, plugin), "utf8");
+		const nasa = "https://spaceplace.nasa.gov/blue-sky/en/";
+		const example = await ask("highlight_on_page", {
+			url: nasa,
+			highlights: [{ quote: "Blue light is scattered more than the other colors because it travels as shorter, smaller waves." }],
+		});
+		assert.equal(example.isError, false);
+		const link = /1\. Link: (\S+)/.exec(example.content[0].text)[1];
+		assert.ok(link.startsWith(nasa + "#:~:text="));
+		assert.ok(setup.includes(`](${link})`));
+		assert.ok(listing.defaultPrompt.some((prompt) => prompt.includes(nasa)));
 
 		// Every reviewer knows the password, so the account can never reach a real browser, and cannot be deleted.
 		const query = new URLSearchParams({ challenge: await s256(randomToken()), state: randomHex(), name: "Chrome on macOS" });
@@ -1333,9 +1359,9 @@ try {
 		assert.ok(!JSON.stringify((await db.prepare("SELECT * FROM users").all()).results).includes(password));
 
 		// Every reviewer signs in to this one account, so its page says what it is and offers nothing one of them could take from another.
-		assert.match(accountHtml, /None, and none can be connected\. This is the review account: a chat app connected to it is answered from two sample pages\./);
+		assert.match(accountHtml, /None, and none can be connected\. The review account uses two sample pages for tab requests\./);
 		assert.ok(!accountHtml.includes("Open Onhand in your browser"), "a reviewer is not sent to connect a browser, which is refused");
-		assert.match(accountHtml, /Directory Reviewer<br><span class="muted">[^<]* · connected [^<]*<br>Reads the sample pages, highlights and adds notes on them<\/span><\/span><\/li>/);
+		assert.match(accountHtml, /Directory Reviewer<br><span class="muted">[^<]* · connected [^<]*<br>Creates source links and can read and highlight the sample pages<\/span><\/span><\/li>/);
 		assert.match(accountHtml, /The account is shared, so an app cannot be disconnected here/);
 		for (const gone of ["Stop highlights", "Allow highlights", "Disconnect", "Delete account", "/account/apps/remove", "/account/apps/highlight", "/account/delete"]) assert.ok(!accountHtml.includes(gone), `the review account's page has no “${gone}”`);
 		assert.match(accountHtml, /action="\/signout"/);
@@ -1359,6 +1385,10 @@ try {
 		const readOnly = await connectApp(jar, client, { highlight: false });
 		neverCounted.push(readOnly.access_token, readOnly.refresh_token);
 		assert.deepEqual(await offered(tokens.access_token), ["list_open_tabs", "read_open_page"]);
+		assert.doesNotMatch((await described(tokens.access_token)).instructions, /highlight_on_page|public sources/);
+		const denied = await ask("highlight_on_page", source);
+		assert.equal(denied.isError, true);
+		assert.doesNotMatch(denied.content[0].text, /:~:text=/);
 		const offHtml = await (await call("/account", { jar })).text();
 		assert.match(offHtml, /Reads the sample pages\. Highlights and notes are off/);
 		const allowIds = [...offHtml.matchAll(/<form method="post" action="\/account\/apps\/highlight">.*?name="id" value="([^"]*)"><input type="hidden" name="allow" value="1"><button class="quiet" type="submit">Allow highlights<\/button>/g)].map((match) => unescape(match[1]));
@@ -1373,9 +1403,6 @@ try {
 		assert.equal((await grantIds()).length, 2);
 
 		// An ordinary account is not answered from sample pages.
-		const ordinary = await signIn("ordinary@example.com");
-		const ordinaryTokens = await connectApp(ordinary.jar, client);
-		neverCounted.push(ordinaryTokens.access_token, ordinaryTokens.refresh_token);
 		assert.match(toolText(await (await mcp(ordinaryTokens.access_token, toolCall("list_open_tabs"))).json()), /No browser is connected to this Onhand account/);
 
 		// Turned off again: no way in by password.

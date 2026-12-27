@@ -1,0 +1,22 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "onhand": {
+      "type": "streamable-http",
+      "url": "https://connect.useonhand.com/mcp",
+      "extensions": {
+        "com.openai": {
+          "auth": {
+            "type": "oauth",
+            "client": {
+              "mode": "dcr"
+            },
+            "authorizationUrl": "https://connect.useonhand.com/authorize",
+            "tokenUrl": "https://connect.useonhand.com/oauth/token",
+            "registrationUrl": "https://connect.useonhand.com/oauth/register"
+          }
+        }
+      }
+    }
+  }
+}
