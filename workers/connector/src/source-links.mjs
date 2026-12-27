@@ -128,7 +128,7 @@ export function textDirective(quote, room = Infinity) {
 const WITH_THE_EXTENSION = "Onhand places the highlights and notes on the page itself, and reads and marks the person's own open tabs and PDFs.";
 const WHY_LINKS = {
 	none: `No Onhand browser extension is connected to this account, so these are browser links only: nothing is placed on the page, and notes and history are not saved. With the extension connected, ${WITH_THE_EXTENSION}`,
-	away: `The person's browser with Onhand is not open right now, so these are browser links only: nothing is placed on the page, and notes and history are not saved. When it is open, ${WITH_THE_EXTENSION}`,
+	away: `The person's browser with Onhand is not connected right now, so these are browser links only: nothing is placed on the page, and notes and history are not saved. When it is connected, ${WITH_THE_EXTENSION}`,
 	unknown: "No browser with Onhand is connected right now, so these are browser links only: nothing is placed on the page, and notes and history are not saved.",
 };
 

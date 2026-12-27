@@ -88,6 +88,21 @@ function log(...args) {
 	console.log("[onhand-extension]", ...args);
 }
 
+// For a listener that tidies up what is kept in memory about a tab. Firefox
+// starts a sleeping background for every event that a listener of its start-up
+// takes, and without a filter that is every page load in every tab. A background
+// that has just started remembers no tab, so there these are added before it
+// first does: by the first command, or by the first page asked whether it has
+// loaded (pageArrival), which a change of theme and the PDF viewer also do.
+const tidyListenersToAdd = [];
+function tidyOnTabEvent(event, listener, firefoxFilter) {
+	if (IS_FIREFOX) tidyListenersToAdd.push(() => event.addListener(listener, ...(firefoxFilter ? [firefoxFilter] : [])));
+	else event.addListener(listener);
+}
+function addTidyListeners() {
+	for (const addListener of tidyListenersToAdd.splice(0)) addListener();
+}
+
 function getOnhandBrowserRuntime() {
 	if (!onhandBrowserRuntime) {
 		onhandBrowserRuntime = createOnhandBrowserRuntime({
@@ -565,13 +580,58 @@ function tabIsAsleep(tab) {
 // Waits for the page of a tab that was already open. The browser loads a
 // sleeping tab only when it is shown: waiting for one in the background without
 // reloading it ran out the whole limit (15 s) and returned it still asleep.
-// Not in Firefox, where a reload can leave such a tab blank.
 async function waitForOpenTab(tab, timeoutMs) {
-	if (!IS_FIREFOX && tabIsAsleep(tab)) {
+	if (tabIsAsleep(tab)) {
+		if (IS_FIREFOX) return await wakeTabInFirefox(tab, timeoutMs);
 		log("Reloading a discarded tab", tab.id);
 		await chrome.tabs.reload(tab.id);
 	}
 	return await waitForTabComplete(tab.id, timeoutMs);
+}
+
+// A reload in Firefox keeps what the reader typed in the sleeping page, and its
+// place in it, as a click on the tab does. The tab then reads "complete" at its
+// address twice: blank, and once its page is there. Only the end of the load
+// tells the two apart. A tab that an extension opened blank, and sent to its
+// address later, can end as a blank page: that one is committed after the
+// address. It is sent to its address, in place of the history entry it is on.
+async function wakeTabInFirefox(tab, timeoutMs) {
+	const canBeSent = isHttpLikeUrl(tab.url) || isOwnExtensionPdfViewerUrl(tab.url);
+	// Reader view, and other pages that Onhand cannot read.
+	if (!canBeSent && !isFileUrl(tab.url)) return tab;
+	log("Reloading a discarded tab", tab.id);
+	const startedAt = Date.now();
+	// A tab that is blank before its address is committed is not restored yet: a
+	// slow computer needs seconds. Sent then, it would lose what the reader typed.
+	let atAddress = false;
+	let blankAfter = false;
+	const onCommit = ({ tabId, frameId, url }) => {
+		if (tabId !== tab.id || frameId !== 0) return;
+		blankAfter = atAddress && url === "about:blank";
+		if (url !== "about:blank") atAddress = true;
+	};
+	let ended = false;
+	const onEnd = (details) => {
+		if (details.tabId === tab.id && details.frameId === 0 && details.url !== "about:blank" && details.error !== FIREFOX_NAVIGATION_DROPPED) ended = true;
+	};
+	// A page that could not be opened is blank before its error page shows.
+	const showsPage = ({ url }) => ended && url !== "about:blank";
+	const leftBlank = ({ url }) => canBeSent && !ended && blankAfter && url === "about:blank";
+	const { onCommitted, onCompleted, onErrorOccurred } = chrome.webNavigation;
+	onCommitted.addListener(onCommit);
+	onCompleted.addListener(onEnd);
+	onErrorOccurred.addListener(onEnd);
+	try {
+		await chrome.tabs.reload(tab.id);
+		const opened = await waitForTabComplete(tab.id, timeoutMs, { showing: (current) => showsPage(current) || leftBlank(current) });
+		if (!leftBlank(opened)) return opened;
+		await chrome.tabs.update(tab.id, { url: tab.url, loadReplace: true });
+		return await waitForTabComplete(tab.id, timeoutMs - (Date.now() - startedAt), { showing: showsPage });
+	} finally {
+		onCommitted.removeListener(onCommit);
+		onCompleted.removeListener(onEnd);
+		onErrorOccurred.removeListener(onEnd);
+	}
 }
 
 async function wakeTabForPageCommand(tab) {
@@ -580,11 +640,14 @@ async function wakeTabForPageCommand(tab) {
 	if (!tab?.id || (!unloaded && !stillOpening) || (unloaded && !tab.url)) return tab;
 	// Already found waiting on its site: the command is refused, not waited for.
 	if (tabIsStuckPending(tab)) return tab;
-	if (unloaded) {
-		log("Reloading a discarded tab for a page command", tab.id);
-		await chrome.tabs.reload(tab.id);
+	const opened = await waitForOpenTab(tab, TAB_WAKE_TIMEOUT_MS);
+	// The viewer is open before its PDF is, and has nothing to read until then.
+	// In Chrome the command itself waits for it.
+	if (IS_FIREFOX && unloaded && isOwnExtensionPdfViewerUrl(opened.url)) {
+		const pdfUrl = extractPdfSourceUrlFromViewerLikeUrl(opened.url);
+		await safeWaitForOnhandPdfViewerReady(opened.id, TAB_WAKE_TIMEOUT_MS, pdfUrl, { spentMs: 0, signal: AbortSignal.timeout(TAB_WAKE_TIMEOUT_MS) });
 	}
-	return await waitForTabComplete(tab.id, TAB_WAKE_TIMEOUT_MS);
+	return opened;
 }
 
 // loadsTab: the command shows the tab or sends it to another address, which
@@ -609,7 +672,7 @@ async function resolveTargetTab(args = {}, { loadsTab = false } = {}) {
 			throw new Error(`No tab matched ${titleNeedle ? `title "${args.titleContains}"` : ""}${titleNeedle && urlNeedle ? " and " : ""}${urlNeedle ? `URL "${args.urlContains}"` : ""}`);
 		}
 		const match = matches.find((tab) => tab.active) || matches[0];
-		if (loadsTab || IS_FIREFOX) return match;
+		if (loadsTab) return match;
 		const tab = await wakeTabForPageCommand(match);
 		// Its site did not answer: the command is refused, not waited for again.
 		if (tabIsAsleep(match)) markTabStuckPending(tab);
@@ -4521,9 +4584,9 @@ const PAGE_READ_MODEL_CHARS = 8000;
 const arrivedTabs = new Set();
 const injectionTimings = new Map();
 
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+tidyOnTabEvent(chrome.tabs.onUpdated, (tabId, changeInfo) => {
 	if (changeInfo?.status === "loading") arrivedTabs.delete(tabId);
-});
+}, { properties: ["status"] });
 
 // Runs in the page. Null once DOMContentLoaded has fired. document.readyState
 // does not say: it is "loading" for good after a document.write() that was
@@ -4544,6 +4607,7 @@ function readArrivalInPage() {
 
 // Null also for a page that cannot be asked: the real script then reports why.
 async function pageArrival(tabId) {
+	addTidyListeners();
 	if (arrivedTabs.has(tabId)) return null;
 	const results = await chrome.scripting.executeScript({ target: { tabId }, func: readArrivalInPage, injectImmediately: true }).catch(() => null);
 	const arrival = results?.[0]?.result || null;
@@ -11811,7 +11875,9 @@ async function pruneNoteFrames(closedTabId = null) {
 	if (drop.length) await chrome.storage.session.remove(drop);
 }
 
-chrome.tabs.onRemoved.addListener((tabId) => {
+// Framed notes come from chat apps, which Onhand for Firefox does not have, so
+// a tab closed while its background sleeps leaves none behind.
+tidyOnTabEvent(chrome.tabs.onRemoved, (tabId) => {
 	pruneNoteFrames(tabId).catch(() => {});
 	forgetGoogleDocsTab(tabId);
 });
@@ -14434,7 +14500,7 @@ async function openPdfInOnhandViewer(args = {}) {
 		let created = false;
 		if (existing && isOwnExtensionPdfViewerUrl(existing.url)) {
 			// Woken, the viewer asks for the file again.
-			if (!IS_FIREFOX && tabIsAsleep(existing)) grantOnhandPdfViewerCredentialedSource(existing.id, pdfUrl);
+			if (tabIsAsleep(existing)) grantOnhandPdfViewerCredentialedSource(existing.id, pdfUrl);
 			viewerTab = args.active === false ? existing : await focusTab(existing.id);
 		} else if (ownsSourceTab) {
 			grantOnhandPdfViewerCredentialedSource(sourceTab.id, pdfUrl);
@@ -16687,8 +16753,9 @@ async function searchTextbookReaderInPage(options = {}) {
 			.map((id) => normalize(document.getElementById(id)?.textContent || ""))
 			.filter(Boolean)
 			.join(" ");
+		// Not for a link, which has no such label: this searches the whole page.
 		const labelFor =
-			element.id && document.querySelector(`label[for="${cssEscape(element.id)}"]`)
+			element.id && element.localName !== "a" && document.querySelector(`label[for="${cssEscape(element.id)}"]`)
 				? normalize(document.querySelector(`label[for="${cssEscape(element.id)}"]`)?.textContent || "")
 				: "";
 		const wrappingLabel = normalize(element.closest("label")?.textContent || "");
@@ -16777,7 +16844,7 @@ async function searchTextbookReaderInPage(options = {}) {
 		if (/\bclose|clear|cancel|delete|remove\b/.test(text)) score -= 30;
 		return score;
 	};
-	const findSearchControls = () => {
+	const findSearchControls = ({ hiddenToo = false } = {}) => {
 		const selector = [
 			"input",
 			"textarea",
@@ -16794,13 +16861,11 @@ async function searchTextbookReaderInPage(options = {}) {
 			"[id*='search' i]",
 		].join(",");
 		return allElements(selector)
-			.filter(isVisible)
-			.map((element, index) => ({
-				element,
-				index,
-				label: elementLabel(element),
-				score: searchIntentScore(elementLabel(element), element),
-			}))
+			.filter((element) => hiddenToo || isVisible(element))
+			.map((element, index) => {
+				const label = elementLabel(element);
+				return { element, index, label, score: searchIntentScore(label, element) };
+			})
 			.filter((entry) => entry.score > 0)
 			.sort((left, right) => right.score - left.score || left.index - right.index);
 	};
@@ -16974,10 +17039,29 @@ async function searchTextbookReaderInPage(options = {}) {
 		return lastResults;
 	};
 	const waitForSearchShell = async () => {
-		const deadline = Date.now() + readyTimeoutMs;
+		const wholeWait = Date.now() + readyTimeoutMs;
 		let controls = findSearchControls();
 		let input = findSearchInput();
-		while (!input && !controls.length && Date.now() < deadline) {
+		// A reader app may draw its search box after the load, so a page without
+		// one is watched for readyTimeoutMs. A plain page that has long had that
+		// time gets one more second. Not on the reader sites Onhand knows: some
+		// show their toolbar only on a scroll.
+		const hasHadItsTime = () => {
+			const load = performance.getEntriesByType?.("navigation")[0];
+			return !options.knownReader && Boolean(load?.loadEventEnd) && performance.now() - load.loadEventEnd >= Math.max(10000, readyTimeoutMs)
+				// An app that put another chapter in without a load has another address or a state.
+				&& load.name === location.href && history.state == null
+				// Little text: the book is still being fetched, or it is in a frame.
+				&& (document.body?.innerText || "").length >= 600
+				// A hidden box, or a place named for one.
+				&& !document.querySelector("[id*='search' i], [class*='search' i], [role*='search' i]") && !findSearchControls({ hiddenToo: true }).length;
+		};
+		let deadline = !input && !controls.length && hasHadItsTime() ? Date.now() + 1000 : wholeWait;
+		while (!input && !controls.length && Date.now() < wholeWait) {
+			if (Date.now() >= deadline) {
+				if (hasHadItsTime()) break;
+				deadline = wholeWait;
+			}
 			await wait(250);
 			controls = findSearchControls();
 			input = findSearchInput();
@@ -17504,6 +17588,7 @@ async function collectNetworkEvents(tabId, options = {}) {
 
 async function handleCommand(name, args = {}) {
 	const commandStartedAt = Date.now();
+	addTidyListeners();
 	try {
 		return await handleCommandInner(name, args);
 	} finally {
@@ -17769,6 +17854,7 @@ async function handleCommandInner(name, args = {}) {
 						resultIndex: args.resultIndex,
 						timeoutMs: searchTimeoutMs,
 						readyTimeoutMs,
+						knownReader: isLikelyOnlineTextbookReaderTab(targetTab),
 					});
 					search = await evaluateInTab(targetTab.id, searchCall.expression, { ...searchCall.options, timeoutMs: evaluationTimeoutMs });
 				} catch (error) {
@@ -19674,6 +19760,10 @@ async function connectorRelayUrl() {
 	const stored = await chrome.storage.local.get({ [key]: "" });
 	return globalThis.OnhandConnector.relayUrlInUse(stored[key]);
 }
+// What a listener for one of the relay's pages takes in Firefox, so that no
+// other page starts a sleeping background. Any host, because a relay used for
+// development has its own; the listener checks the address. Chrome has no filter.
+const relayPageFilter = (path) => (IS_FIREFOX ? [{ urls: [`*://*${path}`, `*://*${path}?*`], properties: ["url"] }] : []);
 let connectorLinks = [];
 let connectorConfigKey = "";
 let connectorSyncChain = Promise.resolve();
@@ -19863,7 +19953,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 	const address = String(changeInfo?.url || "");
 	if (!globalThis.OnhandConnector.couldBeMarkLink(address)) return;
 	openConnectorMarkLink(tabId, address).catch((error) => log("Could not open a highlight link", error?.message || String(error)));
-});
+}, ...relayPageFilter("/go"));
 
 // --- Connector account --------------------------------------------------------
 //
@@ -20057,7 +20147,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 	const address = String(changeInfo?.url || "");
 	if (!globalThis.OnhandConnector.couldBeAccountLanding(address)) return;
 	finishConnectorAccountSignIn(tabId, address).catch((error) => log("Could not finish signing in to the Onhand account", error?.message || String(error)));
-});
+}, ...relayPageFilter("/account/browser-connected"));
 
 // Brings the open connections in line with the settings. A wake-up with
 // unchanged settings only retries a connection that is down.

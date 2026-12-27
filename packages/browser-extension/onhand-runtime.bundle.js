@@ -103645,7 +103645,7 @@ ${notice}` : text;
     let restoredNotes = 0;
     const restoredTargets = [];
     const annotationResults = [];
-    const markSavedPassage = savedPassageMarker(tabId, annotations);
+    const markSavedPassage = savedPassageMarker(tabId, annotations, params.restore);
     for (const annotation of annotations) {
       const text = String(annotation?.matchedText || "").trim();
       if (!text) continue;
@@ -103693,7 +103693,7 @@ ${notice}` : text;
         });
       }
     }
-    if (annotations.length > 0 && (typeof artifact.page?.scrollY === "number" || typeof artifact.page?.scrollX === "number" || artifact.page?.scrollContainer)) {
+    if (annotations.length > 0 && (typeof artifact.page?.scrollY === "number" || typeof artifact.page?.scrollX === "number" || artifact.page?.scrollContainer) && !(params.restore && await readerUsedPage(tabId, params.restore.readerSince))) {
       await restoreReplayScrollPosition(tabId, artifact.page?.scrollX, artifact.page?.scrollY, artifact.page?.scrollContainer, pdfScroll).catch((error2) => {
         host.log?.("artifact scroll restore failed", error2);
         if (isOnhandPdfViewerAccessError(error2)) return;
@@ -103915,7 +103915,19 @@ ${notice}` : text;
       expression: replayScrollPositionExpression(scrollX, scrollY, scrollContainer)
     });
   }
-  async function readReplayScrollMetrics(tabId) {
+  async function readerUsedPage(tabId, since) {
+    try {
+      const answer = await withToolCommandTimeout(
+        "check_still_shown",
+        EARLIER_PAGE_CHECK_TIMEOUT_MS,
+        () => host.runCommand("check_still_shown", { tabId, items: [{ key: "reader" }], pageMove: { turn: "restore", since } })
+      );
+      return answer?.pageMove?.pageHeld === "reader";
+    } catch {
+      return false;
+    }
+  }
+  async function readReplayScrollMetrics(tabId, withText = false) {
     const response = await host.runCommand("run_js", {
       tabId,
       expression: `(() => {
@@ -103931,6 +103943,8 @@ ${notice}` : text;
 					scrollY,
 					innerHeight,
 					scrollHeight,
+					textLength: ${withText ? '(document.body?.innerText || "").length' : 0},
+					windowHeight: window.innerHeight,
 					maxY
 				};
 			})()`
@@ -103941,6 +103955,8 @@ ${notice}` : text;
       scrollY: Number(result.scrollY || 0),
       innerHeight: Number(result.innerHeight || 0),
       scrollHeight: Number(result.scrollHeight || 0),
+      textLength: Number(result.textLength || 0),
+      windowHeight: Number(result.windowHeight || result.innerHeight || 0),
       maxY: Number(result.maxY || 0)
     };
   }
@@ -104024,6 +104040,8 @@ ${notice}` : text;
     }
     return unique;
   }
+  const RESTORE_PAGE_TEXT_CHARS = 2e3;
+  const RESTORE_EVERY_ROUTE_MS = 6e3;
   async function tryReplayHighlightCandidates(tabId, candidates, options = {}) {
     let lastError = null;
     for (const candidate of candidates) {
@@ -104037,9 +104055,11 @@ ${notice}` : text;
           exactOnly: true,
           allowApproximate: false,
           reuseExisting: true,
+          ...options.page?.hasText && Date.now() - options.page.since > RESTORE_EVERY_ROUTE_MS ? { searchOnce: true } : {},
           ...options.anchor ? { anchor: options.anchor } : {},
           ...options.pageMove ? { pageMove: options.pageMove } : {}
         });
+        if (options.page) options.page.hasText = true;
         return { result, lastError: null };
       } catch (error2) {
         lastError = error2;
@@ -104240,10 +104260,14 @@ ${notice}` : text;
   async function scanPageForReplayHighlight(tabId, candidates, options = {}) {
     let metrics;
     try {
-      metrics = await readReplayScrollMetrics(tabId);
+      metrics = await readReplayScrollMetrics(tabId, Boolean(options.page && !options.page.hasText));
     } catch (error2) {
       return { result: null, lastError: error2 };
     }
+    if (metrics.textLength >= RESTORE_PAGE_TEXT_CHARS) options.page.hasText = true;
+    const scrolledFor = options.page?.scrolledFor;
+    const heightThen = scrolledFor?.get(options.fallbackText);
+    if (heightThen !== void 0 && Math.abs(metrics.scrollHeight - heightThen) < metrics.windowHeight) return { result: null, lastError: null };
     const positions = replayScrollScanPositions(metrics);
     const places = options.keepPlace && positions.length ? await readScrollPlaces(tabId) : null;
     const found = async (attempt) => {
@@ -104266,10 +104290,12 @@ ${notice}` : text;
       }
     };
     let lastError = null;
+    let readerHere = false;
     for (const y of positions) {
       if (replayScanDeadlinePassed(options)) break;
+      readerHere ||= Boolean(options.readerSince) && await readerUsedPage(tabId, options.readerSince);
       try {
-        await host.runCommand("run_js", {
+        if (!readerHere) await host.runCommand("run_js", {
           tabId,
           expression: replayScrollPositionExpression(metrics.scrollX || 0, y)
         });
@@ -104287,7 +104313,8 @@ ${notice}` : text;
         lastError = visibleAttempt.lastError || lastError;
       }
     }
-    if (places) await restoreScrollPlaces(tabId, places);
+    scrolledFor?.set(options.fallbackText, metrics.scrollHeight);
+    if (places && !(options.readerSince && await readerUsedPage(tabId, options.readerSince))) await restoreScrollPlaces(tabId, places);
     return { result: null, lastError };
   }
   async function highlightTextWithReplayCandidates(tabId, text, options = {}) {
@@ -104335,7 +104362,9 @@ ${notice}` : text;
     }
     throw lastError || new Error(`No visible text matched: ${text}`);
   }
-  function savedPassageMarker(tabId, annotations) {
+  function savedPassageMarker(tabId, annotations, restore, keepPlace = false) {
+    const page = restore && (restore.pages.get(tabId) || { since: Date.now(), scrolledFor: /* @__PURE__ */ new Map() });
+    if (page) restore.pages.set(tabId, page);
     const early = /* @__PURE__ */ new Map();
     const used = /* @__PURE__ */ new Set();
     let looked = false;
@@ -104351,7 +104380,7 @@ ${notice}` : text;
         const text = texts[index];
         const { matchedText, kind, pdfAnchor, anchor } = annotations[index] || {};
         if (!text || pdfAnchor || kind === "block" || texts.some((other, at) => at !== index && other && (holdsPartOf(at, index) || holdsPartOf(index, at)))) continue;
-        const made = await highlightTextWithReplayCandidates(tabId, matchedText, { scrollIntoView: false, anchor, wholeOnly: true }).catch(() => null);
+        const made = await highlightTextWithReplayCandidates(tabId, matchedText, { scrollIntoView: false, anchor, wholeOnly: true, page }).catch(() => null);
         const mark = made?.annotation;
         if (!mark?.annotationId || mark.reusedExisting) continue;
         if (mark.kind === "inline") early.set(annotations[index], String(mark.annotationId));
@@ -104367,6 +104396,8 @@ ${notice}` : text;
           pdfAnchor: annotation.pdfAnchor,
           anchor: annotation.anchor,
           scanPage: true,
+          // A PDF's text comes page by page as it is scrolled.
+          ...annotation.pdfAnchor ? {} : { page, readerSince: restore?.readerSince, keepPlace, stayWhereFound: true },
           beforeLook: () => markThoseInPlace(annotation)
         });
         id = String(highlighted?.annotation?.annotationId || "");
@@ -104732,7 +104763,7 @@ ${notice}` : text;
       let recoveredAnnotations = 0;
       let restoredNotes = 0;
       const restoredIds = [];
-      const markSavedPassage = savedPassageMarker(tabId, annotations);
+      const markSavedPassage = savedPassageMarker(tabId, annotations, params.restore, true);
       for (const annotation of annotations) {
         try {
           const highlighted = await markSavedPassage(annotation);
@@ -105656,9 +105687,10 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
         const replayableAnnotations = buildReplayAnnotationsFromPageActions(pageActions);
         const restored = [];
         const pages = startPageRestore();
+        const restore = { readerSince: Date.now(), pages: /* @__PURE__ */ new Map() };
         for await (const { artifactId, clearExisting, openedAhead } of pages.inTurn(await latestArtifactsByTarget(artifactIds), restored)) {
           try {
-            const result = await restoreArtifact({ artifactId, openIfNeeded: true, clearExisting, openedAhead, openTab: pages.openTab });
+            const result = await restoreArtifact({ artifactId, openIfNeeded: true, clearExisting, openedAhead, openTab: pages.openTab, restore });
             rebindSessionTargetsFromArtifactRestore(session, result, replayableAnnotations);
             restored.push(result);
           } catch (error2) {
@@ -105696,6 +105728,7 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
               openIfNeeded: true,
               clearExisting: !artifactIds.length,
               pages,
+              restore,
               ...explicitAnnotations?.length ? { annotations: explicitAnnotations } : {}
             })
           );

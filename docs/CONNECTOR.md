@@ -8,9 +8,11 @@ It is experimental and off until the reader turns it on. Reader-facing setup ste
 
 Onhand receives the arguments of tool calls. It has no feed of the chat app's searches. The server instructions ask the model to mark the pages an answer found by searching, with `highlight_on_page` and each page's address as `url`. The chat app decides whether to call it. The reader can also explicitly ask “Search the web and use Onhand to highlight the evidence in your sources.”
 
-**What an app is told, and the switch for it.** Claude's and ChatGPT's directories reviewed the server instructions and tool descriptions, and a relay that serves other words is reviewed again. So the links ship without a change to either: with `SOURCE_LINK_WORDING = "off"` in `wrangler.toml` every app is served the reviewed wording (`INSTRUCTIONS` and `TOOLS` in `connector/mcp-core.mjs`), word for word, and a deploy changes none of it. A test in `run-connector-regressions.mjs` holds its fingerprint. With `"on"`, an account's apps are served the wording written for this path (`SOURCE_INSTRUCTIONS` and `SOURCE_TOOLS`): it says that a public source needs no extension, and sends the model straight to `highlight_on_page` with the URL and exact quotes, once per source, without first asking for tabs. The review account is served the reviewed wording either way. Turning the switch on is a decision of its own, since it starts those reviews. The links are made either way.
+**What an app is told.** The local and deployment configurations set `SOURCE_LINK_WORDING = "on"`. Signed-in apps with highlight permission get `SOURCE_INSTRUCTIONS` and `SOURCE_TOOLS` from [mcp-core.mjs](../connector/mcp-core.mjs), including when using the review account. For public sources the model can call `highlight_on_page` directly with a URL and exact quotes. Reading an open page or PDF needs the extension. Both paths appear in the first 512 characters of the instructions so clients that shorten the instructions still see the distinction.
 
-The signed-in endpoint checks the app's current highlight permission, arguments and rate limit as usual. A connected extension keeps handling URL calls as before. Only when the relay says `not_connected` does `whenNotConnected` in `account-routes.mjs` call [source-links.mjs](../workers/connector/src/source-links.mjs). This works for an account with no browser and for a browser that is asleep or switched off. A failed call that reached a browser, a pasted link, the review account and the local program do not take this path.
+The setting applies to all signed-in clients of this relay, including ChatGPT and Claude. Set it to `"off"` to return to the browser-first descriptions used by the local program. Neither the setting nor a browser going to sleep changes permissions. Source links work with either wording. Apps with read-only access never get the highlight tool.
+
+The signed-in endpoint checks highlight permission, arguments and rate limits. A connected extension handles URL calls. For ordinary accounts only a `not_connected` response triggers [source-links.mjs](../workers/connector/src/source-links.mjs), so a failure after delivery never causes a second attempt. Review accounts use that same link builder directly for public URLs and sample pages for tab calls. Pasted links and the local program need a connected browser.
 
 Each passage gets a direct [text fragment](https://developer.mozilla.org/en-US/docs/Web/URI/Reference/Fragment/Text_fragments) link on the original site. The browser tries to find the passage when the reader follows the link. The model must preserve the fragment. A missing match or an unsupported site or browser can leave the page unmarked.
 
@@ -20,7 +22,7 @@ The browser starts at the first place the opening words occur on the page. A pag
 
 Some pages do not show a browser highlight whatever the link. On GitHub's repository front page the reader stays at the top of the page (the README's own file page does scroll to the passage).
 
-The answer's last line says why the result is links and not marks: no extension on the account, or a browser that is not open. It says what the extension does and that notes sent with the call are not shown. It gives no address and no instruction to the model, because the directories' rules keep tool results to the request and away from recommending products. The consent, sign-in and account pages are where the extension is offered. No page is fetched or stored by the relay. There is no conversation code, note or history entry for these marks. Creating links needs an authorized app, while opening one needs no Onhand sign-in. The URL contains words of the quote, so anyone with it can read them even after the app is disconnected. The counter outcome is `source_links` and contains no source details.
+The answer's last line says why the result is links and not marks: no extension on the account, or a browser that is not connected right now. It says what the extension does and that notes sent with the call are not shown. It gives no address and no instruction to the model, because the directories' rules keep tool results to the request and away from recommending products. The consent, sign-in and account pages are where the extension is offered. No page is fetched or stored by the relay. There is no conversation code, note or history entry for these marks. Creating links needs an authorized app, while opening one needs no Onhand sign-in. The URL contains words of the quote, so anyone with it can read them even after the app is disconnected. The counter outcome is `source_links` and contains no source details.
 
 ## Connecting a browser through either of two switches
 
@@ -88,7 +90,7 @@ A finished sign-in also turns the chat-websites switch on (`signedInUpdate` in `
 
 **An account with no browser yet.** The consent and account pages recommend the free Chrome and Edge extension for open tabs and PDFs. They link directly to the stores in a new tab and show a first web search prompt when highlights are available. Requests that need a tab get setup instructions and the option to share a public URL instead (`ACCOUNT_NO_BROWSER_TEXT`, counted as `no_browser`). An account with a browser that is closed or asleep gets a reminder to reconnect it (`not_connected`).
 
-**The review account** (`REVIEW_EMAIL`, `REVIEW_PASSWORD`) is for store and directory reviewers, who cannot read an inbox for a code. It is the only account with a password, it is answered from two sample pages in `review-account.mjs`, and no browser can be connected to it, since every reviewer knows the password.
+**The review account** (`REVIEW_EMAIL`, `REVIEW_PASSWORD`) is for store and directory reviewers who cannot read an inbox for a code. Its tab calls use two sample pages in `review-account.mjs`. A public URL and exact quote return a real direct link. No browser can be connected to this shared account.
 
 **OpenAI's domain check.** ChatGPT's plugin directory asks the address in a listing to prove it is the developer's: its portal gives a token, and the relay serves that token alone, as plain text, at `/.well-known/openai-apps-challenge` (`OPENAI_APPS_CHALLENGE` in `wrangler.toml`). The token is public by design. Without the setting the address answers 404.
 
@@ -135,6 +137,7 @@ A chat website's servers cannot reach a browser, so their calls go to the relay,
   - 120 tool calls a minute for one account (or one pasted link's pairing code), answered as a tool error the model can read;
   - for accounts: 20 sign-in requests, 60 app registrations and 300 token requests a minute from one address.
 - **Connections:** one that has not proved the browser's key (or, for a pasted link, the pairing code) within 10 seconds is closed. An account holds at most sixteen at once, a pasted link's pairing code four.
+- **Connections that went away without a word** (a network change, a computer put to sleep): the extension pings every 20 seconds. Before a call goes down a connection that has been quiet for 50, the relay asks it for a sign of life with a call to `ping`, a tool no version has: every version answers that, and does nothing else. If nothing comes by a minute after its last ping (and after at least 5 seconds), the app is told that the browser is not answering and to try again, and its call was not sent. The extension gives a connection up after a minute of unanswered pings and opens a new one. Each half works with an older other half.
 
 The privacy page's "Other AI apps" section says the same in the reader's terms. Change them together.
 
@@ -165,6 +168,22 @@ npx wrangler deploy
 - The tool definitions are bundled into the relay, so a change to them in `mcp-core.mjs` reaches chat websites only after a relay deploy. A change inside the extension does not need one.
 
 ## Store listings
+
+### Onhand Page Highlights for ChatGPT and Codex
+
+The [public plugin package](../connector/onhand-ai/plugin.json) keeps the published `onhand-ai` identity, icons and OAuth configuration. Its setup skill offers a prebuilt [NASA example](https://spaceplace.nasa.gov/blue-sky/en/#:~:text=Blue%20light%20is%20scattered%20more%20than%20the%20other%20colors%20because%20it%20travels%20as%20shorter%2C%20smaller%20waves). Starting setup alone makes no request for tabs and saves no marks.
+
+To build a fresh release ZIP from the repository root, use a new filename for each version.
+
+```sh
+mkdir -p dist
+version=$(node -p 'require("./connector/onhand-ai/plugin.json").version')
+(cd connector/onhand-ai && zip -X -q "../../dist/onhand-chatgpt-plugin-${version}.zip" plugin.json mcp.json assets/icon.png assets/logo.png skills/onhand-setup/SKILL.md skills/onhand-setup/agents/openai.yaml)
+```
+
+The [MCP scan](https://developers.openai.com/plugins/deploy/submission#update-to-your-mcp-server) and the listing release are separate. After a relay deploy, check that the scanner sees the source instructions and all three tools. Keep the existing tool inputs working during review. The listing, prompts and setup skill require a new ZIP on the existing plugin. Keep reviewer credentials and the walkthrough link in the portal. Check the public NASA case, both sample tabs and the read-only path before submitting.
+
+In [plugin analytics](https://developers.openai.com/plugins/deploy/analytics), compare linked accounts and first successful uses. Setup itself can count as a successful use, so check unique users of `highlight_on_page` separately. The relay's `source_links` outcome counts generated links by request, including review calls. Neither counter proves a browser found the passage.
 
 Suggested copy for chat app directories after deploying the relay and setup guide:
 

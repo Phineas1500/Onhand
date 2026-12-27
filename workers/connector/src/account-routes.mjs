@@ -125,8 +125,8 @@ const mcpHandler = {
 			limitKey: name,
 			done,
 			account: true,
-			// The review account has no browser: its calls are answered from
-			// sample pages (src/review-account.mjs).
+			// Reviewers use sample tabs and the same direct links as other
+			// accounts without a browser. No call reaches a real browser.
 			...(ctx.props?.review === true ? { answerCall: (tool, args) => answerReviewCall(tool, args) } : {}),
 			// Public sources work whether the extension is absent or asleep.
 			// Only an open-tab request needs to distinguish the two.
@@ -158,7 +158,7 @@ const mcpHandler = {
 					// the person may have turned highlighting off since.
 					if (use === "call") return { allowed: false, text: HIGHLIGHT_UNCHECKED_TEXT };
 				}
-				if (chosen === null ? granted.has(SCOPE_HIGHLIGHT) : chosen) return { allowed: true, sourceLinks: sourceLinkWording(env) && !ctx.props?.review };
+				if (chosen === null ? granted.has(SCOPE_HIGHLIGHT) : chosen) return { allowed: true, sourceLinks: sourceLinkWording(env) };
 				return { allowed: false, allowAt: `${connectorOrigin(env)}/account` };
 			},
 		});
@@ -169,8 +169,7 @@ const mcpHandler = {
 
 // Whether an account's apps are told about source links in the server's
 // instructions and tool descriptions (SOURCE_LINK_WORDING in wrangler.toml).
-// Off, every app is served the wording the chat apps' directories reviewed,
-// and a deploy changes none of it. The links are made either way.
+// Reviewers and readers get identical definitions. The links work either way.
 const sourceLinkWording = (env) => String(env?.SOURCE_LINK_WORDING || "off").toLowerCase() === "on";
 
 const redirect = (location, headers) => {
