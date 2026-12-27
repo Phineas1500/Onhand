@@ -110,13 +110,16 @@ export async function runSleepingTabReuseRegressions() {
 	const front = { id: 1, windowId: 1, active: true, status: "complete", url: "https://example.test/front", title: "Front" };
 	const asleep = { id: 7, windowId: 1, active: false, status: "unloaded", discarded: true, url: address, title: "Notes" };
 	// answers: the site sends the page. arrives: what the tab has become once it has.
-	function browser(openTabs, { answers = true, arrives = {}, isFirefox = false } = {}) {
+	// gone: the site cannot be reached. limit: how long a wake may take.
+	function browser(openTabs, { answers = true, arrives = {}, isFirefox = false, gone = false, limit = 400 } = {}) {
 		const tabs = new Map(openTabs.map((tab) => [tab.id, { ...tab }]));
 		const calls = { reloaded: [], replaced: [], created: [], viewers: [], loads: 0 };
 		const listeners = new Set();
 		const endListeners = new Set();
 		const errorListeners = new Set();
-		const ended = (tab, error) => { for (const listener of error ? errorListeners : endListeners) listener({ tabId: tab.id, frameId: 0, url: tab.url, error }); };
+		const commitListeners = new Set();
+		const tell = (set, tab, more) => { for (const listener of set) listener({ tabId: tab.id, frameId: 0, url: tab.url, ...more }); };
+		const updated = (tab) => { for (const listener of listeners) listener(tab.id, { status: "complete" }, { ...tab }); };
 		const stuckPendingTabs = new Map();
 		const load = (tab) => {
 			const turn = (tab.turn = (tab.turn || 0) + 1);
@@ -126,22 +129,36 @@ export async function runSleepingTabReuseRegressions() {
 				// A second load replaces the first.
 				if (tab.turn !== turn) return;
 				Object.assign(tab, { status: "complete", pendingUrl: undefined, blank: false }, arrives);
-				ended(tab);
-				for (const listener of listeners) listener(tab.id, { status: "complete" }, { ...tab });
+				tell(commitListeners, tab);
+				tell(endListeners, tab);
+				updated(tab);
 			}, 30);
 		};
-		// Firefox: "complete" at its address while still blank, and a navigation
-		// that is dropped for the one that loads the page. A tab that began as a
-		// blank page loads that one again, and nothing after it.
+		// Firefox, in the order of its events. The tab is blank until its address
+		// is committed, "complete" there while still blank, and a navigation is
+		// dropped for the one that loads the page. A tab that began as a blank page
+		// loads that one again after the address, in place of any load under way, and
+		// nothing more. Frames and other tabs load meanwhile. A site that is gone
+		// shows an error page.
 		const reloadInFirefox = (tab) => {
-			if (tab.beganBlank) {
-				Object.assign(tab, { discarded: false, blank: true, url: "about:blank" });
-				return ended(tab);
-			}
-			Object.assign(tab, { discarded: false, blank: true });
-			setTimeout(() => { for (const listener of listeners) listener(tab.id, { status: "complete" }, { ...tab }); }, 10);
-			setTimeout(() => ended(tab, "dropped"), 40);
-			setTimeout(() => load(tab), 100);
+			const { url } = tab;
+			const blankPage = () => {
+				Object.assign(tab, { discarded: false, blank: true, url: "about:blank", status: "complete", turn: (tab.turn || 0) + 1 });
+				if (tab.beganBlank) for (const set of [commitListeners, endListeners]) tell(set, tab);
+				updated(tab);
+			};
+			blankPage();
+			setTimeout(() => { tab.url = url; tell(commitListeners, tab); }, 20);
+			if (tab.beganBlank) return setTimeout(blankPage, 25);
+			setTimeout(() => updated(tab), 30);
+			setTimeout(() => {
+				tell(errorListeners, tab, { error: "dropped" });
+				tell(endListeners, tab, { frameId: 3 });
+				tell(endListeners, tab, { tabId: 1 });
+			}, 60);
+			if (!gone) return setTimeout(() => load(tab), 120);
+			setTimeout(() => { tell(errorListeners, tab, { error: "unknown host" }); tab.url = "about:blank"; updated(tab); }, 120);
+			setTimeout(() => { Object.assign(tab, { url, blank: false }); updated(tab); }, 150);
 		};
 		const event = (set) => ({ addListener: (fn) => set.add(fn), removeListener: (fn) => set.delete(fn) });
 		const get = async (id) => { if (!tabs.has(id)) throw new Error(`No tab with id: ${id}.`); return { ...tabs.get(id) }; };
@@ -162,17 +179,17 @@ export async function runSleepingTabReuseRegressions() {
 				},
 				onUpdated: { addListener: (fn) => listeners.add(fn), removeListener: (fn) => listeners.delete(fn) },
 			},
-			webNavigation: { onCommitted: event(new Set()), onCompleted: event(endListeners), onErrorOccurred: event(errorListeners) },
+			webNavigation: { onCommitted: event(commitListeners), onCompleted: event(endListeners), onErrorOccurred: event(errorListeners) },
 		};
 		const dependencies = {
-			chrome, log: () => {}, IS_FIREFOX: isFirefox, FIREFOX_NAVIGATION_DROPPED: "dropped", FIREFOX_LEFT_BLANK_MS: 60, isFileUrl: (url) => String(url).startsWith("file:"), isOwnExtensionPdfViewerUrl: (url) => String(url).startsWith(viewer), assertSafeBrowserNavigationUrl: () => {}, isHttpLikeUrl: (url) => /^https?:/i.test(String(url)),
-			clampNumber: (value, fallback) => value ?? fallback, TAB_WAKE_TIMEOUT_MS: 400, TAB_COMPLETE_POLL_MS: 20, TAB_NAVIGATION_START_GRACE_MS: 200,
+			chrome, log: () => {}, IS_FIREFOX: isFirefox, FIREFOX_NAVIGATION_DROPPED: "dropped", isFileUrl: (url) => String(url).startsWith("file:"), isOwnExtensionPdfViewerUrl: (url) => String(url).startsWith(viewer), assertSafeBrowserNavigationUrl: () => {}, isHttpLikeUrl: (url) => /^https?:/i.test(String(url)),
+			clampNumber: (value, fallback) => value ?? fallback, TAB_WAKE_TIMEOUT_MS: limit, TAB_COMPLETE_POLL_MS: 20, TAB_NAVIGATION_START_GRACE_MS: 200,
 			STUCK_PENDING_TAB_MEMORY_MS: 60000, stuckPendingTabs,
 			extractPdfSourceUrlFromViewerLikeUrl: (url) => new URL(url).searchParams.get("url"),
 			safeWaitForOnhandPdfViewerReady: async (id, timeoutMs, pdfUrl, { signal }) => { calls.viewers.push([id, tabs.get(id).status, pdfUrl, signal.aborted]); },
 		};
 		const api = new Function(...Object.keys(dependencies), `${functions}\nreturn { navigate: navigateBrowser, resolve: resolveTargetTab };`)(...Object.values(dependencies));
-		return { ...api, calls, tabs, listeners, endListeners, errorListeners, stuckPendingTabs };
+		return { ...api, calls, tabs, listeners, navigationListeners: [commitListeners, endListeners, errorListeners], stuckPendingTabs };
 	}
 	const open = { url: address, newTab: true, active: false, windowId: 1, timeoutMs: 400 };
 
@@ -198,15 +215,29 @@ export async function runSleepingTabReuseRegressions() {
 	}
 	{
 		// Firefox: a reload keeps what the reader typed in the page. The tab is not
-		// taken for loaded while it is asleep or blank. One that the reload left
-		// blank is sent to its address, in place of its history entry.
-		for (const [selector, beganBlank, replaced] of [[{ tabId: 7 }, false, []], [{ titleContains: "Notes", windowId: 1 }, false, []], [{ tabId: 7 }, true, [true]]]) {
-			const h = browser([front, { ...asleep, status: "complete", beganBlank }], { isFirefox: true });
+		// taken for loaded while it is asleep or blank, nor sent to its address, which
+		// would lose the words. Only one that the reload left blank is sent there, in
+		// place of its history entry. A local file is read too, but cannot be sent.
+		const file = "file:///notes.html";
+		for (const [url, selector, beganBlank, replaced] of [[address, { tabId: 7 }, false, []], [address, { titleContains: "Notes", windowId: 1 }, false, []], [address, { tabId: 7 }, true, [true]], [file, { tabId: 7 }, false, []]]) {
+			const h = browser([front, { ...asleep, status: "complete", url, beganBlank }], { isFirefox: true });
 			const tab = await h.resolve(selector);
-			assert.deepEqual([tab.url, tab.status, tab.discarded, tab.blank], [address, "complete", false, false]);
+			assert.deepEqual([tab.url, tab.status, tab.discarded, tab.blank], [url, "complete", false, false]);
 			assert.deepEqual([h.calls.reloaded, h.calls.replaced, h.calls.loads], [[7], replaced, 1]);
-			assert.equal(h.listeners.size + h.endListeners.size + h.errorListeners.size, 0);
+			assert.deepEqual([h.listeners, ...h.navigationListeners].map((set) => set.size), [0, 0, 0, 0]);
 		}
+		const leftBlank = browser([front, { ...asleep, status: "complete", url: file, beganBlank: true }], { isFirefox: true });
+		await leftBlank.resolve({ tabId: 7 });
+		assert.deepEqual(leftBlank.calls.replaced, []);
+	}
+	{
+		// Firefox: a site that is gone is not waited for until the limit. Its tab
+		// comes back with the error page, which follows a blank one.
+		const h = browser([front, { ...asleep, status: "complete" }], { isFirefox: true, gone: true, limit: 5000 });
+		const startedAt = Date.now();
+		const tab = await h.resolve({ tabId: 7 });
+		assert.deepEqual([tab.url, tab.blank, h.calls.replaced], [address, false, []]);
+		assert.ok(Date.now() - startedAt < 2500, "not the whole limit");
 	}
 	{
 		// Firefox: what Onhand cannot read is left asleep.

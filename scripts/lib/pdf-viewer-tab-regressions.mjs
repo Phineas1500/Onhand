@@ -67,6 +67,7 @@ export async function runPdfViewerTabRegressions() {
 		const dependencies = {
 			chrome,
 			IS_FIREFOX: isFirefox,
+			wakeTabInFirefox: async (tab) => { await chrome.tabs.reload(tab.id); return chrome.tabs.get(tab.id); },
 			isRestrictedScriptingError: (error) => /Missing host permission/.test(String(error?.message || error)),
 			isGoogleDocsDocumentUrl: (url) => String(url).startsWith("https://docs.google.com/document/d/") && !String(url).includes("/export"),
 			buildGoogleDocsPdfExportUrl: () => exportUrl,
@@ -415,9 +416,9 @@ export async function runPdfViewerTabRegressions() {
 		assert.deepEqual([result.opened, result.alreadyOpen], [false, true]);
 		assert.equal(h.created.length + h.updated.length, 0);
 	}
-	for (const active of [false, true]) {
+	for (const [active, isFirefox] of [[false, false], [true, false], [false, true]]) {
 		// ...also when that tab is asleep. It was waited for twice, 31 s in all, without being loaded.
-		const h = harness([{ ...native, url: coursePage }, { id: 2, windowId: 1, active: false, status: "unloaded", discarded: true, url: viewerFor(downloadLink) }], { savedAddresses: [downloadLink] });
+		const h = harness([{ ...native, url: coursePage }, { id: 2, windowId: 1, active: false, status: "unloaded", discarded: true, url: viewerFor(downloadLink) }], { isFirefox, savedAddresses: [downloadLink] });
 		const result = await h.open({ tabId: 1, pdfUrl: downloadLink, active });
 		assert.deepEqual([result.tab.id, result.tab.status, result.alreadyOpen], [2, "complete", true]);
 		assert.deepEqual(h.reloaded, active ? [] : [2], "showing the tab loads it; in the background it is reloaded");

@@ -577,24 +577,33 @@ async function waitForOpenTab(tab, timeoutMs) {
 // A reload in Firefox keeps what the reader typed in the sleeping page, and its
 // place in it, as a click on the tab does. The tab then reads "complete" at its
 // address twice: blank, and once its page is there. Only the end of the load
-// tells the two apart. A tab that began as a blank page stays blank for good,
-// so it is sent to its address, in place of the history entry it is on.
-const FIREFOX_LEFT_BLANK_MS = 500;
-
+// tells the two apart. A tab that an extension opened blank, and sent to its
+// address later, can end as a blank page: that one is committed after the
+// address. It is sent to its address, in place of the history entry it is on.
 async function wakeTabInFirefox(tab, timeoutMs) {
 	const canBeSent = isHttpLikeUrl(tab.url) || isOwnExtensionPdfViewerUrl(tab.url);
 	// Reader view, and other pages that Onhand cannot read.
 	if (!canBeSent && !isFileUrl(tab.url)) return tab;
 	log("Reloading a discarded tab", tab.id);
 	const startedAt = Date.now();
+	// A tab that is blank before its address is committed is not restored yet: a
+	// slow computer needs seconds. Sent then, it would lose what the reader typed.
+	let atAddress = false;
+	let blankAfter = false;
+	const onCommit = ({ tabId, frameId, url }) => {
+		if (tabId !== tab.id || frameId !== 0) return;
+		blankAfter = atAddress && url === "about:blank";
+		if (url !== "about:blank") atAddress = true;
+	};
 	let ended = false;
 	const onEnd = (details) => {
 		if (details.tabId === tab.id && details.frameId === 0 && details.url !== "about:blank" && details.error !== FIREFOX_NAVIGATION_DROPPED) ended = true;
 	};
 	// A page that could not be opened is blank before its error page shows.
 	const showsPage = ({ url }) => ended && url !== "about:blank";
-	const leftBlank = ({ url }) => canBeSent && !ended && url === "about:blank" && Date.now() - startedAt >= FIREFOX_LEFT_BLANK_MS;
-	const { onCompleted, onErrorOccurred } = chrome.webNavigation;
+	const leftBlank = ({ url }) => canBeSent && !ended && blankAfter && url === "about:blank";
+	const { onCommitted, onCompleted, onErrorOccurred } = chrome.webNavigation;
+	onCommitted.addListener(onCommit);
 	onCompleted.addListener(onEnd);
 	onErrorOccurred.addListener(onEnd);
 	try {
@@ -604,6 +613,7 @@ async function wakeTabInFirefox(tab, timeoutMs) {
 		await chrome.tabs.update(tab.id, { url: tab.url, loadReplace: true });
 		return await waitForTabComplete(tab.id, timeoutMs - (Date.now() - startedAt), { showing: showsPage });
 	} finally {
+		onCommitted.removeListener(onCommit);
 		onCompleted.removeListener(onEnd);
 		onErrorOccurred.removeListener(onEnd);
 	}
