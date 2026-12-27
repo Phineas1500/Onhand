@@ -513,6 +513,11 @@ async function save() {
 
 // Every change saves itself. Saves run one at a time, so a quick run of
 // changes cannot finish out of order and leave an older value stored.
+//
+// A save sends the whole form, so nothing is saved before the stored settings
+// are in it: a click that came first stored blanks over the reader's API keys
+// and model. The page takes no clicks until then.
+let formLoaded = false;
 let saveTimer = null;
 let saveQueue = Promise.resolve();
 function runSave() {
@@ -529,6 +534,7 @@ function runSave() {
 }
 
 function scheduleSave(delayMs = 0) {
+	if (!formLoaded) return;
 	clearTimeout(saveTimer);
 	saveTimer = setTimeout(runSave, delayMs);
 }
@@ -935,6 +941,13 @@ window.addEventListener("pagehide", () => {
 	if (saveTimer) runSave();
 });
 
+// The form first: it needs only what is stored, and the background can take a
+// while to wake.
+await loadForm()
+	.then(() => {
+		formLoaded = true;
+		document.querySelector(".page").removeAttribute("inert");
+	})
+	.catch((error) => showToast(`Couldn't load your settings: ${error?.message || String(error)}. Reload this page to try again.`, "error"));
 await refreshStatus().catch((error) => renderStatus(error?.message || String(error)));
-await loadForm().catch(reportError);
 await trackOptionsOpened();

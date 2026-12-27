@@ -10,6 +10,7 @@ import { runSidebarReviewRegressions } from "./lib/onhand-review-regressions.mjs
 import { runLiveSidebarRegressions } from "./lib/sidebar-live-regressions.mjs";
 import { runSidebarStateChangeRegressions } from "./lib/sidebar-state-change-regressions.mjs";
 import { runLostConnectionPanelRegressions } from "./lib/lost-connection-regressions.mjs";
+import { runOptionsPageRegressions } from "./lib/options-page-regressions.mjs";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { JSDOM } from "jsdom";
@@ -4198,5 +4199,6 @@ await assertContextMenuRequestAsksAboutTheSelection();
 await assertStarterQuestionsFitThePageAndAsk();
 await assertLocalFileNoticeOffersPickAndAllow();
 await assertFirstAnswerTipShowsOnce();
+await runOptionsPageRegressions();
 
 console.log("sidebar regressions passed");
