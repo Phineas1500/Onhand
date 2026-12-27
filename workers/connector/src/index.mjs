@@ -387,11 +387,12 @@ export class ConnectorRelay extends DurableObject {
 		const answers = new Map();
 		for (;;) {
 			const sockets = this.readySockets().filter((socket) => answers.get(socket) !== false);
-			if (!sockets.length || !this.isQuiet(sockets[0])) return sockets[0] || null;
+			const newest = sockets[0];
+			if (!newest || !this.isQuiet(newest) || answers.get(newest) === true) return newest || null;
 			// All the quiet ones at once, so that several take no longer than one.
 			for (const socket of sockets) if (this.isQuiet(socket) && !answers.has(socket)) answers.set(socket, this.isThere(socket));
-			if (await answers.get(sockets[0])) return sockets[0];
-			answers.set(sockets[0], false);
+			// Then the list again: another browser may have connected meanwhile.
+			answers.set(newest, await answers.get(newest));
 		}
 	}
 

@@ -784,6 +784,19 @@ await test("a browser that comes back while its old connection is being asked ge
 	assert.deepEqual([callsOf(older), callsOf(newer)], [["ping"], ["read_open_page"]]);
 });
 
+await test("several browsers on an account: one that connects while the newest one is being asked answers the call, being the newest now", async () => {
+	const world = fakeEnv({ bare: true });
+	const laptop = await connectAccountBrowser(world, "account:1", "laptop");
+	laptop.answer = (tool) => wait(1000).then(() => ({ text: `laptop: ${tool}`, isError: false }));
+	clockOffset += 600000;
+	const call = world.env.CONNECTOR_RELAY.get("account:1").callExtension("read_open_page", {}, "Claude", { account: true });
+	await wait(500);
+	const desktop = await connectAccountBrowser(world, "account:1", "desktop");
+	desktop.answer = (tool) => ({ text: `desktop: ${tool}`, isError: false });
+	assert.equal((await call).text, "desktop: read_open_page");
+	assert.deepEqual([callsOf(laptop), callsOf(desktop)], [["ping"], ["read_open_page"]]);
+});
+
 await test("one browser went away without a word and the other just closed: the wait for one that reconnects does not end with the dead connection", async () => {
 	const world = fakeEnv({ bare: true });
 	const call = async () => {
