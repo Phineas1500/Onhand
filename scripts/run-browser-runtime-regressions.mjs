@@ -16408,6 +16408,392 @@ async function withoutTimersLeft(runTest) {
 	}
 }
 
+// Runs `work` on a clock that jumps ahead whenever nothing else is left to do,
+// so that minutes of waiting take no time.
+async function inMadeUpTime(work) {
+	const real = { setTimeout, clearTimeout, now: Date.now };
+	const timers = new Map();
+	const startedAt = real.now();
+	let now = startedAt;
+	let nextId = 1;
+	let over = false;
+	globalThis.setTimeout = (callback, ms = 0, ...args) => {
+		timers.set(nextId, { at: now + Math.max(1, ms), run: () => callback(...args) });
+		return nextId++;
+	};
+	globalThis.clearTimeout = (id) => timers.delete(id);
+	Date.now = () => now;
+	try {
+		const running = work(() => Math.round((now - startedAt) / 100) / 10).finally(() => { over = true; });
+		running.catch(() => {});
+		for (;;) {
+			for (let round = 0; round < 5; round += 1) await new Promise((resolve) => setImmediate(resolve));
+			if (over) return await running;
+			const [id, timer] = [...timers].sort(([, one], [, other]) => one.at - other.at)[0] || [];
+			assert.ok(timer && timer.at - startedAt < 600_000, "nothing is left that this could be waiting for");
+			timers.delete(id);
+			now = timer.at;
+			timer.run();
+		}
+	} finally {
+		Object.assign(globalThis, { setTimeout: real.setTimeout, clearTimeout: real.clearTimeout });
+		Date.now = real.now;
+	}
+}
+
+// "Restore pages" with pages that take their time. `pages`, by address: after
+// how many seconds the page has loaded (`loads`), whether its text is there
+// before that (`hangs`), the address its site sends the tab to (`leadsTo`) or
+// keeps the page at by now (`movedTo`), how many seconds after it is first shown
+// it has its text (`drawn`; by passage: only that one comes late, or never) or
+// replaces it (`redraws`, only after it loaded behind), and its passages
+// (`marks`, which it has unless it is `rewritten`; `also`: other text that it
+// has from the start). `kind`: the session keeps the pages as they were
+// ("saved", with or without a `copy`), only its marks ("marks"), or a chat app's
+// passages ("chat"). `open`: addresses that are open already. `twice`: restored
+// a second time. `settle`: how many seconds later one looks.
+// `during(event, browser)` can be the reader. Returns what happened, and when.
+async function restoreSlowPages(pages, { kind = "saved", copy = true, open = [], twice = false, settle = 0, during = () => {} } = {}) {
+	return await inMadeUpTime(async (time) => {
+		installChromeStorageStub();
+		const stamp = new Date().toISOString();
+		const pageActions = Object.entries(pages).flatMap(([url, { marks, pdfAnchor }]) => marks.map((text) => ({ key: `highlight:old ${text}`, type: "annotation", tabId: 900, windowId: 3, title: "", url, annotationId: `old ${text}`, label: "Highlighted text", detail: text, citationText: text, ...(pdfAnchor ? { pdfAnchor } : {}) })));
+		const artifacts = kind !== "saved" ? [] : Object.entries(pages).map(([url, { marks, pdfAnchor }], index) => ({ id: `artifact_${index}`, createdAt: stamp, tab: { id: 900, windowId: 3, title: "", url }, ...(copy ? { outerHTML: "<p>The saved copy.</p>" } : {}), page: { title: "", url, annotations: marks.map((text) => ({ annotationId: `old ${text}`, kind: "inline", matchedText: text, ...(pdfAnchor ? { pdfAnchor } : {}) })) } }));
+		const session = { id: "slow", name: "Slow", createdAt: stamp, updatedAt: stamp, messages: [], turns: [{ id: "turn-1", userPrompt: "Where?", reply: "There.", status: "complete", createdAt: stamp, pageActions: kind === "chat" ? [] : pageActions, toolTraces: [] }], pageActions: kind === "chat" ? [] : pageActions, artifactIds: artifacts.map(({ id }) => id), learnerState: null };
+		Object.assign(globalThis.chrome.storage.local.data, storedStoreEntries({ currentSessionId: "slow", sessions: { slow: session } }));
+		if (artifacts.length) globalThis.chrome.storage.local.data.onhandBrowserArtifacts = Object.fromEntries(artifacts.map((artifact) => [artifact.id, artifact]));
+
+		const events = [];
+		const nameOf = (url) => /snapshot/.test(url) ? "a saved copy" : String(url).split("/").pop();
+		const happens = (what, url) => {
+			events.push(`${time()} ${what} ${nameOf(url)}`);
+			during(`${what} ${nameOf(url)}`, browser);
+		};
+		const tabs = [{ address: "https://reader.example.org/news", page: {}, marks: new Set() }, ...open.map((address) => ({ address, page: {}, marks: new Set() }))]
+			.map((tab, index) => ({ ...tab, tab: { id: 10 + index, windowId: 3, active: index === 0, title: "", url: tab.address, status: "complete" } }));
+		// A page that waits to be shown starts to draw once it has loaded and is in front.
+		const draws = (state) => { if (state.tab.active && state.tab.status === "complete") state.seen ??= Date.now(); };
+		const show = (shown) => {
+			for (const { tab } of tabs) tab.active = tab === shown.tab;
+			draws(shown);
+			if (shown.behind && shown.page.redraws !== undefined) setTimeout(() => shown.marks.clear(), shown.page.redraws * 1000);
+			shown.behind = false;
+		};
+		const textOf = (state) => {
+			const { rewritten, marks = [], also = [], drawn } = pages[[state.renamed, state.page.movedTo].includes(state.tab.url) ? state.address : state.tab.url.replace("//www.", "//")] || {};
+			const comes = (text) => (typeof drawn === "object" ? drawn[text] : drawn);
+			return rewritten ? [] : [...also, ...marks.filter((text) => comes(text) === undefined || state.seen + comes(text) * 1000 <= Date.now())];
+		};
+		const named = (name) => tabs.find(({ address }) => nameOf(address) === name);
+		const browser = {
+			navigations: [],
+			raised: 0,
+			dragging: false,
+			show: (name) => show(named(name)),
+			close: (name) => tabs.splice(tabs.indexOf(named(name)), 1),
+			goes: (name, url) => { named(name).tab.url = url; },
+			renames: (name, url) => { named(name).tab.url = named(name).renamed = url; },
+		};
+		const host = createReplayHost({ tabs: [replaySmokeTab()] });
+		host.keepMarksChecksMs = settle ? [1500, 4000, 8000] : [];
+		const base = host.runCommand.bind(host);
+		host.snapshotState = async () => ({ windows: [{ id: 3, focused: true, tabs: tabs.map(({ tab }) => ({ ...tab })) }] });
+		host.runCommand = async (name, args = {}) => {
+			if (name === "navigate" || name === "reopen_onhand_pdf_viewer") {
+				const address = args.url || args.viewerUrl;
+				const page = pages[address] || { loads: 0 };
+				const opened = { address, page, marks: new Set(), behind: args.active === false, tab: { id: 20 + browser.navigations.length, windowId: 3, active: false, title: "", url: page.hangs ? address : "", status: "loading" } };
+				tabs.push(opened);
+				if (args.active !== false) show(opened);
+				browser.navigations.push(args);
+				happens(args.active === false ? "opens behind" : "opens", address);
+				const until = Date.now() + (args.timeoutMs || 15000);
+				if (page.loads !== undefined) setTimeout(() => {
+					Object.assign(opened.tab, { url: page.leadsTo || page.movedTo || address, status: "complete" });
+					draws(opened);
+				}, page.loads * 1000);
+				while (opened.tab.status === "loading" && Date.now() < until && tabs.includes(opened)) await new Promise((resolve) => setTimeout(resolve, 100));
+				if (!tabs.includes(opened)) throw new Error("That address did not open a page.");
+				return { tab: { ...opened.tab } };
+			}
+			assert.notEqual(name, "close_scaffolding_tabs", "a restore closes no tab");
+			const state = tabs.find(({ tab }) => tab.id === args.tabId);
+			if (typeof args.tabId !== "number") return await base(name, args);
+			if (!state) throw new Error(`No tab with id: ${args.tabId}.`);
+			if (name === "activate_tab") {
+				if (browser.dragging) throw new Error("Tabs cannot be edited right now (user may be dragging a tab).");
+				show(state);
+				browser.raised += args.raiseWindow === false ? 0 : 1;
+				happens("shows", state.address);
+			}
+			if (name === "check_still_shown") {
+				if (state.tab.status === "loading" && !state.page.hangs) {
+					await new Promise((resolve) => setTimeout(resolve, 2000));
+					return { known: false, items: [] };
+				}
+				const text = textOf(state);
+				return args.pageMove ? {} : { known: true, items: args.items.map(({ key, pieces }) => ({ key, pieces: pieces.length, found: pieces.filter((piece) => text.some((has) => has.includes(piece))).length })) };
+			}
+			if (name === "capture_state") return { tab: { ...state.tab }, page: { annotations: [...state.marks].map((text) => ({ annotationId: `live ${text}` })) } };
+			if (name === "clear_annotations") state.marks.clear();
+			if (name === "highlight_text") {
+				if (!textOf(state).includes(args.text)) throw new Error(`No visible text matched: ${args.text}`);
+				if (!state.marks.has(args.text)) happens("marks", state.address);
+				state.marks.add(args.text);
+				await new Promise((resolve) => setTimeout(resolve, 100));
+				return { tab: { ...state.tab }, annotation: { annotationId: `live ${args.text}`, matchedText: args.text } };
+			}
+			return { tab: { ...state.tab }, result: true };
+		};
+		const runtime = await configureSmokeRuntime(host);
+		let sessionId = "slow";
+		if (kind === "chat") ({ sessionId } = await runtime.recordConnectorMarks({ client: "Claude", question: "Where?", marks: Object.entries(pages).flatMap(([url, { marks }]) => marks.map((quote) => ({ saved: { url, quote } }))) }));
+		if (twice) await runtime.restoreSession(sessionId);
+		const { restoredPages } = await runtime.restoreSession(sessionId);
+		const seconds = time();
+		if (settle) await new Promise((resolve) => setTimeout(resolve, settle * 1000));
+		return {
+			events,
+			seconds,
+			navigations: browser.navigations,
+			raised: browser.raised,
+			found: restoredPages.map((page) => page.restoredAnnotations),
+			restoredPages,
+			tabs: tabs.slice(1 + open.length).map(({ tab, address, marks }) => [nameOf(address), [...marks], ...(tab.active ? ["in front"] : [])]),
+			front: nameOf(tabs.find(({ tab }) => tab.active)?.address),
+		};
+	});
+}
+
+// "Restore pages" opened a page, waited for it, marked it, and went on to the
+// next. Now the next ones load meanwhile; they are shown and marked one by one.
+async function assertRestorePagesOpensPagesAhead() {
+	const passage = (name) => `What ${name} says about bees.`;
+	const site = (name, page = {}) => [`https://${name}.example.org/${name}`, { marks: [passage(name)], loads: 1, ...page }];
+	const restore = async (pages, options) => {
+		const done = await restoreSlowPages(Object.fromEntries(pages), options);
+		return { ...done, at: (event) => done.events.findIndex((entry) => entry.endsWith(` ${event}`)), marked: done.events.filter((entry) => / marks /.test(entry)).map((entry) => entry.split(" ").pop()).join("") };
+	};
+	const signIn = { leadsTo: "https://login.example.org/login", loads: 0.2 };
+	const kinds = ["saved", "marks", "chat"];
+
+	// The first page opens in front, the next two behind it. Those that have
+	// loaded are marked first, and the last page ends in front, as before.
+	for (const kind of kinds) {
+		const done = await restore([site("a", { loads: 5 }), site("b"), site("c"), site("d"), site("e")], { kind });
+		assert.deepEqual(done.events.filter((entry) => !/ shows /.test(entry)), ["0 opens a", "0 opens behind b", "0 opens behind c", "1 opens behind d", "1 marks b", "1.1 opens behind e", "1.1 marks c", "2 marks d", "2.1 marks e", "5 marks a"], kind);
+		assert.deepEqual(done.tabs, ["a", "b", "c", "d", "e"].map((name) => [name, [passage(name)], ...(name === "e" ? ["in front"] : [])]));
+		assert.equal(done.restoredPages.map((page) => page.url.split("/").pop()).join(""), "abcde", "reported in the order they were saved in");
+		assert.equal(done.raised, 0, "a reader who has gone to another app is left there");
+		assert.deepEqual(done.navigations[1], { url: "https://b.example.org/b", newTab: true, waitForLoad: true, active: false });
+	}
+
+	// One page of a site at a time (it may refuse a second one), those of other
+	// sites meanwhile. http and https are one site.
+	for (const kind of kinds) {
+		const garden = ["http://garden.example.org/a", "https://garden.example.org/b", "https://garden.example.org/c"].map((url) => [url, { marks: [passage(url.at(-1))], loads: 2 }]);
+		const { events, found } = await restore([...garden, site("d", { loads: 7 })], { kind });
+		assert.deepEqual(events.filter((entry) => / opens /.test(entry)), ["0 opens a", "0 opens behind d", "2 opens behind b", "4 opens behind c"]);
+		assert.deepEqual(found, [1, 1, 1, 1]);
+	}
+
+	// A page whose site does not answer holds nobody up. It has its 15 s, is opened
+	// once, and its saved copy is shown if there is one.
+	for (const kind of kinds) for (const dead of [0, 2, 4]) {
+		const done = await restore(["a", "b", "c", "d", "e"].map((name, index) => site(name, index === dead ? { loads: undefined } : {})), { kind });
+		assert.ok(done.events.filter((entry) => / marks /.test(entry)).every((entry) => parseFloat(entry) <= 3), "the others do not wait for it");
+		assert.ok(done.seconds <= 16.5, `took ${done.seconds} s`);
+		assert.equal(done.found.filter(Boolean).length, 4);
+		assert.equal(done.navigations.length, kind === "saved" ? 6 : 5);
+		assert.equal(done.front, dead < 4 ? "e" : kind === "saved" ? "a saved copy" : "d");
+	}
+
+	// Pages that show their text but go on loading: the first is marked after its
+	// 15 s, as before. Once there is a page to mark, those that load side by side
+	// (on a slow connection) have 15 s for each of them. A sign-in is no such page.
+	{
+		const hanging = await restore([..."abc"].map((name) => site(name, { loads: undefined, hangs: true })));
+		assert.deepEqual([hanging.found, hanging.events.find((entry) => / marks /.test(entry))], [[1, 1, 1], "15 marks a"]);
+		const { events } = await restore([site("s", signIn), ...[..."ab"].map((name) => site(name, { loads: undefined, hangs: true }))]);
+		assert.equal(events.find((entry) => / marks /.test(entry)), "15 marks a");
+		const slow = await restore([site("a"), ...[..."bcd"].map((name) => site(name, { loads: 40 }))]);
+		assert.deepEqual(slow.found, [1, 1, 1, 1]);
+	}
+
+	// Pages that ask the reader to sign in come after the others, and nobody
+	// waits there for a text that will not come.
+	for (const kind of kinds) {
+		const done = await restore([site("a", { loads: 3 }), site("b", signIn), site("c", signIn), site("d")], { kind, copy: false });
+		assert.equal(done.marked, "da");
+		assert.ok(done.at("shows b") > done.at("marks a"), "the sign-in pages are shown last");
+		assert.deepEqual(done.found.filter(Boolean).length, 2);
+		assert.ok(done.seconds < 3.5 + 2 * (await restore([site("b", signIn)], { kind, copy: false })).seconds, `took ${done.seconds} s`);
+	}
+
+	// Some pages draw or fetch their text only when they are shown: it is waited
+	// for, also when the site adds "www.", or keeps the page at another address, or
+	// the page was opened in front and has loaded behind another one. A text that is
+	// gone costs 3 s, but not at a sign-in.
+	for (const kind of kinds) {
+		const { found } = await restore([site("a", { loads: 3, drawn: 1 }), site("b", { drawn: 2.5 }), ["https://c.example.org/account/c", { marks: [passage("c")], loads: 1, drawn: 1, leadsTo: "https://www.c.example.org/account/c" }], site("d"), site("e", { drawn: 1, movedTo: "https://e.example.org/authors/e" })], { kind });
+		assert.deepEqual(found, [1, 1, 1, 1, 1], kind);
+		const lacks = await restore([site("a", { loads: 2 }), site("b", { loads: 0.5, rewritten: true }), site("c")], { kind });
+		assert.ok(lacks.at("shows b") > lacks.at("marks a") && lacks.at("marks a") > 0, "a page without its text comes after the others");
+		const gone = async (page) => (await restore([site("a"), site("b", page)], { kind })).seconds;
+		const late = (await gone({ rewritten: true })) - (await gone({ rewritten: true, leadsTo: "https://b.example.org/sign-in?next=b" }));
+		assert.ok(late >= 2.9 && late < 3.6, `waited ${late} s`);
+		const { events } = await restore([site("a", { rewritten: true }), site("b", { loads: 2 })], { kind, copy: false });
+		assert.ok(events.some((entry) => / marks b/.test(entry) && parseFloat(entry) < 2.5) || kind === "chat", "nobody waits for the text of a page that was in front all the time");
+	}
+	const { at } = await restore([site("a", { rewritten: true }), site("b", { loads: 2 })]);
+	assert.ok(at("opens a saved copy") > 0 && at("opens a saved copy") < at("marks b"), "a page that is in front keeps its turn");
+
+	// It has as long as it would have had in front: its own loading time, but at
+	// least 3 s. One that never finishes loading has 3 s, and so does one that was
+	// in front while it loaded.
+	for (const kind of kinds) {
+		const slow = await restore([site("a"), site("b", { loads: 7, drawn: 6 }), site("c")], { kind });
+		assert.deepEqual(slow.found, [1, 1, 1], kind);
+		const gone = async (page) => (await restore([site("a"), site("b", { ...page, drawn: 99 })], { kind })).seconds;
+		assert.ok((await gone({ loads: 7 })) - (await gone({ loads: 1 })) < 6 + 4.6, "no longer than that");
+		assert.ok((await gone({ loads: undefined, hangs: true })) - (await gone({ loads: 14 })) < 1.5 - 10, "a page that never finishes");
+		const front = async (loads) => (await restore([site("a", { loads, drawn: 99 }), site("b")], { kind })).seconds;
+		assert.ok((await front(9)) - (await front(3)) < 6 + 1, "the first page of the session");
+	}
+
+	// Each of its passages is waited for, in full: also one that comes after the
+	// others, or that begins with words that are there already.
+	for (const kind of kinds) {
+		const start = "The garden of this house has room for twenty hives,";
+		const { tabs } = await restore([site("a"), site("b", { marks: [passage("b"), passage("last")], drawn: { [passage("last")]: 2.5 } }), site("c", { marks: [`${start} and every one of them is full of bees in summer.`], drawn: 1, also: [`${start} and a pond.`] })], { kind });
+		assert.deepEqual(tabs.map(([, marks]) => marks.length), [1, 2, 1], kind);
+	}
+
+	// Two saved states of one page are restored in the order they were saved in,
+	// also when the page lacks the passage of the first.
+	for (const kind of ["saved", "marks"]) {
+		const [older, newer] = [passage("older"), passage("newer")];
+		const { events, tabs } = await restore([site("a"), ["https://b.example.org/b", { marks: [older], drawn: { [older]: 99 }, also: [newer], loads: 1 }], ["https://b.example.org/b?utm_source=x", { marks: [newer], loads: 1 }], site("c")], { kind });
+		assert.deepEqual(tabs.filter(([, marks]) => marks.includes(newer)).length, 1, `${kind}: the marks of the newer state stay\n${events.join("\n")}`);
+	}
+
+	// A page that changes its own address while it waits is not opened again, and
+	// one that its site keeps at another address waits no longer than the others.
+	for (const kind of kinds) {
+		const { found, navigations, marked } = await restore([site("a", { loads: 3 }), site("b", { loads: 3, movedTo: "https://b.example.org/moved" }), site("c", { loads: 3 })], { kind, during: (event, browser) => { if (event === "marks b") setTimeout(() => browser.renames("c", "https://c.example.org/c/all-about-bees"), 50); } });
+		assert.deepEqual([found, navigations.length, marked], [[1, 1, 1], 3, "abc"], kind);
+	}
+
+	// Pages that were set aside go on once nothing else has become ready for 3 s,
+	// but not before there is a page to mark.
+	for (const kind of kinds) {
+		const { events } = await restore([site("a"), site("b", { drawn: 1 }), site("c"), site("d", { loads: 12 })], { kind });
+		assert.ok(events.some((entry) => / marks b/.test(entry) && parseFloat(entry) < 6.5), `${kind}\n${events.join("\n")}`);
+		const signs = await restore([site("s", signIn), site("t", signIn), site("a", { loads: 6 })], { kind });
+		assert.ok(signs.at("marks a") < signs.at("shows s") || signs.at("shows s") < 0, "a sign-in waits for the first page with its passages");
+	}
+
+	// A page that loaded behind and replaces its text when it is shown: the marks
+	// are put back.
+	for (const kind of kinds) for (const redraws of [0.5, 2]) {
+		const { tabs } = await restore([site("a"), site("b", { redraws }), site("c")], { kind, settle: 10 });
+		assert.deepEqual(tabs.map(([, marks]) => marks.length), [1, 1, 1], `${kind}, after ${redraws} s`);
+	}
+
+	// A page on its own is opened as before.
+	for (const [kind, after] of [["saved", []], ["marks", ["1 shows a"]], ["chat", ["1 shows a"]]]) {
+		const { events, navigations } = await restore([site("a")], { kind });
+		assert.deepEqual(events, ["0 opens a", ...after, "1 marks a"]);
+		assert.deepEqual(navigations, [{ url: "https://a.example.org/a", newTab: true, waitForLoad: true }]);
+	}
+
+	// These wait for the pages before them, and the pages after them for these.
+	const pdfAnchor = { surface: "pdf", pageNumber: 2, matchedText: passage("x") };
+	for (const [address, options, page] of [
+		["https://x.example.org/x.pdf"],
+		["https://x.example.org/x", {}, { pdfAnchor }],
+		["chrome-extension://onhand/pdf-viewer.html?url=https%3A%2F%2Fx.example.org%2Fdownload%2Fx", { kinds: ["saved"] }],
+		["https://docs.google.com/document/d/x"],
+		["https://x.example.org/x", { open: ["https://x.example.org/x"] }],
+		["https://a.example.org/a?utm_source=x"],
+	]) for (const kind of options?.kinds || ["saved", "marks"]) {
+		const done = await restore([site("a", { loads: 3, also: [passage("x")] }), site("b"), [address, { marks: [passage("x")], loads: 1, ...page }], site("c"), site("d")], { kind, ...options });
+		const name = address.split("/").pop();
+		const opens = done.at(`opens ${name}`);
+		assert.equal(done.at(`opens behind ${name}`), -1, `${address} is opened as before`);
+		if (options?.open || (kind === "saved" && /utm_/.test(address))) assert.equal(done.navigations.length, 4, `${address} is open already`);
+		else assert.ok(opens > done.at("marks a"), `${address} waits for the pages before it`);
+		if (page?.pdfAnchor || /viewer/.test(address)) continue;
+		assert.ok(done.at("opens behind d") > done.events.findLastIndex((entry) => entry.endsWith(` marks ${name}`)), `the pages after ${address} wait for it`);
+		assert.ok(done.at("opens behind c") > 0 && done.at("opens behind d") < done.at("marks c"));
+		assert.deepEqual(done.found.filter(Boolean).length, done.found.length);
+		assert.equal(done.front, "d");
+	}
+
+	// Two addresses that lead to one page: a tab each, with its own marks, as before.
+	for (const kind of kinds) {
+		const page = "https://a.example.org/a";
+		const { tabs } = await restore([site("old", { leadsTo: page }), site("older", { leadsTo: page }), [page, { marks: [passage("a")], also: [passage("old"), passage("older")], loads: 2 }]], { kind });
+		assert.deepEqual(tabs.map(([name, marks]) => [name, marks.length]), [["old", 1], ["older", 1], ["a", 1]]);
+	}
+
+	// A page that its reader closed before its turn, or whose tab shows something
+	// else by then, is opened in its turn after all. The reader's page stays.
+	for (const kind of kinds) for (const [when, loads] of [["opens behind c", 1], ["marks a", 1], ["marks c", 30]]) for (const act of ["close", "goes"]) {
+		if (act === "goes" && when !== "marks a") continue;
+		const own = "https://reader.example.org/own";
+		const done = await restore([site("a"), site("b", { loads, hangs: loads > 1 }), site("c", { loads: loads > 1 ? 16 : 1 })], { kind, during: (event, browser) => { if (event === when && browser.navigations.length === 3) setTimeout(() => browser[act]("b", own), 50); } });
+		assert.deepEqual(done.navigations.slice(3), [{ url: "https://b.example.org/b", newTab: true, waitForLoad: true }], `${kind}, ${act} at "${when}"`);
+		assert.deepEqual(done.found, [1, 1, 1]);
+		assert.deepEqual(done.tabs.filter(([name]) => name === "b").map(([, marks]) => marks.length), act === "goes" ? [0, 1] : [1]);
+		assert.ok(done.seconds < 33, `a closed page is not waited for: ${done.seconds} s`);
+	}
+	// The one in front that its reader closes stays closed.
+	for (const kind of ["marks", "chat"]) {
+		const { navigations, found } = await restore([site("a", { loads: 4 }), site("b")], { kind, during: (event, browser) => { if (event === "opens behind b") setTimeout(() => browser.close("a"), 50); } });
+		assert.deepEqual([navigations.length, found.filter(Boolean).length], [2, 1]);
+	}
+
+	// A tab that cannot be brought to the front is marked where it is, and does
+	// not end the restore.
+	for (const kind of kinds) for (const when of ["opens a", "marks a"]) {
+		const { found } = await restore([site("a", { loads: 3 }), site("b"), site("c")], { kind, during: (event, browser) => { browser.dragging ||= event === when; } });
+		assert.deepEqual(found, [1, 1, 1]);
+	}
+
+	// A reader who goes back to a page of their own stays there: the rest is
+	// marked behind it. Only a page that has no text until it is shown is shown.
+	for (const kind of kinds) for (const drawn of [undefined, 1]) {
+		const done = await restore([site("a", { loads: 3 }), site("b"), site("c", { drawn }), site("d")], { kind, during: (event, browser) => { if (event === "marks b") browser.show("news"); } });
+		assert.deepEqual(done.found, [1, 1, 1, 1]);
+		assert.equal(done.front, drawn ? "d" : "news", kind);
+		assert.equal(done.events.filter((entry) => / shows /.test(entry)).length, drawn ? 3 : 1);
+	}
+	// So does one who leaves while the last page is marked.
+	{
+		const { front } = await restore([site("a", { loads: 3 }), site("b")], { during: (event, browser) => { if (event === "marks a") browser.show("news"); } });
+		assert.equal(front, "news");
+	}
+
+	// The last page no longer has its passage: its saved copy ends in front.
+	{
+		const { front, tabs } = await restore([site("a", { loads: 5 }), site("b", { rewritten: true })]);
+		assert.equal(front, "a saved copy");
+		assert.equal(tabs.length, 3);
+	}
+
+	// A chat app's pages: one that its site keeps at another address is found
+	// there again, and those that are open do not count as opened.
+	{
+		const again = await restore(["a", "b"].map((name) => site(`old-${name}`, { leadsTo: `https://${name}.example.org/${name}`, marks: [passage(name)] })), { kind: "chat", twice: true });
+		assert.equal(again.navigations.length, 2);
+		const many = Array.from({ length: 13 }, (_, index) => site(`page-${index}`));
+		const { found, navigations } = await restore(many, { kind: "chat", open: [many[0][0], many[1][0]] });
+		assert.deepEqual([found, navigations.length], [many.map(() => 1), 11]);
+	}
+	console.log("Restore pages: the next pages load ahead passed");
+}
+
 async function main() {
 	const voiceRuntime = await import("../packages/browser-extension/onhand-runtime.bundle.js");
 	sessionSaves.summarize = voiceRuntime.__browserRuntimeTest.summarizeSessionForTest;
@@ -16590,6 +16976,7 @@ async function main() {
 	await assertPanelStateDoesNotWaitForASlowPage();
 	await assertConnectorSavesHighlightsForPagesNotOpen();
 	await assertRestorePagesOpensSavedConnectorPages();
+	await assertRestorePagesOpensPagesAhead();
 	await assertMarksDroppedByAPageAreMadeAgain();
 	await assertLocalFileCitationActivationReusesOpenFileTab();
 	await assertReplayActionActivationRepairsStaleAnnotationWithExactSource();

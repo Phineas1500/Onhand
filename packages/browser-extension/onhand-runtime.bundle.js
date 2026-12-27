@@ -101634,8 +101634,14 @@ function createOnhandBrowserRuntime(host) {
       pages.set(key, [...pages.get(key) || [], highlight]);
     }
     const restored = [];
-    let opened = 0;
-    for (const highlights of pages.values()) {
+    const tabs = flattenTabs(await host.snapshotState());
+    let toOpen = 0;
+    const saved = [...pages.values()].map((highlights) => {
+      const isOpen = findSavedHighlightTab(tabs, highlights[0]);
+      const beyondLimit = !isOpen && ++toOpen > SAVED_PAGES_PER_RESTORE;
+      return { highlights, beyondLimit, annotations: highlights.map(({ savedQuote }) => ({ matchedText: savedQuote })), url: isOpen || beyondLimit ? "" : savedHighlightAddress(highlights[0]) };
+    });
+    for await (const { highlights, beyondLimit, openAhead } of restoreInTurn(saved, restored)) {
       const first = highlights[0];
       const address = savedHighlightAddress(first);
       const describe = (tab2) => ({
@@ -101645,15 +101651,14 @@ function createOnhandBrowserRuntime(host) {
         page: { title: tab2?.title || compactActionText(first.title) || savedPageTitle(address), url: tab2?.url || address, annotations: [] }
       });
       const failures = [];
-      let tab = findSavedHighlightTab(flattenTabs(await host.snapshotState()), first);
+      let tab = openAhead ? null : findSavedHighlightTab(flattenTabs(await host.snapshotState()), first);
       if (!tab) {
-        if (opened >= SAVED_PAGES_PER_RESTORE) {
+        if (beyondLimit) {
           restored.push({ source: "browser-replay", tab: null, artifact: describe(null), artifactId: "", restoredAnnotations: 0, restoredNotes: 0, failures: ["Not opened: this restore had already opened its limit of pages. Follow a highlight's link to open it."] });
           continue;
         }
-        opened += 1;
         try {
-          tab = await openRestoredSourceTab(address);
+          tab = await (openAhead ? openAhead() : openRestoredSourceTab(address));
         } catch (error2) {
           failures.push(error2?.message || String(error2));
         }
@@ -101663,7 +101668,7 @@ function createOnhandBrowserRuntime(host) {
         continue;
       }
       try {
-        const activated = await host.runCommand("activate_tab", { tabId: tab.id });
+        const activated = openAhead ? null : await host.runCommand("activate_tab", { tabId: tab.id });
         tab = activated?.tab || tab;
       } catch (error2) {
         host.log?.("saved page tab activation failed", error2);
@@ -103499,17 +103504,17 @@ ${notice}` : text;
     if (title) return `title:${title}`;
     return `artifact:${artifactId || artifact.id}`;
   }
-  async function latestArtifactIdsByTarget(artifactIds) {
+  async function latestArtifactsByTarget(artifactIds) {
     const latestByTarget = /* @__PURE__ */ new Map();
     for (const artifactId of artifactIds) {
       const id = String(artifactId || "").trim();
       if (!id) continue;
       const artifact = await getBrowserArtifact(id);
       if (!artifact) {
-        latestByTarget.set(`missing:${id}`, id);
+        latestByTarget.set(`missing:${id}`, { artifactId: id, url: "", annotations: [] });
         continue;
       }
-      latestByTarget.set(artifactRestoreTargetKey(artifact, id), id);
+      latestByTarget.set(artifactRestoreTargetKey(artifact, id), { artifactId: id, url: artifactOpenUrl(artifact), annotations: artifact.page?.annotations || [] });
     }
     return [...latestByTarget.values()];
   }
@@ -103594,7 +103599,7 @@ ${notice}` : text;
     if (!artifact) throw new Error(`Could not find Onhand artifact: ${params.artifactId || "(blank)"}`);
     const state2 = await host.snapshotState();
     const tabs = flattenTabs(state2);
-    let tab = findArtifactTab(tabs, artifact, params);
+    let tab = params.openAhead ? null : findArtifactTab(tabs, artifact, params);
     const url = artifactEffectiveUrl(artifact);
     const openUrl = artifactOpenUrl(artifact);
     if (!tab) {
@@ -103602,7 +103607,7 @@ ${notice}` : text;
         throw new Error(`No matching tab is open for artifact ${artifact.id}.`);
       }
       try {
-        tab = await openRestoredSourceTab(openUrl || url);
+        tab = await (params.openAhead ? params.openAhead() : openRestoredSourceTab(openUrl || url));
       } catch (error2) {
         const snapshot = await openArtifactSnapshotFallback(artifact, "navigation-failed", {
           failures: [error2?.message || String(error2)]
@@ -104613,6 +104618,88 @@ ${notice}` : text;
     const navigated = await host.runCommand("navigate", { url: target, newTab: true, waitForLoad: true, ...background });
     return navigated?.tab || navigated;
   }
+  async function* restoreInTurn(entries, restored) {
+    const openBefore = flattenTabs(await host.snapshotState());
+    const waiting = entries.map((entry, index) => {
+      const saved = { page: entry };
+      const alone = entries.length < 2 || artifactHasPdfAnnotations(saved, entry.annotations) || artifactLooksLikePdfViewer(saved) || [...openBefore, ...entries.filter((other) => other !== entry)].some(({ url }) => restorablePageUrlsMatchRelaxed(url, entry.url));
+      return { index, entry, site: alone ? "" : /^https?:\/\/(?!docs\.google\.com\/)([^/?#]+)/i.exec(entry.url)?.[1] };
+    });
+    const ahead = [];
+    const later = [];
+    const order = [];
+    let opened = 0;
+    let someReady = false;
+    const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const held = async (tab, page) => {
+      const items = page.entry.annotations.map((annotation, index) => ({ key: String(index), pieces: stillShownPieces(annotation?.matchedText, 3), frame: true }));
+      const answer = await withToolCommandTimeout("check_still_shown", EARLIER_PAGE_CHECK_TIMEOUT_MS, () => host.runCommand("check_still_shown", { tabId: tab?.id, items: items.filter(({ pieces }) => pieces.length) })).catch(() => null);
+      let found = 0;
+      let asked = 0;
+      for (const item of answer?.known === true ? answer.items : []) if (item.unsure !== true) {
+        found += item.found;
+        asked += item.pieces;
+      }
+      return found / asked;
+    };
+    const show = async (tab) => (await host.runCommand("activate_tab", { tabId: tab.id, raiseWindow: false }).catch(() => ({ tab }))).tab;
+    const load = async (page) => {
+      const since = Date.now();
+      page.behind = opened++ > 0;
+      page.tab = await openRestoredSourceTab(page.entry.url, page.behind ? { active: false } : {});
+      for (let own = (Date.now() - since) / (someReady ? ahead.length : 1); page.tab?.status === "loading" && own < 15e3; own += 500 / ahead.length) {
+        await pause(500);
+        page.tab = flattenTabs(await host.snapshotState()).find(({ id }) => id === page.tab.id);
+      }
+      page.took = page.tab?.status === "complete" ? Math.min(Date.now() - since, 15e3) : 0;
+      page.elsewhere = !restorablePageUrlsMatchRelaxed(page.tab?.url, page.entry.url) && (!page.took || /[/.](?:log-?in\b|sign-?in\b|sso\b|o?auth(?!ors?\b)|accounts?\b|consent)/i.test(page.tab.url));
+      page.later = page.elsewhere || page.behind && await held(page.tab, page) < 1;
+      someReady ||= !page.later;
+    };
+    const openNext = () => {
+      while (ahead.length < 3) {
+        const next = waiting.findIndex(({ site }) => !site || !ahead.some((page2) => page2.site === site));
+        if (!waiting[next]?.site) return;
+        const [page] = waiting.splice(next, 1);
+        ahead.push(page);
+        page.loading = load(page).catch((error2) => {
+          page.error = page.behind ? null : error2;
+        }).then(() => page);
+      }
+    };
+    const openAhead = async (page) => {
+      if (page.error) throw page.error;
+      const state2 = await host.snapshotState();
+      const tab = flattenTabs(state2).find(({ id }) => id === page.tab?.id);
+      if (!tab || tab.url !== page.tab.url && !restorablePageUrlsMatchRelaxed(tab.url, page.tab.url) && !(await held(tab, page) > 0)) return await openRestoredSourceTab(page.entry.url);
+      if (!isRestorablePageTab(tab)) throw new Error("The page did not answer.");
+      const front = pickActiveTab(state2, tab.windowId)?.id;
+      if (front !== restored.at(-1)?.tab?.id && openBefore.some(({ id }) => id === front) && (page.elsewhere || !(await held(tab, page) < 1))) return tab;
+      const shown = await show(tab);
+      for (const until = Date.now() + Math.max(3e3, page.behind && page.took); !tab.active && !page.elsewhere && Date.now() < until && await held(shown, page) < 1; ) await pause(150);
+      return shown;
+    };
+    while (waiting.length || ahead.length || later.length) {
+      openNext();
+      const page = (ahead.length ? await Promise.race([...ahead.map(({ loading }) => loading), ...order.length && later.length ? [pause(3e3)] : []]) : waiting.shift()) || later.shift();
+      if (ahead.includes(page)) {
+        ahead.splice(ahead.indexOf(page), 1);
+        if (page.later) {
+          later.push(page);
+          continue;
+        }
+        openNext();
+      }
+      order.push(page.index);
+      yield { ...page.entry, ...page.loading ? { openAhead: () => openAhead(page) } : {} };
+    }
+    const frontTabId = () => restored.findLast((result) => result?.tab)?.tab.id;
+    const shownTabId = frontTabId();
+    restored.splice(0).forEach((result, at) => {
+      restored[order[at]] = result;
+    });
+    if (frontTabId() !== shownTabId && pickActiveTab(await host.snapshotState())?.id === shownTabId) await show({ id: frontTabId() });
+  }
   async function resolveActionTab(action, params = {}) {
     const state2 = await host.snapshotState();
     const tabs = flattenTabs(state2);
@@ -104646,7 +104733,8 @@ ${notice}` : text;
       grouped.set(key, group);
     }
     const restored = [];
-    for (const [targetKey, annotations] of grouped) {
+    const targets = [...grouped].map(([targetKey, annotations]) => ({ targetKey, annotations, url: annotations[0].url }));
+    for await (const { targetKey, annotations, openAhead } of restoreInTurn(targets, restored)) {
       const first = annotations[0];
       const failures = [];
       let tab = findReplayTab(tabs, first);
@@ -104654,7 +104742,7 @@ ${notice}` : text;
       let openedNow = false;
       if (!tab && first.url && params.openIfNeeded !== false) {
         try {
-          tab = await openRestoredSourceTab(first.url);
+          tab = await (openAhead ? openAhead() : openRestoredSourceTab(first.url));
           openedNow = Boolean(tab);
         } catch (error2) {
           failures.push(error2?.message || String(error2));
@@ -104675,7 +104763,7 @@ ${notice}` : text;
         continue;
       }
       try {
-        const activated = await host.runCommand("activate_tab", { tabId });
+        const activated = openAhead ? null : await host.runCommand("activate_tab", { tabId });
         tab = activated?.tab || tab;
       } catch (error2) {
         host.log?.("session replay tab activation failed", error2);
@@ -105616,12 +105704,12 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
         const pageActions = collectSessionPageActions(session);
         const replayableAnnotations = buildReplayAnnotationsFromPageActions(pageActions);
         const restored = [];
-        const artifactIdsToRestore = await latestArtifactIdsByTarget(artifactIds);
         const restore = { readerSince: Date.now(), pages: /* @__PURE__ */ new Map() };
-        for (const artifactId of artifactIdsToRestore) {
+        for await (const { artifactId, openAhead } of restoreInTurn(await latestArtifactsByTarget(artifactIds), restored)) {
           try {
-            const result = await restoreArtifact({ artifactId, openIfNeeded: true, clearExisting: true, restore });
+            const result = await restoreArtifact({ artifactId, openIfNeeded: true, clearExisting: true, openAhead, restore });
             rebindSessionTargetsFromArtifactRestore(session, result, replayableAnnotations);
+            if (openAhead && !result.snapshotFallback) keepMarksOnTab(session.id, result.tab, result.restoredTargets.map((target) => target.restoredAnnotation?.annotationId));
             restored.push(result);
           } catch (error2) {
             const artifact = await getBrowserArtifact(artifactId);

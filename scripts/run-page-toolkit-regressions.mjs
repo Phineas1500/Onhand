@@ -179,6 +179,17 @@ async function assertPictureNobodyAskedForMovesNoTab() {
 	);
 }
 
+// "Restore pages" goes from tab to tab: a reader who has gone to another app meanwhile is left there.
+async function assertATabCanBeShownWithoutItsWindow() {
+	const declaration = await loadBackgroundFunction("focusTab");
+	for (const raiseWindow of [undefined, false]) {
+		const moved = [];
+		const chrome = { tabs: { get: async () => ({ id: 7, windowId: 3 }), update: async (id, change) => moved.push(change) }, windows: { update: async (id, change) => moved.push(change) } };
+		await new Function("chrome", `${declaration}\nreturn focusTab;`)(chrome)(7, raiseWindow);
+		assert.deepEqual(moved, raiseWindow === false ? [{ active: true }] : [{ focused: true }, { active: true }]);
+	}
+}
+
 async function assertRemoveAnnotationsTargetsSingleMarks() {
 	const { dom, toolkit } = await createToolkit(
 		`<main><p>The actual failure was due to aeroelastic flutter. Heavy cross winds drove the bridge into oscillations at its resonant frequency.</p></main>`,
@@ -8734,6 +8745,7 @@ async function main() {
 	await assertFramedNoteIsLaidOutOnAHiddenTab();
 	await assertFramedNoteWordsWaitInTheExtension();
 	await assertPictureNobodyAskedForMovesNoTab();
+	await assertATabCanBeShownWithoutItsWindow();
 
 	console.log("Page toolkit regressions: PASS");
 }

@@ -313,7 +313,7 @@ export async function runSleepingTabReuseRegressions() {
 		const result = await sent.navigate({ url: "https://example.test/next", titleContains: "Notes", windowId: 1, timeoutMs: 400 });
 		assert.deepEqual([result.tab.id, result.tab.url, result.tab.status], [7, "https://example.test/next", "complete"]);
 		assert.equal(sent.calls.loads, 1);
-		assert.match(source, /case "activate_tab": \{\s*const tab = await resolveTargetTab\(args, \{ loadsTab: true \}\);\s*const focusedTab = await focusTab\(tab\.id\);/);
+		assert.match(source, /case "activate_tab": \{\s*const tab = await resolveTargetTab\(args, \{ loadsTab: true \}\);\s*const focusedTab = await focusTab\(tab\.id, args\.raiseWindow !== false\);/);
 	}
 	console.log("Sleeping tabs are woken when their address is opened again passed");
 }
