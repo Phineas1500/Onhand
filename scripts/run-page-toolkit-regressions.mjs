@@ -701,13 +701,13 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	// Marks in the page itself: nothing to ask.
 	const marked = makeToolkit({ scripting: { annotationCount: 2 }, tabFrames: [pageFrame, bookFrame], marksInFrames: new Error("not wanted") });
 	assert.equal((await marked.run(7, "captureState")).annotationCount, 2);
-	assert.ok(marked.markedFrames.size > 0 && !unmarked.markedFrames.size, "a frame seen with marks is remembered");
 	assert.deepEqual(marked.calls, ["scripting"]);
 	// Marks in a nested frame, on the page or only remembered for a page of a PDF
 	// that is not drawn: the frame's own snapshot is still the answer.
 	for (const inFrame of [{ inPage: 3 }, { registered: 3 }]) {
 		const nested = makeToolkit({ scripting: empty, tabFrames: [pageFrame, bookFrame], marksInFrames: { 0: {}, 4: inFrame }, frames: { annotationCount: 3 }, debuggerFrames: new Error("not wanted") });
 		assert.equal((await nested.run(7, "captureState")).annotationCount, 3);
+		assert.deepEqual([[...nested.markedFrames], [...unmarked.markedFrames]], [[4], []], "a frame seen with marks is remembered");
 		assert.deepEqual(nested.calls, ["scripting", "marks", "frames"]);
 	}
 	// "None" is believed only when every web frame said so. A frame that did not
