@@ -4477,7 +4477,8 @@ async function withTabCommand(tabId, fn, timeoutMs = TAB_COMMAND_TIMEOUT_MS, opt
 				if (queueWaitMs > 500) log("slow queue wait", `tab ${tabId}`, `${queueWaitMs}ms`);
 				// Checked here, after the queue, so commands that were already
 				// waiting behind the one that found the tab stuck are refused too.
-				return refuseStuckPendingTab(tabId, options).then(() => wakeFrozenTab(tabId)).then(() => (framesLeftOut.delete(tabId), fn()));
+				framesLeftOut.delete(tabId);
+				return refuseStuckPendingTab(tabId, options).then(() => wakeFrozenTab(tabId)).then(() => fn());
 			}),
 		timeoutMs,
 		`Timed out waiting for page command on tab ${tabId}`,
@@ -4585,9 +4586,8 @@ const arrivedTabs = new Set();
 const injectionTimings = new Map();
 
 tidyOnTabEvent(chrome.tabs.onUpdated, (tabId, changeInfo) => {
-	if (changeInfo?.status !== "loading") return;
-	arrivedTabs.delete(tabId);
-	silentFrames.delete(-tabId);
+	if (changeInfo?.status === "loading") arrivedTabs.delete(tabId);
+	if (changeInfo?.status === "loading") silentFrames.delete(-tabId);
 }, { properties: ["status"] });
 
 // Runs in the page. Null once DOMContentLoaded has fired. document.readyState
@@ -12067,8 +12067,8 @@ async function answeringFrameIds(tabId, { timing, waitMs = FRAME_WAIT_MS } = {})
 		answeredAt = Date.now();
 	};
 	const ask = async (target) => {
-		const func = (token) => void chrome.runtime.sendMessage({ type: "frame:answers", token, loaded: document.readyState !== "loading" })?.catch?.(() => {});
-		return (await chrome.scripting.executeScript({ ...timing, target: { tabId, ...target }, args: [token], func })).map((entry) => entry.frameId);
+		const func = (token, early) => void chrome.runtime.sendMessage({ type: "frame:answers", token, loaded: !early || document.readyState !== "loading" })?.catch?.(() => {});
+		return (await chrome.scripting.executeScript({ ...timing, target: { tabId, ...target }, args: [token, timing.injectImmediately === true], func })).map((entry) => entry.frameId);
 	};
 	const all = ask({ allFrames: true });
 	frameQuestions.set(token, answer);
@@ -12077,7 +12077,6 @@ async function answeringFrameIds(tabId, { timing, waitMs = FRAME_WAIT_MS } = {})
 			try {
 				const frameIds = await Promise.race([refused ? null : all, delay(FRAME_QUIET_MS / 2)].filter(Boolean));
 				if (frameIds) {
-					silentFrames.delete(-tabId);
 					framesLeftOut.delete(tabId);
 					return frameIds;
 				}
@@ -12103,7 +12102,7 @@ async function answeringFrameIds(tabId, { timing, waitMs = FRAME_WAIT_MS } = {})
 					settled.add(frameId);
 				});
 			}
-			if (silent.every((frameId) => Date.now() - ((frameId && silentFrames.get(frameId)) || startedAt) >= waitMs)) {
+			if (silent.every((frameId) => Date.now() - (silentFrames.get(frameId) ?? startedAt) >= waitMs)) {
 				framesLeftOut.set(tabId, silent.filter((frameId) => frameId >= 0));
 				return [...answered];
 			}
@@ -12115,7 +12114,9 @@ async function answeringFrameIds(tabId, { timing, waitMs = FRAME_WAIT_MS } = {})
 }
 
 // For a read that a frame was left out of: the model is told that text may be missing.
-const leftOutNote = (tabId) => (framesLeftOut.get(tabId)?.length ? { unfinished: true } : {});
+function leftOutNote(tabId) {
+	return framesLeftOut.get(tabId)?.length ? { unfinished: true } : {};
+}
 
 async function runInFrames(tabId, frameIds, injection, timing) {
 	timing ??= await injectionTiming(tabId);
