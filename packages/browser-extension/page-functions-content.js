@@ -1299,54 +1299,31 @@ globalThis.__onhandPageFunctions = {
 		}
 		return lastResults;
 	};
-	// A reader app may draw its search box after the load, so a page without one
-	// is watched for readyTimeoutMs. On a plain web page that has been open for
-	// longer than that no box comes. Whatever hints at an app, or at a box still
-	// to come, gives the page the whole wait.
-	const isPlainPageWithoutSearch = () => {
-		if (options.knownReader || adapter.name === "vitalsource-bookshelf") return false;
-		// loadEventEnd is 0 until the page has loaded.
-		const load = performance.getEntriesByType?.("navigation")[0];
-		if (!load?.loadEventEnd || performance.now() - load.loadEventEnd < Math.max(10000, readyTimeoutMs)) return false;
-		// An app that put another chapter in without a load shows another address
-		// than the one it was loaded with, or keeps a state to go back to. A
-		// fragment that leads to a place on this page is no other chapter.
-		const withoutFragment = (url) => String(url).replace(/#.*$/s, "");
-		if (withoutFragment(load.name) !== withoutFragment(location.href) || history.state != null) return false;
-		if (location.hash && !document.querySelector(":target")) return false;
-		// Little text: the book is still being fetched, or it is in a frame.
-		if ((document.body?.innerText || "").length < 600) return false;
-		// A hidden box, or an empty place that is named for one.
-		const named = ["type", "role", "id", "class", "name", "title", "aria-label", "placeholder", "data-testid", "src"];
-		if (document.querySelector(named.map((name) => `[${name}*='search' i]`).join(","))) return false;
-		return !allElements("input, textarea, button, [role='button']").some((element) => /search|find/.test(lower(elementLabel(element))));
-	};
-	// Four short waits and not one of a second: that one would end as soon as a
-	// busy page lets go, before the page could show what it was busy with.
-	const pageChangesSoon = async () => {
-		let changed = false;
-		const changes = new MutationObserver(() => {
-			changed = true;
-		});
-		changes.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
-		for (let waits = 0; waits < 4 && !changed; waits += 1) await wait(250);
-		changes.disconnect();
-		return changed;
-	};
 	const waitForSearchShell = async () => {
-		const deadline = Date.now() + readyTimeoutMs;
-		const look = () => ({ controls: findSearchControls(), searchInput: findSearchInput() });
-		const found = (shell) => Boolean(shell.searchInput || shell.controls.length);
-		let shell = look();
-		if (!found(shell) && readyTimeoutMs > 1000 && isPlainPageWithoutSearch()) {
-			if (!(await pageChangesSoon())) return shell;
-			shell = look();
-		}
-		while (!found(shell) && Date.now() < deadline) {
+		let controls = findSearchControls();
+		let input = findSearchInput();
+		// A reader app may draw its search box after the load, so a page without
+		// one is watched for readyTimeoutMs. A plain page that has long had that
+		// time gets one more second.
+		const hasHadItsTime = () => {
+			const load = performance.getEntriesByType?.("navigation")[0];
+			return Boolean(load?.loadEventEnd) && performance.now() - load.loadEventEnd >= Math.max(10000, readyTimeoutMs)
+				// An app that put another chapter in without a load has another address or a state.
+				&& load.name === location.href && history.state == null
+				// Little text: the book is still being fetched, or it is in a frame.
+				&& (document.body?.innerText || "").length >= 600
+				&& !document.querySelector(["type", "role", "id", "class", "name", "title", "aria-label", "placeholder"].map((name) => `[${name}*='search' i]`).join(","));
+		};
+		const deadline = Date.now() + (!input && !controls.length && hasHadItsTime() ? Math.min(1000, readyTimeoutMs) : readyTimeoutMs);
+		while (!input && !controls.length && Date.now() < deadline) {
 			await wait(250);
-			shell = look();
+			controls = findSearchControls();
+			input = findSearchInput();
 		}
-		return shell;
+		return {
+			controls,
+			searchInput: input,
+		};
 	};
 	const waitForResultNavigation = async (previousUrl, previousTitle) => {
 		const deadline = Date.now() + Math.max(1200, Math.min(8000, timeoutMs + 1800));

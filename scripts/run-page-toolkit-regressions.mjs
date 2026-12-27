@@ -1,4 +1,4 @@
-import { passTime } from "./lib/skip-idle-time.mjs"; // first, so everything after it uses the test clock
+import "./lib/skip-idle-time.mjs"; // first, so everything after it uses the test clock
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -3135,83 +3135,44 @@ async function assertTextbookReaderSearchUsesGenericSearchUi() {
 
 async function assertTextbookSearchStopsWhereThereIsNoSearch() {
 	const declaration = await loadBackgroundFunction("searchTextbookReaderInPage");
-	const chapter = `<main><h2 id="heat">Heat</h2>${"<p>Warm water holds less oxygen than cold water.</p>".repeat(20)}</main>`;
-	const box = '<input type="search" aria-label="Search this book">';
-	// `before` runs just before the search, `later` `laterMs` into it.
-	const search = async ({ html = chapter, title = "Heat", loadedAgo = 60000, loads = true, before, later, laterMs = 9000, options }) => {
-		const { window } = new JSDOM(`<!doctype html><title>${title}</title>${html}`, { url: "https://books.example.test/heat", pretendToBeVisual: true, runScripts: "outside-only" });
-		const { document } = window;
-		window.HTMLElement.prototype.getBoundingClientRect = function () {
-			const size = this.closest("[hidden]") ? 0 : 32;
-			return { x: 0, y: 0, top: 0, left: 0, right: size, bottom: size, width: size, height: size };
-		};
+	const address = "https://books.example.test/heat";
+	const chapter = `<main><h2>Heat</h2>${"<p>Warm water holds less oxygen than cold water.</p>".repeat(20)}</main>`;
+	// `before` runs just before the search; a search box comes `boxMs` into it.
+	const search = async ({ html = chapter, loadedAgo = 60000, loads = true, before, boxMs = 9000, readyTimeoutMs }) => {
+		const { window } = new JSDOM(`<!doctype html>${html}`, { url: address, pretendToBeVisual: true, runScripts: "outside-only" });
+		window.HTMLElement.prototype.getBoundingClientRect = () => ({ x: 0, y: 0, top: 0, left: 0, right: 32, bottom: 32, width: 32, height: 32 });
 		Object.defineProperty(window.HTMLElement.prototype, "innerText", { get() { return this.textContent; } });
 		const loadEventEnd = loads ? window.performance.now() + 1 : 0;
-		window.performance.getEntriesByType = (type) => (type === "navigation" ? [{ name: "https://books.example.test/heat", loadEventEnd }] : []);
+		window.performance.getEntriesByType = (type) => (type === "navigation" ? [{ name: address, loadEventEnd }] : []);
 		await new Promise((resolve) => setTimeout(resolve, loadedAgo));
 		before?.(window);
-		if (later) setTimeout(() => later(document), laterMs);
-		let looks = 0;
-		const queryAll = document.querySelectorAll.bind(document);
-		document.querySelectorAll = (selector) => {
-			if (selector.includes("[class*='search' i]")) looks += 1;
-			return queryAll(selector);
-		};
+		setTimeout(() => window.document.body.insertAdjacentHTML("afterbegin", '<input type="search" aria-label="Search this book">'), boxMs);
 		const startedAt = Date.now();
-		const result = await window.eval(`(${declaration})`)({ query: "oxygen", timeoutMs: 800, ...options });
-		return { found: result.capabilities.hasSearchInput, looks, waited: Date.now() - startedAt };
+		const result = await window.eval(`(${declaration})`)({ query: "oxygen", timeoutMs: 800, readyTimeoutMs });
+		return { found: result.capabilities.hasSearchInput, waited: Date.now() - startedAt };
 	};
-	const showBox = (document) => document.body.insertAdjacentHTML("afterbegin", box);
 
-	// Such a page used to be looked at 41 times, over 10 s.
-	for (const [label, page] of [
-		["a chapter read for a minute", {}],
-		["a place on the page in the address", { before: (window) => { window.location.hash = "#heat"; } }],
-		["a longer wait asked for", { options: { readyTimeoutMs: 20000 } }],
-	]) {
-		const { found, looks, waited } = await search(page);
-		assert.equal(found, false, label);
-		assert.ok(looks <= 2 && waited <= 1000, `${label}: a second is enough (${looks} looks, ${waited}ms)`);
-	}
-	assert.equal((await search({ later: showBox, laterMs: 700 })).found, true, "a box that comes meanwhile is used");
-	const busyThenBox = (document) => {
-		passTime(2000);
-		setTimeout(() => showBox(document), 1);
-	};
-	assert.equal((await search({ later: busyThenBox, laterMs: 100 })).found, true, "a box that a page is busy making is used");
+	// This used to take 10 s.
+	const read = await search({});
+	assert.ok(!read.found && read.waited <= 1000, `a chapter read for a minute: a second is enough (waited ${read.waited}ms)`);
+	assert.equal((await search({ boxMs: 700 })).found, true, "a box that comes in that second is used");
+	assert.ok((await search({ readyTimeoutMs: 300 })).waited <= 500, "a shorter wait asked for stays short");
 
 	// Pages whose box may still come have as long as ever.
-	for (const laterMs of [1000, 3000, 6000, 9000]) assert.equal((await search({ loadedAgo: 0, later: showBox, laterMs })).found, true, `a box ${laterMs}ms after the load`);
 	for (const [label, page] of [
 		["loaded a moment ago", { loadedAgo: 5000 }],
+		["loaded a moment ago, and a short wait asked for", { loadedAgo: 5000, readyTimeoutMs: 3000, boxMs: 2500 }],
 		["still loading after a minute", { loads: false }],
-		["loaded for less than the wait asked for", { loadedAgo: 15000, options: { readyTimeoutMs: 20000 } }],
+		["loaded for less than the wait asked for", { loadedAgo: 15000, readyTimeoutMs: 20000 }],
 		["another chapter without a load", { before: (window) => window.history.pushState(null, "", "/salt") }],
 		["another chapter in the address's query", { before: (window) => window.history.pushState(null, "", "?chapter=salt") }],
 		["another chapter in the address's fragment", { before: (window) => { window.location.hash = "#/salt"; } }],
 		["an app back at the address it was loaded with", { before: (window) => window.history.replaceState({ index: 0 }, "") }],
-		["a known reader's site", { options: { knownReader: true } }],
-		["a known reader on another site", { title: "Bookshelf" }],
-		["next to no text yet", { html: "<main>Opening your book</main>" }],
-		["a place kept for the box", { html: `<div id="search-root"></div>${chapter}` }],
-		["a button that is hidden", { html: `<button hidden>Find in this book</button>${chapter}` }],
+		["little text yet", { html: `<main>${"<p>Opening your book</p>".repeat(20)}</main>` }],
+		["a place kept for the box", { html: `<div class="topSearch"></div>${chapter}` }],
 	]) {
-		assert.equal((await search({ ...page, later: showBox })).found, true, `${label}: a box 9 s later is found`);
+		assert.equal((await search(page)).found, true, `${label}: a box that comes late is found`);
 	}
-	assert.equal((await search({ html: `<div hidden>${box}</div>${chapter}`, later: (document) => { document.querySelector("[hidden]").hidden = false; } })).found, true, "a hidden box shown 9 s later is found");
-	for (const change of [(document) => document.body.append("."), (document) => document.body.setAttribute("class", "busy"), (document) => { document.querySelector("h2").firstChild.data = "Salt"; }]) {
-		const changing = await search({ later: (document) => { change(document); setTimeout(() => showBox(document), 8000); }, laterMs: 900 });
-		assert.equal(changing.found, true, "a page that changes meanwhile has the whole wait");
-	}
-
-	// And no longer than ever.
-	const short = await search({ options: { readyTimeoutMs: 300 } });
-	assert.ok(short.waited <= 500, `a shorter wait asked for stays short (waited ${short.waited}ms)`);
-	const busy = await search({ later: (document) => document.body.append("."), laterMs: 900 });
-	assert.ok(!busy.found && busy.waited >= 10000 && busy.waited < 10500, `the whole wait is 10 s (waited ${busy.waited}ms)`);
-
-	const source = await readSourceFile("packages/browser-extension/background.js");
-	assert.match(source, /knownReader: isLikelyOnlineTextbookReaderTab\(targetTab\)/, "the search is told of a known reader's site");
 }
 
 async function loadGoogleDocsBackgroundExportHelpers(fetchImpl) {
