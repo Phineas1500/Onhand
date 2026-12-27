@@ -20,7 +20,7 @@ The browser starts at the first place the opening words occur on the page. A pag
 
 Some pages do not show a browser highlight whatever the link. On GitHub's repository front page the reader stays at the top of the page (the README's own file page does scroll to the passage).
 
-The answer's last line says why the result is links and not marks: no extension on the account, or a browser that is not open. It says what the extension does and that notes sent with the call are not shown. It gives no address and no instruction to the model, because the directories' rules keep tool results to the request and away from recommending products. The consent, sign-in and account pages are where the extension is offered. No page is fetched or stored by the relay. There is no conversation code, note or history entry for these marks. Creating links needs an authorized app, while opening one needs no Onhand sign-in. The URL contains words of the quote, so anyone with it can read them even after the app is disconnected. The counter outcome is `source_links` and contains no source details.
+The answer's last line says why the result is links and not marks: no extension on the account, or a browser that is not connected right now. It says what the extension does and that notes sent with the call are not shown. It gives no address and no instruction to the model, because the directories' rules keep tool results to the request and away from recommending products. The consent, sign-in and account pages are where the extension is offered. No page is fetched or stored by the relay. There is no conversation code, note or history entry for these marks. Creating links needs an authorized app, while opening one needs no Onhand sign-in. The URL contains words of the quote, so anyone with it can read them even after the app is disconnected. The counter outcome is `source_links` and contains no source details.
 
 ## Connecting a browser through either of two switches
 
@@ -135,6 +135,7 @@ A chat website's servers cannot reach a browser, so their calls go to the relay,
   - 120 tool calls a minute for one account (or one pasted link's pairing code), answered as a tool error the model can read;
   - for accounts: 20 sign-in requests, 60 app registrations and 300 token requests a minute from one address.
 - **Connections:** one that has not proved the browser's key (or, for a pasted link, the pairing code) within 10 seconds is closed. An account holds at most sixteen at once, a pasted link's pairing code four.
+- **Connections that went away without a word** (a network change, a computer put to sleep): the extension pings every 20 seconds. Before a call goes down a connection that has been quiet for 50, the relay asks it for a sign of life with a call to `ping`, a tool no version has: every version answers that, and does nothing else. If nothing comes by a minute after its last ping (and after at least 5 seconds), the app is told that the browser is not answering and to try again, and its call was not sent. The extension gives a connection up after a minute of unanswered pings and opens a new one. Each half works with an older other half.
 
 The privacy page's "Other AI apps" section says the same in the reader's terms. Change them together.
 

@@ -707,7 +707,7 @@ try {
 		// The line about why: each kind of account, and notes counted.
 		const ask = (highlights, browser) => sourceLinks({ url: "https://example.org/a", highlights }, browser ? { browser } : undefined).text.split("\n").at(-1);
 		assert.match(ask([{ quote: "Plain words only here" }], "none"), /^No Onhand browser extension is connected to this account, .* own open tabs and PDFs\.$/);
-		assert.match(ask([{ quote: "Plain words only here" }], "away"), /^The person's browser with Onhand is not open right now, .* own open tabs and PDFs\.$/);
+		assert.match(ask([{ quote: "Plain words only here" }], "away"), /^The person's browser with Onhand is not connected right now, .* own open tabs and PDFs\.$/);
 		assert.match(ask([{ quote: "Plain words only here" }]), /^No browser with Onhand is connected right now, so these are browser links only: nothing is placed on the page, and notes and history are not saved\.$/);
 		assert.match(ask([{ quote: "Plain words only here", note: "n" }], "none"), /The note sent with this passage is not shown anywhere\.$/);
 		assert.match(ask([{ quote: "Plain words only here", note: "n" }, { quote: "Other plain words here", note: " " }], "none"), /The note sent with one of these passages is not shown anywhere\.$/);
@@ -927,7 +927,7 @@ try {
 		assert.equal(linked.result.isError, false);
 		assert.match(toolText(linked), /:~:text=/);
 		// And the links say the browser is not open, not that there is none.
-		assert.match(toolText(linked), /\nThe person's browser with Onhand is not open right now, so these are browser links only: [^\n]* When it is open, Onhand places the highlights and notes on the page itself/);
+		assert.match(toolText(linked), /\nThe person's browser with Onhand is not connected right now, so these are browser links only: [^\n]* When it is connected, Onhand places the highlights and notes on the page itself/);
 		assert.doesNotMatch(toolText(linked), /No Onhand browser extension is connected|useonhand\.com|install/);
 	});
 
