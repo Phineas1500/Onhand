@@ -104652,7 +104652,7 @@ ${notice}` : text;
         page.tab = flattenTabs(await host.snapshotState()).find(({ id }) => id === page.tab.id);
       }
       page.took = page.tab?.status === "loading" ? 0 : Math.min(Date.now() - since, 15e3);
-      page.elsewhere = !restorablePageUrlsMatchRelaxed(page.tab?.url, page.entry.url) && !(await held(page.tab, page) > 0);
+      page.elsewhere = !restorablePageUrlsMatchRelaxed(page.tab?.url, page.entry.url) && !(page.took && await held(page.tab, page) > 0);
       page.has = page.behind && !page.elsewhere ? await held(page.tab, page) : 1;
       page.later = page.elsewhere || page.has < 1;
       someReady ||= !page.later;

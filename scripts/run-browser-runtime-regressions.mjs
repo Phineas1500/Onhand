@@ -16527,6 +16527,10 @@ async function restoreSlowPages(pages, { kind = "saved", copy = true, open = [],
 				happens("shows", state.address);
 			}
 			if (name === "check_still_shown") {
+				if (state.tab.status === "loading" && !state.page.hangs) {
+					await new Promise((resolve) => setTimeout(resolve, 2000));
+					return { known: false, items: [] };
+				}
 				const text = textOf(state);
 				return args.pageMove ? {} : { known: true, items: args.items.map(({ key, pieces }) => ({ key, pieces: pieces.length, found: pieces.filter((piece) => text.some((has) => has.includes(piece))).length })) };
 			}
@@ -16598,7 +16602,7 @@ async function assertRestorePagesOpensPagesAhead() {
 	for (const kind of kinds) for (const dead of [0, 2, 4]) {
 		const done = await restore(["a", "b", "c", "d", "e"].map((name, index) => site(name, index === dead ? { loads: undefined } : {})), { kind });
 		assert.ok(done.events.filter((entry) => / marks /.test(entry)).every((entry) => parseFloat(entry) <= 3), "the others do not wait for it");
-		assert.ok(done.seconds <= 17.5, `took ${done.seconds} s`);
+		assert.ok(done.seconds <= 16.5, `took ${done.seconds} s`);
 		assert.equal(done.found.filter(Boolean).length, 4);
 		assert.equal(done.navigations.length, kind === "saved" ? 6 : 5);
 		assert.equal(done.front, dead < 4 ? "e" : kind === "saved" ? "a saved copy" : "d");
