@@ -691,7 +691,7 @@ async function assertLinksOpenInNewTabsInFirefox(source) {
 // Firefox has none, so the wait sat out its whole timeout there; the viewer's
 // own runtime port answers in every browser.
 async function assertViewerTabReadinessUsesTheViewerPort(source) {
-	const functions = productionFunctions(source, ["readOnhandPdfViewerTabStatus", "waitForOnhandPdfViewerReady"]);
+	const functions = productionFunctions(source, ["onhandPdfViewerDeadline", "unfinishedPdfDownloadMessage", "readOnhandPdfViewerTabStatus", "waitForOnhandPdfViewerReady"]);
 	const pdf = "https://papers.example.test/paper.pdf";
 	const build = ({ portAnswers, hasDebugger, debuggerAnswer = { ready: true } }) => {
 		const portCalls = [], debuggerCalls = [];
@@ -708,7 +708,7 @@ async function assertViewerTabReadinessUsesTheViewerPort(source) {
 			return debuggerAnswer;
 		};
 		const delay = (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 5)));
-		const api = new Function("chrome", "callOnhandPdfViewerFrameViaRuntimePort", "evaluateInTab", "delay", `const ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS = 70000; const ONHAND_PDF_VIEWER_FETCHING_FROM_SITE_ATTRIBUTE = "data-onhand-pdf-fetching-from-site";\n${functions}\nreturn { waitForOnhandPdfViewerReady };`)(chrome, callOnhandPdfViewerFrameViaRuntimePort, evaluateInTab, delay);
+		const api = new Function("chrome", "callOnhandPdfViewerFrameViaRuntimePort", "evaluateInTab", "delay", `const ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS = 70000; const ONHAND_PDF_VIEWER_QUIET_DOWNLOAD_MS = 10000; const ONHAND_PDF_VIEWER_FETCHING_FROM_SITE_ATTRIBUTE = "data-onhand-pdf-fetching-from-site";\n${functions}\nreturn { waitForOnhandPdfViewerReady };`)(chrome, callOnhandPdfViewerFrameViaRuntimePort, evaluateInTab, delay);
 		return { ...api, portCalls, debuggerCalls };
 	};
 	const noPort = new Error("No Onhand PDF viewer runtime port found");
