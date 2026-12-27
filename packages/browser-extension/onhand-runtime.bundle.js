@@ -87413,6 +87413,7 @@ var BrowserOAuthSignInExpiredError = class extends Error {
 var OAUTH_TIMEOUT_MS = 10 * 60 * 1e3;
 var oauthTimeoutMsForTest = null;
 var OAUTH_EXPIRY_SKEW_MS = 5 * 60 * 1e3;
+var OAUTH_RENEWAL_TIMEOUT_MS = 3e4;
 var OPENAI_AUTH_CLAIM = "https://api.openai.com/auth";
 var OAUTH_PROVIDER_CONFIGS = [
   {
@@ -87672,9 +87673,11 @@ async function refreshOpenAICodexToken(credentials) {
         grant_type: "refresh_token",
         refresh_token: credentials.refresh,
         client_id: OPENAI_CODEX.clientId
-      })
+      }),
+      signal: AbortSignal.timeout(OAUTH_RENEWAL_TIMEOUT_MS)
     });
   } catch (error2) {
+    if (error2?.name === "TimeoutError") throw new Error("Renewing your ChatGPT sign-in took too long. Check your connection and ask again.");
     const { status, body } = error2;
     if ((status === 400 || status === 401) && /refresh_token|invalid_grant/i.test(String(body || ""))) {
       throw new BrowserOAuthSignInExpiredError("openai-codex");
@@ -100073,6 +100076,7 @@ function redactedEmailAddresses(addresses) {
 function createOnhandBrowserRuntime(host) {
   freeTierAccountHeaderSource = typeof host.getFreeTierAccountHeader === "function" ? host.getFreeTierAccountHeader : null;
   let storePromise = null;
+  const signInRenewals = /* @__PURE__ */ new Map();
   const deletedSessions = /* @__PURE__ */ new Set();
   let deletion = Promise.resolve();
   let uiState = null;
@@ -103144,33 +103148,21 @@ ${notice}` : text;
     if (settings2.authMode !== "oauth") return void 0;
     const credentials = settings2.oauthCredentials?.[provider2];
     if (!credentials) return void 0;
-    let result;
-    try {
-      result = await getBrowserOAuthApiKey(provider2, credentials, {
-        onProgress: (event) => host.notifyAuthProgress?.(event)
-      });
-    } catch (error2) {
-      if (error2 instanceof BrowserOAuthSignInExpiredError) {
-        const nextOAuthCredentials = { ...settings2.oauthCredentials || {} };
-        delete nextOAuthCredentials[provider2];
-        settings2.oauthCredentials = nextOAuthCredentials;
-        store2.settings = settings2;
-        await saveStore(store2, {});
-        await publishState({
-          preferences: {
-            runtime: "browser-extension",
-            ...buildPublicSettings(settings2)
-          }
-        });
-      }
-      throw error2;
+    let renewal = signInRenewals.get(credentials.refresh);
+    if (!renewal) {
+      renewal = keyFromSignIn(store2, provider2, credentials).finally(() => signInRenewals.delete(credentials.refresh));
+      signInRenewals.set(credentials.refresh, renewal);
     }
-    if (JSON.stringify(result.credentials) !== JSON.stringify(credentials)) {
-      settings2.oauthCredentials = {
-        ...settings2.oauthCredentials || {},
-        [provider2]: result.credentials
-      };
-      store2.settings = settings2;
+    return await renewal;
+  }
+  async function keyFromSignIn(store2, provider2, credentials) {
+    const replaceSignIn = async (next) => {
+      const settings2 = store2.settings;
+      if (settings2.oauthCredentials?.[provider2]?.refresh !== credentials.refresh) return;
+      const oauthCredentials = { ...settings2.oauthCredentials };
+      if (next) oauthCredentials[provider2] = next;
+      else delete oauthCredentials[provider2];
+      settings2.oauthCredentials = oauthCredentials;
       await saveStore(store2, {});
       await publishState({
         preferences: {
@@ -103178,7 +103170,17 @@ ${notice}` : text;
           ...buildPublicSettings(settings2)
         }
       });
+    };
+    let result;
+    try {
+      result = await getBrowserOAuthApiKey(provider2, credentials, {
+        onProgress: (event) => host.notifyAuthProgress?.(event)
+      });
+    } catch (error2) {
+      if (error2 instanceof BrowserOAuthSignInExpiredError) await replaceSignIn(null);
+      throw error2;
     }
+    if (JSON.stringify(result.credentials) !== JSON.stringify(credentials)) await replaceSignIn(result.credentials);
     return result.apiKey;
   }
   async function classifyPromptIntentWithModel(model2, prompt, signal, page = null) {
@@ -105243,7 +105245,6 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
       const store2 = await loadStore();
       const nextPartial = partial || {};
       const wasDiagnosticsEnabled = Boolean(store2.settings.diagnosticsEnabled);
-      const nextOAuthCredentials = nextPartial.oauthCredentials && typeof nextPartial.oauthCredentials === "object" ? normalizeOAuthCredentials(nextPartial.oauthCredentials) : store2.settings.oauthCredentials;
       const authMode = normalizeAuthMode(nextPartial.authMode ?? store2.settings.authMode);
       const aiProvider = normalizeProviderForAuthMode(
         String(nextPartial.aiProvider || store2.settings.aiProvider || DEFAULT_SETTINGS.aiProvider).trim(),
@@ -105276,7 +105277,9 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
         aiApiKey: typeof nextPartial.aiApiKey === "string" ? nextPartial.aiApiKey.trim() : store2.settings.aiApiKey,
         aiApiKeys: normalizeApiKeys(nextPartial.aiApiKeys ?? store2.settings.aiApiKeys, typeof nextPartial.aiApiKey === "string" ? nextPartial.aiApiKey : store2.settings.aiApiKey),
         authMode,
-        oauthCredentials: nextOAuthCredentials,
+        // Read here, after the wait above: a sign-in may have been renewed
+        // during it, and the old one no longer works.
+        oauthCredentials: nextPartial.oauthCredentials && typeof nextPartial.oauthCredentials === "object" ? normalizeOAuthCredentials(nextPartial.oauthCredentials) : store2.settings.oauthCredentials,
         diagnosticsEnabled: normalizeDiagnosticsEnabled(nextPartial.diagnosticsEnabled ?? store2.settings.diagnosticsEnabled, authMode, aiProvider),
         diagnosticsClientId: typeof nextPartial.diagnosticsClientId === "string" ? nextPartial.diagnosticsClientId : store2.settings.diagnosticsClientId,
         advancedRuntimeInspectionEnabled: RUNTIME_JS_ALLOWED && (nextPartial.advancedRuntimeInspectionEnabled ?? store2.settings.advancedRuntimeInspectionEnabled) !== false,

@@ -57,6 +57,9 @@ export class BrowserOAuthSignInExpiredError extends Error {
 const OAUTH_TIMEOUT_MS = 10 * 60 * 1000;
 let oauthTimeoutMsForTest: number | null = null;
 const OAUTH_EXPIRY_SKEW_MS = 5 * 60 * 1000;
+// Questions asked meanwhile wait for the same renewal, so one that gets no
+// reply has to end.
+const OAUTH_RENEWAL_TIMEOUT_MS = 30_000;
 const OPENAI_AUTH_CLAIM = "https://api.openai.com/auth";
 
 const OAUTH_PROVIDER_CONFIGS: BrowserOAuthProviderConfig[] = [
@@ -365,8 +368,10 @@ async function refreshOpenAICodexToken(credentials: BrowserOAuthCredentials): Pr
 				refresh_token: credentials.refresh,
 				client_id: OPENAI_CODEX.clientId,
 			}),
+			signal: AbortSignal.timeout(OAUTH_RENEWAL_TIMEOUT_MS),
 		});
 	} catch (error) {
+		if ((error as Error)?.name === "TimeoutError") throw new Error("Renewing your ChatGPT sign-in took too long. Check your connection and ask again.");
 		// e.g. 401 {"error":{"code":"refresh_token_expired"}}, or 400 invalid_grant.
 		const { status, body } = error as { status?: number; body?: string };
 		if ((status === 400 || status === 401) && /refresh_token|invalid_grant/i.test(String(body || ""))) {
