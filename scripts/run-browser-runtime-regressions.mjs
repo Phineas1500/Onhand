@@ -15801,7 +15801,7 @@ async function inMadeUpTime(work) {
 			for (let round = 0; round < 5; round += 1) await new Promise((resolve) => setImmediate(resolve));
 			if (over) return await running;
 			const [id, timer] = [...timers].sort(([, one], [, other]) => one.at - other.at)[0] || [];
-			assert.ok(timer, "nothing is left that this could be waiting for");
+			assert.ok(timer && timer.at - startedAt < 600_000, "nothing is left that this could be waiting for");
 			timers.delete(id);
 			now = timer.at;
 			timer.run();
@@ -16103,11 +16103,11 @@ async function assertMarksLandBeforeThePageHasLoaded() {
 	await inMadeUpTime(async () => {
 		const pages = Array.from({ length: 6 }, (_, index) => [`https://garden.example.org/page-${index}`, index < 4 ? 3000 : 100]);
 		seedPages(pages.map(([url]) => url));
-		const browser = createLoadingPagesHost(Object.fromEntries(pages.map(([url, loadsAfterMs], index) => [url, { early: [passage(index)], text: [passage(index)], loadsAfterMs }])));
+		const browser = createLoadingPagesHost(Object.fromEntries(pages.map(([url, loadsAfterMs], index) => [url, { early: [passage(index)], text: [passage(index)], loadsAfterMs, redraws: index < 2 }])));
 		const runtime = await configureSmokeRuntime(browser.host);
 		await runtime.restoreSession("marked");
 		const [first, ...later] = pages.map(([url]) => browser.openedAt(url));
-		assert.deepEqual(later.map((at) => Math.round((at - first) / 100) / 10), [1, 3, 4, 6, 6.1], "a page that has loaded holds nothing up");
+		assert.deepEqual(later.map((at) => Math.round((at - first) / 100) / 10), [1, 3, 4, 6, 6.1], "a page that has loaded holds nothing up, nor does one that is still to be searched");
 	});
 
 	// Whatever goes wrong early, the loaded page gets exactly what it got before.
