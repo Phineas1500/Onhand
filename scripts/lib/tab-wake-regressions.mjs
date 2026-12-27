@@ -140,7 +140,8 @@ export async function runSleepingTabReuseRegressions() {
 			}
 			Object.assign(tab, { discarded: false, blank: true });
 			setTimeout(() => { for (const listener of listeners) listener(tab.id, { status: "complete" }, { ...tab }); }, 10);
-			setTimeout(() => { ended(tab, "dropped"); load(tab); }, 100);
+			setTimeout(() => ended(tab, "dropped"), 40);
+			setTimeout(() => load(tab), 100);
 		};
 		const event = (set) => ({ addListener: (fn) => set.add(fn), removeListener: (fn) => set.delete(fn) });
 		const get = async (id) => { if (!tabs.has(id)) throw new Error(`No tab with id: ${id}.`); return { ...tabs.get(id) }; };
