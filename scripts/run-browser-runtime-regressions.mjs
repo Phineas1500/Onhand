@@ -16156,6 +16156,7 @@ async function assertMarksLandBeforeThePageHasLoaded() {
 		assert.match(restoredPages[0].failures.join(" "), /The tab was closed before its page had loaded/);
 		assert.equal(browser.log.filter((entry) => entry === `opened ${urls[0]}`).length, 1);
 		assert.equal(Boolean(restoredPages[0].snapshotFallback), saved);
+		assert.deepEqual(browser.host.calls.filter((call) => call.name === "activate_tab").map((call) => call.args.tabId), saved ? [71] : [], "the last page is in front again after the saved copy was shown");
 	}
 	{
 		seedMarkedSession({ [bees]: [{ text: nectar }] });

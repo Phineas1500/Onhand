@@ -104782,7 +104782,7 @@ ${notice}` : text;
     allOpened();
     const restored = await Promise.all(restoring);
     const lastTabId = restored[restored.length - 1]?.tab?.id;
-    if (lastAgain !== opened && typeof lastTabId === "number") await host.runCommand("activate_tab", { tabId: lastTabId }).catch(() => {
+    if ((lastAgain !== opened || restored.some((page) => page?.snapshotFallback)) && typeof lastTabId === "number") await host.runCommand("activate_tab", { tabId: lastTabId }).catch(() => {
     });
     return restored;
   }

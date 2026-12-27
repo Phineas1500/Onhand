@@ -21467,9 +21467,10 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		}
 		allOpened();
 		const restored = await Promise.all(restoring);
-		// Searching a page again brought it to the front: the last one is shown in the end.
+		// Searching a page again brought it to the front, and so did showing its saved
+		// copy: the last page is shown in the end.
 		const lastTabId = restored[restored.length - 1]?.tab?.id;
-		if (lastAgain !== opened && typeof lastTabId === "number") await host.runCommand("activate_tab", { tabId: lastTabId }).catch(() => {});
+		if ((lastAgain !== opened || restored.some((page) => page?.snapshotFallback)) && typeof lastTabId === "number") await host.runCommand("activate_tab", { tabId: lastTabId }).catch(() => {});
 		return restored;
 	}
 
