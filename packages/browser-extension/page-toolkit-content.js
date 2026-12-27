@@ -6520,6 +6520,8 @@ globalThis.__onhandPageToolkitFactory = (options = {}) => {
 					matchedText: normalizeText(annotationElement.getAttribute("data-onhand-matched-text") || getElementText(annotationElement)).slice(0, 500),
 					container: summarizeElement(container),
 					rect: rectToObject(annotationElement.getBoundingClientRect()),
+					// Text that a search for a passage passes over (see collectHighlightTextNodes).
+					...(kind === "pdf" || isVisible(annotationElement.closest(`:not(${INLINE_MARK_SELECTOR})`)) ? {} : { hidden: true }),
 					pdfAnchor,
 					anchor: readHighlightAnchorAttribute(annotationElement),
 					note: note

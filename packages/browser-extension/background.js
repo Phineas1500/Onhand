@@ -11420,6 +11420,8 @@ const createPageToolkit = (options = {}) => {
 					matchedText: normalizeText(annotationElement.getAttribute("data-onhand-matched-text") || getElementText(annotationElement)).slice(0, 500),
 					container: summarizeElement(container),
 					rect: rectToObject(annotationElement.getBoundingClientRect()),
+					// Text that a search for a passage passes over (see collectHighlightTextNodes).
+					...(kind === "pdf" || isVisible(annotationElement.closest(`:not(${INLINE_MARK_SELECTOR})`)) ? {} : { hidden: true }),
 					pdfAnchor,
 					anchor: readHighlightAnchorAttribute(annotationElement),
 					note: note
@@ -13936,7 +13938,8 @@ function lookForPassagesInPage(passages, takenOver) {
 		if (document.querySelector("#__next, #___gatsby, #__nuxt, #__docusaurus, #root, #app, #react-root, [data-reactroot], [data-server-rendered], [data-svelte-h], [data-hk], [ngh], astro-island[ssr]")) return true;
 		const comments = document.createTreeWalker(document, NodeFilter.SHOW_COMMENT);
 		while (comments.nextNode()) if (/^(?:[^\p{L}]{0,3}|\$.*|\/?lit-.*)$/su.test(comments.currentNode.data)) return true;
-		return [...document.scripts].some((script) => !script.src && /__next_f|__remixContext|__reactRouterContext/.test(script.text));
+		// The last alternative is the page's data, under a name such as __INITIAL_STATE__.
+		return [...document.scripts].some((script) => !script.src && /__next_f|__remixContext|__reactRouterContext|\b__[A-Z_]*(?:STATE|DATA|PROPS)__/.test(script.text));
 	};
 	// Kept from look to look. "idle": the page has had nothing to do since the
 	// look that found the passages.

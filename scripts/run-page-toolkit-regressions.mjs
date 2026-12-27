@@ -5175,6 +5175,30 @@ async function assertChangedPageSaysWhatItStillHolds() {
 	console.log("A page that changed under its address says what it still holds passed");
 }
 
+// A mark made before the page had loaded is kept only if the loaded page still
+// shows it. That is asked here, and has the same answer as a search for its text.
+async function assertAPageSaysWhichMarksItHides() {
+	const text = "Limpets hold on to the rock";
+	for (const [selector, style, hidden] of [
+		["p", "visibility: hidden", true],
+		["main", "visibility: hidden", true],
+		["em", "opacity: 0", true],
+		["main", "color: red", false],
+	]) {
+		const { dom, toolkit } = await createToolkit(`<main><p>At low tide <em>${text}</em> with a strong foot.</p></main>`);
+		await toolkit.highlightText(text, { scrollIntoView: false });
+		const marks = async () => [...(await toolkit.captureState()).annotations].map((annotation) => [annotation.rect.height > 0, annotation.hidden]);
+		assert.deepEqual(await marks(), [[true, undefined]]);
+		dom.window.document.querySelector(selector).style.cssText = style;
+		assert.deepEqual(await marks(), [[true, hidden || undefined]], `${selector} { ${style} }`);
+		await toolkit.clearAnnotations();
+		const search = toolkit.highlightText(text, { scrollIntoView: false, exactOnly: true });
+		if (hidden) await assert.rejects(search);
+		else await search;
+	}
+	console.log("A page says which of its marks it hides passed");
+}
+
 async function assertNotesShowTheirTitle() {
 	const { dom, toolkit } = await createToolkit(`
 		<main>
@@ -8380,7 +8404,7 @@ async function assertAPageSaysWhenItIsReadyForMarks() {
 			const waitForTabReadyForMarks = new Function("chrome", "lookForPassagesInPage", "frameworkHasTakenOver", `${declarations[1]}\nreturn waitForTabReadyForMarks;`)(chrome, look, takenOver);
 			return await waitForTabReadyForMarks(5, page.loaded, { firstCommit: async () => {} }, passages);
 		};
-		page.loaded = new Promise((resolve) => { page.finishLoading = () => { page.readyState = "complete"; resolve(false); }; });
+		page.loaded = new Promise((resolve) => { page.finishLoading = (ends = true) => { if (ends) page.readyState = "complete"; resolve(false); }; });
 		pages.push(page);
 		return page;
 	};
@@ -8390,14 +8414,16 @@ async function assertAPageSaysWhenItIsReadyForMarks() {
 	const otherKind = makePage({ contentType: "application/xhtml+xml", body: "<p>x</p>" });
 	assert.equal(await state(otherKind.ask(["x"])), "waiting", "only an HTML page is marked early");
 	assert.equal(otherKind.looks, 0);
-	const loadedPage = makePage({ body: "<p>Menu</p>" });
-	const lookedFor = loadedPage.ask();
-	assert.equal(await state(lookedFor), "waiting");
-	loadedPage.finishLoading();
-	assert.equal(await state(lookedFor), false);
-	const { looks } = loadedPage;
-	await new Promise((resolve) => setTimeout(resolve, 250));
-	assert.equal(loadedPage.looks, looks, "nobody looks any more once the page has loaded");
+	for (const ends of [true, false]) {
+		const page = makePage({ body: "<p>Menu</p>" });
+		const lookedFor = page.ask();
+		assert.equal(await state(lookedFor), "waiting");
+		page.finishLoading(ends);
+		assert.equal(await state(lookedFor), false);
+		const { looks } = page;
+		await new Promise((resolve) => setTimeout(resolve, 250));
+		assert.equal(page.looks, looks, `nobody looks any more once the page has ${ends ? "loaded" : "had its 15 s, though it never ends loading"}`);
+	}
 
 	// Text that a script draws later; words that only a script or a hidden copy has.
 	const drawn = makePage({ body: `<main></main><script type="application/json">${passage}</script><noscript>${passage}</noscript><textarea>${passage}</textarea>` });
@@ -8453,12 +8479,14 @@ async function assertAPageSaysWhenItIsReadyForMarks() {
 		`<main><!---->${article}</main>`,
 		`<main><!--lit-part abc=-->${article}<!--/lit-part--></main>`,
 		`${article}<script>self.__next_f.push([1, "x"])</script>`,
+		`<main id="shell">${article}</main><script>window.__INITIAL_STATE__ = { readers: 5 };</script>`,
+		`<main id="shell">${article}</main><script>var __PRELOADED_DATA__ = {}</script>`,
 	]) {
 		const page = makePage({ body });
 		page.window.customElements.define("astro-island", class extends page.window.HTMLElement {});
 		await waits(page, body);
 	}
-	for (const body of [`<!-- The article --><main id="content">${article}</main><!-- ===== --><!--[if lt IE 9]><![endif]-->`, `${article}<script>const next = 1;</script>`]) assert.equal(await state(makePage({ body }).ask()), true, body);
+	for (const body of [`<!-- The article --><main id="content">${article}</main><!-- ===== --><!--[if lt IE 9]><![endif]-->`, `${article}<script>const next = 1;</script>`, `${article}<script>window.STATE = {}; window.__state__ = {};</script>`]) assert.equal(await state(makePage({ body }).ask()), true, body);
 	const react = (page, selector, props = {}) => page.document.querySelectorAll(selector).forEach((element) => (element.__reactProps$k3x9 = props));
 	const inReact = `<div id="root"><main>${article}</main></div>`;
 	for (const [what, takeOver] of [
@@ -8788,6 +8816,7 @@ async function main() {
 	await assertMarksWriteTheirStyleSheetOnlyWhereItIsNotWhole();
 	await assertChangedPageSaysWhatItStillHolds();
 	await assertNotesShowTheirTitle();
+	await assertAPageSaysWhichMarksItHides();
 	await assertNoteTextCannotBendNoteMarkup();
 	await assertFramedNoteKeepsItsWordsOutOfThePage();
 	await assertFramedNoteIsLaidOutOnAHiddenTab();

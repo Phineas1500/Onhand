@@ -104698,18 +104698,20 @@ ${notice}` : text;
       throw new Error("The tab was closed before its page had loaded.");
     });
     if (!kept) return { tab: loadedTab, made: null };
-    const page = (await host.runCommand("capture_state", { tabId }).catch(() => null))?.page;
-    const onPage = new Map((page?.annotations || []).filter((entry) => entry.rect?.height > 0).map((entry) => [entry.annotationId, entry]));
+    const look = async () => (await host.runCommand("capture_state", { tabId }).catch(() => null))?.page;
+    let page = await look();
+    const annotationId = idOf(marks[0]);
+    const first = (page?.annotations || []).find((entry) => entry.annotationId === annotationId && entry.rect?.height > 0);
+    if (first && options.scroll?.() && (first.hidden || first.rect.bottom <= 0 || first.rect.top >= page.viewport?.height)) {
+      await host.runCommand("scroll_to_annotation", { tabId, annotationId, pageMove: { turn: annotationId, since: openedAt } }).catch(() => {
+      });
+      if (first.hidden) page = await look();
+    }
+    const onPage = new Map((page?.annotations || []).filter((entry) => entry.rect?.height > 0 && !entry.hidden).map((entry) => [entry.annotationId, entry]));
     if (!marks.every((mark) => onPage.has(idOf(mark)) && (!mark.note || onPage.get(idOf(mark)).note))) {
       await options.turn?.again();
       await takeOff();
       return { tab: loadedTab, made: null };
-    }
-    const annotationId = idOf(marks[0]);
-    const rect = onPage.get(annotationId).rect;
-    if (options.scroll?.() && (rect.bottom <= 0 || rect.top >= page.viewport?.height)) {
-      await host.runCommand("scroll_to_annotation", { tabId, annotationId, pageMove: { turn: annotationId, since: openedAt } }).catch(() => {
-      });
     }
     return { tab: loadedTab, made };
   }

@@ -21378,19 +21378,22 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			throw new Error("The tab was closed before its page had loaded.");
 		});
 		if (!kept) return { tab: loadedTab, made: null };
-		const page = (await host.runCommand("capture_state", { tabId }).catch(() => null))?.page;
+		const look = async () => (await host.runCommand("capture_state", { tabId }).catch(() => null))?.page;
+		let page = await look();
+		// Pictures above the mark can have pushed it out of the window, and some
+		// pages show a text only when the reader has scrolled to it.
+		const annotationId = idOf(marks[0]);
+		const first = (page?.annotations || []).find((entry: any) => entry.annotationId === annotationId && entry.rect?.height > 0);
+		if (first && options.scroll?.() && (first.hidden || first.rect.bottom <= 0 || first.rect.top >= page.viewport?.height)) {
+			await host.runCommand("scroll_to_annotation", { tabId, annotationId, pageMove: { turn: annotationId, since: openedAt } }).catch(() => {});
+			if (first.hidden) page = await look();
+		}
 		// A mark in a part of the page that is hidden by now is not one the reader sees.
-		const onPage = new Map<string, any>((page?.annotations || []).filter((entry: any) => entry.rect?.height > 0).map((entry: any) => [entry.annotationId, entry]));
+		const onPage = new Map<string, any>((page?.annotations || []).filter((entry: any) => entry.rect?.height > 0 && !entry.hidden).map((entry: any) => [entry.annotationId, entry]));
 		if (!marks.every((mark) => onPage.has(idOf(mark)) && (!mark.note || onPage.get(idOf(mark)).note))) {
 			await options.turn?.again();
 			await takeOff();
 			return { tab: loadedTab, made: null };
-		}
-		// Pictures above the mark can have pushed it out of the window.
-		const annotationId = idOf(marks[0]);
-		const rect = onPage.get(annotationId).rect;
-		if (options.scroll?.() && (rect.bottom <= 0 || rect.top >= page.viewport?.height)) {
-			await host.runCommand("scroll_to_annotation", { tabId, annotationId, pageMove: { turn: annotationId, since: openedAt } }).catch(() => {});
 		}
 		return { tab: loadedTab, made };
 	}
