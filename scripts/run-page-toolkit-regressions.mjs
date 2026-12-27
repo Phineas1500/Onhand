@@ -8754,6 +8754,12 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 	assert.ok(first.ms >= textWaitMs && first.ms <= textWaitMs + 2 * answerWaitMs + 100, `a frame that never comes is given up on: ${first.ms}`);
 	assert.equal((await stuck.work()).ms, 0, "for good");
 
+	// Only a picture keeps the tab loading, and one frame is busy: its answer is used, not asked for again.
+	const pictureLoads = makeTab([{ frameId: 3, at: 1200 }], "loading");
+	const afterBusy = await pictureLoads.work();
+	assert.deepEqual([afterBusy.ran, pictureLoads.questions], [[0, 3], 2]);
+	assert.ok(afterBusy.ms >= 1200 && afterBusy.ms <= 1320, `it took ${afterBusy.ms}`);
+
 	// A page that keeps changing, each time with a frame that never answers: one end for the whole command.
 	const changing = makeTab([{ frameId: 5, at: never }], "loading");
 	const changes = setInterval(() => {

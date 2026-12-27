@@ -12064,6 +12064,7 @@ async function answeringFrameIds(tabId, patient = true, markWaitMs = FRAME_MARK_
 		return (await Promise.all(answers)).flat();
 	};
 	let held = heldPages.get(tabId);
+	let lateAnswers;
 	const all = held ? null : ask({ allFrames: true }).catch(unlessRefused);
 	all?.catch(() => {});
 	const page = (await ask({}).catch(unlessRefused))?.[0]?.result;
@@ -12076,14 +12077,18 @@ async function answeringFrameIds(tabId, patient = true, markWaitMs = FRAME_MARK_
 		if (answers !== "late") return [...own, ...(await askEach(await getInjectableFrameIds(tabId), new Map()))];
 		held = { page, since: Date.now(), silent: new Map() };
 		heldPages.set(tabId, held);
-		const forget = () => heldPages.get(tabId) === held && heldPages.delete(tabId);
-		all.then(forget, forget);
+		const settle = (answers) => {
+			if (heldPages.get(tabId) === held) heldPages.delete(tabId);
+			lateAnswers = answers;
+		};
+		all.then(settle, () => settle());
 	} else if (held.page !== page) heldPages.delete(tabId);
 	// A frame with no page in it yet is not in the browser's list.
 	while (patient && inTime() && heldPages.get(tabId) === held && Date.now() - held.since < FRAME_TEXT_WAIT_MS && (await chrome.tabs.get(tabId)).status === "loading") {
 		await delay(100);
 	}
-	// All have answered, or the page is another one: from the start, but in the same time.
+	if (lateAnswers) return lateAnswers.map((entry) => entry.frameId);
+	// The page is another one: from the start, but in the same time.
 	if (heldPages.get(tabId) !== held && inTime()) return await answeringFrameIds(tabId, patient, markWaitMs, startedAt);
 	return [...own, ...(await askEach((await getAllFramesForTab(tabId)).map((frame) => frame.frameId), held.silent))];
 }
