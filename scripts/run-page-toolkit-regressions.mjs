@@ -8641,7 +8641,7 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 				},
 			},
 			tabs: { get: async () => ({ id: 7, status: tab.status }) },
-			webNavigation: { getAllFrames: (query, done) => done(tab.frames.filter((frame) => !frame.unlisted && clock.now >= (frame.listedAt || 0)).map(({ frameId, url }) => ({ frameId, url }))) },
+			webNavigation: { getAllFrames: (query, done) => after(tab.listingMs || 0, () => done(tab.frames.filter((frame) => !frame.unlisted && clock.now >= (frame.listedAt || 0)).map(({ frameId, url }) => ({ frameId, url })))) },
 			scripting: {
 				executeScript: async (injection) => {
 					const { target } = injection;
@@ -8719,6 +8719,12 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 
 	// A loaded frame that is only busy may hold all of the page's text, and marks.
 	for (const busyMs of [700, 1500, 3000, 5000, 7500]) within(await makeTab([{ frameId: 3, at: busyMs }]).text(), [0, 3], busyMs, busyMs + 60, "a busy frame is waited for");
+	for (let busyMs = 1000; busyMs < 1040; busyMs += 1) {
+		const busy = makeTab([{ frameId: 3, at: busyMs }]);
+		busy.listingMs = 9;
+		within(await busy.text(), [0, 3], busyMs, busyMs + 60);
+		assert.equal(busy.framesLeftOut.size, 0, "a frame that answers while the browser gives its list has not been left out");
+	}
 	within(await makeTab([{ frameId: 3, at: 3000 }, lazy, blob]).text(), [0, 3, 4], 3000, 3110, "also beside one that never answers");
 	within(await makeTab([{ frameId: 3, at: 1300 }]).clear(), [0, 3], 1300, 1360);
 	const heldLong = makeTab([{ frameId: 3, at: 4000 }]);

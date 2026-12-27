@@ -12086,10 +12086,11 @@ async function answeringFrameIds(tabId, { timing, waitMs = FRAME_WAIT_MS } = {})
 				if (!isRestrictedScriptingError(error)) throw error;
 				refused = true;
 			}
-			if (!refused && Date.now() - answeredAt < FRAME_QUIET_MS) continue;
 			const listed = await getInjectableFrameIds(tabId);
+			const loading = waitMs === FRAME_WAIT_MS && (await chrome.tabs.get(tabId)).status === "loading";
+			if (!refused && Date.now() - answeredAt < FRAME_QUIET_MS) continue;
 			const silent = (listed.length ? listed : [0]).filter((frameId) => !answered.has(frameId) && !settled.has(frameId));
-			if (!refused && waitMs === FRAME_WAIT_MS && (await chrome.tabs.get(tabId)).status === "loading") silent.push(-tabId);
+			if (!refused && loading) silent.push(-tabId);
 			for (const frameId of silent) {
 				const isNew = !silentFrames.has(frameId);
 				if (isNew && frameId) silentFrames.set(frameId, startedAt);
