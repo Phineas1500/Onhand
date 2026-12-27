@@ -100876,6 +100876,7 @@ function createOnhandBrowserRuntime(host) {
         source: telemetrySource
       })
     };
+    if (!diagnosticsSharingAllowed((await loadSettings()).settings)) return false;
     const outcome = await postDiagnosticsEvent(baseUrl, payload);
     if (outcome === "retry") await queueDiagnosticsEvent(payload).catch(() => {
     });
@@ -102936,7 +102937,7 @@ ${notice}` : text;
     } catch {
     }
     if (activeRequest.settings?.aiProvider === ONHAND_FREE_PROVIDER) void refreshFreeTierUsage();
-    if (finalError) {
+    if (finalError && diagnosticsSharingAllowed((await loadSettings()).settings)) {
       captureSentryException(finalError, activeRequest.settings, "prompt_failed", {
         error_kind: classifyTelemetryError(finalError),
         request_source: requestSource,

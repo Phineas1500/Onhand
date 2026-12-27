@@ -635,7 +635,7 @@ const timeout = setTimeout(() => {
 }, OVERALL_TIMEOUT_MS);
 timeout.unref();
 
-run()
+await run()
 	.then((outcome) => {
 		if (outcome !== "skipped") console.log("Real-browser anchoring test: PASS");
 		process.exit(0);

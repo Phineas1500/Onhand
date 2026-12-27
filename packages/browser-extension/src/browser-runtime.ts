@@ -16933,6 +16933,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				source: telemetrySource,
 			}),
 		};
+		// Asked again: it can have ended while the event was put together.
+		if (!diagnosticsSharingAllowed((await loadSettings()).settings)) return false;
 		const outcome = await postDiagnosticsEvent(baseUrl, payload);
 		if (outcome === "retry") await queueDiagnosticsEvent(payload).catch(() => {});
 		else if (outcome === "sent") void sendQueuedDiagnostics({ connected: true }).catch(() => {});
@@ -19335,7 +19337,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		// After each Onhand Free turn, whether it answered or was refused at
 		// the limit: the side panel shows how near the limit is from this.
 		if ((activeRequest.settings as RuntimeSettings)?.aiProvider === ONHAND_FREE_PROVIDER) void refreshFreeTierUsage();
-		if (finalError) {
+		// The settings of the question are those from its start; sharing can have ended since.
+		if (finalError && diagnosticsSharingAllowed((await loadSettings()).settings)) {
 			captureSentryException(finalError, activeRequest.settings as RuntimeSettings, "prompt_failed", {
 				error_kind: classifyTelemetryError(finalError),
 				request_source: requestSource,
