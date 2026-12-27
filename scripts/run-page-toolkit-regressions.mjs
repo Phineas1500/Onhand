@@ -8729,6 +8729,13 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 	moved.frames.splice(1, 1, { frameId: 5, url: FRAME, listed: true, at: 0 });
 	moved.heldPages.get(7).silent.set(5, { since: 0, askedAt: 0, answer: new Promise(() => {}) });
 	assert.deepEqual(await moved.work(), { ran: [0, 5], ms: 0 }, "what was known of the last page is not held against this one");
+	const movedToABusyOne = makeTab([{ frameId: 5, at: never }]);
+	await movedToABusyOne.work();
+	movedToABusyOne.page = 2000;
+	movedToABusyOne.frames[1].leftBehind = true;
+	movedToABusyOne.frames.splice(1, 1, { frameId: 6, url: FRAME, listed: true, at: performance.now() - movedToABusyOne.openedAt + 3000 });
+	movedToABusyOne.markedFrames.add(6);
+	assert.deepEqual((await movedToABusyOne.answeringFrameIds(7, false, 5000)).sort(), [0, 6], "nor does it shorten the wait there");
 
 	// A frame that still loads may hold the text.
 	const loading = () => makeTab([{ frameId: 3, at: 3000 }, { frameId: 4, at: 0 }], "loading");
