@@ -8622,6 +8622,11 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 	adverts.frames.push({ frameId: 6, url: FRAME, listed: true, at: never });
 	assert.deepEqual([(await adverts.work()).ms, (await adverts.work()).ms], [answerWaitMs, 0]);
 
+	// One of the two comes after all, while the other stays silent.
+	adverts.frames[1].at = 0;
+	await new Promise((resolve) => setTimeout(resolve, 100));
+	assert.deepEqual(await adverts.work(), { ran: [0, 5], ms: 0 });
+
 	// Only busy, for longer than the first wait.
 	const busy = makeTab([{ frameId: 3, at: answerWaitMs + 200 }]);
 	assert.deepEqual(await busy.work(), { ran: [0, 3], ms: answerWaitMs + 200 });
