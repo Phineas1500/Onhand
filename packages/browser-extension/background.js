@@ -16896,10 +16896,11 @@ async function searchTextbookReaderInPage(options = {}) {
 		let input = findSearchInput();
 		// A reader app may draw its search box after the load, so a page without
 		// one is watched for readyTimeoutMs. A plain page that has long had that
-		// time gets one more second.
+		// time gets one more second. Not on the reader sites Onhand knows: some
+		// show their toolbar only on a scroll.
 		const hasHadItsTime = () => {
 			const load = performance.getEntriesByType?.("navigation")[0];
-			return Boolean(load?.loadEventEnd) && performance.now() - load.loadEventEnd >= Math.max(10000, readyTimeoutMs)
+			return !options.knownReader && Boolean(load?.loadEventEnd) && performance.now() - load.loadEventEnd >= Math.max(10000, readyTimeoutMs)
 				// An app that put another chapter in without a load has another address or a state.
 				&& load.name === location.href && history.state == null
 				// Little text: the book is still being fetched, or it is in a frame.
@@ -17700,6 +17701,7 @@ async function handleCommandInner(name, args = {}) {
 						resultIndex: args.resultIndex,
 						timeoutMs: searchTimeoutMs,
 						readyTimeoutMs,
+						knownReader: isLikelyOnlineTextbookReaderTab(targetTab),
 					});
 					search = await evaluateInTab(targetTab.id, searchCall.expression, { ...searchCall.options, timeoutMs: evaluationTimeoutMs });
 				} catch (error) {

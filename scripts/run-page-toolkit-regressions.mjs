@@ -3138,7 +3138,7 @@ async function assertTextbookSearchStopsWhereThereIsNoSearch() {
 	const address = "https://books.example.test/heat";
 	const chapter = `<main><h2>Heat</h2>${"<p>Warm water holds less oxygen than cold water.</p>".repeat(20)}</main>`;
 	// `before` runs just before the search; a search box comes `boxMs` into it.
-	const search = async ({ html = chapter, loadedAgo = 60000, loads = true, before, boxMs = 9000, readyTimeoutMs }) => {
+	const search = async ({ html = chapter, loadedAgo = 60000, loads = true, before, boxMs = 9000, readyTimeoutMs, knownReader }) => {
 		const { window } = new JSDOM(`<!doctype html>${html}`, { url: address, pretendToBeVisual: true, runScripts: "outside-only" });
 		window.HTMLElement.prototype.getBoundingClientRect = () => ({ x: 0, y: 0, top: 0, left: 0, right: 32, bottom: 32, width: 32, height: 32 });
 		Object.defineProperty(window.HTMLElement.prototype, "innerText", { get() { return this.textContent; } });
@@ -3148,7 +3148,7 @@ async function assertTextbookSearchStopsWhereThereIsNoSearch() {
 		before?.(window);
 		setTimeout(() => window.document.body.insertAdjacentHTML("afterbegin", '<input type="search" aria-label="Search this book">'), boxMs);
 		const startedAt = Date.now();
-		const result = await window.eval(`(${declaration})`)({ query: "oxygen", timeoutMs: 800, readyTimeoutMs });
+		const result = await window.eval(`(${declaration})`)({ query: "oxygen", timeoutMs: 800, readyTimeoutMs, knownReader });
 		return { found: result.capabilities.hasSearchInput, waited: Date.now() - startedAt };
 	};
 
@@ -3189,10 +3189,13 @@ async function assertTextbookSearchStopsWhereThereIsNoSearch() {
 		["a hidden box with its name in another element", { html: `<b hidden id="q-name">Find in this book</b><input hidden aria-labelledby="q-name">${chapter}` }],
 		["a hidden box named for tests only", { html: `<input hidden data-testid="search-book">${chapter}` }],
 		["a hidden link", { html: `<a hidden href="#q">Search inside</a>${chapter}` }],
+		["a reader site that Onhand knows", { knownReader: true }],
 	]) {
 		const { found, waited } = await search(page);
 		assert.ok(found && waited >= (page.boxMs ?? 9000), `${label}: a box that comes late is found (found ${found}, waited ${waited}ms)`);
 	}
+	const source = await readSourceFile("packages/browser-extension/background.js");
+	assert.match(source, /pageFunctionCall\(searchTextbookReaderInPage, \{[^}]*knownReader: isLikelyOnlineTextbookReaderTab\(targetTab\)/, "the search is told of a reader site that Onhand knows");
 }
 
 async function loadGoogleDocsBackgroundExportHelpers(fetchImpl) {
