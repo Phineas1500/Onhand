@@ -15319,13 +15319,20 @@ function collectCollapsedSectionLinksInPage(options = {}) {
 		return null;
 	};
 	const labelText = (element) => normalize(element?.textContent || element?.getAttribute?.("aria-label") || "").slice(0, 80);
+	// A long comment thread has a hidden part in every comment, inside the same
+	// few blocks: each block is searched for its headings once.
+	const searched = new Map();
+	const once = (key, search) => {
+		if (!searched.has(key)) searched.set(key, search());
+		return searched.get(key);
+	};
 	const partName = (part) => {
 		if (part instanceof HTMLDetailsElement) return labelText(part.querySelector("summary"));
 		const labelledBy = part.getAttribute("aria-labelledby");
 		const labelled = labelledBy ? labelText(document.getElementById(labelledBy.split(/\s+/)[0])) : "";
 		if (labelled) return labelled;
 		if (part.id) {
-			const control = Array.from(document.querySelectorAll("[aria-controls]")).find((element) => element.getAttribute("aria-controls") === part.id);
+			const control = once("controls", () => Array.from(document.querySelectorAll("[aria-controls]"))).find((element) => element.getAttribute("aria-controls") === part.id);
 			if (control && labelText(control)) return labelText(control);
 		}
 		// A heading of its own: the shown element just before it, or the one
@@ -15339,7 +15346,7 @@ function collectCollapsedSectionLinksInPage(options = {}) {
 		}
 		let scope = part.parentElement;
 		for (let depth = 0; scope && depth < 4 && !scope.matches('body, main, article, [role="main"]'); depth += 1, scope = scope.parentElement) {
-			const found = Array.from(scope.querySelectorAll(headings)).filter(shown);
+			const found = once(scope, () => Array.from(scope.querySelectorAll(headings)).filter(shown));
 			if (!found.length) continue;
 			const only = found.length === 1 ? found[0] : null;
 			return only && !only.contains(part) && Boolean(only.compareDocumentPosition(part) & Node.DOCUMENT_POSITION_FOLLOWING) ? labelText(only) : "";

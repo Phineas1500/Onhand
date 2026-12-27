@@ -8102,6 +8102,23 @@ async function assertCollapsedSectionLinksAreReported() {
 	assert.deepEqual(run({ limit: 2 }).sections.map((section) => section.links.length), [2], "the list is capped");
 	assert.deepEqual([run({ limit: 2 }).total, run({ limit: 2 }).omitted], [6, 4], "and says how many it left out");
 
+	// A long comment thread: a hidden reply form in every comment. Each block
+	// around them was searched for headings again for every one of them (584
+	// times on a page of 78,588 elements, 2.5 s in which the page stood still).
+	window.document.querySelector("main").innerHTML = `<div id="thread"><h2>Comments</h2>${Array.from({ length: 30 }, (_, index) => `<div class="comment"><p>Comment ${index}</p><div id="form-${index}" hidden><a href="/reply/${index}">Reply ${index}</a></div></div>`).join("")}</div>`;
+	const searches = { headings: 0, controls: 0 };
+	for (const prototype of [window.Element.prototype, window.Document.prototype]) {
+		const search = prototype.querySelectorAll;
+		prototype.querySelectorAll = function querySelectorAll(selector) {
+			if (/legend/.test(selector)) searches.headings += 1;
+			if (selector === "[aria-controls]") searches.controls += 1;
+			return search.call(this, selector);
+		};
+	}
+	const thread = run({ limit: 120 });
+	assert.deepEqual([thread.total, new Set(thread.sections.map((section) => section.title))], [30, new Set(["Comments"])], "every hidden part is still named");
+	assert.deepEqual(searches, { headings: 31, controls: 1 }, "each comment and the thread are searched once, not the thread once per comment");
+
 	const background = await readFile(new URL("../packages/browser-extension/background.js", import.meta.url), "utf8");
 	assert.equal((background.match(/await collapsedSectionLinksForTab\(tab\)/g) || []).length, 2, "both page reads carry the list");
 	assert.match(background, /const collapsedLinks = args\.startBlock \? null : await collapsedSectionLinksForTab\(tab\);/, "a later page of a long read does not repeat it");
