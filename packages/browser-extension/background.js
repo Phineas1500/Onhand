@@ -12049,7 +12049,7 @@ async function answeringFrameIds(tabId, patient = true, markWaitMs = FRAME_MARK_
 	const unlessRefused = (error) => {
 		if (!isRestrictedScriptingError(error)) throw error;
 	};
-	const askEach = async (frameIds, silent, forText) => {
+	const askEach = async (frameIds, silent) => {
 		const answers = frameIds.filter(Boolean).map(async (frameId) => {
 			if (!silent.has(frameId)) {
 				const answer = ask({ frameIds: [frameId] }).then((results) => results.length > 0, () => false);
@@ -12057,7 +12057,7 @@ async function answeringFrameIds(tabId, patient = true, markWaitMs = FRAME_MARK_
 				answer.then(() => silent.delete(frameId));
 			}
 			const { since, askedAt, answer } = silent.get(frameId);
-			const waitMs = forText ? FRAME_TEXT_WAIT_MS : markedFrames.has(frameId) ? markWaitMs : 0;
+			const waitMs = patient ? FRAME_TEXT_WAIT_MS : markedFrames.has(frameId) ? markWaitMs : 0;
 			const until = Math.max(askedAt + FRAME_ANSWER_WAIT_MS, since + waitMs);
 			return (await Promise.race([answer, delay(until - Date.now())])) ? [frameId] : [];
 		});
@@ -12073,20 +12073,18 @@ async function answeringFrameIds(tabId, patient = true, markWaitMs = FRAME_MARK_
 		if (Array.isArray(answers)) return answers.map((entry) => entry.frameId);
 		// A frame of another extension (the browser's PDF viewer on every PDF
 		// tab) makes Chrome refuse the call for all of them.
-		if (answers !== "late") return [...own, ...(await askEach(await getInjectableFrameIds(tabId), new Map(), patient))];
+		if (answers !== "late") return [...own, ...(await askEach(await getInjectableFrameIds(tabId), new Map()))];
 		held = { page, since: Date.now(), silent: new Map() };
 		heldPages.set(tabId, held);
 		const forget = () => heldPages.get(tabId) === held && heldPages.delete(tabId);
 		all.then(forget, forget);
 	} else if (held.page !== page) heldPages.delete(tabId);
-	const askListed = async (forText) => [...own, ...(await askEach((await getAllFramesForTab(tabId)).map((frame) => frame.frameId), held.silent, forText))];
-	if (heldPages.get(tabId) === held) {
-		const answered = await askListed(false);
-		if (!patient) return answered;
-	}
 	// A frame with no page in it yet is not in the browser's list.
-	while (heldPages.get(tabId) === held && Date.now() - held.since < FRAME_TEXT_WAIT_MS && (await chrome.tabs.get(tabId)).status === "loading") await delay(100);
-	return heldPages.get(tabId) === held ? await askListed(true) : await answeringFrameIds(tabId, patient, markWaitMs);
+	while (patient && heldPages.get(tabId) === held && Date.now() - held.since < FRAME_TEXT_WAIT_MS && (await chrome.tabs.get(tabId)).status === "loading") {
+		await delay(100);
+	}
+	if (heldPages.get(tabId) !== held) return await answeringFrameIds(tabId, patient, markWaitMs);
+	return [...own, ...(await askEach((await getAllFramesForTab(tabId)).map((frame) => frame.frameId), held.silent))];
 }
 
 async function runInFrames(tabId, frameIds, injection) {

@@ -570,7 +570,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	const toolkitDeclarations = await Promise.all(
 		["shouldTryGenericWebFramePageToolkit", "shouldAggregateGenericWebFramePageToolkit", "frameOrContextLooksLikeGenericWebFrame", "lookForMarksInTabFrames", "isDebuggerUnavailableError", "isRestrictedScriptingError", "pageToolkitMethodLoadsFromFile", "withoutInjectedScriptStack", "runPageToolkitMethod"].map(loadBackgroundFunction),
 	);
-	const makeToolkit = ({ scripting, fromFile, frames, debuggerFrames, debuggerRoute, tabFrames = [], marksInFrames, hasDebugger = true, firefox = false, heldPages = new Map(), more = {}, moreDeclarations = [] }) => {
+	const makeToolkit = ({ scripting, fromFile, frames, debuggerFrames, debuggerRoute, tabFrames = [], marksInFrames, hasDebugger = true, firefox = false, heldPages = new Map(), markedFrames = new Set(), more = {}, moreDeclarations = [] }) => {
 		const calls = [];
 		const settle = async (outcome) => {
 			const value = typeof outcome === "function" ? outcome() : outcome;
@@ -633,7 +633,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 			getFrameViewportAreasForTab: async () => new Map(),
 			getAllFramesForTab: async () => tabFrames,
 			heldPages,
-			markedFrames: new Set(),
+			markedFrames,
 			answeringFrameIds: async (tabId, patient, markWaitMs) => {
 				assert.equal(markWaitMs, 5000, "what is saved of a page waits longest for a busy frame with marks");
 				if (patient) calls.push("frames that still load are waited for");
@@ -657,7 +657,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 			...more,
 		};
 		const run = new Function("deps", `with (deps) {\n${gestureMethods}\n${genericMethods}\n${[...toolkitDeclarations, ...moreDeclarations].join("\n")}\nreturn runPageToolkitMethod;\n}`)(deps);
-		return { run, calls };
+		return { run, calls, markedFrames };
 	};
 
 	// Clearing: once the page's frames have answered, the debugger is not attached to go over them again.
@@ -701,6 +701,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	// Marks in the page itself: nothing to ask.
 	const marked = makeToolkit({ scripting: { annotationCount: 2 }, tabFrames: [pageFrame, bookFrame], marksInFrames: new Error("not wanted") });
 	assert.equal((await marked.run(7, "captureState")).annotationCount, 2);
+	assert.ok(marked.markedFrames.size > 0 && !unmarked.markedFrames.size, "a frame seen with marks is remembered");
 	assert.deepEqual(marked.calls, ["scripting"]);
 	// Marks in a nested frame, on the page or only remembered for a page of a PDF
 	// that is not drawn: the frame's own snapshot is still the answer.
@@ -8609,13 +8610,13 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 		const openedAt = performance.now();
 		const tab = { status, frames: [{ frameId: 0, url: FRAME, at: 0, listed: true }, ...frames.map((frame) => ({ url: FRAME, listed: true, ...frame }))], page: 1000, ran: [], questions: 0, openedAt };
 		const until = async (frame) => {
-			while (performance.now() - openedAt < frame.at && tab.frames.includes(frame)) await new Promise((resolve) => setTimeout(resolve, 20));
+			while (performance.now() - openedAt < frame.at && (tab.frames.includes(frame) || frame.leftBehind)) await new Promise((resolve) => setTimeout(resolve, 20));
 		};
 		const refusal = (frame) => (frame.gone ? `No frame with id ${frame.frameId} in tab with id 7.` : frame.url.startsWith("chrome-extension://other") ? "Cannot access a chrome-extension:// URL of different extension" : frame.url.startsWith("chrome://") ? "Cannot access a chrome:// URL" : null);
 		const chrome = {
 			runtime: { getURL: (path) => `chrome-extension://onhand/${path}` },
 			tabs: { get: async () => ({ id: 7, status: typeof tab.status === "function" ? tab.status() : tab.status }) },
-			webNavigation: { getAllFrames: (query, done) => done(tab.frames.filter((frame) => frame.listed).map(({ frameId, url }) => ({ frameId, url }))) },
+			webNavigation: { getAllFrames: (query, done) => done(tab.frames.filter((frame) => frame.listed && performance.now() - openedAt >= (frame.listedAt || 0)).map(({ frameId, url }) => ({ frameId, url }))) },
 			scripting: {
 				executeScript: async ({ target, func, files, args = [] }) => {
 					assert.ok(!(target.allFrames && target.frameIds));
@@ -8680,7 +8681,9 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 	const together = makeTab([{ frameId: 3, at: 0 }, { frameId: 5, at: never }]);
 	await together.work(false);
 	together.frames[1].at = performance.now() - together.openedAt + 200;
-	const both = await Promise.all([together.answeringFrameIds(7, false), together.answeringFrameIds(7, false)]);
+	const oneCommand = together.answeringFrameIds(7, false);
+	await new Promise((resolve) => setTimeout(resolve, 50));
+	const both = await Promise.all([oneCommand, together.answeringFrameIds(7, false)]);
 	assert.deepEqual(both.map((frameIds) => frameIds.sort()), [[0, 3], [0, 3]]);
 
 	// One of two comes after all, while the other stays silent.
@@ -8689,6 +8692,8 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 	two.frames[1].at = 0;
 	await new Promise((resolve) => setTimeout(resolve, 100));
 	assert.deepEqual(await two.work(), { ran: [0, 5], ms: 0 });
+	two.frames[1].at = never;
+	assert.deepEqual(await two.work(false), { ran: [0], ms: answerWaitMs }, "and may fall silent again");
 
 	// A loaded frame that is only busy may hold all of the page's text.
 	for (const busyMs of [answerWaitMs + 200, 5000]) {
@@ -8720,12 +8725,15 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 	const moved = makeTab([{ frameId: 5, at: never }]);
 	await moved.work();
 	moved.page = 2000;
+	moved.frames[1].leftBehind = true; // Chromium never settles that question.
 	moved.frames.splice(1, 1, { frameId: 5, url: FRAME, listed: true, at: 0 });
 	moved.heldPages.get(7).silent.set(5, { since: 0, askedAt: 0, answer: new Promise(() => {}) });
 	assert.deepEqual(await moved.work(), { ran: [0, 5], ms: 0 }, "what was known of the last page is not held against this one");
 
 	// A frame that still loads may hold the text.
 	const loading = () => makeTab([{ frameId: 3, at: 3000 }, { frameId: 4, at: 0 }], "loading");
+	const notListedYet = makeTab([{ frameId: 3, at: 3000, listedAt: 3000 }, { frameId: 5, at: never }], "loading");
+	assert.deepEqual((await notListedYet.work()).ran, [0, 3], "a frame with no page in it yet is waited for while the tab loads");
 	const slow = await loading().work();
 	assert.deepEqual(slow.ran, [0, 3, 4], "a slow frame is waited for");
 	assert.ok(slow.ms >= 3000 && slow.ms <= 3100, `and no longer than it takes: ${slow.ms}`);
