@@ -17773,7 +17773,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	// the reader asking for every page of the conversation, so each of these
 	// pages is opened (or found among the open tabs) and all of its passages
 	// are looked for, not only one as when a single link is followed.
-	async function restoreSavedConnectorPages(session: RuntimeSession, { openTab, inTurn }: ReturnType<typeof startPageRestore>) {
+	async function restoreSavedConnectorPages(session: RuntimeSession) {
 		const pending = collectSessionPageActions(session).filter(isSavedHighlightWaiting);
 		if (!session.connector || !pending.length) return [];
 		const pages = new Map<string, PageAction[]>();
@@ -17788,9 +17788,9 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		const saved = [...pages.values()].map((highlights) => {
 			const isOpen = findSavedHighlightTab(tabs, highlights[0]);
 			const beyondLimit = !isOpen && ++toOpen > SAVED_PAGES_PER_RESTORE;
-			return { highlights, beyondLimit, annotations: [], url: isOpen || beyondLimit ? "" : savedHighlightAddress(highlights[0]) };
+			return { highlights, beyondLimit, annotations: [{ matchedText: highlights[0].savedQuote }], url: isOpen || beyondLimit ? "" : savedHighlightAddress(highlights[0]) };
 		});
-		for await (const { highlights, beyondLimit } of inTurn(saved, restored)) {
+		for await (const { highlights, beyondLimit, openAhead } of restoreInTurn(saved, restored)) {
 			const first = highlights[0];
 			const address = savedHighlightAddress(first);
 			const describe = (tab: any) => ({
@@ -17800,14 +17800,14 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				page: { title: tab?.title || compactActionText(first.title) || savedPageTitle(address), url: tab?.url || address, annotations: [] },
 			});
 			const failures: string[] = [];
-			let tab: any = findSavedHighlightTab(flattenTabs(await host.snapshotState()), first);
+			let tab: any = openAhead ? null : findSavedHighlightTab(flattenTabs(await host.snapshotState()), first);
 			if (!tab) {
 				if (beyondLimit) {
 					restored.push({ source: "browser-replay", tab: null, artifact: describe(null), artifactId: "", restoredAnnotations: 0, restoredNotes: 0, failures: ["Not opened: this restore had already opened its limit of pages. Follow a highlight's link to open it."] });
 					continue;
 				}
 				try {
-					tab = await openTab(address);
+					tab = await (openAhead ? openAhead() : openRestoredSourceTab(address));
 				} catch (error: any) {
 					failures.push(error?.message || String(error));
 				}
@@ -17817,7 +17817,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				continue;
 			}
 			try {
-				const activated = await host.runCommand("activate_tab", { tabId: tab.id });
+				const activated = openAhead ? null : await host.runCommand("activate_tab", { tabId: tab.id });
 				tab = activated?.tab || tab;
 			} catch (error) {
 				host.log?.("saved page tab activation failed", error);
@@ -20120,7 +20120,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		if (!artifact) throw new Error(`Could not find Onhand artifact: ${params.artifactId || "(blank)"}`);
 		const state = await host.snapshotState();
 		const tabs = flattenTabs(state);
-		let tab = params.openedAhead ? null : findArtifactTab(tabs, artifact, params);
+		let tab = params.openAhead ? null : findArtifactTab(tabs, artifact, params);
 		// Match viewer artifacts by their source PDF, but reopen them through
 		// the current extension's viewer. Opening Google Docs exports directly
 		// can trigger a browser download before Onhand can wrap the PDF.
@@ -20131,7 +20131,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				throw new Error(`No matching tab is open for artifact ${artifact.id}.`);
 			}
 			try {
-				tab = await (params.openTab || openRestoredSourceTab)(openUrl || url);
+				tab = await (params.openAhead ? params.openAhead() : openRestoredSourceTab(openUrl || url));
 			} catch (error: any) {
 				const snapshot = await openArtifactSnapshotFallback(artifact, "navigation-failed", {
 					failures: [error?.message || String(error)],
@@ -21273,74 +21273,83 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		return (navigated as any)?.tab || navigated;
 	}
 
-	// One "Restore pages". The next pages load behind the one being marked, at
-	// most three at a time and two of one site, and the first that has loaded is
-	// shown and marked next: a page that never loads comes last. These wait for
-	// the pages before them and are opened in their turn: PDFs, Google Docs, a page
-	// that is open already, a second saved state of a page, and a page on its own.
-	function startPageRestore() {
-		const openedAhead = new Map<string, any>();
-		// A page opened ahead is not opened again: its reader may have closed it.
-		const openTab = async (url: string) => {
-			const page = openedAhead.get(restorablePageUrlMatchKey(url));
-			if (!page) return await openRestoredSourceTab(url);
-			if (page.error) throw page.error;
-			const tab = flattenTabs(await host.snapshotState()).find((candidate) => candidate.id === page.tab?.id);
-			if (!tab) throw new Error("The tab was closed before its page was marked.");
-			return isRestorablePageTab(tab) ? (await host.runCommand("activate_tab", { tabId: tab.id, raiseWindow: false }).catch(() => ({ tab }))).tab : tab;
-		};
-		// Yields every entry in its turn. The caller adds one result for each to
-		// "restored", which ends in the order of the entries.
-		async function* inTurn<T extends { url: string; annotations: any[] }>(entries: T[], restored: any[]) {
-			const openTabs = flattenTabs(await host.snapshotState());
-			const waiting = entries.map((entry, index): any => {
-				const saved = { page: entry } as any;
-				const site = /^https?:\/\/(?!docs\.google\.com\/)[^/?#]+/i.exec(entry.url)?.[0];
-				const alone = !site || entries.length < 2 || artifactHasPdfAnnotations(saved, entry.annotations) || artifactLooksLikePdfViewer(saved) || [...openTabs, ...entries.slice(0, index)].some(({ url }) => restorablePageUrlsMatchRelaxed(url, entry.url));
-				return { index, entry, site, key: alone ? "" : restorablePageUrlMatchKey(entry.url) };
-			});
-			const ahead: any[] = [];
-			const load = async (page: any) => {
-				const since = Date.now();
-				page.tab = await openRestoredSourceTab(page.entry.url, openedAhead.size > 1 ? { active: false } : {});
-				// Side by side pages slow each other down: 15 s for each of them.
-				for (let tab = page.tab; tab?.status === "loading" && Date.now() - since < ahead.length * 15000; page.tab = tab || page.tab) {
-					await new Promise((resolve) => setTimeout(resolve, 500));
-					tab = flattenTabs(await host.snapshotState()).find((candidate) => candidate.id === page.tab.id);
-				}
-			};
-			const openAhead = () => {
-				while (waiting[0]?.key && !openedAhead.has(waiting[0].key) && ahead.length < 3 && ahead.filter(({ site }) => site === waiting[0].site).length < 2) {
-					const page = waiting.shift();
-					ahead.push(page);
-					openedAhead.set(page.key, page);
-					page.loading = load(page).catch((error) => { page.error = error; }).then(() => page);
-				}
-			};
-			const before = restored.length;
-			const order: number[] = [];
-			while (waiting.length || ahead.length) {
-				openAhead();
-				const page = ahead.length ? await Promise.race(ahead.map(({ loading }) => loading)) : waiting.shift();
-				let sameTab: any = null;
-				if (page.loading) {
-					ahead.splice(ahead.indexOf(page), 1);
-					openAhead();
-					// Two addresses that lead to one page: one tab, with the marks of both.
-					sameTab = page.tab && restored.slice(before).find(({ tab }) => tab && (tab.id === page.tab.id || restorablePageUrlsMatchRelaxed(tab.url, page.tab.url)))?.tab;
-					if (sameTab && sameTab.id !== page.tab.id) await host.runCommand("close_scaffolding_tabs", { tabIds: [page.tab.id] }).catch(() => {});
-					page.tab = sameTab || page.tab;
-				}
-				order.push(page.index);
-				yield { ...(page.entry as T), clearExisting: !sameTab, openedAhead: Boolean(page.loading) };
+	// "Restore pages", page by page. The next ones load behind the one being
+	// marked, at most three at a time and one of a site, and the first that has
+	// loaded is shown and marked next. A page that never loads, or that leads
+	// elsewhere (a sign-in), comes last. These are opened in their turn, without
+	// "openAhead": PDFs, Google Docs, a page that is open already, a second saved
+	// state of a page, and a page on its own. The caller adds one result for each
+	// entry to "restored", which ends in the order of the entries.
+	async function* restoreInTurn<T extends { url: string; annotations: any[] }>(entries: T[], restored: any[]): AsyncGenerator<T & { openAhead?: () => Promise<any> }> {
+		const openBefore = flattenTabs(await host.snapshotState());
+		const waiting = entries.map((entry, index): any => {
+			const saved = { page: entry } as any;
+			const alone = entries.length < 2 || artifactHasPdfAnnotations(saved, entry.annotations) || artifactLooksLikePdfViewer(saved) || [...openBefore, ...entries.slice(0, index)].some(({ url }) => restorablePageUrlsMatchRelaxed(url, entry.url));
+			return { index, entry, site: alone ? "" : /^https?:\/\/(?!docs\.google\.com\/)([^/?#]+)/i.exec(entry.url)?.[1] };
+		});
+		const ahead: any[] = [];
+		const last: any[] = [];
+		const order: number[] = [];
+		let opened = 0;
+		let someReady = false;
+		const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+		const show = async (tab: any) => (await host.runCommand("activate_tab", { tabId: tab.id, raiseWindow: false }).catch(() => ({ tab }))).tab;
+		const load = async (page: any) => {
+			const since = Date.now();
+			page.behind = opened++ > 0;
+			page.tab = await openRestoredSourceTab(page.entry.url, page.behind ? { active: false } : {});
+			// Side by side pages slow each other down: each has 15 s of its own, once there is one to mark.
+			for (let own = (Date.now() - since) / (someReady ? ahead.length : 1); page.tab?.status === "loading" && own < 15000; own += 500 / ahead.length) {
+				await pause(500);
+				page.tab = flattenTabs(await host.snapshotState()).find(({ id }) => id === page.tab.id);
 			}
-			// The last page ends in front, unless the reader has gone to another tab.
-			const frontTabId = () => restored.findLast((result) => result?.tab)?.tab.id;
-			const shownTabId = frontTabId();
-			restored.splice(before).forEach((result, at) => { restored[before + order[at]] = result; });
-			if (frontTabId() !== shownTabId && pickActiveTab(await host.snapshotState())?.id === shownTabId) await host.runCommand("activate_tab", { tabId: frontTabId(), raiseWindow: false }).catch(() => {});
+			page.elsewhere = !restorablePageUrlsMatchRelaxed(page.tab?.url, page.entry.url);
+			someReady ||= !page.elsewhere;
+		};
+		const openNext = () => {
+			while (ahead.length < 3) {
+				const next = waiting.findIndex(({ site }) => !site || !ahead.some((page) => page.site === site));
+				if (!waiting[next]?.site) return;
+				const [page] = waiting.splice(next, 1);
+				ahead.push(page);
+				page.loading = load(page).catch((error) => { page.error = page.behind ? null : error; }).then(() => page);
+			}
+		};
+		const openAhead = async (page: any) => {
+			if (page.error) throw page.error;
+			const state = await host.snapshotState();
+			const tab = flattenTabs(state).find(({ id }) => id === page.tab?.id);
+			// Its reader closed it, or reads something else there: opened in its turn after all.
+			if (!tab || (tab.url !== page.tab.url && !restorablePageUrlsMatchRelaxed(tab.url, page.tab.url))) return await openRestoredSourceTab(page.entry.url);
+			if (!isRestorablePageTab(tab)) throw new Error("The page did not answer.");
+			const passage = page.entry.annotations.find((annotation: any) => annotation?.matchedText)?.matchedText;
+			// The reader has gone back to a page of their own: marked behind it, if its text is there.
+			const front = pickActiveTab(state, tab.windowId)?.id;
+			if (front !== restored.at(-1)?.tab?.id && openBefore.some(({ id }) => id === front) && (page.elsewhere || !(await pageHoldsNoneOf(tab, passage, true)))) return tab;
+			const shown = await show(tab);
+			// Some pages draw or fetch their text only when they are shown.
+			for (const until = Date.now() + 3000; !tab.active && !page.elsewhere && Date.now() < until && (await pageHoldsNoneOf(shown, passage, true)); ) await pause(150);
+			return shown;
+		};
+		while (waiting.length || ahead.length || last.length) {
+			openNext();
+			const page = ahead.length ? await Promise.race(ahead.map(({ loading }) => loading)) : waiting.shift() || last.shift();
+			if (ahead.includes(page)) {
+				ahead.splice(ahead.indexOf(page), 1);
+				if (page.elsewhere) {
+					last.push(page);
+					continue;
+				}
+				openNext();
+			}
+			order.push(page.index);
+			yield { ...(page.entry as T), ...(page.loading ? { openAhead: () => openAhead(page) } : {}) };
 		}
-		return { openTab, inTurn };
+		// The last page ends in front, unless the reader has gone to another tab.
+		const frontTabId = () => restored.findLast((result) => result?.tab)?.tab.id;
+		const shownTabId = frontTabId();
+		restored.splice(0).forEach((result, at) => { restored[order[at]] = result; });
+		if (frontTabId() !== shownTabId && pickActiveTab(await host.snapshotState())?.id === shownTabId) await show({ id: frontTabId() });
 	}
 
 	async function resolveActionTab(action: PageAction, params: any = {}) {
@@ -21382,7 +21391,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 
 		const restored: any[] = [];
 		const targets = [...grouped].map(([targetKey, annotations]) => ({ targetKey, annotations, url: annotations[0].url }));
-		for await (const { targetKey, annotations, clearExisting } of params.pages.inTurn(targets, restored)) {
+		for await (const { targetKey, annotations, openAhead } of restoreInTurn(targets, restored)) {
 			const first = annotations[0];
 			const failures: string[] = [];
 			let tab = findReplayTab(tabs, first);
@@ -21390,7 +21399,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			let openedNow = false;
 			if (!tab && first.url && params.openIfNeeded !== false) {
 				try {
-					tab = await params.pages.openTab(first.url);
+					tab = await (openAhead ? openAhead() : openRestoredSourceTab(first.url));
 					openedNow = Boolean(tab);
 				} catch (error: any) {
 					failures.push(error?.message || String(error));
@@ -21412,14 +21421,14 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			}
 
 			try {
-				const activated = await host.runCommand("activate_tab", { tabId });
+				const activated = openAhead ? null : await host.runCommand("activate_tab", { tabId });
 				tab = activated?.tab || tab;
 			} catch (error) {
 				host.log?.("session replay tab activation failed", error);
 			}
 			// A restored HTTP PDF tab may be using the native viewer again.
 			await waitForPdfRestoreSurface(tabId, buildReplayArtifact(session, targetKey, tab, annotations), annotations);
-			if (clearExisting && params.clearExisting !== false) {
+			if (params.clearExisting !== false) {
 				try {
 					await host.runCommand("clear_annotations", { tabId });
 				} catch (error: any) {
@@ -22531,12 +22540,13 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 				const pageActions = collectSessionPageActions(session);
 				const replayableAnnotations = buildReplayAnnotationsFromPageActions(pageActions);
 				const restored: any[] = [];
-				const pages = startPageRestore();
 				const restore: SessionRestore = { readerSince: Date.now(), pages: new Map() };
-				for await (const { artifactId, clearExisting, openedAhead } of pages.inTurn(await latestArtifactsByTarget(artifactIds), restored)) {
+				for await (const { artifactId, openAhead } of restoreInTurn(await latestArtifactsByTarget(artifactIds), restored)) {
 					try {
-						const result = await restoreArtifact({ artifactId, openIfNeeded: true, clearExisting, openedAhead, openTab: pages.openTab, restore });
+						const result = await restoreArtifact({ artifactId, openIfNeeded: true, clearExisting: true, openAhead, restore });
 						rebindSessionTargetsFromArtifactRestore(session, result, replayableAnnotations);
+						// A page may draw itself again when it is shown.
+						if (openAhead && !result.snapshotFallback) keepMarksOnTab(session.id, result.tab, result.restoredTargets.map((target: any) => target.restoredAnnotation?.annotationId));
 						restored.push(result);
 					} catch (error: any) {
 						const artifact = await getBrowserArtifact(artifactId);
@@ -22590,13 +22600,12 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 						...await restoreSessionPageActions(session, {
 							openIfNeeded: true,
 							clearExisting: !artifactIds.length,
-							pages,
 							restore,
 							...(explicitAnnotations?.length ? { annotations: explicitAnnotations } : {}),
 						}),
 					);
 				}
-				if (savedWaiting) restored.push(...await restoreSavedConnectorPages(session, pages));
+				if (savedWaiting) restored.push(...await restoreSavedConnectorPages(session));
 				const restoredPages = coalesceRestoredPagesByTab(restored.map(summarizeRestoredArtifact));
 				const restoredAnnotations = restored.reduce((total, page) => total + Number(page?.restoredAnnotations || 0), 0);
 				const replayPages = restored.filter((page) => page?.source === "browser-replay");
