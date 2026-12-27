@@ -12053,12 +12053,12 @@ async function answeringFrameIds(tabId, patient = true, markWaitMs = FRAME_MARK_
 		const answers = frameIds.filter(Boolean).map(async (frameId) => {
 			if (!silent.has(frameId)) {
 				const answer = ask({ frameIds: [frameId] }).then((results) => results.length > 0, () => false);
-				silent.set(frameId, { since: Date.now(), answer });
+				silent.set(frameId, { since: startedAt, askedAt: Date.now(), answer });
 				answer.then(() => silent.delete(frameId));
 			}
-			const { since, answer } = silent.get(frameId);
+			const { since, askedAt, answer } = silent.get(frameId);
 			const waitMs = forText ? FRAME_TEXT_WAIT_MS : markedFrames.has(frameId) ? markWaitMs : 0;
-			const until = Math.max(since + FRAME_ANSWER_WAIT_MS, Math.min(since, startedAt) + waitMs);
+			const until = Math.max(askedAt + FRAME_ANSWER_WAIT_MS, since + waitMs);
 			return (await Promise.race([answer, delay(until - Date.now())])) ? [frameId] : [];
 		});
 		return (await Promise.all(answers)).flat();

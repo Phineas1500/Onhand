@@ -8356,7 +8356,7 @@ async function assertPagesStillArrivingCanBeRead() {
 	};
 	const patienceMs = constant("PAGE_ARRIVAL_PATIENCE_MS");
 	const restWaitMs = constant("PAGE_REST_WAIT_MS");
-	const names = ["PAGE_ARRIVAL_PATIENCE_MS", "PAGE_ARRIVAL_POLL_MS", "PAGE_REST_WAIT_MS", "PAGE_GROWTH_MAX_AGE_MS", "SCRIPT_EXECUTION_TIMEOUT_MS", "PAGE_TOOLKIT_ANNOTATION_TIMEOUT_MS", "TAB_COMMAND_TIMEOUT_MS", "FRAME_ANSWER_WAIT_MS", "FRAME_LOAD_WAIT_MS"];
+	const names = ["PAGE_ARRIVAL_PATIENCE_MS", "PAGE_ARRIVAL_POLL_MS", "PAGE_REST_WAIT_MS", "PAGE_GROWTH_MAX_AGE_MS", "SCRIPT_EXECUTION_TIMEOUT_MS", "PAGE_TOOLKIT_ANNOTATION_TIMEOUT_MS", "TAB_COMMAND_TIMEOUT_MS", "FRAME_ANSWER_WAIT_MS", "FRAME_MARK_WAIT_MS", "FRAME_TEXT_WAIT_MS"];
 	const declarations = await Promise.all(
 		["delay", "readArrivalInPage", "pageArrival", "pageArrived", "injectionTiming", "findInjectionTiming", "waitForRestOfPage", "readWhilePageGrows", "executeScriptInTab", "executeScriptInTabMainWorld", "answeringFrameIds", "runInFrames", "executeScriptInFramesWithFallback", "injectPageToolkitFactoryFile", "ensurePageToolkitFactoryFileInFrames"].map(loadBackgroundFunction),
 	);
@@ -8414,7 +8414,7 @@ async function assertPagesStillArrivingCanBeRead() {
 		};
 		const api = new Function(
 			"chrome", "performance", "document", "NodeFilter", "isRestrictedScriptingError", "getInjectableFrameIds",
-			`${names.map((name) => `const ${name} = ${constant(name)};`).join("\n")}\nconst addTidyListeners = () => {};\nconst arrivedTabs = new Set();\nconst injectionTimings = new Map();\nconst heldPages = new Map();\n${declarations.join("\n")}\nreturn { arrivedTabs, injectionTiming, waitForRestOfPage, readWhilePageGrows, readArrivalInPage, executeScriptInTab, executeScriptInTabMainWorld, executeScriptInFramesWithFallback, injectPageToolkitFactoryFile, ensurePageToolkitFactoryFileInFrames };`,
+			`${names.map((name) => `const ${name} = ${constant(name)};`).join("\n")}\nconst addTidyListeners = () => {};\nconst arrivedTabs = new Set();\nconst injectionTimings = new Map();\nconst heldPages = new Map();\nconst markedFrames = new Set();\n${declarations.join("\n")}\nreturn { arrivedTabs, injectionTiming, waitForRestOfPage, readWhilePageGrows, readArrivalInPage, executeScriptInTab, executeScriptInTabMainWorld, executeScriptInFramesWithFallback, injectPageToolkitFactoryFile, ensurePageToolkitFactoryFileInFrames };`,
 		)(chrome, pageClock, document, window.NodeFilter, () => false, async () => [0]);
 		return { ...api, page, tab, seen };
 	};
@@ -8607,7 +8607,7 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 	// since the page opened. One without "listed" is left out of the browser's list.
 	const makeTab = (frames, status = "complete") => {
 		const openedAt = performance.now();
-		const tab = { status, frames: [{ frameId: 0, url: FRAME, at: 0, listed: true }, ...frames.map((frame) => ({ url: FRAME, listed: true, ...frame }))], page: 1000, ran: [], questions: 0 };
+		const tab = { status, frames: [{ frameId: 0, url: FRAME, at: 0, listed: true }, ...frames.map((frame) => ({ url: FRAME, listed: true, ...frame }))], page: 1000, ran: [], questions: 0, openedAt };
 		const until = async (frame) => {
 			while (performance.now() - openedAt < frame.at && tab.frames.includes(frame)) await new Promise((resolve) => setTimeout(resolve, 20));
 		};
@@ -8673,9 +8673,15 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 	await adverts.work();
 	adverts.frames.push({ frameId: 6, url: FRAME, listed: true, at: never });
 	assert.deepEqual([(await adverts.work(false)).ms, (await adverts.work(false)).ms], [answerWaitMs, 0]);
-	const restMs = (await adverts.work()).ms;
-	assert.ok(restMs >= textWaitMs - answerWaitMs - 100 && restMs <= textWaitMs - answerWaitMs, `counted from when it fell silent: ${restMs}`);
+	assert.equal((await adverts.work()).ms, textWaitMs - answerWaitMs, "counted from the command that found it silent");
 	assert.equal((await adverts.work()).ms, 0);
+
+	// Two commands at once: the second does not take a frame that was asked just now for a silent one.
+	const together = makeTab([{ frameId: 3, at: 0 }, { frameId: 5, at: never }]);
+	await together.work(false);
+	together.frames[1].at = performance.now() - together.openedAt + 200;
+	const both = await Promise.all([together.answeringFrameIds(7, false), together.answeringFrameIds(7, false)]);
+	assert.deepEqual(both.map((frameIds) => frameIds.sort()), [[0, 3], [0, 3]]);
 
 	// One of two comes after all, while the other stays silent.
 	const two = makeTab([{ frameId: 5, at: never }, { frameId: 6, at: never }]);
@@ -8715,7 +8721,7 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 	await moved.work();
 	moved.page = 2000;
 	moved.frames.splice(1, 1, { frameId: 5, url: FRAME, listed: true, at: 0 });
-	moved.heldPages.get(7).silent.set(5, { since: 0, answer: new Promise(() => {}) });
+	moved.heldPages.get(7).silent.set(5, { since: 0, askedAt: 0, answer: new Promise(() => {}) });
 	assert.deepEqual(await moved.work(), { ran: [0, 5], ms: 0 }, "what was known of the last page is not held against this one");
 
 	// A frame that still loads may hold the text.
