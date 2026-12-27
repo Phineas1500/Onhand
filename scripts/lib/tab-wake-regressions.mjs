@@ -12,6 +12,7 @@ export async function runTabWakeRegressions() {
 		assert.ok(match, `Missing production function ${name}`);
 		return source.slice(match.index, source.indexOf("\n}", match.index) + 2);
 	}).join("\n");
+	const waitCommand = /case "wait_for_tab_load": (\{[\s\S]*?\n\t\t\})/.exec(source)[1];
 	function harness(tab, { loadsAfterMs = 30, stuckMinWaitMs = 4000 } = {}) {
 		const state = { ...tab };
 		const reloads = [];
@@ -31,9 +32,9 @@ export async function runTabWakeRegressions() {
 		const stillLoadingMessage = JSON.parse(/const TAB_STILL_LOADING_MESSAGE =\s*("(?:[^"\\]|\\.)*");/.exec(source)[1]);
 		const api = new Function(
 			"chrome", "log", "TAB_WAKE_TIMEOUT_MS", "TAB_COMPLETE_POLL_MS", "TAB_NAVIGATION_START_GRACE_MS", "TAB_STILL_LOADING_MESSAGE", "STUCK_PENDING_TAB_MEMORY_MS", "STUCK_PENDING_TAB_MIN_WAIT_MS",
-			"stuckPendingTabs", "tabCommandTaskChains", "TAB_COMMAND_TIMEOUT_MS", "wakeFrozenTab",
-			`${functions}\nreturn { wake: wakeTabForPageCommand, withTabCommand, stuckPendingTabs };`,
-		)(chrome, () => {}, 2000, 20, 0, stillLoadingMessage, 60000, stuckMinWaitMs, new Map(), new Map(), 15000, async () => true);
+			"stuckPendingTabs", "tabCommandTaskChains", "TAB_COMMAND_TIMEOUT_MS", "wakeFrozenTab", "simplifyTab", "clampNumber",
+			`${functions}\nconst waitForLoad = async (args) => ${waitCommand};\nreturn { wake: wakeTabForPageCommand, withTabCommand, stuckPendingTabs, waitForLoad };`,
+		)(chrome, () => {}, 2000, 20, 0, stillLoadingMessage, 60000, stuckMinWaitMs, new Map(), new Map(), 15000, async () => true, (found) => found, (value) => value);
 		return { ...api, reloads, state };
 	}
 
@@ -83,6 +84,16 @@ export async function runTabWakeRegressions() {
 	const clicked = harness({ id: 13, status: "loading", active: true, url: "https://example.test/f", pendingUrl: "https://example.test/g" }, { loadsAfterMs: 60000 });
 	await assert.rejects(clicked.withTabCommand(13, async () => { throw new Error("Request timed out"); }, 5000), /Request timed out/);
 	assert.equal(clicked.stuckPendingTabs.size, 0);
+	// A restored page is waited for until it has loaded, and never longer than
+	// asked, also when its site has not answered.
+	for (const at of [{ url: "https://example.test/h" }, { url: "", pendingUrl: "https://example.test/h" }]) {
+		const comes = harness({ id: 14, status: "loading", active: true, ...at }, { loadsAfterMs: 60 });
+		assert.equal((await comes.waitForLoad({ tabId: 14, timeoutMs: 5000 })).tab.status, "complete");
+		const never = harness({ id: 15, status: "loading", active: true, ...at }, { loadsAfterMs: 60000 });
+		const askedAt = Date.now();
+		assert.equal((await never.waitForLoad({ tabId: 15, timeoutMs: 60 })).tab.status, "loading");
+		assert.ok(Date.now() - askedAt < 1000, "not the wake's own, longer limit");
+	}
 	// The state of the tabs says where one is going while that page has not answered.
 	const cut = (name) => source.slice(source.indexOf(`function ${name}(`), source.indexOf("\n}", source.indexOf(`function ${name}(`)) + 2);
 	const simplifyWindow = new Function(`${cut("simplifyTab")}\n${cut("simplifyWindow")}\nreturn simplifyWindow;`)();

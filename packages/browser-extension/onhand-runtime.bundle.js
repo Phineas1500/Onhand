@@ -104706,9 +104706,8 @@ ${notice}` : text;
           // site has at most two pages loading, the second a second after the first.
           opens: async (url) => {
             const site = URL.canParse(url) ? new URL(url).host : url;
-            for (; ; ) {
-              const beside = [...loading.values()].filter((other) => other.site === site);
-              if (!beside.length || beside.length === 1 && Date.now() - beside[0].openedAt >= SITE_PAGE_PAUSE_MS) break;
+            const beside = () => [...loading.values()].filter((other) => other.site === site);
+            while (beside().length > 1 || beside().some((other) => Date.now() - other.openedAt < SITE_PAGE_PAUSE_MS)) {
               await new Promise((resolve) => setTimeout(resolve, 50));
             }
             countTime();
@@ -104718,7 +104717,7 @@ ${notice}` : text;
             markedTabs2.set(tabId, index);
             next();
           },
-          // The soonest its time can be up: when the others have loaded by now.
+          // What it would have if no other page still loaded: asked again after it.
           timeLeft: () => {
             countTime();
             return loading.get(index)?.leftMs ?? 0;
@@ -104737,7 +104736,6 @@ ${notice}` : text;
           reuses: async (tabId) => {
             const first = markedTabs2.get(tabId);
             if (first === void 0) return;
-            turn.hasLoaded();
             allOpened();
             await restoring[first].catch(() => {
             });

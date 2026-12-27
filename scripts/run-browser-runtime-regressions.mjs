@@ -15778,11 +15778,46 @@ async function assertMarksDroppedByAPageAreMadeAgain() {
 	assert.equal(host.calls.slice(before).filter((call) => call.name === "highlight_text").length, 0, `a conversation whose page was taken over does not put its marks back (${otherId})`);
 }
 
+// Runs `work` on a clock that jumps ahead whenever nothing else is left to do,
+// so that minutes of waiting take no time.
+async function inMadeUpTime(work) {
+	const real = { setTimeout, clearTimeout, now: Date.now };
+	const timers = new Map();
+	const startedAt = real.now();
+	let now = startedAt;
+	let nextId = 1;
+	let over = false;
+	globalThis.setTimeout = (callback, ms = 0, ...args) => {
+		timers.set(nextId, { at: now + Math.max(1, ms), run: () => callback(...args) });
+		return nextId++;
+	};
+	globalThis.clearTimeout = (id) => timers.delete(id);
+	Date.now = () => now;
+	try {
+		const running = work(() => (now - startedAt) / 1000).finally(() => { over = true; });
+		running.catch(() => {});
+		for (;;) {
+			for (let round = 0; round < 5; round += 1) await new Promise((resolve) => setImmediate(resolve));
+			if (over) return await running;
+			const [id, timer] = [...timers].sort(([, one], [, other]) => one.at - other.at)[0] || [];
+			assert.ok(timer, "nothing is left that this could be waiting for");
+			timers.delete(id);
+			now = timer.at;
+			timer.run();
+		}
+	} finally {
+		Object.assign(globalThis, { setTimeout: real.setTimeout, clearTimeout: real.clearTimeout });
+		Date.now = real.now;
+	}
+}
+
 // A browser whose pages load when the test says so. `pages`: by address, what
 // the page says before it has loaded (`early`) and after (`text`), whether its
 // scripts draw it again at the end (`redraws`), take the notes away
 // (`dropsNotes`) or hide the marks (`hidesMarks`), where a script sends the tab
-// (`movesTo`), and where a passage's mark stands then (`top`).
+// (`movesTo`), where a passage's mark stands then (`top`), the address its site
+// shows it under (`landsOn`), whether it cannot be opened (`fails`), and how
+// long a passage is searched for when it has loaded (`searchMs`).
 function createLoadingPagesHost(pages, options = {}) {
 	const log = [];
 	const tabs = new Map();
@@ -15794,7 +15829,7 @@ function createLoadingPagesHost(pages, options = {}) {
 	const load = (url) => {
 		const state = [...tabs.values()].find((entry) => entry.address === url);
 		if (!state || state.loaded) return;
-		const page = pages[url];
+		const page = pages[url] || {};
 		state.loaded = true;
 		if (page.redraws || page.movesTo) state.marks.clear();
 		if (page.dropsNotes) for (const mark of state.marks.values()) mark.note = null;
@@ -15805,37 +15840,40 @@ function createLoadingPagesHost(pages, options = {}) {
 		log.push(`loaded ${url}`);
 		for (const go of state.waiting.splice(0)) go();
 	};
-	const loaded = (state) => (state.loaded ? Promise.resolve() : new Promise((resolve) => state.waiting.push(resolve)));
+	const loaded = async (state, timeoutMs) => {
+		if (state.loaded) return;
+		await new Promise((resolve) => {
+			const timer = setTimeout(resolve, timeoutMs);
+			state.waiting.push(() => {
+				clearTimeout(timer);
+				resolve();
+			});
+		});
+		if (state.closed) throw new Error(`No tab with id: ${state.tab.id}.`);
+	};
 	host.runCommand = async (name, args = {}) => {
 		const state = tabs.get(args.tabId);
 		if (name === "navigate") {
 			host.calls.push({ name, args });
-			const page = pages[args.url];
-			const opened = { address: args.url, tab: { id: nextTabId++, windowId: 3, active: true, title: "", url: args.url, status: "loading" }, marks: new Map(), waiting: [], loaded: false };
+			const page = pages[args.url] || { loadsAfterMs: 0 };
+			const opened = { address: args.url, openedAt: Date.now(), tab: { id: nextTabId++, windowId: 3, active: true, title: "", url: page.landsOn || args.url, status: "loading" }, marks: new Map(), waiting: [], loaded: false };
 			tabs.set(opened.tab.id, opened);
 			log.push(`opened ${args.url}`);
+			if (page.fails) throw new Error("That address did not open a page.");
 			if (page.loadsAfterMs !== undefined) setTimeout(load, page.loadsAfterMs, args.url);
 			const early = args.passages?.length && args.passages.every((passage) => (page.early || []).some((text) => text.includes(passage)));
-			if (!early && page.outOfTime === undefined) await loaded(opened);
+			if (!early) await loaded(opened, 15000);
 			return { tab: { ...opened.tab } };
 		}
 		if (!state) return await run(name, args);
 		host.calls.push({ name, args });
 		if (state.closed) throw new Error(`No tab with id: ${args.tabId}.`);
 		const page = pages[state.address];
-		if (name === "wait_for_tab_load") {
-			// The wait's time runs out before the page has loaded.
-			if (page.outOfTime > (state.waits?.length || 0)) {
-				(state.waits ||= []).push(args.timeoutMs);
-				options.passTime(args.timeoutMs);
-				return { tab: { ...state.tab } };
-			}
-			await loaded(state);
-			if (state.closed) throw new Error(`No tab with id: ${args.tabId}.`);
-		}
+		if (name === "wait_for_tab_load") await loaded(state, args.timeoutMs);
 		if (name === "highlight_text") {
 			log.push(`marked ${state.address}`);
 			const holding = (state.loaded ? page.text : page.early) || [];
+			if (state.loaded && page.searchMs) await new Promise((resolve) => setTimeout(resolve, page.searchMs));
 			if (page.movesTo && state.loaded) throw new Error(`No visible text matched: ${args.text}`);
 			if (!holding.some((text) => text.includes(args.text))) throw new Error(`No visible text matched: ${args.text}`);
 			const reused = [...state.marks.values()].find((mark) => mark.matchedText === args.text);
@@ -15875,6 +15913,7 @@ function createLoadingPagesHost(pages, options = {}) {
 			state.closed = true;
 			for (const go of state.waiting.splice(0)) go();
 		},
+		openedAt: (url) => [...tabs.values()].find((entry) => entry.address === url)?.openedAt,
 		marksOn: (url) => [...([...tabs.values()].find((entry) => entry.address === url)?.marks.values() || [])].map((mark) => [mark.matchedText, mark.note?.text || ""]),
 	};
 }
@@ -15989,7 +16028,7 @@ async function assertMarksLandBeforeThePageHasLoaded() {
 
 	// "Restore pages": the next page opens as soon as this one has its marks. A
 	// page that has no passage yet is waited for, as before.
-	const urls = Array.from({ length: 5 }, (_, index) => `https://garden.example.org/page-${index}`);
+	const urls = Array.from({ length: 5 }, (_, index) => `https://garden-${index}.example.org/page`);
 	const passage = (index) => `Passage number ${index} is about the garden in spring.`;
 	{
 		const { savedIds } = seedMarkedSession(Object.fromEntries(urls.map((url, index) => [url, [{ text: passage(index), note: `Note ${index}` }]])));
@@ -16011,47 +16050,64 @@ async function assertMarksLandBeforeThePageHasLoaded() {
 
 	// A page that drew itself again is searched when no other page is being
 	// opened: two such pages one after the other, and the last page ends in front.
-	{
+	await inMadeUpTime(async () => {
 		const three = urls.slice(0, 3);
-		seedMarkedSession(Object.fromEntries(three.map((url, index) => [url, [{ text: passage(index) }]])));
-		const browser = createLoadingPagesHost(Object.fromEntries(three.map((url, index) => [url, { early: [passage(index)], text: [passage(index)], redraws: index < 2, loadsAfterMs: index === 2 ? 60 : 0 }])));
+		seedMarkedSession(Object.fromEntries(three.map((url, index) => [url, [{ text: passage(index) }, { text: nectar }]])));
+		const browser = createLoadingPagesHost(Object.fromEntries(three.map((url, index) => [url, { early: [passage(index), nectar], text: [passage(index), nectar], redraws: index < 2, loadsAfterMs: index === 2 ? 60 : 0, searchMs: 500 }])));
 		const runtime = await configureSmokeRuntime(browser.host);
 		await runtime.restoreSession("marked");
 		const { calls } = browser.host;
-		const again = usual(calls).map((call) => [calls.indexOf(call), call.args.tabId]);
+		const again = usual(calls).map((call) => call.args.tabId);
 		const lastOpened = calls.findLastIndex((call) => call.name === "navigate");
-		assert.deepEqual(again.slice(0, 2).map(([, tabId]) => tabId).sort(), [70, 71]);
-		assert.ok(again.slice(0, 2).every(([at]) => at > lastOpened));
+		assert.deepEqual(again, again[0] === 70 ? [70, 70, 71, 71] : [71, 71, 70, 70]);
+		assert.ok(calls.indexOf(usual(calls)[0]) > lastOpened);
 		assert.deepEqual(calls.filter((call) => call.name === "activate_tab").map((call) => call.args.tabId).slice(-1), [72]);
-		for (const [index, url] of three.entries()) assert.deepEqual(browser.marksOn(url), [[passage(index), ""]]);
-	}
+		for (const [index, url] of three.entries()) assert.deepEqual(browser.marksOn(url), [[passage(index), ""], [nectar, ""]]);
+	});
 
-	// On a slow line the pages that load side by side use up each other's time. So
-	// a page's 15 s begin when the others have loaded, and all together have no
-	// more time than one after another.
-	for (const [what, outOfTime, sideBySide, found, seconds] of [
-		["it needs more time than it has alone", 2, true, 1, [30, 30.5]],
-		["it never loads, nor do the others while it waits", Infinity, true, 0, [44, 45]],
-		["it never loads, but the others have", Infinity, false, 0, [14, 15]],
+	// Side by side the pages slow each other down, so each has more than its own
+	// 15 s then. All together they have no more than one after another, and only
+	// pages that still load count.
+	const NEVER = undefined;
+	const seedPages = (addresses, saved) => {
+		const stamp = new Date().toISOString();
+		const artifacts = addresses.map((url, index) => ({ id: `artifact_${index}`, createdAt: stamp, tab: { id: 900, windowId: 3, title: "", url }, outerHTML: "<p>The saved copy.</p>", page: { title: "", url, scrollX: 0, scrollY: 0, annotations: [{ annotationId: `old-${index}`, kind: "inline", matchedText: passage(index) }] } }));
+		return seedMarkedSession(Object.fromEntries(addresses.map((url, index) => [url, [{ text: passage(index) }]])), saved ? { artifacts } : {});
+	};
+	for (const [what, loads, seconds, found] of [
+		["one page never ends loading", [NEVER, 0.2, 0.2], 15.4, [1, 1, 1]],
+		["two pages never end loading", [NEVER, 0.2, NEVER, 0.2], 30.4, [1, 1, 1, 1]],
+		["five pages never end loading", [NEVER, NEVER, NEVER, NEVER, NEVER], 75.1, [1, 1, 1, 1, 1]],
+		["the words come late, and more than 15 s are needed", [20, 20, "24 late"], 24.1, [1, 1, 1]],
+		["the words never come", [NEVER, 0.2, "never late"], 30.2, [1, 1, 0]],
+		["a page could not be opened", ["fails", NEVER], 15.1, [0, 1]],
 	]) {
-		const three = urls.slice(0, 3);
-		seedMarkedSession(Object.fromEntries(three.map((url, index) => [url, [{ text: passage(index) }]])));
-		const now = Date.now;
-		let passed = 0;
-		Date.now = () => now() + passed;
-		try {
-			const waits = [];
-			const pages = Object.fromEntries(three.map((url, index) => [url, index < 2 ? { early: sideBySide ? [passage(index)] : undefined, text: [passage(index)], loadsAfterMs: 200 } : { text: [passage(index)], outOfTime, loadsAfterMs: found ? 20 : undefined }]));
-			const browser = createLoadingPagesHost(pages, { passTime: (ms) => { waits.push(ms); passed += ms; } });
+		for (const saved of [false, true]) await inMadeUpTime(async (time) => {
+			const addresses = urls.slice(0, loads.length);
+			seedPages(addresses, saved);
+			const browser = createLoadingPagesHost(Object.fromEntries(addresses.map((url, index) => {
+				const load = parseFloat(loads[index]);
+				const late = /late/.test(loads[index]);
+				return [url, { early: late ? [] : [passage(index)], text: load || !late ? [passage(index)] : [], loadsAfterMs: load ? load * 1000 : undefined, fails: loads[index] === "fails" }];
+			})));
 			const runtime = await configureSmokeRuntime(browser.host);
 			const restored = await runtime.restoreSession("marked");
-			const waited = waits.reduce((sum, ms) => sum + ms, 0) / 1000;
-			assert.ok(waited >= seconds[0] && waited <= seconds[1], `${what}: waited ${waited} s`);
-			assert.deepEqual(restored.restoredPages.map((page) => page.restoredAnnotations), [1, 1, found], what);
-		} finally {
-			Date.now = now;
-		}
+			assert.ok(time() <= seconds, `${what}: took ${time()} s`);
+			assert.deepEqual(restored.restoredPages.map((page) => page.restoredAnnotations), found, what);
+		});
 	}
+
+	// Some servers refuse a page when they are asked for too many: of one site two
+	// pages load at once, and the second is opened a second after the first.
+	await inMadeUpTime(async () => {
+		const pages = Array.from({ length: 6 }, (_, index) => [`https://garden.example.org/page-${index}`, index < 4 ? 3000 : 100]);
+		seedPages(pages.map(([url]) => url));
+		const browser = createLoadingPagesHost(Object.fromEntries(pages.map(([url, loadsAfterMs], index) => [url, { early: [passage(index)], text: [passage(index)], loadsAfterMs }])));
+		const runtime = await configureSmokeRuntime(browser.host);
+		await runtime.restoreSession("marked");
+		const [first, ...later] = pages.map(([url]) => browser.openedAt(url));
+		assert.deepEqual(later.map((at) => Math.round((at - first) / 100) / 10), [1, 3, 4, 6, 6.1], "a page that has loaded holds nothing up");
+	});
 
 	// Whatever goes wrong early, the loaded page gets exactly what it got before.
 	const other = { textQuote: { exact: nectar, prefix: "In spring", suffix: "They" } };
@@ -16084,17 +16140,21 @@ async function assertMarksLandBeforeThePageHasLoaded() {
 		assert.deepEqual(calls, usualCalls, `${what}: the loaded page is searched as before`);
 	}
 
-	// A tab the reader closes while it loads does not stop the others.
-	{
-		seedMarkedSession(Object.fromEntries(urls.slice(0, 2).map((url, index) => [url, [{ text: passage(index) }]])));
+	// A tab the reader closes while it loads does not stop the others, and does
+	// not come back: a page saved with its answer is shown as it was saved.
+	for (const saved of [false, true]) {
+		seedPages(urls.slice(0, 2), saved);
 		const browser = createLoadingPagesHost(Object.fromEntries(urls.slice(0, 2).map((url, index) => [url, { early: [passage(index)], text: [passage(index)] }])));
 		const runtime = await configureSmokeRuntime(browser.host);
 		const restoring = runtime.restoreSession("marked");
 		await settle(browser, 2);
 		browser.close(urls[0]);
 		browser.load(urls[1]);
-		const restored = await restoring;
-		assert.deepEqual(restored.restoredPages.map((page) => page.restoredAnnotations).sort(), [0, 1]);
+		const { restoredPages } = await restoring;
+		assert.deepEqual(restoredPages.map((page) => page.restoredAnnotations), [0, 1]);
+		assert.match(restoredPages[0].failures.join(" "), /The tab was closed before its page had loaded/);
+		assert.equal(browser.log.filter((entry) => entry === `opened ${urls[0]}`).length, 1);
+		assert.equal(Boolean(restoredPages[0].snapshotFallback), saved);
 	}
 	{
 		seedMarkedSession({ [bees]: [{ text: nectar }] });
@@ -16103,7 +16163,7 @@ async function assertMarksLandBeforeThePageHasLoaded() {
 		const following = runtime.activateAction("highlight:old-0", { sessionPath: "marked" });
 		await settle(browser, 1);
 		browser.close(bees);
-		await assert.rejects(following, /No matching browser tab is open for that citation/);
+		await assert.rejects(following, /The tab was closed before its page had loaded/);
 	}
 
 	// Pages whose passages are not in their HTML are opened as before.
@@ -16147,19 +16207,55 @@ async function assertMarksLandBeforeThePageHasLoaded() {
 	}
 
 	// Two saved states of one page, under two addresses: the later one is put on
-	// the tab after the earlier one is done with it, as before.
-	{
+	// the tab after the earlier one is done with it, as before. Also when the page
+	// lost the first marks, and is searched when no other page is being opened.
+	for (const redraws of [false, true]) await inMadeUpTime(async () => {
 		const stamp = new Date().toISOString();
 		const www = bees.replace("garden", "www.garden");
 		const artifacts = [[bees, nectar], [www, wax]].map(([url, text], index) => ({ id: `artifact_${index}`, createdAt: stamp, tab: { id: 900, windowId: 3, title: "", url }, page: { title: "", url, scrollX: 0, scrollY: 0, annotations: [{ annotationId: `old-${index}`, kind: "inline", matchedText: text }] } }));
 		seedMarkedSession({ [bees]: [{ text: nectar }, { text: wax }] }, { artifacts });
-		const page = { early: [nectar, wax], text: [nectar, wax], loadsAfterMs: 40 };
+		const page = { early: [nectar, wax], text: [nectar, wax], loadsAfterMs: 40, redraws };
 		const browser = createLoadingPagesHost({ [bees]: page, [www]: page });
 		const runtime = await configureSmokeRuntime(browser.host);
 		await runtime.restoreSession("marked");
 		assert.equal(browser.log.filter((entry) => entry.startsWith("opened")).length, 1, "the page is opened once");
 		assert.deepEqual(browser.marksOn(bees), [[wax, ""]], "and ends with the marks saved last");
+	});
+
+	// A chat's page can lead to the address of the next one: that one is searched
+	// on the same tab, when it has loaded.
+	{
+		seedMarkedSession({});
+		const old = "https://garden.example.org/insects";
+		const browser = createLoadingPagesHost({ [old]: { landsOn: bees, early: [nectar], text: [nectar, wax], loadsAfterMs: 40 } });
+		const runtime = await configureSmokeRuntime(browser.host);
+		const kept = await runtime.recordConnectorMarks({ client: "Claude", question: "What do bees do?", marks: [[old, nectar], [bees, wax]].map(([url, quote]) => ({ saved: { url, quote } })) });
+		await runtime.restoreSession(kept.sessionId);
+		assert.deepEqual(browser.log, [`opened ${old}`, `marked ${old}`, `loaded ${old}`, `marked ${old}`]);
+		assert.deepEqual(browser.marksOn(old), [[nectar, ""], [wax, ""]]);
 	}
+
+	// A page can also draw itself again some time after its load: marks that came
+	// early are looked for again too, those of a chat app's conversation as well.
+	for (const chat of [false, true]) await inMadeUpTime(async () => {
+		seedMarkedSession(chat ? {} : { [bees]: [{ text: nectar }] });
+		const pages = { [bees]: { early: [nectar], text: [nectar], loadsAfterMs: 40 } };
+		let sessionId = "marked";
+		if (chat) {
+			const before = await configureSmokeRuntime(createLoadingPagesHost(pages).host);
+			({ sessionId } = await before.recordConnectorMarks({ client: "Claude", question: "How do bees find nectar?", marks: [{ saved: { url: bees, quote: nectar } }] }));
+			await before.restoreSession(sessionId);
+			// The browser was closed since.
+			globalThis.chrome.storage.session.data = {};
+		}
+		const browser = createLoadingPagesHost(pages);
+		browser.host.keepMarksChecksMs = [1500];
+		const runtime = await configureSmokeRuntime(browser.host);
+		await runtime.restoreSession(sessionId);
+		await browser.host.runCommand("clear_annotations", { tabId: 70 });
+		await new Promise((resolve) => setTimeout(resolve, 2000));
+		assert.deepEqual(browser.marksOn(bees), [[nectar, ""]], chat ? "a chat's mark" : "the reader's own mark");
+	});
 
 	// A chat app's link, and "Restore pages" on its conversation.
 	{
