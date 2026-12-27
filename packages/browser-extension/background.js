@@ -15319,12 +15319,28 @@ function collectCollapsedSectionLinksInPage(options = {}) {
 		return null;
 	};
 	const labelText = (element) => normalize(element?.textContent || element?.getAttribute?.("aria-label") || "").slice(0, 80);
-	// A long comment thread has a hidden part in every comment, inside the same
-	// few blocks: each block is searched for its headings once.
+	// A long thread hides hundreds of comments inside the same few blocks, and a
+	// filtered list thousands of rows side by side. What is found around one part
+	// is kept for the next: the page cannot change while this runs.
 	const searched = new Map();
 	const once = (key, search) => {
 		if (!searched.has(key)) searched.set(key, search());
 		return searched.get(key);
+	};
+	const shownBefore = new Map();
+	const nearestShownBefore = (part) => {
+		const passed = [part];
+		let previous = part.previousElementSibling;
+		while (previous && !shown(previous)) {
+			if (shownBefore.has(previous)) {
+				previous = shownBefore.get(previous);
+				break;
+			}
+			passed.push(previous);
+			previous = previous.previousElementSibling;
+		}
+		for (const element of passed) shownBefore.set(element, previous);
+		return previous;
 	};
 	const partName = (part) => {
 		if (part instanceof HTMLDetailsElement) return labelText(part.querySelector("summary"));
@@ -15332,18 +15348,15 @@ function collectCollapsedSectionLinksInPage(options = {}) {
 		const labelled = labelledBy ? labelText(document.getElementById(labelledBy.split(/\s+/)[0])) : "";
 		if (labelled) return labelled;
 		if (part.id) {
-			const control = once("controls", () => Array.from(document.querySelectorAll("[aria-controls]"))).find((element) => element.getAttribute("aria-controls") === part.id);
+			const control = once("controls", () => new Map(Array.from(document.querySelectorAll("[aria-controls]"), (element) => [element.getAttribute("aria-controls"), element]).reverse())).get(part.id);
 			if (control && labelText(control)) return labelText(control);
 		}
 		// A heading of its own: the shown element just before it, or the one
 		// heading of the block that wraps it. The page's title and the page's
 		// own block do not count: a hidden menu under the title is not a section.
 		const headings = 'h1, h2, h3, h4, h5, h6, [role="heading"], legend';
-		for (let previous = part.previousElementSibling; previous; previous = previous.previousElementSibling) {
-			if (!shown(previous)) continue;
-			if (previous.matches(headings) && previous.tagName !== "H1") return labelText(previous);
-			break;
-		}
+		const previous = nearestShownBefore(part);
+		if (previous?.matches(headings) && previous.tagName !== "H1") return labelText(previous);
 		let scope = part.parentElement;
 		for (let depth = 0; scope && depth < 4 && !scope.matches('body, main, article, [role="main"]'); depth += 1, scope = scope.parentElement) {
 			const found = once(scope, () => Array.from(scope.querySelectorAll(headings)).filter(shown));
