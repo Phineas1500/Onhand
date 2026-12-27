@@ -574,26 +574,35 @@ async function waitForOpenTab(tab, timeoutMs) {
 	return await waitForTabComplete(tab.id, timeoutMs);
 }
 
-// In Firefox a reload can leave a sleeping tab blank, its address gone, so the
-// tab is sent to its address, in place of the history entry it is on. It then
-// reads "complete" at that address twice: blank, and once its page is there.
-// Only the end of the load tells the two apart.
+// A reload in Firefox keeps what the reader typed in the sleeping page, and its
+// place in it, as a click on the tab does. The tab then reads "complete" at its
+// address twice: blank, and once its page is there. Only the end of the load
+// tells the two apart. A tab that began as a blank page stays blank for good,
+// so it is sent to its address, in place of the history entry it is on.
+const FIREFOX_LEFT_BLANK_MS = 500;
+
 async function wakeTabInFirefox(tab, timeoutMs) {
-	// Firefox lets no extension send a tab to a file or to a page of its own.
-	if (!isHttpLikeUrl(tab.url) && !isOwnExtensionPdfViewerUrl(tab.url)) return tab;
-	log("Loading a discarded tab again", tab.id);
+	const canBeSent = isHttpLikeUrl(tab.url) || isOwnExtensionPdfViewerUrl(tab.url);
+	// Reader view, and other pages that Onhand cannot read.
+	if (!canBeSent && !isFileUrl(tab.url)) return tab;
+	log("Reloading a discarded tab", tab.id);
+	const startedAt = Date.now();
 	let ended = false;
 	const onEnd = (details) => {
-		// A tab that began as a blank page loads that first.
 		if (details.tabId === tab.id && details.frameId === 0 && details.url !== "about:blank" && details.error !== FIREFOX_NAVIGATION_DROPPED) ended = true;
 	};
+	// A page that could not be opened is blank before its error page shows.
+	const showsPage = ({ url }) => ended && url !== "about:blank";
+	const leftBlank = ({ url }) => canBeSent && !ended && url === "about:blank" && Date.now() - startedAt >= FIREFOX_LEFT_BLANK_MS;
 	const { onCompleted, onErrorOccurred } = chrome.webNavigation;
 	onCompleted.addListener(onEnd);
 	onErrorOccurred.addListener(onEnd);
 	try {
+		await chrome.tabs.reload(tab.id);
+		const opened = await waitForTabComplete(tab.id, timeoutMs, { showing: (current) => showsPage(current) || leftBlank(current) });
+		if (!leftBlank(opened)) return opened;
 		await chrome.tabs.update(tab.id, { url: tab.url, loadReplace: true });
-		// A page that could not be opened is blank before its error page shows.
-		return await waitForTabComplete(tab.id, timeoutMs, { showing: ({ url }) => ended && url !== "about:blank" });
+		return await waitForTabComplete(tab.id, timeoutMs - (Date.now() - startedAt), { showing: showsPage });
 	} finally {
 		onCompleted.removeListener(onEnd);
 		onErrorOccurred.removeListener(onEnd);

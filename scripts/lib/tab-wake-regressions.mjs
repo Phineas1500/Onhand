@@ -115,7 +115,8 @@ export async function runSleepingTabReuseRegressions() {
 		const calls = { reloaded: [], replaced: [], created: [], viewers: [], loads: 0 };
 		const listeners = new Set();
 		const endListeners = new Set();
-		const ended = (tab, error) => { for (const listener of endListeners) listener({ tabId: tab.id, frameId: 0, url: tab.url, error }); };
+		const errorListeners = new Set();
+		const ended = (tab, error) => { for (const listener of error ? errorListeners : endListeners) listener({ tabId: tab.id, frameId: 0, url: tab.url, error }); };
 		const stuckPendingTabs = new Map();
 		const load = (tab) => {
 			const turn = (tab.turn = (tab.turn || 0) + 1);
@@ -129,14 +130,17 @@ export async function runSleepingTabReuseRegressions() {
 				for (const listener of listeners) listener(tab.id, { status: "complete" }, { ...tab });
 			}, 30);
 		};
-		// Firefox: the blank page the tab began with, "complete" at its address
-		// while still blank, and a navigation that is dropped for the one that
-		// loads the page.
-		const wakeInFirefox = (tab) => {
+		// Firefox: "complete" at its address while still blank, and a navigation
+		// that is dropped for the one that loads the page. A tab that began as a
+		// blank page loads that one again, and nothing after it.
+		const reloadInFirefox = (tab) => {
+			if (tab.beganBlank) {
+				Object.assign(tab, { discarded: false, blank: true, url: "about:blank" });
+				return ended(tab);
+			}
 			Object.assign(tab, { discarded: false, blank: true });
-			ended({ id: tab.id, url: "about:blank" });
 			setTimeout(() => { for (const listener of listeners) listener(tab.id, { status: "complete" }, { ...tab }); }, 10);
-			setTimeout(() => { ended(tab, "dropped"); load(tab); }, 60);
+			setTimeout(() => { ended(tab, "dropped"); load(tab); }, 100);
 		};
 		const event = (set) => ({ addListener: (fn) => set.add(fn), removeListener: (fn) => set.delete(fn) });
 		const get = async (id) => { if (!tabs.has(id)) throw new Error(`No tab with id: ${id}.`); return { ...tabs.get(id) }; };
@@ -145,31 +149,29 @@ export async function runSleepingTabReuseRegressions() {
 			tabs: {
 				get,
 				query: async (query) => [...tabs.values()].filter((tab) => (query.windowId === undefined || tab.windowId === query.windowId) && (!query.active || tab.active) && (!query.lastFocusedWindow || tab.windowId === 1)).map((tab) => ({ ...tab })),
-				reload: async (id) => { calls.reloaded.push(id); load(tabs.get(id)); },
+				reload: async (id) => { calls.reloaded.push(id); (isFirefox ? reloadInFirefox : load)(tabs.get(id)); },
 				create: async (args) => { calls.created.push(args.url); const tab = { id: 100, windowId: 1, status: "loading", ...args }; tabs.set(tab.id, tab); load(tab); return { ...tab }; },
 				update: async (id, { url, active, loadReplace }) => {
 					const tab = tabs.get(id);
 					if (active) tab.active = true;
 					if (url) tab.url = url;
-					if (url && isFirefox && tab.discarded) {
-						calls.replaced.push(loadReplace);
-						wakeInFirefox(tab);
-					} else if (url || (active && tab.status === "unloaded")) load(tab);
+					if (url) calls.replaced.push(loadReplace);
+					if (url || (active && tab.status === "unloaded")) load(tab);
 					return { ...tab };
 				},
 				onUpdated: { addListener: (fn) => listeners.add(fn), removeListener: (fn) => listeners.delete(fn) },
 			},
-			webNavigation: { onCommitted: event(new Set()), onCompleted: event(endListeners), onErrorOccurred: event(endListeners) },
+			webNavigation: { onCommitted: event(new Set()), onCompleted: event(endListeners), onErrorOccurred: event(errorListeners) },
 		};
 		const dependencies = {
-			chrome, log: () => {}, IS_FIREFOX: isFirefox, FIREFOX_NAVIGATION_DROPPED: "dropped", isOwnExtensionPdfViewerUrl: (url) => String(url).startsWith(viewer), assertSafeBrowserNavigationUrl: () => {}, isHttpLikeUrl: (url) => /^https?:/i.test(String(url)),
+			chrome, log: () => {}, IS_FIREFOX: isFirefox, FIREFOX_NAVIGATION_DROPPED: "dropped", FIREFOX_LEFT_BLANK_MS: 60, isFileUrl: (url) => String(url).startsWith("file:"), isOwnExtensionPdfViewerUrl: (url) => String(url).startsWith(viewer), assertSafeBrowserNavigationUrl: () => {}, isHttpLikeUrl: (url) => /^https?:/i.test(String(url)),
 			clampNumber: (value, fallback) => value ?? fallback, TAB_WAKE_TIMEOUT_MS: 400, TAB_COMPLETE_POLL_MS: 20, TAB_NAVIGATION_START_GRACE_MS: 200,
 			STUCK_PENDING_TAB_MEMORY_MS: 60000, stuckPendingTabs,
 			extractPdfSourceUrlFromViewerLikeUrl: (url) => new URL(url).searchParams.get("url"),
 			safeWaitForOnhandPdfViewerReady: async (id, timeoutMs, pdfUrl, { signal }) => { calls.viewers.push([id, tabs.get(id).status, pdfUrl, signal.aborted]); },
 		};
 		const api = new Function(...Object.keys(dependencies), `${functions}\nreturn { navigate: navigateBrowser, resolve: resolveTargetTab };`)(...Object.values(dependencies));
-		return { ...api, calls, tabs, listeners, endListeners, stuckPendingTabs };
+		return { ...api, calls, tabs, listeners, endListeners, errorListeners, stuckPendingTabs };
 	}
 	const open = { url: address, newTab: true, active: false, windowId: 1, timeoutMs: 400 };
 
@@ -194,20 +196,20 @@ export async function runSleepingTabReuseRegressions() {
 		}
 	}
 	{
-		// Firefox: the tab is sent to its own address, as a reload can leave it
-		// blank for good, and keeps its place in its history. It is not taken for
-		// loaded while it is asleep or blank.
-		for (const selector of [{ tabId: 7 }, { titleContains: "Notes", windowId: 1 }]) {
-			const h = browser([front, { ...asleep, status: "complete" }], { isFirefox: true });
+		// Firefox: a reload keeps what the reader typed in the page. The tab is not
+		// taken for loaded while it is asleep or blank. One that the reload left
+		// blank is sent to its address, in place of its history entry.
+		for (const [selector, beganBlank, replaced] of [[{ tabId: 7 }, false, []], [{ titleContains: "Notes", windowId: 1 }, false, []], [{ tabId: 7 }, true, [true]]]) {
+			const h = browser([front, { ...asleep, status: "complete", beganBlank }], { isFirefox: true });
 			const tab = await h.resolve(selector);
 			assert.deepEqual([tab.url, tab.status, tab.discarded, tab.blank], [address, "complete", false, false]);
-			assert.deepEqual([h.calls.replaced, h.calls.loads, h.calls.reloaded.length], [[true], 1, 0]);
-			assert.equal(h.listeners.size + h.endListeners.size, 0);
+			assert.deepEqual([h.calls.reloaded, h.calls.replaced, h.calls.loads], [[7], replaced, 1]);
+			assert.equal(h.listeners.size + h.endListeners.size + h.errorListeners.size, 0);
 		}
 	}
 	{
-		// Firefox: a file cannot be loaded again that way. Its tab is left asleep.
-		const h = browser([front, { ...asleep, status: "complete", url: "file:///notes.html" }], { isFirefox: true });
+		// Firefox: what Onhand cannot read is left asleep.
+		const h = browser([front, { ...asleep, status: "complete", url: "about:reader?url=1" }], { isFirefox: true });
 		assert.equal((await h.resolve({ tabId: 7 })).discarded, true);
 		assert.deepEqual([h.calls.loads, h.calls.reloaded, h.calls.replaced], [0, [], []]);
 	}
