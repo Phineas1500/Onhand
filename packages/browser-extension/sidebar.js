@@ -3912,7 +3912,6 @@
 
 	function renderAuthPanel(state) {
 		if (!(authPanelEl instanceof HTMLElement)) return;
-		const hiddenByView = replayState.open || pageIndexEl.hidden === false;
 		// The panel draws itself once before its first state arrives, and again
 		// with a bare state when the background does not answer. Neither says
 		// anything about sign-in, so neither may show the setup choices: they
@@ -3932,7 +3931,9 @@
 			pendingAuthPrompt = false;
 			if (input.value.trim() || attachmentDrafts.length) queueMicrotask(submitComposerInput);
 		}
-		authPanelEl.hidden = hiddenByView || !needsAuth;
+		// A question waits for a choice, so the choices show on a page with
+		// highlights too; only a saved page opened in the panel hides them.
+		authPanelEl.hidden = replayState.open || !needsAuth;
 		if (authPanelEl.hidden) {
 			authPanelEl.innerHTML = "";
 			return;

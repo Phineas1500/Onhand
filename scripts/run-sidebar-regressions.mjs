@@ -2444,6 +2444,33 @@ async function assertSetupChoicesWaitForTheFirstState() {
 	}
 }
 
+async function assertSignInChoicesShowOnAPageWithHighlights() {
+	// The panel hid the choices while it listed highlights, from its second
+	// draw on: a question typed then waited with nothing to say why (ONH-104).
+	const state = createState();
+	state.tab = { id: 42, title: "BayesianDL", url: "https://example.test/bayesian-dl" };
+	state.page = { annotations: [{ annotationId: "ann-stationary", kind: "block", matchedText: "q=qP" }] };
+	const dom = await renderSidebar(state, []);
+	const shadow = dom.window.document.querySelector("#onhand-extension-sidebar-host").shadowRoot;
+	const draw = async () => {
+		await dom.window.__onhandSidebarTestHooks.requestState();
+		await waitForSidebarTick(dom);
+	};
+	await draw();
+	await draw();
+	const panel = shadow.getElementById("authPanel");
+	assert.equal(shadow.getElementById("pageIndex").hidden, false, "fixture: the page has highlights");
+	assert.equal(panel.hidden, true, "a signed-in reader sees no choices");
+	state.preferences.hasOAuthCredentials = false;
+	for (let count = 1; count <= 3; count += 1) {
+		await draw();
+		assert.equal(panel.hidden, false, `the choices show on draw ${count} after the sign-in is gone`);
+	}
+	assert.match(panel.textContent, /Sign in with ChatGPT/);
+	assert.equal(shadow.getElementById("pageIndex").hidden, false, "and the highlights stay listed");
+	dom.window.close();
+}
+
 async function assertExpiredSignInOffersSignInAgain() {
 	// The runtime drops a ChatGPT sign-in whose refresh token was rejected and
 	// fails the turn with "sign-in expired". The panel asks to sign in again,
@@ -4177,6 +4204,7 @@ await assertPromptBeforeFirstRunChoiceWaits();
 await assertFreeTierSetupIgnoresRepeatClicks();
 await assertFirstRunDiagnosticsIsOptIn();
 await assertSetupChoicesWaitForTheFirstState();
+await assertSignInChoicesShowOnAPageWithHighlights();
 await assertExpiredSignInOffersSignInAgain();
 await assertEmptyCitationMarkerIsNotShown();
 await assertLookAlikeCitationMarkersAreNotShown();
