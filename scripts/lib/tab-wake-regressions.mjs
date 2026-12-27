@@ -211,14 +211,12 @@ export async function runSleepingTabReuseRegressions() {
 		assert.deepEqual([h.calls.loads, h.calls.reloaded, h.calls.replaced], [0, [], []]);
 	}
 	{
-		// Onhand's PDF viewer has nothing to read until its PDF is there: a read
-		// of a sleeping one said that the PDF had not finished downloading.
-		for (const isFirefox of [false, true]) {
-			const h = browser([front, { ...asleep, status: isFirefox ? "complete" : "unloaded", url: `${viewer}?url=1` }], { isFirefox });
-			await h.resolve({ tabId: 7 });
-			await h.resolve({ tabId: 7 });
-			assert.deepEqual(h.calls.viewers, [[7, "complete", false]], "waited for once, after the wake");
-		}
+		// Firefox: Onhand's PDF viewer has nothing to read until its PDF is there.
+		// A read of a sleeping one said that the PDF had not finished downloading.
+		const h = browser([front, { ...asleep, status: "complete", url: `${viewer}?url=1` }], { isFirefox: true });
+		await h.resolve({ tabId: 7 });
+		await h.resolve({ tabId: 7 });
+		assert.deepEqual(h.calls.viewers, [[7, "complete", false]], "waited for once, after the wake");
 	}
 	{
 		// Awake, or on its way: nothing is loaded again.
