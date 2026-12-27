@@ -8069,6 +8069,7 @@ async function assertCollapsedSectionLinksAreReported() {
 			<details open><summary>Open already</summary><p><a id="open-details" href="/files/shown.pdf">Shown file</a></p></details>
 			<div id="panel-2" hidden><a href="/courses/7/pages/office-hours">Office hours</a></div>
 			<button aria-controls="panel-2" aria-expanded="false">Staff</button>
+			<button aria-controls="panel-2">Close</button>
 		</main></body></html>`,
 		{ url: "https://canvas.example.edu/courses/7", pretendToBeVisual: true },
 	);
@@ -8112,6 +8113,39 @@ async function assertCollapsedSectionLinksAreReported() {
 	assert.deepEqual([found.total, found.omitted], [6, 0]);
 	assert.deepEqual(run({ limit: 2 }).sections.map((section) => section.links.length), [2], "the list is capped");
 	assert.deepEqual([run({ limit: 2 }).total, run({ limit: 2 }).omitted], [6, 4], "and says how many it left out");
+
+	// A long thread with hidden parts all over it. Each block around them was
+	// searched for headings again for every one of them (584 times on a page of
+	// 78,588 elements, 2.5 s in which the page stood still).
+	window.document.querySelector("main").innerHTML = `<div id="thread"><h2>Comments</h2><h3 hidden>Not shown</h3>${Array.from({ length: 30 }, (_, index) => `<div class="comment"><p>Comment ${index}</p><div id="form-${index}" hidden><a href="/reply/${index}">Reply ${index}</a></div></div>`).join("")}</div>`;
+	const searches = { headings: 0, controls: 0 };
+	for (const prototype of [window.Element.prototype, window.Document.prototype]) {
+		const search = prototype.querySelectorAll;
+		prototype.querySelectorAll = function querySelectorAll(selector) {
+			if (/legend/.test(selector)) searches.headings += 1;
+			if (selector === "[aria-controls]") searches.controls += 1;
+			return search.call(this, selector);
+		};
+	}
+	const thread = run({ limit: 120 });
+	assert.deepEqual([thread.total, new Set(thread.sections.map((section) => section.title))], [30, new Set(["Comments"])], "every hidden part is still named");
+	assert.deepEqual(searches, { headings: 31, controls: 1 }, "each comment and the thread are searched once, not the thread once per comment");
+
+	// A filtered list: every hidden row walked back over all hidden rows before
+	// it (4 s with 4,000 rows). A row the site shows in spite of its "hidden"
+	// attribute ends the walk, as any shown row does.
+	const row = (name) => `<div hidden><a href="/row/${name}">Row ${name}</a></div>`;
+	const rows = (from) => Array.from({ length: 50 }, (_, index) => row(from + index)).join("");
+	window.document.querySelector("main").innerHTML = `<div><h3>Week 1</h3>${rows(0)}<h3>Week 2</h3>${rows(50)}<h3>Week 3</h3><p hidden id="shown-anyway"><a href="/row/last">Row last</a></p>${row("after")}</div>`;
+	const shownAnyway = window.document.querySelector("#shown-anyway");
+	const measure = window.Element.prototype.getBoundingClientRect;
+	let measured = 0;
+	window.Element.prototype.getBoundingClientRect = function getBoundingClientRect() {
+		measured += 1;
+		return this === shownAnyway ? { width: 20, height: 20 } : measure.call(this);
+	};
+	assert.deepEqual(run({ limit: 120 }).sections.reduce((names, section) => ({ ...names, [section.title]: (names[section.title] || 0) + section.links.length }), {}), { "Week 1": 50, "Week 2": 50, "Week 3": 1 }, "each row under the heading before it; the row after a shown one has none");
+	assert.ok(measured < 102 * 5, `the rows are looked at a few times each, not once for every row after them (${measured})`);
 
 	const background = await readFile(new URL("../packages/browser-extension/background.js", import.meta.url), "utf8");
 	assert.equal((background.match(/await collapsedSectionLinksForTab\(tab\)/g) || []).length, 2, "both page reads carry the list");

@@ -15319,27 +15319,35 @@ function collectCollapsedSectionLinksInPage(options = {}) {
 		return null;
 	};
 	const labelText = (element) => normalize(element?.textContent || element?.getAttribute?.("aria-label") || "").slice(0, 80);
+	// A long thread hides hundreds of comments inside the same few blocks, and a
+	// filtered list thousands of rows side by side. What is found around one part
+	// is kept for the next: the page cannot change while this runs.
+	const searched = new Map();
+	const once = (key, search) => {
+		if (!searched.has(key)) searched.set(key, search());
+		return searched.get(key);
+	};
+	const shownBefore = new Map();
 	const partName = (part) => {
 		if (part instanceof HTMLDetailsElement) return labelText(part.querySelector("summary"));
 		const labelledBy = part.getAttribute("aria-labelledby");
 		const labelled = labelledBy ? labelText(document.getElementById(labelledBy.split(/\s+/)[0])) : "";
 		if (labelled) return labelled;
 		if (part.id) {
-			const control = Array.from(document.querySelectorAll("[aria-controls]")).find((element) => element.getAttribute("aria-controls") === part.id);
+			const control = once("controls", () => new Map(Array.from(document.querySelectorAll("[aria-controls]"), (element) => [element.getAttribute("aria-controls"), element]).reverse())).get(part.id);
 			if (control && labelText(control)) return labelText(control);
 		}
 		// A heading of its own: the shown element just before it, or the one
 		// heading of the block that wraps it. The page's title and the page's
 		// own block do not count: a hidden menu under the title is not a section.
 		const headings = 'h1, h2, h3, h4, h5, h6, [role="heading"], legend';
-		for (let previous = part.previousElementSibling; previous; previous = previous.previousElementSibling) {
-			if (!shown(previous)) continue;
-			if (previous.matches(headings) && previous.tagName !== "H1") return labelText(previous);
-			break;
-		}
+		let previous = part.previousElementSibling;
+		while (previous && !shown(previous)) previous = shownBefore.has(previous) ? shownBefore.get(previous) : previous.previousElementSibling;
+		shownBefore.set(part, previous);
+		if (previous?.matches(headings) && previous.tagName !== "H1") return labelText(previous);
 		let scope = part.parentElement;
 		for (let depth = 0; scope && depth < 4 && !scope.matches('body, main, article, [role="main"]'); depth += 1, scope = scope.parentElement) {
-			const found = Array.from(scope.querySelectorAll(headings)).filter(shown);
+			const found = once(scope, () => Array.from(scope.querySelectorAll(headings)).filter(shown));
 			if (!found.length) continue;
 			const only = found.length === 1 ? found[0] : null;
 			return only && !only.contains(part) && Boolean(only.compareDocumentPosition(part) & Node.DOCUMENT_POSITION_FOLLOWING) ? labelText(only) : "";
