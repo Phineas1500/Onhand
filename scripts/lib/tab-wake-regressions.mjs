@@ -7,7 +7,7 @@ import { readFile } from "node:fs/promises";
 // run here against a fake chrome.tabs; no real browser is controlled.
 export async function runTabWakeRegressions() {
 	const source = await readFile(new URL("../../packages/browser-extension/background.js", import.meta.url), "utf8");
-	const functions = ["tabNavigationIsPending", "pendingTabAddress", "tabIsStuckPending", "markTabStuckPending", "refuseStuckPendingTab", "tabIsAsleep", "waitForOpenTab", "wakeTabForPageCommand", "waitForTabComplete", "withOperationTimeout", "withTabCommand"].map((name) => {
+	const functions = ["tabNavigationIsPending", "pendingTabAddress", "tabIsStuckPending", "markTabStuckPending", "refuseStuckPendingTab", "tabIsAsleep", "isOwnExtensionPdfViewerUrl", "waitForOpenTab", "wakeTabForPageCommand", "waitForTabComplete", "withOperationTimeout", "withTabCommand"].map((name) => {
 		const match = new RegExp(`^(?:async )?function ${name}\\(`, "m").exec(source);
 		assert.ok(match, `Missing production function ${name}`);
 		return source.slice(match.index, source.indexOf("\n}", match.index) + 2);
@@ -106,12 +106,13 @@ export async function runSleepingTabReuseRegressions() {
 		return match ? source.slice(match.index, source.indexOf("\n}", match.index) + 2) : "";
 	}).join("\n");
 	const address = "https://example.test/notes";
+	const viewer = "chrome-extension://onhand/pdf-viewer.html";
 	const front = { id: 1, windowId: 1, active: true, status: "complete", url: "https://example.test/front", title: "Front" };
 	const asleep = { id: 7, windowId: 1, active: false, status: "unloaded", discarded: true, url: address, title: "Notes" };
 	// answers: the site sends the page. arrives: what the tab has become once it has.
 	function browser(openTabs, { answers = true, arrives = {}, isFirefox = false } = {}) {
 		const tabs = new Map(openTabs.map((tab) => [tab.id, { ...tab }]));
-		const calls = { reloaded: [], replaced: [], created: [], loads: 0 };
+		const calls = { reloaded: [], replaced: [], created: [], viewers: [], loads: 0 };
 		const listeners = new Set();
 		const endListeners = new Set();
 		const ended = (tab, error) => { for (const listener of endListeners) listener({ tabId: tab.id, frameId: 0, url: tab.url, error }); };
@@ -128,10 +129,12 @@ export async function runSleepingTabReuseRegressions() {
 				for (const listener of listeners) listener(tab.id, { status: "complete" }, { ...tab });
 			}, 30);
 		};
-		// Firefox: "complete" at its address while still blank, and a navigation
-		// that is dropped for the one that loads the page.
+		// Firefox: the blank page the tab began with, "complete" at its address
+		// while still blank, and a navigation that is dropped for the one that
+		// loads the page.
 		const wakeInFirefox = (tab) => {
 			Object.assign(tab, { discarded: false, blank: true });
+			ended({ id: tab.id, url: "about:blank" });
 			setTimeout(() => { for (const listener of listeners) listener(tab.id, { status: "complete" }, { ...tab }); }, 10);
 			setTimeout(() => { ended(tab, "dropped"); load(tab); }, 60);
 		};
@@ -159,9 +162,10 @@ export async function runSleepingTabReuseRegressions() {
 			webNavigation: { onCommitted: event(new Set()), onCompleted: event(endListeners), onErrorOccurred: event(endListeners) },
 		};
 		const dependencies = {
-			chrome, log: () => {}, IS_FIREFOX: isFirefox, FIREFOX_NAVIGATION_DROPPED: "dropped", isOwnExtensionPdfViewerUrl: () => false, assertSafeBrowserNavigationUrl: () => {}, isHttpLikeUrl: (url) => /^https?:/i.test(String(url)),
+			chrome, log: () => {}, IS_FIREFOX: isFirefox, FIREFOX_NAVIGATION_DROPPED: "dropped", isOwnExtensionPdfViewerUrl: (url) => String(url).startsWith(viewer), assertSafeBrowserNavigationUrl: () => {}, isHttpLikeUrl: (url) => /^https?:/i.test(String(url)),
 			clampNumber: (value, fallback) => value ?? fallback, TAB_WAKE_TIMEOUT_MS: 400, TAB_COMPLETE_POLL_MS: 20, TAB_NAVIGATION_START_GRACE_MS: 200,
 			STUCK_PENDING_TAB_MEMORY_MS: 60000, stuckPendingTabs,
+			safeWaitForOnhandPdfViewerReady: async (id, timeoutMs, pdfUrl, { signal }) => { calls.viewers.push([id, tabs.get(id).status, signal.aborted]); },
 		};
 		const api = new Function(...Object.keys(dependencies), `${functions}\nreturn { navigate: navigateBrowser, resolve: resolveTargetTab };`)(...Object.values(dependencies));
 		return { ...api, calls, tabs, listeners, endListeners, stuckPendingTabs };
@@ -198,6 +202,22 @@ export async function runSleepingTabReuseRegressions() {
 			assert.deepEqual([tab.url, tab.status, tab.discarded, tab.blank], [address, "complete", false, false]);
 			assert.deepEqual([h.calls.replaced, h.calls.loads, h.calls.reloaded.length], [[true], 1, 0]);
 			assert.equal(h.listeners.size + h.endListeners.size, 0);
+		}
+	}
+	{
+		// Firefox: a file cannot be loaded again that way. Its tab is left asleep.
+		const h = browser([front, { ...asleep, status: "complete", url: "file:///notes.html" }], { isFirefox: true });
+		assert.equal((await h.resolve({ tabId: 7 })).discarded, true);
+		assert.deepEqual([h.calls.loads, h.calls.reloaded, h.calls.replaced], [0, [], []]);
+	}
+	{
+		// Onhand's PDF viewer has nothing to read until its PDF is there: a read
+		// of a sleeping one said that the PDF had not finished downloading.
+		for (const isFirefox of [false, true]) {
+			const h = browser([front, { ...asleep, status: isFirefox ? "complete" : "unloaded", url: `${viewer}?url=1` }], { isFirefox });
+			await h.resolve({ tabId: 7 });
+			await h.resolve({ tabId: 7 });
+			assert.deepEqual(h.calls.viewers, [[7, "complete", false]], "waited for once, after the wake");
 		}
 	}
 	{

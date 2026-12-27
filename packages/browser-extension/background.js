@@ -567,8 +567,8 @@ function tabIsAsleep(tab) {
 // reloading it ran out the whole limit (15 s) and returned it still asleep.
 async function waitForOpenTab(tab, timeoutMs) {
 	if (tabIsAsleep(tab)) {
+		if (IS_FIREFOX) return await wakeTabInFirefox(tab, timeoutMs);
 		log("Reloading a discarded tab", tab.id);
-		if (IS_FIREFOX && (isHttpLikeUrl(tab.url) || isOwnExtensionPdfViewerUrl(tab.url))) return await wakeTabInFirefox(tab, timeoutMs);
 		await chrome.tabs.reload(tab.id);
 	}
 	return await waitForTabComplete(tab.id, timeoutMs);
@@ -579,9 +579,13 @@ async function waitForOpenTab(tab, timeoutMs) {
 // reads "complete" at that address twice: blank, and once its page is there.
 // Only the end of the load tells the two apart.
 async function wakeTabInFirefox(tab, timeoutMs) {
+	// Firefox lets no extension send a tab to a file or to a page of its own.
+	if (!isHttpLikeUrl(tab.url) && !isOwnExtensionPdfViewerUrl(tab.url)) return tab;
+	log("Loading a discarded tab again", tab.id);
 	let ended = false;
 	const onEnd = (details) => {
-		if (details.tabId === tab.id && details.frameId === 0 && details.error !== FIREFOX_NAVIGATION_DROPPED) ended = true;
+		// A tab that began as a blank page loads that first.
+		if (details.tabId === tab.id && details.frameId === 0 && details.url !== "about:blank" && details.error !== FIREFOX_NAVIGATION_DROPPED) ended = true;
 	};
 	const { onCompleted, onErrorOccurred } = chrome.webNavigation;
 	onCompleted.addListener(onEnd);
@@ -602,7 +606,12 @@ async function wakeTabForPageCommand(tab) {
 	if (!tab?.id || (!unloaded && !stillOpening) || (unloaded && !tab.url)) return tab;
 	// Already found waiting on its site: the command is refused, not waited for.
 	if (tabIsStuckPending(tab)) return tab;
-	return await waitForOpenTab(tab, TAB_WAKE_TIMEOUT_MS);
+	const opened = await waitForOpenTab(tab, TAB_WAKE_TIMEOUT_MS);
+	// The viewer is open before its PDF is, and has nothing to read until then.
+	if (unloaded && isOwnExtensionPdfViewerUrl(opened.url)) {
+		await safeWaitForOnhandPdfViewerReady(opened.id, TAB_WAKE_TIMEOUT_MS, "", { spentMs: 0, signal: AbortSignal.timeout(TAB_WAKE_TIMEOUT_MS) });
+	}
+	return opened;
 }
 
 // loadsTab: the command shows the tab or sends it to another address, which
