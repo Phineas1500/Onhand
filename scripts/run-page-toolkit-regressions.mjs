@@ -5,6 +5,7 @@ import { join } from "node:path";
 import vm from "node:vm";
 import { JSDOM } from "jsdom";
 import { scholarPdfHtml } from "./serve-browser-runtime-fixture.mjs";
+import { runGoogleDocsMarkRegressions } from "./lib/google-docs-mark-regressions.mjs";
 
 const PROJECT_ROOT = process.cwd();
 const GOOGLE_DOCS_FIXTURE_ID = "onhand-fixture-doc-id";
@@ -360,7 +361,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	const attachRefused = () => new Error("Cannot attach to this target.");
 
 	// 1. The toolkit's own call. Evaluated text is refused in Chrome's stand-in and works in Firefox's.
-	const scriptingDeclarations = await Promise.all(["pageToolkitMethodLoadsFromFile", "executePageToolkitMethodViaScripting", "injectPageToolkitFactoryFile"].map(loadBackgroundFunction));
+	const scriptingDeclarations = await Promise.all(["pageToolkitMethodLoadsFromFile", "executePageToolkitMethodViaScripting", "isHighlightMiss", "injectPageToolkitFactoryFile"].map(loadBackgroundFunction));
 	const makeScripting = ({ firefox = false, fileLoads = true } = {}) => {
 		const seen = { files: [], evaluated: 0 };
 		const page = {};
@@ -378,6 +379,8 @@ async function assertPageStepsRunWithoutTheDebugger() {
 			async (tabId, func, args) => {
 				const realEval = globalThis.eval;
 				globalThis.__onhandPageToolkitFactory = page.factory;
+				globalThis.window = { length: 0 };
+				globalThis.document = { querySelector: () => null };
 				globalThis.eval = () => {
 					seen.evaluated += 1;
 					if (!firefox) throw new EvalError(evalRefused);
@@ -387,6 +390,8 @@ async function assertPageStepsRunWithoutTheDebugger() {
 					return await func(...args);
 				} finally {
 					globalThis.eval = realEval;
+					delete globalThis.window;
+					delete globalThis.document;
 					delete globalThis.__onhandPageToolkitFactory;
 				}
 			},
@@ -565,7 +570,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	const toolkitDeclarations = await Promise.all(
 		["shouldTryGenericWebFramePageToolkit", "shouldAggregateGenericWebFramePageToolkit", "frameOrContextLooksLikeGenericWebFrame", "lookForMarksInTabFrames", "isDebuggerUnavailableError", "isRestrictedScriptingError", "pageToolkitMethodLoadsFromFile", "withoutInjectedScriptStack", "runPageToolkitMethod"].map(loadBackgroundFunction),
 	);
-	const makeToolkit = ({ scripting, fromFile, frames, debuggerFrames, debuggerRoute, tabFrames = [], marksInFrames, hasDebugger = true, firefox = false }) => {
+	const makeToolkit = ({ scripting, fromFile, frames, debuggerFrames, debuggerRoute, tabFrames = [], marksInFrames, hasDebugger = true, firefox = false, more = {}, moreDeclarations = [] }) => {
 		const calls = [];
 		const settle = async (outcome) => {
 			const value = typeof outcome === "function" ? outcome() : outcome;
@@ -642,8 +647,9 @@ async function assertPageStepsRunWithoutTheDebugger() {
 			isUnreadableTabError: () => false,
 			isOwnExtensionPdfViewerUrl: () => false,
 			createPageToolkit: () => ({}),
+			...more,
 		};
-		const run = new Function("deps", `with (deps) {\n${gestureMethods}\n${genericMethods}\n${toolkitDeclarations.join("\n")}\nreturn runPageToolkitMethod;\n}`)(deps);
+		const run = new Function("deps", `with (deps) {\n${gestureMethods}\n${genericMethods}\n${[...toolkitDeclarations, ...moreDeclarations].join("\n")}\nreturn runPageToolkitMethod;\n}`)(deps);
 		return { run, calls };
 	};
 
@@ -708,6 +714,86 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	assert.equal(trim("TypeError: x is not a function\n\tat run (<anonymous>:1:1)").message, "TypeError: x is not a function", "another kind of error keeps its name");
 	assert.equal(trim("Error: \n    at <anonymous>:1:1"), "Error: \n    at <anonymous>:1:1", "nothing is made of an empty message");
 	assert.equal(trim(null), null);
+
+	// A quote that is nowhere in the tab. The page, all its frames and three
+	// debugger routes used to search the same text for it, one after the other.
+	// Each frame here runs the script Onhand puts into it, on a page of its own,
+	// and the quote comes in as the answer sends it: as a highlight_text command.
+	const QUOTE = "the rate doubles every ten degrees";
+	const missDeclarations = await Promise.all(
+		["executePageToolkitMethodViaScripting", "executePageToolkitMethodViaScriptingFrames", "isHighlightMiss", "everyFrameMissed", "pickBestPageToolkitFramePayload", "annotatePageToolkitFrameValue"].map(loadBackgroundFunction),
+	);
+	const commandDeclarations = await Promise.all(["handleCommandInner", "runPdfViewerToolkitMethod"].map(loadBackgroundFunction));
+	const lookFor = async ({ frames, tabFrames = frames, method = "highlightText", searchOnce = true }) => {
+		const inFrame = async (frame, func, args) => {
+			toolkit.calls.push(`frame ${frame.frameId}`);
+			const answer = async (text) => {
+				if (frame.holds) return { matchedText: text };
+				throw new Error(frame.says || `No visible text matched: ${text}`);
+			};
+			const script = new Function("globalThis", "window", "document", "location", `return (${func});`)(
+				{ __onhandPageToolkitFactory: () => ({ highlightText: answer, showNote: answer }) },
+				{ length: frame.childFrames || 0 },
+				{ title: "", querySelector: (selector) => (frame.has && selector.includes(frame.has) ? {} : null) },
+				{ href: "https://course.example.test/week-1" },
+			);
+			return await script(...args);
+		};
+		const toolkit = makeToolkit({
+			tabFrames,
+			debuggerFrames: new Error("not found by the debugger"),
+			debuggerRoute: { matchedText: "found by the debugger" },
+			moreDeclarations: missDeclarations,
+			more: {
+				injectPageToolkitFactoryFile: async () => true,
+				ensurePageToolkitFactoryFileInFrames: async () => {},
+				pageToolkitFramePayloadLooksLikeReaderSearchUi: () => false,
+				executeScriptInTab: async (tabId, func, args) => await inFrame(frames[0], func, args),
+				executeScriptInAllFrames: async (tabId, func, args) =>
+					await Promise.all(frames.filter((frame) => !frame.silent).map(async (frame) => ({ frameId: frame.frameId, documentId: frame.documentId, result: await inFrame(frame, func, args) }))),
+			},
+		});
+		const command = new Function("deps", `with (deps) {\n${commandDeclarations.join("\n")}\nreturn handleCommandInner;\n}`)({
+			resolveTargetTab: async () => ({ id: 7, url: "https://course.example.test/week-1" }),
+			withTabCommand: async (tabId, steps) => await steps(),
+			isGoogleDocsDocumentUrl: () => false,
+			isLikelyPdfResourceUrl: () => false,
+			pageMoveForTab: () => ({}),
+			waitForRestOfPage: async () => false,
+			simplifyTab: (tab) => tab,
+			runPageToolkitMethod: toolkit.run,
+		});
+		const asked = method === "highlightText" ? command("highlight_text", { text: QUOTE, searchOnce }).then(({ annotation }) => annotation) : toolkit.run(7, method, QUOTE, { searchOnce });
+		const result = await asked.then((value) => value.matchedText, (error) => error.message);
+		return { result, calls: toolkit.calls };
+	};
+	const alone = { frameId: 0, documentId: "A" };
+	const top = { ...alone, childFrames: 1 };
+	const ad = { frameId: 5, documentId: "B" };
+	const MISS = `No visible text matched: ${QUOTE}`;
+	assert.deepEqual(await lookFor({ frames: [alone] }), { result: MISS, calls: ["frame 0"] }, "a page with no other frame is searched once");
+	assert.deepEqual(await lookFor({ frames: [top, ad] }), { result: MISS, calls: ["frame 0", "frame 0", "frame 5"] }, "and with frames, once more with them");
+	assert.deepEqual(await lookFor({ frames: [top, { ...ad, holds: true }] }), { result: QUOTE, calls: ["frame 0", "frame 0", "frame 5"] }, "a quote in a frame is found there");
+	assert.deepEqual(await lookFor({ frames: [top, { ...ad, holds: true }], tabFrames: [top] }), { result: QUOTE, calls: ["frame 0", "frame 0", "frame 5"] }, "and in a frame the browser does not list");
+	// Whatever is not a clear "no" from every frame of the tab goes on to the debugger, as before.
+	for (const [why, tab] of Object.entries({
+		"a frame that gave no answer": { frames: [top, { ...ad, silent: true }] },
+		"a frame where the search failed": { frames: [top, { ...ad, says: "Cannot read properties of null" }] },
+		"a frame added since": { frames: [alone], tabFrames: [alone, ad] },
+		"a frame the browser does not list, and that gave no answer": { frames: [top, { ...ad, silent: true }], tabFrames: [top] },
+		"a frame that has moved on to another page": { frames: [top, ad], tabFrames: [top, { ...ad, documentId: "C" }] },
+		"no list of frames": { frames: [alone], tabFrames: [] },
+		"a quote that is there but hidden": { frames: [{ ...alone, says: "That text is on the page but hidden (in a collapsed or inactive section), so it cannot be highlighted." }] },
+		"a page around a PDF": { frames: [{ ...alone, says: `${MISS}\nThis page shows a PDF in an embedded viewer that Onhand cannot mark in place.` }] },
+		"MathJax on the page": { frames: [{ ...alone, has: "mjx-container" }] },
+		"MathJax in a frame": { frames: [top, { ...ad, has: "mathjax" }] },
+		"another command": { frames: [alone], method: "showNote" },
+		"a mark being put back": { frames: [alone], searchOnce: false },
+	})) {
+		const { result, calls } = await lookFor(tab);
+		assert.equal(result, "found by the debugger", why);
+		assert.deepEqual(calls.slice(-2), ["debugger, a frame", "debugger"], why);
+	}
 
 	// A click by its text: through the debugger where it attaches, from the prebuilt file where it does not.
 	const refusedText = () => new Error(evalRefused);
@@ -1034,6 +1120,41 @@ async function assertFrameContextsAreNotWaitedForOnceReported() {
 	assert.match(backgroundSource, /const FRAME_CONTEXTS_TIMEOUT_MS = 150;/);
 }
 
+// The permission lasts two minutes, or as long as the viewer's own download:
+// one that broke off later found the ways round it closed ("network error").
+async function assertPdfPermissionLastsAsLongAsTheDownload() {
+	assert.match(await readSourceFile("packages/browser-extension/background.js"), /await loadAuthorizedPdfBytesFromTab\(_sender, message\.url, message\.savedCopyOnly === true\)/);
+	const names = ["isHttpsUrl", "stripUrlHash", "onhandPdfViewerCredentialGrantKey", "grantOnhandPdfViewerCredentialedSource", "authorizeOnhandPdfViewerCredentialedSource"];
+	const declarations = (await Promise.all(names.map(loadBackgroundFunction))).join("\n");
+	const url = "https://library.example.test/reserve/chapter-3.pdf";
+	const build = () => {
+		let now = 1e6;
+		let stored = {};
+		const { grant, authorize } = new Function("chrome", "Date", "isOwnExtensionPdfViewerUrl", `const ONHAND_PDF_VIEWER_CREDENTIAL_GRANT_TTL_MS = 120000; const ONHAND_PDF_VIEWER_CREDENTIAL_AUTH_STORAGE_KEY = "auth"; const pendingOnhandPdfViewerCredentialGrants = new Map();\n${declarations}\nreturn { grant: grantOnhandPdfViewerCredentialedSource, authorize: authorizeOnhandPdfViewerCredentialedSource };`)(
+			{ storage: { session: { get: async () => structuredClone(stored), set: async (values) => { stored = { ...stored, ...structuredClone(values) }; } } } },
+			{ now: () => now },
+			(value) => value.startsWith("chrome-extension://onhand/"),
+		);
+		const ask = async (seconds, stillDownloading, { tabId = 12, from = "chrome-extension://onhand/pdf-viewer.html", address = url } = {}) => {
+			now = 1e6 + seconds * 1000;
+			return await authorize({ url: from, tab: { id: tabId } }, address, stillDownloading);
+		};
+		grant(12, url);
+		return { ask };
+	};
+	const viewer = build();
+	for (const second of [5, 45, 90, 135, 180]) assert.equal(await viewer.ask(second, second !== 5), true, `${second} s`);
+	assert.equal(await viewer.ask(185, false), true, "the download broke off, and the way round it is still open");
+	assert.equal(await viewer.ask(290, false), true);
+	assert.equal(await viewer.ask(301, false), false, "asking for the PDF does not prolong it");
+	assert.equal(await viewer.ask(302, true), false, "and what has run out stays so");
+	const others = build();
+	assert.equal(await others.ask(5, true, { tabId: 13 }), false, "another tab");
+	assert.equal(await others.ask(5, true, { address: "https://library.example.test/other.pdf" }), false, "another file");
+	assert.equal(await others.ask(5, true, { from: "https://library.example.test/" }), false, "another page");
+	assert.equal(await others.ask(121, true), false, "a permission never used runs out");
+}
+
 async function assertProtectedPdfLoadsWhenDebuggerIsRefused() {
 	const names = ["isHttpLikeUrl", "isFileUrl", "isLikelyPdfResourceUrl", "normalizePdfUrlCandidate", "isRestrictedScriptingError", "isOwnExtensionPdfViewerUrl",
 		"isOnhandPdfViewerLikeUrl", "extractPdfSourceUrlFromViewerLikeUrl", "stripUrlHash", "pdfUrlForAuthorizedViewerTab",
@@ -1103,9 +1224,16 @@ async function assertProtectedPdfLoadsWhenDebuggerIsRefused() {
 			signInStart,
 			firefox,
 		);
-		return { load: () => load({ tab: { id: 12 } }, pdfUrl), requests, scripted, calls };
+		return { load: (savedCopyOnly) => load({ tab: { id: 12 } }, pdfUrl, savedCopyOnly), requests, scripted, calls };
 	};
 	const decoded = (result) => Buffer.from(result.dataBase64, "base64");
+	// While the viewer's own download goes on, it asks for the saved copy and nothing else.
+	const copyOnly = make({ debuggerResult: pdfBytes, savedCopy: savedBytes });
+	assert.equal(decoded(await copyOnly.load(true)).length, savedBytes.byteLength);
+	const copyOnlyMissing = make({ debuggerResult: pdfBytes, spareCopy: savedBytes });
+	await assert.rejects(copyOnlyMissing.load(true), /The browser kept no copy of this PDF/);
+	assert.deepEqual(copyOnlyMissing.requests.map((request) => request.init.cache), ["only-if-cached"], "the file host is not asked a second time");
+	assert.deepEqual(copyOnlyMissing.calls, { debugger: 0, spare: 0 }, "and no debugger is attached");
 
 	// The browser's own copy first: nothing is asked of the file host, and no debugger is attached.
 	const viaSaved = make({ debuggerResult: hostRefused, savedCopy: savedBytes });
@@ -1235,7 +1363,7 @@ async function assertProtectedPdfLoadsWhenDebuggerIsRefused() {
 // "No tab with id". Such an address is opened in Onhand's viewer, in its own
 // tab, without being tried in a tab first when it says it downloads.
 async function assertDownloadLinksOpenInOnhandViewer() {
-	const names = ["isDownloadLinkUrl", "watchMainFrameCommits", "tabWasHandedAFile", "isMissingTabError", "stripUrlHash", "isHttpLikeUrl", "navigateBrowser", "openSavedAddressAfterNavigation"];
+	const names = ["isDownloadLinkUrl", "watchMainFrameCommits", "tabWasHandedAFile", "isMissingTabError", "stripUrlHash", "isHttpLikeUrl", "navigateBrowser", "navigatedPdfViewerState", "openSavedAddressAfterNavigation"];
 	const declarations = await Promise.all(names.map((name) => loadBackgroundFunction(name)));
 	const source = await readSourceFile("packages/browser-extension/background.js");
 	const message = source.match(/const SAVED_ADDRESS_MESSAGE =\s*("[^"]+");/)?.[1];
@@ -1243,7 +1371,7 @@ async function assertDownloadLinksOpenInOnhandViewer() {
 
 	// What the browser does with an address: "page" shows it, "file" saves it,
 	// "bounce" commits a redirect back to the page the tab was on.
-	const createHarness = ({ outcome = "page", pdf = true, closesNewTab = true } = {}) => {
+	const createHarness = ({ outcome = "page", pdf = true, closesNewTab = true, viewerReady = null } = {}) => {
 		const tabs = new Map([[1, { id: 1, index: 0, windowId: 7, active: true, status: "complete", url: "https://canvas.example.edu/courses/1/files/2" }]]);
 		const commitListeners = new Set();
 		const calls = { created: [], updated: [], removed: [], opened: [], probed: [] };
@@ -1302,7 +1430,7 @@ async function assertDownloadLinksOpenInOnhandViewer() {
 			},
 			openPdfInOnhandViewer: async (args) => {
 				calls.opened.push(args);
-				return { tab: { id: 99, url: "chrome-extension://onhand/pdf-viewer.html" }, opened: true, alreadyOpen: false };
+				return { tab: { id: 99, url: "chrome-extension://onhand/pdf-viewer.html" }, opened: true, alreadyOpen: false, viewerReady };
 			},
 		};
 		const helpers = new Function(...Object.keys(deps), `${declarations.join("\n")}\nreturn { ${names.join(", ")} };`)(...Object.values(deps));
@@ -1385,6 +1513,12 @@ async function assertDownloadLinksOpenInOnhandViewer() {
 	assert.equal(pdfLink.calls.opened[0].savedAddress, true, "the viewer open does not try the address in a tab again");
 	assert.equal(pdfLink.calls.opened[0].tabId, 1, "the viewer opens beside the page that was active");
 	assert.equal(pdfLink.calls.opened[0].active, false);
+	const slowLink = createHarness({ outcome: "file", pdf: true, viewerReady: { ok: false, error: "The PDF has not finished downloading (2.0 of 8.0 MB so far)." } });
+	const pdfWait = { spentMs: 0 };
+	const slowPdf = await slowLink.openSavedAddressAfterNavigation({ url: link, newTab: true, active: false, pdfWait }, await slowLink.navigateBrowser({ url: link, newTab: true, active: false }));
+	assert.deepEqual(slowPdf.navigation.onhandPdfViewer, { opened: false, error: "The PDF has not finished downloading (2.0 of 8.0 MB so far)." }, "a PDF that is still arriving is not called open");
+	assert.equal(slowLink.calls.opened[0].pdfWait, pdfWait, "the wait counts for this answer");
+	assert.match(source, /await mountOnhandPdfViewerForBackgroundPdf\(navigation, blocked, args\.pdfWait\);/, "and so does that for a PDF the navigation shows");
 	// An address that names a PDF needs no request to tell.
 	const named = createHarness({ outcome: "file", pdf: false });
 	await named.openSavedAddressAfterNavigation({ url: "https://example.edu/get/notes.pdf", tabId: 1 }, { tab: { id: 1 }, savedAddress: true });
@@ -1765,7 +1899,7 @@ async function assertPdfViewerHandoffHelpers() {
 	);
 	assert.match(
 		backgroundSource,
-		/getSelectionHandoffResult[\s\S]*transferPdfSelectionToOnhandViewer\(tabId,\s*initialSelectionHandoff,\s*pdfUrl\)[\s\S]*safeWaitForInlineOnhandPdfViewerReady\(finalTab\.id,\s*timeoutMs,\s*pdfUrl\)[\s\S]*getSelectionHandoffResult\(finalTab\.id\)/,
+		/getSelectionHandoffResult[\s\S]*transferPdfSelectionToOnhandViewer\(tabId,\s*initialSelectionHandoff,\s*pdfUrl\)[\s\S]*safeWaitForInlineOnhandPdfViewerReady\(finalTab\.id,\s*timeoutMs,\s*pdfUrl,\s*args\.pdfWait\)[\s\S]*getSelectionHandoffResult\(finalTab\.id\)/,
 		"Inline PDF handoff should transfer selection through the safe handoff helper after viewer readiness",
 	);
 	assert.match(
@@ -3088,14 +3222,16 @@ async function loadGoogleDocsBackgroundExportHelpers(fetchImpl) {
 		"buildGoogleDocsTextExportUrl",
 		"buildGoogleDocsPdfExportUrl",
 		"googleDocsTextExportUnsupportedPayload",
+		"googleDocsExportParagraphs",
 		"googleDocsTextExportPayloadFromText",
 		"googleDocsCaptureStatePayload",
 		"googleDocsVisibleTextPayloadFromExport",
 		"googleDocsViewportHeadingsPayloadFromExport",
 		"extractGoogleDocsTextExportForTab",
+		"noteGoogleDocsTextDigest",
 	];
 	const declarations = await Promise.all(functionNames.map((functionName) => loadBackgroundFunction(functionName)));
-	return new Function("fetch", `${declarations.join("\n")}\nreturn { ${functionNames.join(", ")} };`)(fetchImpl);
+	return new Function("fetch", `const googleDocsTextDigests = new Map();\n${declarations.join("\n")}\nreturn { ${functionNames.join(", ")} };`)(fetchImpl);
 }
 
 async function assertGoogleDocsBackgroundExportReadsText() {
@@ -3416,7 +3552,7 @@ async function assertGoogleDocsHighlightUsesPdfViewerHandoff() {
 	);
 	assert.match(
 		backgroundSource,
-		/message\?\.type === "pdf-viewer:authorize-credentialed-source"[\s\S]*authorizeOnhandPdfViewerCredentialedSource\(_sender, message\.url\)/,
+		/message\?\.type === "pdf-viewer:authorize-credentialed-source"[\s\S]*authorizeOnhandPdfViewerCredentialedSource\(_sender, message\.url, message\.stillDownloading === true\)/,
 		"The background should enforce the scoped authenticated-PDF authorization",
 	);
 	assert.match(
@@ -4203,6 +4339,49 @@ async function assertFuzzyMatchingWorksOutsideLatinScript() {
 	assert.equal(afterEmoji.matchedText, "for readers: the café’s naïve résumé policy", "a match after an emoji covers exactly its own words");
 	dom.window.close();
 	console.log("Fuzzy matching outside Latin script and positions after an emoji passed");
+}
+
+// The browser lays out the whole page again after each write of a style sheet,
+// and every mark, found or not, used to write Onhand's again.
+async function assertMarksWriteTheirStyleSheetOnlyWhereItIsNotWhole() {
+	const words = ["one", "two", "three", "four", "five", "six", "seven", "eight"];
+	const { dom, toolkit } = await createToolkit(`<!doctype html><html><head></head><body>${words.map((word) => `<p>This is passage ${word} of the page.</p>`).join("")}</body></html>`);
+	const { document, HTMLStyleElement, Node } = dom.window;
+	const { get, set } = Object.getOwnPropertyDescriptor(Node.prototype, "textContent");
+	let writes = 0;
+	Object.defineProperty(HTMLStyleElement.prototype, "textContent", { configurable: true, get, set(value) { writes += 1; set.call(this, value); } });
+	const sheet = () => document.getElementById("onhand-browser-annotation-style");
+	const mark = async (toolkitNow = toolkit) => {
+		writes = 0;
+		await toolkitNow.highlightText(`This is passage ${words.shift()} of the page.`);
+		return writes;
+	};
+	assert.equal(await mark(), 1, "the first mark brings the sheet");
+	const whole = { text: sheet().textContent, rules: sheet().sheet.cssRules.length };
+	assert.ok(whole.rules > 20);
+	assert.equal(await mark(), 0, "the next one finds it there");
+	await assert.rejects(() => toolkit.highlightText("Words that the page does not hold."), /No visible text matched/);
+	assert.equal(writes, 0, "and so does a quote that is not on the page");
+
+	// Whatever else happened to the sheet, the next mark puts it right.
+	for (const [what, change] of Object.entries({
+		"taken out of the page": () => sheet().remove(),
+		"emptied": () => set.call(sheet(), ""),
+		"with other text, as from an older version of the extension": () => set.call(sheet(), whole.text.replace(/!important/g, "")),
+		"with its rules taken out one by one, its text still there": () => { while (sheet().sheet.cssRules.length) sheet().sheet.deleteRule(0); },
+		"switched off": () => { sheet().sheet.disabled = true; },
+	})) {
+		change();
+		assert.equal(await mark(), 1, what);
+		assert.deepEqual({ text: sheet().textContent, rules: sheet().sheet.cssRules.length }, whole, what);
+	}
+
+	// The theme is an attribute of each mark, not part of the sheet.
+	const factory = dom.window.eval(`(${await loadPageToolkitFactory()})`);
+	assert.equal(await mark(factory({ theme: "dark" })), 0);
+	assert.deepEqual(Array.from(document.querySelectorAll('[data-onhand-highlight-kind="inline"]'), (element) => element.getAttribute("data-onhand-theme")), Array(8).fill("dark"));
+	dom.window.close();
+	console.log("Marks write their style sheet only where it is not whole passed");
 }
 
 async function createToolkit(html, toolkitOptions = {}) {
@@ -7898,26 +8077,44 @@ async function assertViewerWaitsForASlowSite() {
 	assert.ok(limit >= 30000, "a tab may take its time to hand over a PDF its site builds on request");
 	assert.match(background, /return await readDebuggerStream\(send, resource\.stream\);[\s\S]{0,120}\}, ONHAND_AUTHENTICATED_PDF_LOAD_TIMEOUT_MS \+ 30000\);/, "and the debugger task that carries it is given as long");
 	assert.match(background, /\}, ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS \+ TAB_COMMAND_TIMEOUT_MS, \{ allowStuckPendingTab: !pdfOpenConcernsPendingTab\(tab, targetArgs\) \}\);/, "the open command outlasts the wait");
-	assert.equal((background.match(/if \(status\?\.fetchingFromSite\) deadline = Math\.max\(deadline, startedAt \+ ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS\);/g) || []).length, 5, "every status route extends the wait");
+	assert.equal((background.match(/deadline = onhandPdfViewerDeadline\(deadline, startedAt, timeoutMs, status, pdfWait\?\.spentMs\);/g) || []).length, 5, "every status route extends the wait");
 
-	const declaration = await loadBackgroundFunction("waitForOnhandPdfViewerReady");
-	const build = (statuses) => {
+	const constants = Object.fromEntries([
+		"ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS", "ONHAND_PDF_VIEWER_QUIET_DOWNLOAD_MS", "ONHAND_PDF_DOWNLOADS_WAIT_MS", "ONHAND_PDF_DOWNLOADS_OF_UNKNOWN_SIZE_WAIT_MS",
+		"ONHAND_PDF_DOWNLOAD_LEAST_WAIT_MS", "INLINE_VIEWER_PORT_GRACE_MS", "TAB_COMMAND_TIMEOUT_MS",
+	].map((name) => [name, Number(new RegExp(`const ${name} = (\\d+);`).exec(background)?.[1])]));
+	for (const [name, value] of Object.entries(constants)) assert.ok(value > 0, name);
+	const openTimeout = /const openTimeoutMs = ([\s\S]*?\n\t+\));/.exec(background)?.[1];
+	assert.ok(new Function("args", "clampNumber", ...Object.keys(constants), `return ${openTimeout};`)({}, (value, usual) => usual, ...Object.values(constants)) > 70000 + 10000, "so does the one that opens a PDF in a tab of its own");
+	const declaration = (await Promise.all(["onhandPdfViewerDeadline", "unfinishedPdfDownloadMessage", "waitForOnhandPdfViewerReady", "waitForInlineOnhandPdfViewerReady", "pdfViewerReadyFailure", "countOnhandPdfViewerWait", "safeWaitForInlineOnhandPdfViewerReady", "safeWaitForOnhandPdfViewerReady"].map(loadBackgroundFunction))).join("\n");
+	// `statuses` says what the viewer answers, by the time since the wait began.
+	const buildFor = (over) => (statuses) => {
 		let now = 0;
+		let startedAt = 0;
 		let polls = 0;
-		const wait = new Function(
-			"readOnhandPdfViewerTabStatus",
-			"delay",
-			"Date",
-			"ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS",
-			`${declaration}\nreturn waitForOnhandPdfViewerReady;`,
-		)(
-			async () => { const status = statuses(now, polls); polls += 1; if (status instanceof Error) throw status; return status; },
-			async () => { now += 1000; },
-			{ now: () => now },
-			70000,
-		);
-		return { wait, elapsed: () => now };
+		const read = async () => { const status = statuses(now - startedAt, polls); polls += 1; if (status instanceof Error) throw status; return status; };
+		const deps = {
+			...constants,
+			ONHAND_PDF_VIEWER_FETCHING_FROM_SITE_ATTRIBUTE: "x",
+			readOnhandPdfViewerTabStatus: read,
+			callOnhandPdfViewerFrameViaRuntimePort: read,
+			callOnhandPdfViewerFrameViaBridge: read,
+			evaluateInOnhandPdfViewerFrameViaScripting: read,
+			evaluateInMatchingFrame: read,
+			delay: async () => { now += 1000; },
+			Date: { now: () => now },
+		};
+		const waits = new Function(...Object.keys(deps), `${declaration}\nreturn { wait: ${over ? "waitForInlineOnhandPdfViewerReady" : "waitForOnhandPdfViewerReady"}, safeWait: ${over ? "safeWaitForInlineOnhandPdfViewerReady" : "safeWaitForOnhandPdfViewerReady"} };`)(...Object.values(deps));
+		// How long one wait of an answer takes, and whether it ended with the PDF.
+		const next = async (answered, pdfWait) => {
+			startedAt = now;
+			statuses = answered;
+			const result = await waits.safeWait(7, 15000, "https://papers.example.edu/slow.pdf", pdfWait);
+			return [(now - startedAt) / 1000, result.ok];
+		};
+		return { ...waits, next, elapsed: () => now };
 	};
+	const build = buildFor(false);
 	// The file arrives after 20 s: longer than the 15 s the wait starts with.
 	const slow = build((now) => (now < 20000 ? { ready: false, fetchingFromSite: true } : { ready: true, pageCountText: "/ 3" }));
 	assert.equal((await slow.wait(7, 15000, "https://grades.example.edu/s/1.pdf")).ok, true, "a viewer that says the file is still coming is waited for");
@@ -7931,6 +8128,62 @@ async function assertViewerWaitsForASlowSite() {
 	const failed = build((now) => (now < 12000 ? { ready: false, fetchingFromSite: true } : { ready: false, error: "Timed out loading the PDF through its authenticated browser tab." }));
 	await assert.rejects(() => failed.wait(7, 15000, "https://grades.example.edu/s/1.pdf"), /failed to load the PDF: Timed out loading/);
 	assert.equal(failed.elapsed(), 12000, "a failure is still reported at once");
+
+	// A PDF whose bytes keep coming, `perSecond` of 80, until `stops`. It has
+	// been arriving for `since` when the wait begins.
+	const arriving = (perSecond, { stops = Infinity, sized = true, since = 0 } = {}) => (waited) => {
+		const now = waited + since;
+		const at = Math.min(now, stops);
+		const loaded = (at / 1000) * perSecond;
+		if (loaded >= 80) return { ready: true };
+		return { ready: false, download: loaded ? { progress: `${loaded.toFixed(1)} of 80.0 MB`, runningMs: now, quietMs: now - at, restMs: sized ? Math.round((at * (80 - loaded)) / loaded) : null } : null };
+	};
+	const pdf = "https://papers.example.edu/slow.pdf";
+	// Onhand's viewer in a tab of its own, and laid over the PDF's own tab.
+	for (const build of [buildFor(false), buildFor(true)]) {
+		const steady = build(arriving(3));
+		assert.equal((await steady.wait(7, 15000, pdf)).ok, true, "a PDF that is still arriving is waited for");
+		assert.equal(steady.elapsed(), 27000);
+		const stalled = build(arriving(3, { stops: 9000 }));
+		await assert.rejects(() => stalled.wait(7, 15000, pdf), /^Error: The PDF has not finished downloading \(27\.0 of 80\.0 MB so far, and nothing more for 9 seconds\)\.$/, "and what is told is that it has not arrived, not that it failed");
+		assert.equal(stalled.elapsed(), 19000, "a download that stops is waited for 10 s more");
+		const early = build(arriving(3, { stops: 2000 }));
+		await assert.rejects(() => early.wait(7, 15000, pdf), /has not finished downloading/);
+		assert.equal(early.elapsed(), 15000, "one that stops early gets the usual wait and no more");
+		const tooSlow = build(arriving(1));
+		await assert.rejects(() => tooSlow.wait(7, 15000, pdf), /has not finished downloading \(14\.0 of 80\.0 MB so far\)/);
+		assert.equal(tooSlow.elapsed(), 15000, "nobody is kept waiting for one that can't be here within 70 s");
+		const endless = build(arriving(1, { sized: false }));
+		await assert.rejects(() => endless.wait(7, 15000, pdf), /has not finished downloading/);
+		assert.equal(endless.elapsed(), 30000, "a PDF of unknown size may never be done: 30 s");
+		const silent = build((now) => ({ ready: false, download: { progress: "", runningMs: now, quietMs: now, restMs: null } }));
+		await assert.rejects(() => silent.wait(7, 15000, pdf), /^Error: The PDF has not finished downloading \(nothing of it has arrived yet\)\.$/);
+		assert.equal(silent.elapsed(), 15000, "a PDF of which nothing comes gets the usual wait");
+		const throughTheTab = () => ({ ready: false, fetchingFromSite: true });
+		await assert.rejects(() => build(throughTheTab).wait(7, 15000, pdf), /^Error: The PDF has not finished downloading \(its site is slow to send it\)\.$/);
+
+		// One answer, several PDFs: what it waits for those that don't come adds up.
+		const unknown = arriving(1, { sized: false });
+		const quick = (now) => (now < 9000 ? arriving(3, { sized: false })(now) : { ready: true });
+		let answer = build(quick), pdfWait = { spentMs: 0 };
+		for (let time = 0; time < 5; time += 1) assert.deepEqual(await answer.next(quick, pdfWait), [9, true]);
+		assert.equal(pdfWait.spentMs, 0, "PDFs that open in the usual time cost nothing");
+		assert.deepEqual(await answer.next(unknown, pdfWait), [30, false]);
+		assert.deepEqual(await answer.next(unknown, pdfWait), [5, false], "the 30 s for unknown sizes are used up");
+		assert.deepEqual(await answer.next(arriving(3), pdfWait), [27, true], "one of known size can still be here in time");
+		assert.deepEqual(await answer.next(arriving(3), pdfWait), [8, false], "70 s in all");
+		assert.deepEqual(await answer.next(arriving(3), pdfWait), [5, false], "and after that a moment each");
+		assert.deepEqual(await answer.next(arriving(6), pdfWait), [14, true], "but a PDF that the usual wait is enough for still gets it");
+		assert.deepEqual(await answer.next(throughTheTab, { spentMs: 40000 }), [30, false], "a PDF that comes through its tab counts as well");
+		assert.deepEqual(await answer.next(throughTheTab, pdfWait), [15, false]);
+		assert.deepEqual(await answer.next(unknown, { spentMs: 0 }), [30, false], "the next answer starts anew");
+		assert.deepEqual([await answer.next(unknown), await answer.next(unknown)], [[30, false], [30, false]], "opened outside an answer, nothing is counted");
+		const stop = new AbortController();
+		assert.deepEqual(await answer.next((now) => { if (now >= 9000) stop.abort(); return unknown(now); }, { spentMs: 0, signal: stop.signal }), [10, false], "a stopped answer waits no longer, so the next question on that tab does not either");
+		assert.deepEqual(await answer.next(arriving(1, { sized: false, since: 11000 }), { spentMs: 0 }), [19, false], "asked again 11 s into the download, one of unknown size gets the rest of its 30 s, not another 30");
+		assert.deepEqual(await answer.next(arriving(1, { sized: false, since: 60000 }), { spentMs: 0 }), [5, false], "and once they are over a moment");
+		assert.deepEqual(await answer.next(arriving(1.5, { since: 11000 }), { spentMs: 0 }), [43, true], "one of known size is waited for while it can be here in time");
+	}
 
 	const viewer = await readFile(new URL("../packages/browser-extension/src/pdf-viewer.ts", import.meta.url), "utf8");
 	assert.match(viewer, /document\.body\?\.setAttribute\(PDF_FETCHING_FROM_SITE_ATTRIBUTE, "true"\);[\s\S]{0,400}type: "pdf-viewer:load-authorized-source"[\s\S]{0,200}finally \{[\s\S]{0,120}document\.body\?\.removeAttribute\(PDF_FETCHING_FROM_SITE_ATTRIBUTE\);/, "the viewer says so while the tab fetches the file, and stops saying so after");
@@ -7952,9 +8205,9 @@ async function assertPagesStillArrivingCanBeRead() {
 	};
 	const patienceMs = constant("PAGE_ARRIVAL_PATIENCE_MS");
 	const restWaitMs = constant("PAGE_REST_WAIT_MS");
-	const names = ["PAGE_ARRIVAL_PATIENCE_MS", "PAGE_ARRIVAL_POLL_MS", "PAGE_REST_WAIT_MS", "PAGE_TOOLKIT_ANNOTATION_TIMEOUT_MS", "TAB_COMMAND_TIMEOUT_MS"];
+	const names = ["PAGE_ARRIVAL_PATIENCE_MS", "PAGE_ARRIVAL_POLL_MS", "PAGE_REST_WAIT_MS", "PAGE_GROWTH_MAX_AGE_MS", "SCRIPT_EXECUTION_TIMEOUT_MS", "PAGE_TOOLKIT_ANNOTATION_TIMEOUT_MS", "TAB_COMMAND_TIMEOUT_MS"];
 	const declarations = await Promise.all(
-		["delay", "readArrivalInPage", "pageArrival", "pageArrived", "injectionTiming", "findInjectionTiming", "waitForRestOfPage", "executeScriptInTab", "executeScriptInTabMainWorld", "executeScriptInFramesWithFallback", "injectPageToolkitFactoryFile", "ensurePageToolkitFactoryFileInFrames"].map(loadBackgroundFunction),
+		["delay", "readArrivalInPage", "pageArrival", "pageArrived", "injectionTiming", "findInjectionTiming", "waitForRestOfPage", "readWhilePageGrows", "executeScriptInTab", "executeScriptInTabMainWorld", "executeScriptInFramesWithFallback", "injectPageToolkitFactoryFile", "ensurePageToolkitFactoryFileInFrames"].map(loadBackgroundFunction),
 	);
 	const sentence = "Tide pools are small bodies of seawater left behind on rocky shores when the tide goes out. ";
 	const article = `<p>${sentence.repeat(4)}</p>`;
@@ -7965,7 +8218,7 @@ async function assertPagesStillArrivingCanBeRead() {
 		const document = window.document;
 		const startedAt = performance.now() - age;
 		const tab = { status };
-		const page = { arrived: false, left: false, readyState, waiting: [], document };
+		const page = { arrived: false, left: false, readyState, waiting: [], document, answers: Infinity };
 		Object.defineProperty(document, "readyState", { get: () => page.readyState });
 		const pageClock = {
 			now: () => performance.now() - startedAt + 300,
@@ -7993,8 +8246,8 @@ async function assertPagesStillArrivingCanBeRead() {
 				executeScript: async (injection) => {
 					if (refused) throw new Error("Cannot access contents of url");
 					const probe = injection.func?.name === "readArrivalInPage";
-					if (probe) seen.probes += 1;
-					else if (injection.func?.name !== "func") seen.scripts.push(injection.injectImmediately === true ? "at once" : "held back");
+					if (probe && ++seen.probes > page.answers) await new Promise(() => {});
+					else if (!probe && injection.func?.name !== "func") seen.scripts.push(injection.injectImmediately === true ? "at once" : "held back");
 					if (!injection.injectImmediately && !page.arrived) {
 						seen.held += 1;
 						// An error in the end: a test left waiting for good would pass unseen.
@@ -8010,7 +8263,7 @@ async function assertPagesStillArrivingCanBeRead() {
 		};
 		const api = new Function(
 			"chrome", "performance", "document", "NodeFilter", "isRestrictedScriptingError", "getInjectableFrameIds",
-			`${names.map((name) => `const ${name} = ${constant(name)};`).join("\n")}\nconst arrivedTabs = new Set();\nconst injectionTimings = new Map();\n${declarations.join("\n")}\nreturn { arrivedTabs, injectionTiming, waitForRestOfPage, readArrivalInPage, executeScriptInTab, executeScriptInTabMainWorld, executeScriptInFramesWithFallback, injectPageToolkitFactoryFile, ensurePageToolkitFactoryFileInFrames };`,
+			`${names.map((name) => `const ${name} = ${constant(name)};`).join("\n")}\nconst arrivedTabs = new Set();\nconst injectionTimings = new Map();\n${declarations.join("\n")}\nreturn { arrivedTabs, injectionTiming, waitForRestOfPage, readWhilePageGrows, readArrivalInPage, executeScriptInTab, executeScriptInTabMainWorld, executeScriptInFramesWithFallback, injectPageToolkitFactoryFile, ensurePageToolkitFactoryFileInFrames };`,
 		)(chrome, pageClock, document, window.NodeFilter, () => false, async () => [0]);
 		return { ...api, page, tab, seen };
 	};
@@ -8085,6 +8338,74 @@ async function assertPagesStillArrivingCanBeRead() {
 	assert.deepEqual(await took(() => makeTab({ age: 5000, status: "complete" }).waitForRestOfPage(7)), { value: false, ms: 0 }, "nothing more comes over a broken connection");
 	assert.match(background, /await place\(\)\.catch\(async \(error\) => \{\s*if \(!\/No visible text matched\/i[^\n]*!\(await waitForRestOfPage\(tab\.id, args\.exactOnly\)\)\) throw error;\s*return await place\(\);/);
 
+	// Its first part is not answered from while more of it comes.
+	const maxAgeMs = constant("PAGE_GROWTH_MAX_AGE_MS");
+	const pollMs = constant("PAGE_ARRIVAL_POLL_MS");
+	const readGrowing = async ({ growsUntil = Infinity, enoughChars = Infinity, truncated = false, onRead, ...shape }) => {
+		const growing = makeTab(shape);
+		const { document } = growing.page;
+		const growth = setInterval(() => {
+			if (performance.now() - openedAt >= Math.min(growsUntil, shape.finishesAt ?? Infinity)) clearInterval(growth);
+			else document.body.insertAdjacentHTML("beforeend", article);
+		}, 100);
+		const openedAt = performance.now() - shape.age;
+		let reads = 0;
+		shape.during?.(growing);
+		const result = await took(() =>
+			growing.readWhilePageGrows(7, enoughChars, async () => {
+				reads += 1;
+				const text = await growing.executeScriptInTab(7, () => document.body.textContent);
+				const content = { url: "https://example.test/a", root: "main", text, truncated, ...(growing.page.arrived ? {} : { unfinished: true }) };
+				return { content: { ...content, ...onRead?.(reads, growing, text) } };
+			}),
+		);
+		clearInterval(growth);
+		return { ms: result.ms, reads, unfinished: result.value.content.unfinished === true, text: result.value.content.text, whole: result.value.content.text === document.body.textContent, probes: growing.seen.probes };
+	};
+	const { text: wholeText, ...growingRead } = await readGrowing({ age: 2500, finishesAt: 4300 });
+	assert.deepEqual(growingRead, { ms: 1800, reads: 5, unfinished: false, whole: true, probes: 9 }, "read whole as soon as it has come");
+	// A list of links before <main>: once the article has begun, only that is read.
+	const menu = "x".repeat(3 * article.length);
+	const menuFirst = await readGrowing({ age: 2500, finishesAt: 4300, onRead: (reads, _, text) => (reads < 3 ? { root: "html", text: menu + text } : {}) });
+	assert.deepEqual([menuFirst.ms, menuFirst.unfinished, menuFirst.text], [1800, false, wholeText], "a read of less of the page is not a page that has stopped growing");
+	const oneArticle = sentence.repeat(4);
+	const otherPage = { url: "https://example.test/b", text: "Another page. ".repeat(200) };
+	const long = await readGrowing({ age: 2500, finishesAt: 12000 });
+	assert.deepEqual([long.ms, long.unfinished], [maxAgeMs - 2500, true], "and not waited for longer than this");
+	for (const [why, ms, shape] of [
+		["what does not grow is looked at once", pollMs, { age: 2500, growsUntil: 0 }],
+		["what stops growing is not waited for", 3 * pollMs, { age: 2500, growsUntil: 3500 }],
+		["an old page that never ends", 0, { age: maxAgeMs }],
+		["a connection that broke off", 0, { age: 2500, status: "complete" }],
+		["a read that holds all it may", 0, { age: 2500, truncated: true }],
+		["and one that holds all the model is given", pollMs, { age: 2500, enoughChars: 4 * article.length }],
+		["a page that no longer answers", constant("SCRIPT_EXECUTION_TIMEOUT_MS"), { age: 2500, during: (growing) => (growing.page.answers = 1) }],
+		["a page whose reading area goes back and forth", maxAgeMs - 2500, { age: 2500, growsUntil: 0, onRead: (reads) => ({ root: `part-${reads % 2}` }) }],
+		["a page with a passage selected", 0, { age: 2500, during: ({ page }) => page.document.getSelection().selectAllChildren(page.document.body.firstChild) }],
+		["the reader has gone to another page", 700, { age: 2500, during: (growing) => setTimeout(growing.page.leave, 700) }],
+	]) {
+		const read = await readGrowing(shape);
+		assert.deepEqual([read.ms, read.unfinished], [ms, true], why);
+	}
+	// What was read stays when the next read fails, and when another page has
+	// come into the tab between two reads, loading or finished.
+	for (const [why, onRead] of [
+		["a read that fails", (reads) => { if (reads > 1) throw new Error("Cannot access contents of the page"); }],
+		["another page that is still coming", (reads, { tab }) => (reads > 1 ? otherPage : void (tab.url = otherPage.url))],
+		["another page that has finished", (reads, { tab }) => (reads > 1 ? { ...otherPage, unfinished: undefined } : void (tab.url = otherPage.url))],
+	]) {
+		const read = await readGrowing({ age: 2500, onRead });
+		assert.deepEqual([read.ms, read.reads, read.unfinished, read.text], [pollMs, 2, true, oneArticle], why);
+	}
+	const frameText = await readGrowing({ age: 2500, growsUntil: 0, onRead: (reads, { tab }) => (reads > 1 ? { url: "https://frame.test/", text: otherPage.text } : void (tab.url = "https://example.test/a")) });
+	assert.equal(frameText.text, otherPage.text, "the text of a frame in the same page is taken");
+	const lateFrame = await readGrowing({ age: 40, growsUntil: 0, during: (growing) => growing.page.finish(), onRead: (reads) => ({ root: `part-${reads % 2}`, unfinished: reads < 20 || undefined }) });
+	assert.deepEqual([lateFrame.ms, lateFrame.reads], [0, 2], "a finished page is not read over and over for a frame of it that has not");
+	const { text: _finishedText, ...finished } = await readGrowing({ age: 40, growsUntil: 0, during: (growing) => growing.page.finish() });
+	assert.deepEqual(finished, { ms: 0, reads: 1, unfinished: false, whole: true, probes: 1 }, "a finished page is read as before");
+	assert.match(background, /case "extract_content": \{\s*const tab = await resolveReadTargetTab\(args\);\s*return await readWhilePageGrows\(tab\.id, args\.maxChars \|\| PAGE_READ_MODEL_CHARS, \(\) => withTabCommand\(tab\.id, /);
+	assert.ok((await readSourceFile("packages/browser-extension/src/browser-runtime.ts")).includes(`const READABLE_EXCERPT_MODEL_CHARS = ${constant("PAGE_READ_MODEL_CHARS")};`), "what the model is given of a read, on both sides");
+
 	// What such a page lacks may only be late, so nothing is called gone there.
 	assert.match(background, /if \(await pageArrival\(tab\.id\)\) return unknown;[^;]*const top = await runPageToolkitMethod\(tab\.id, "checkStillShown"/);
 
@@ -8131,6 +8452,7 @@ async function main() {
 	await assertPdfCommandsAskTheConnectedViewerFirst();
 	await assertSelectionInTheConnectedViewerIsFinal();
 	await assertFrameContextsAreNotWaitedForOnceReported();
+	await assertPdfPermissionLastsAsLongAsTheDownload();
 	await assertProtectedPdfLoadsWhenDebuggerIsRefused();
 	await assertPageStepsRunWithoutTheDebugger();
 	await assertDownloadLinksOpenInOnhandViewer();
@@ -8180,6 +8502,7 @@ async function main() {
 	await assertExtractContentUsesDebuggerFrameReadableFallback();
 	await assertTextbookHighlightPrefersBodyFrameOverSearchUi();
 	await assertGoogleDocsHighlightUsesPdfViewerHandoff();
+	await runGoogleDocsMarkRegressions();
 	await assertGoogleDocsSelectionUsesTextEventClipboardFallback();
 
 	await assertHighlight({
@@ -8281,6 +8604,7 @@ async function main() {
 	await assertLooseTextOutsideProseContainersHighlights();
 	await assertStrayEditableCaptionsHighlightByBlock();
 	await assertFuzzyMatchingWorksOutsideLatinScript();
+	await assertMarksWriteTheirStyleSheetOnlyWhereItIsNotWhole();
 	await assertChangedPageSaysWhatItStillHolds();
 	await assertNotesShowTheirTitle();
 	await assertNoteTextCannotBendNoteMarkup();

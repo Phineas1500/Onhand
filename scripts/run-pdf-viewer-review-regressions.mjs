@@ -8,6 +8,7 @@ import { JSDOM } from "jsdom";
 
 const source = await readFile(new URL("../packages/browser-extension/src/pdf-viewer.ts", import.meta.url), "utf8");
 const { code } = await transform(source, { loader: "ts", target: "es2022" });
+const viewerPage = await readFile(new URL("../packages/browser-extension/pdf-viewer.html", import.meta.url), "utf8");
 
 function declaration(name, sourceCode = code) {
 	const match = [...sourceCode.matchAll(/^[ \t]*(?:async )?function ([\w$]+)\(/gm)].find((entry) => entry[1] === name);
@@ -82,6 +83,180 @@ function assertPagesInViewAreNamedWithoutTheirText() {
 	assert.deepEqual(visible.pagesInView, [2, 3, 4], "a page without text and one left out of it are in view");
 }
 
+// After a zoom out the images from before can fill the budget. Only the two pages
+// nearest the middle were drawn whatever the budget said, so the others in view
+// stayed blank, and nothing drew them until the reader scrolled.
+async function assertPagesInViewAreDrawnWhenTheBudgetIsSpent() {
+	const { window } = new JSDOM(`<body>${Array.from({ length: 40 }, (_, index) => `<section class="page" data-page-number="${index + 1}" data-onhand-pdf-pending="true"></section>`).join("")}</body>`);
+	const { document } = window;
+	window.innerHeight = 900;
+	// Nine pages of 100 px in view, 16 to 24 to begin with.
+	let firstInView = 16;
+	const pages = [...document.querySelectorAll(".page")];
+	pages.forEach((page, index) => { page.getBoundingClientRect = () => ({ width: 80, height: 100, top: (index + 1 - firstInView) * 100, bottom: (index + 2 - firstInView) * 100 }); });
+	const pageAt = (pageNumber) => pages[pageNumber - 1];
+	const timers = new Map();
+	let lastTimer = 0;
+	let whileDrawing = () => {};
+	const sharpened = [];
+	const pageRenderedAt = new Map();
+	const draw = (pageNumber, side) => {
+		pageAt(pageNumber).innerHTML = '<div class="canvasWrapper"><canvas></canvas></div>';
+		const canvas = pageAt(pageNumber).querySelector("canvas");
+		canvas.width = canvas.height = side;
+		pageAt(pageNumber).removeAttribute("data-onhand-pdf-pending");
+		pageRenderedAt.set(pageNumber, Date.now());
+	};
+	const constants = Object.fromEntries(["PAGE_IMAGE_BUDGET_BYTES", "PAGE_IMAGE_MAX_PAGES", "PAGE_IMAGE_MIN_PAGES", "PAGE_IMAGE_RELEASE_GRACE_MS", "BACKGROUND_FILL_DELAY_MS", "VIEWPORT_RENDER_DELAY_MS"].map((name) => [name, constant(name)]));
+	const names = [
+		"getPdfPages", "getPageNumber", "isPendingPage", "visibleEnough", "findViewportPage", "pagesOrderedFromViewport", "pagesNearViewport", "renderSharpPagesNearViewport",
+		"currentReadingPageNumber", "renderedPageImages", "pageImagesExceedBudget", "canReleasePageImage", "releasePageImage", "trimPageImages", "backgroundFillHasRoomFor",
+		"backgroundFillRunning", "nextPendingPageNumber", "countPendingPages", "waitForToolkitIdle", "renderRemainingPages", "scheduleBackgroundFill",
+	];
+	const viewerWith = (more = {}) => loadFunctions(names, {
+		// The limit is a variable once a hidden tab keeps fewer images.
+		...constants, pageImageLimit: constants.PAGE_IMAGE_MAX_PAGES, document, HTMLElement: window.HTMLElement, pageRenderedAt, pageRenderPromises: new Map(), pageInput: { value: "20" }, statusElement: {}, setStatus() {},
+		window: { innerHeight: 900, scrollY: 0, setTimeout(run, delay) { if (delay === 40) return setTimeout(run, 0); timers.set(++lastTimer, { run, delay }); return lastTimer; }, clearTimeout: (id) => timers.delete(id) },
+		renderSequence: 1, zoomRevision: 1, backgroundFillSequence: null, backgroundFillTimer: null, filledPages: new Set(), activeToolkitCommands: 0, lastToolkitCommandAt: 0, TOOLKIT_QUIET_MS: 400,
+		pdfDocument: { numPages: 40, getPage: async () => ({ cleanup() {} }) }, pageNeedsSharperRender: () => false, hasTransientZoom: () => false, scheduleViewportRender() {}, fillPendingPageText: async () => {},
+		async ensurePageRendered(pageNumber, sequence, options = {}) {
+			if (options.sharpen) sharpened.push(pageNumber);
+			if (!pageAt(pageNumber).querySelector("canvas")) draw(pageNumber, 370);
+			whileDrawing(pageNumber);
+		},
+		...more,
+	});
+	const drawn = () => pages.map((page, index) => (page.querySelector("canvas") ? index + 1 : 0)).filter(Boolean);
+	const megabytes = () => Math.round([...document.querySelectorAll("canvas")].reduce((sum, canvas) => sum + canvas.width * canvas.height * 4, 0) / 2 ** 20);
+	// At 300% these six filled the budget. All of them were drawn just now.
+	const zoomOut = () => {
+		for (const page of pages) { page.replaceChildren(); page.setAttribute("data-onhand-pdf-pending", "true"); }
+		for (const pageNumber of [4, 5, 19, 20, 21, 22]) draw(pageNumber, 4160);
+		sharpened.length = 0;
+		timers.clear();
+	};
+	const inView = [16, 17, 18, 19, 20, 21, 22, 23, 24];
+
+	zoomOut();
+	assert.equal(megabytes(), 396);
+	await viewerWith().renderSharpPagesNearViewport(1, 1);
+	assert.deepEqual(drawn().filter((pageNumber) => inView.includes(pageNumber)), inView, "every page in view has its image");
+	assert.equal(sharpened.length, 2, "only the two nearest are made sharper");
+	assert.equal(drawn().includes(4), false, "the image farthest away gives up its place, although it was just drawn");
+	assert.ok(megabytes() < constants.PAGE_IMAGE_BUDGET_BYTES / 2 ** 20, `the images fit the budget again (${megabytes()} MB)`);
+	assert.deepEqual([...timers.values()].map((timer) => timer.delay), [constants.BACKGROUND_FILL_DELAY_MS], "and the pages around may be drawn in it");
+
+	zoomOut();
+	await viewerWith({ activeToolkitCommands: 1 }).renderSharpPagesNearViewport(1, 1);
+	assert.deepEqual(drawn(), [4, 5, ...inView], "a page drawn for a command that still runs keeps its image");
+
+	// A pass that finds no page blank takes no image away, and none is taken from a
+	// page that is being drawn.
+	zoomOut();
+	for (const pageNumber of inView) if (!drawn().includes(pageNumber)) draw(pageNumber, 370);
+	await viewerWith().renderSharpPagesNearViewport(1, 1);
+	assert.deepEqual(drawn(), [4, 5, ...inView], "images that were just drawn go only for a page that was blank in view");
+	zoomOut();
+	await viewerWith({ pageRenderPromises: new Map([[4, null]]) }).renderSharpPagesNearViewport(1, 1);
+	assert.deepEqual(drawn(), [4, ...inView], "a page that is being drawn is passed over, and the next one goes");
+
+	// The reader zooms again before the pass of the last zoom has run.
+	zoomOut();
+	await viewerWith({ zoomRevision: 2 }).renderSharpPagesNearViewport(1, 1);
+	assert.deepEqual([drawn().length, sharpened.length], [6, 0], "the pass of an older zoom draws nothing");
+
+	// The reader scrolls on while the pages are drawn.
+	zoomOut();
+	whileDrawing = () => { firstInView = 30; };
+	await viewerWith().renderSharpPagesNearViewport(1, 1);
+	assert.ok(drawn().length < 8, "pages that are no longer in view are left to the next pass");
+	firstInView = 16;
+	whileDrawing = () => {};
+
+	// The pages around wait for the places of images that were just drawn, and get
+	// them without a scroll.
+	zoomOut();
+	const viewer = viewerWith();
+	await viewer.renderRemainingPages(1, { quiet: true });
+	assert.deepEqual([...timers.values()].map((timer) => timer.delay), [constants.PAGE_IMAGE_RELEASE_GRACE_MS], "the fill comes back when they may go");
+	assert.equal(drawn().length, 6);
+	for (const pageNumber of [4, 5, 19, 20, 21, 22]) pageRenderedAt.set(pageNumber, 0);
+	const [[id, retry]] = timers;
+	timers.delete(id);
+	retry.run();
+	await new Promise((resolve) => setTimeout(resolve, 50));
+	assert.equal(drawn().length, 40, "one large image has gone, and every other page fits in its place");
+
+	// A scroll during the fill has set its own, earlier time.
+	zoomOut();
+	await viewerWith({ backgroundFillTimer: 7 }).renderRemainingPages(1, { quiet: true });
+	assert.equal(timers.size, 0, "the fill leaves a time that is already set alone");
+
+	// Marks keep their pages' images for good: nothing to come back for.
+	zoomOut();
+	for (const pageNumber of [4, 5]) pageAt(pageNumber).insertAdjacentHTML("beforeend", '<i data-onhand-annotation-id="a"></i>');
+	await viewerWith().renderRemainingPages(1, { quiet: true });
+	assert.equal(timers.size, 0, "no timer runs for a place that will not come free");
+	assert.match(code, /addEventListener\("resize", scheduleViewportRender/, "a larger window draws the pages it brings into view");
+	window.close();
+}
+
+// Pages of different sizes can push each other's images out for ever: a large
+// sheet takes the places of small pages, which take them back three seconds later.
+async function assertDrawingEndsWithPagesOfDifferentSizes() {
+	const { window } = new JSDOM(`<body>${Array.from({ length: 40 }, (_, index) => `<section class="page" data-page-number="${index + 1}" data-onhand-pdf-pending="true"></section>`).join("")}</body>`);
+	const { document } = window;
+	const pages = [...document.querySelectorAll(".page")];
+	let readingPage = 1;
+	pages.forEach((page, index) => { page.getBoundingClientRect = () => ({ width: 80, height: 100, top: (index + 1 - readingPage) * 1000, bottom: (index + 1 - readingPage) * 1000 + 900 }); });
+	const timers = new Map();
+	let lastTimer = 0;
+	let now = 1e6;
+	let draws = 0;
+	const pageRenderedAt = new Map();
+	const viewer = loadFunctions([
+		"getPdfPages", "getPageNumber", "isPendingPage", "visibleEnough", "currentReadingPageNumber", "renderedPageImages", "pageImagesExceedBudget", "canReleasePageImage", "releasePageImage",
+		"trimPageImages", "backgroundFillHasRoomFor", "backgroundFillRunning", "nextPendingPageNumber", "countPendingPages", "waitForToolkitIdle", "renderRemainingPages", "scheduleBackgroundFill",
+	], {
+		...Object.fromEntries(["PAGE_IMAGE_BUDGET_BYTES", "PAGE_IMAGE_MAX_PAGES", "PAGE_IMAGE_MIN_PAGES", "PAGE_IMAGE_RELEASE_GRACE_MS", "BACKGROUND_FILL_DELAY_MS"].map((name) => [name, constant(name)])),
+		pageImageLimit: constant("PAGE_IMAGE_MAX_PAGES"), document, HTMLElement: window.HTMLElement, Date: { now: () => now }, pageRenderedAt, pageRenderPromises: new Map(), pageInput: { get value() { return String(readingPage); } }, statusElement: {}, setStatus() {},
+		window: { innerHeight: 900, setTimeout(run, delay) { timers.set(++lastTimer, { run, at: now + delay }); return lastTimer; }, clearTimeout: (id) => timers.delete(id) },
+		renderSequence: 1, backgroundFillSequence: null, backgroundFillTimer: null, filledPages: new Set(), activeToolkitCommands: 0, lastToolkitCommandAt: 0, TOOLKIT_QUIET_MS: 400,
+		pdfDocument: { numPages: 40, getPage: async () => ({ cleanup() {} }) }, hasTransientZoom: () => false, scheduleViewportRender() {}, fillPendingPageText: async () => {},
+		// Every ninth page is a sheet of six times the size.
+		async ensurePageRendered(pageNumber) {
+			pages[pageNumber - 1].innerHTML = '<div class="canvasWrapper"><canvas></canvas></div>';
+			const canvas = pages[pageNumber - 1].querySelector("canvas");
+			canvas.width = canvas.height = pageNumber % 9 === 4 ? 5792 : 2284;
+			pages[pageNumber - 1].removeAttribute("data-onhand-pdf-pending");
+			now += drawingTime;
+			draws += 1;
+			assert.ok(draws <= 40, `no page is drawn twice while the reader stays on page ${readingPage}`);
+			pageRenderedAt.set(pageNumber, now);
+		},
+	});
+	// The reader goes to a page and then leaves the PDF alone. On a slow computer
+	// an image is three seconds old before the next few are drawn.
+	let drawingTime = 20;
+	for (const [page, time] of [[1, 20], [2, 20], [10, 20], [16, 20], [35, 20], [1, 20], [10, 1200], [16, 1200]]) {
+		[readingPage, drawingTime] = [page, time];
+		now += 10000;
+		draws = 0;
+		viewer.scheduleBackgroundFill();
+		for (let turn = 0; timers.size && turn < 20; turn += 1) {
+			const [[id, timer]] = timers;
+			timers.delete(id);
+			now = timer.at;
+			timer.run();
+			await new Promise((resolve) => setTimeout(resolve, 0));
+		}
+		assert.equal(timers.size, 0, `drawing should come to rest on page ${page}`);
+		const near = [page - 2, page - 1, page, page + 1, page + 2].filter((pageNumber) => pageNumber > 0);
+		assert.deepEqual(near.filter((pageNumber) => !pages[pageNumber - 1].querySelector("canvas")), [], `the pages around page ${page} have their images`);
+	}
+	window.close();
+}
+
 // Every page of a long PDF used to be drawn and kept: 883 pages held 5.8 GB of
 // page images, and on a slower computer a highlight ran past its time limit
 // behind that work and behind a walk of every page's text. The viewer now
@@ -95,6 +270,7 @@ async function assertLongPdfsKeepOnlyNearbyPageImages() {
 	const pageInput = { value: "1" };
 	const pageRenderedAt = new Map();
 	const pageRenderPromises = new Map();
+	const filledPages = new Set();
 	const cleaned = [];
 	const statuses = [];
 	const visiblePages = new Set();
@@ -107,7 +283,7 @@ async function assertLongPdfsKeepOnlyNearbyPageImages() {
 		document, window: dom.window, HTMLElement: dom.window.HTMLElement,
 		pageInput, pageRenderedAt, pageRenderPromises,
 		renderSequence: 1, backgroundFillSequence: null, activeToolkitCommands: 0, lastToolkitCommandAt: 0, TOOLKIT_QUIET_MS: 400,
-		findViewportPage: () => null,
+		findViewportPage: () => null, backgroundFillTimer: null, scheduleBackgroundFill() {}, filledPages,
 		visibleEnough: (rect) => Boolean(rect.onScreen),
 		pdfDocument: { numPages: pageCount, async getPage(pageNumber) { return { cleanup() { cleaned.push(pageNumber); } }; } },
 		// A rendered page is a canvas and a ready text layer, as renderPageContent leaves it.
@@ -127,11 +303,13 @@ async function assertLongPdfsKeepOnlyNearbyPageImages() {
 		statusElement: { get textContent() { return statuses.at(-1) || ""; } },
 		scheduleViewportRender() { sharpenPasses += 1; },
 		fillPendingPageText: async () => { warmed += 1; },
+		pageImageLimit: constants.PAGE_IMAGE_MAX_PAGES, hiddenTabReleaseTimer: null, HIDDEN_TAB_RELEASE_DELAY_MS: 40,
+		backgroundFillTimer: null, BACKGROUND_FILL_DELAY_MS: 1, hasTransientZoom: () => false,
 	};
 	const names = [
 		"getPdfPages", "getPageNumber", "isPendingPage", "currentReadingPageNumber", "renderedPageImages", "pageImagesExceedBudget", "canReleasePageImage",
 		"releasePageImage", "trimPageImages", "backgroundFillHasRoomFor", "backgroundFillRunning", "nextPendingPageNumber", "countPendingPages",
-		"waitForToolkitIdle", "renderRemainingPages",
+		"waitForToolkitIdle", "renderRemainingPages", "scheduleBackgroundFill", "limitPageImagesWhileHidden",
 	];
 	const viewer = loadFunctions(names, dependencies);
 	const renderedNumbers = () => viewer.getPdfPages().filter((page) => !viewer.isPendingPage(page)).map((page) => viewer.getPageNumber(page));
@@ -167,6 +345,7 @@ async function assertLongPdfsKeepOnlyNearbyPageImages() {
 	assert.equal(afterJump.includes(1), false, "a far page with nothing on it gives its image back");
 	assert.equal(pageAt(1).querySelector("canvas, .canvasWrapper"), null, "a released page has no image");
 	assert.equal(pageAt(1).querySelector('.textLayer[data-onhand-pdf-text-ready="true"]')?.textContent, "text", "and keeps its text for find-in-page");
+	assert.equal(pageAt(1).querySelector(".textLayer").matches(undrawnTextSelector()), false, "which stays laid out");
 	assert.equal(pageAt(3).contains(mark), true, "the mark is untouched");
 	await new Promise((resolve) => setTimeout(resolve, 0));
 	assert.ok(cleaned.includes(1), "PDF.js is told to drop a released page's fonts and images");
@@ -188,6 +367,35 @@ async function assertLongPdfsKeepOnlyNearbyPageImages() {
 	await viewer.renderRemainingPages(1, { quiet: true });
 	assert.equal(statuses.at(-1), "Zoom 150%", "another status is not the fill's to change");
 
+	// The tab goes behind another one. A PDF left open there held all its page
+	// images for as long as the tab existed.
+	let hidden = false;
+	Object.defineProperty(document, "hidden", { get: () => hidden });
+	const setHidden = (value) => { hidden = value; viewer.limitPageImagesWhileHidden(); };
+	const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+	const beforeHiding = renderedNumbers();
+	renders = 0;
+	for (let turn = 0; turn < 3; turn += 1) {
+		setHidden(true);
+		setHidden(false);
+	}
+	await wait(100);
+	assert.deepEqual([renderedNumbers(), renders], [beforeHiding, 0], "a tab that is back soon has kept every image and draws nothing again");
+	setHidden(true);
+	await wait(100);
+	const around = [88, 89, 90, 91, 92];
+	assert.deepEqual(renderedNumbers(), [3, 5, 7, 9, 11, ...around], "a tab that stays hidden keeps the pages around the reading position, and those that never give their image up");
+	assert.equal(pageAt(60).querySelector(".textLayer")?.textContent, "text", "the others keep their text");
+	assert.equal(renders, 0);
+	pageInput.value = "50";
+	await viewer.renderRemainingPages(1, { quiet: true });
+	assert.ok(renderedNumbers().includes(50) && renderedNumbers().length <= 10, "Onhand going to another page of a hidden PDF does not draw everything around it");
+	pageInput.value = "90";
+	setHidden(false);
+	await wait(100);
+	assert.equal(renderedNumbers().length, constants.PAGE_IMAGE_MAX_PAGES, "the pages are drawn again when the reader is back");
+	assert.ok(around.every((pageNumber) => renderedNumbers().includes(pageNumber)));
+
 	// Large page images (a zoomed or scanned PDF) fill the byte budget first.
 	for (const page of viewer.getPdfPages()) {
 		if (!viewer.isPendingPage(page)) viewer.releasePageImage(page, viewer.getPageNumber(page));
@@ -196,6 +404,7 @@ async function assertLongPdfsKeepOnlyNearbyPageImages() {
 	pageRenderPromises.clear();
 	visiblePages.clear();
 	canvasSide = 4000;
+	filledPages.clear();
 	pageInput.value = "50";
 	await viewer.renderRemainingPages(1, { quiet: true });
 	const largePages = renderedNumbers();
@@ -218,6 +427,107 @@ async function assertLongPdfsKeepOnlyNearbyPageImages() {
 	for (const pageNumber of [...marked, 48, 49, 50, 51, 52]) assert.ok(renderedNumbers().includes(pageNumber), `page ${pageNumber} is kept over the budget`);
 	assert.equal(renderedNumbers().includes(47) || renderedNumbers().includes(53), false, "the unmarked page three away is released");
 	dom.window.close();
+}
+
+// The one rule that leaves the text of undrawn pages without a layout. Firefox
+// lost such pages from a selection, so the rule may not reach it.
+function undrawnTextSelector() {
+	const exceptInFirefox = /@supports not \(-moz-appearance: none\) \{\s*([^{}]+?)\s*\{\s*content-visibility: auto;\s*\}\s*\}/;
+	const [rule, selector] = viewerPage.match(exceptInFirefox) || [];
+	assert.ok(rule, "the text of undrawn pages waits for its layout, but not in Firefox");
+	assert.equal(viewerPage.replace(rule, "").includes("content-visibility"), false, "and no other rule of the page does this");
+	return selector;
+}
+
+function assertOnlyTheTextOfUndrawnPagesWaits() {
+	const { window } = new JSDOM('<section class="page" data-onhand-pdf-pending="true"><div class="textLayer"></div></section>');
+	const text = window.document.querySelector(".textLayer");
+	assert.equal(text.matches(undrawnTextSelector()), true);
+	text.parentElement.removeAttribute("data-onhand-pdf-pending");
+	assert.equal(text.matches(undrawnTextSelector()), false, "the text of a drawn page is laid out");
+	window.close();
+}
+
+// Runs the viewer's own lines that watch the tab, with a clock that the test turns.
+function assertAHiddenTabIsWatchedFromTheStart() {
+	const watchingLines = code.split("\n").filter((line) => /^(?!\s|function ).*\blimitPageImagesWhileHidden\b/.test(line));
+	const openTab = (hidden) => {
+		const { document, Event } = new JSDOM().window;
+		Object.defineProperty(document, "hidden", { get: () => hidden });
+		const timers = new Map();
+		let lastTimer = 0;
+		let fills = 0;
+		const dependencies = {
+			document, scheduleBackgroundFill: () => { fills += 1; },
+			window: { setTimeout(run, delay) { timers.set(++lastTimer, { run, delay }); return lastTimer; }, clearTimeout: (id) => timers.delete(id) },
+			hiddenTabReleaseTimer: null, pageImageLimit: constant("PAGE_IMAGE_MAX_PAGES"),
+			...Object.fromEntries(["PAGE_IMAGE_MAX_PAGES", "PAGE_IMAGE_MIN_PAGES", "HIDDEN_TAB_RELEASE_DELAY_MS"].map((name) => [name, constant(name)])),
+		};
+		const state = new Function(...Object.keys(dependencies), `${declaration("limitPageImagesWhileHidden")}\n${watchingLines.join("\n")}\nreturn () => pageImageLimit;`)(...Object.values(dependencies));
+		return {
+			waits: () => [...timers.values()].map((timer) => timer.delay),
+			limitAndFills: () => [state(), fills],
+			switchTab(value) { hidden = value; document.dispatchEvent(new Event("visibilitychange")); },
+			elapse() { const [[id, timer]] = timers; timers.delete(id); timer.run(); },
+		};
+	};
+
+	const tab = openTab(false);
+	assert.deepEqual(tab.waits(), [], "nothing waits in a tab that is on screen");
+	tab.switchTab(true);
+	assert.deepEqual(tab.waits(), [180000], "a tab that goes behind another one keeps its images for three minutes");
+	tab.switchTab(false);
+	assert.deepEqual([tab.waits(), tab.limitAndFills()], [[], [60, 0]], "and loses none if it is back before that");
+	tab.switchTab(true);
+	tab.elapse();
+	assert.deepEqual(tab.limitAndFills(), [6, 1], "after that it keeps six");
+	tab.switchTab(false);
+	assert.deepEqual(tab.limitAndFills(), [60, 2], "and draws the others again when it is back");
+
+	const openedBehind = openTab(true);
+	assert.deepEqual(openedBehind.waits(), [180000], "a PDF opened in a tab that nobody looks at waits from the start");
+	openedBehind.elapse();
+	assert.deepEqual(openedBehind.limitAndFills(), [6, 1]);
+}
+
+// PDF.js holds on to the decoded pictures and fonts of every page it drew: 330 MB
+// for 40 scanned pages. It is told to let go once drawing has stopped, and never
+// while a page is drawn or read or a command runs.
+async function assertPdfJsLetsGoWhenDrawingStops() {
+	const timers = new Map();
+	let lastTimer = 0;
+	let cleanups = 0;
+	const dependencies = {
+		window: { setTimeout(run, delay) { timers.set(++lastTimer, { run, delay }); return lastTimer; }, clearTimeout: (id) => timers.delete(id) },
+		IDLE_CLEANUP_DELAY_MS: constant("IDLE_CLEANUP_DELAY_MS"),
+		idleCleanupTimer: null, renderSequence: 1, textFillSequence: null,
+		pageRenderPromises: new Map(), pageTextReads: new Map(), pageRenderedAt: new Map(), activeToolkitCommands: 0,
+		getPdfPageByNumber: () => ({ getAttribute: () => "true", removeAttribute() {}, querySelector: () => ({}) }),
+		renderPageContent: async () => {}, pageNeedsSharperRender: () => false,
+		// PDF.js refuses when a page began to draw after it was asked.
+		pdfDocument: { cleanup: async () => { cleanups += 1; throw new Error("Page 1 is currently rendering."); } },
+	};
+	const elapse = async () => {
+		const [[id, timer]] = timers;
+		timers.delete(id);
+		assert.equal(timer.delay, 30000);
+		timer.run();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+	};
+	const names = ["isPendingPage", "ensurePageRendered", "scheduleIdleCleanup"];
+	const viewer = loadFunctions(names, dependencies);
+	await viewer.ensurePageRendered(1);
+	await viewer.ensurePageRendered(2);
+	assert.equal(timers.size, 1, "the time runs from the last page drawn");
+	await elapse();
+	assert.deepEqual([cleanups, timers.size], [1, 0], "then it runs once, and not again until something is drawn");
+
+	for (const busy of [{ pageRenderPromises: new Map([[3, null]]) }, { pageTextReads: new Map([[3, null]]) }, { textFillSequence: 1 }, { activeToolkitCommands: 1 }]) {
+		loadFunctions(names, { ...dependencies, ...busy }).scheduleIdleCleanup();
+		await elapse();
+		assert.deepEqual([cleanups, timers.size], [1, 1], `it is put off while a page is drawn or read, or a tool runs: ${Object.keys(busy)}`);
+		timers.clear();
+	}
 }
 
 // Pages without an image get their text layer, built from one read of the
@@ -626,12 +936,16 @@ async function assertCitationAndHighlightSearchSurvivePageFailures() {
 		"a failed pending page must not hide a matching later page");
 	assert.deepEqual(failedPageNumbers, [2]);
 	let textLayerVerdict = async () => ({ likelyScanned: false });
-	const highlightViewer = loadFunctions(["pdfHighlightText", "findNearPdfTextMatch"], {
+	const highlightViewerWith = (changes) => loadFunctions(["pdfHighlightText", "findNearPdfTextMatch"], {
 		layOutPageText() {},
 		...dependencies, ...viewer, normalizePdfRegionRect: () => null, pdfAnchorPageNumber: () => null,
 		visibleEnough: () => false, window: { innerHeight: 600 },
 		describePdfTextLayer: () => textLayerVerdict(), PDF_SCAN_MISS_NOTE: constant("PDF_SCAN_MISS_NOTE"),
+		...changes,
 	});
+	const highlightViewer = highlightViewerWith({});
+	await assert.rejects(highlightViewerWith({ pdfDocument: null, findPendingPageWithText: async () => null, pdfNotLoadedMessage: () => "not here yet" }).pdfHighlightText("Absent passage"),
+		/^Error: No visible text matched: Absent passage \(not here yet\)$/, "a mark on a PDF that has not arrived says so");
 	await assert.rejects(highlightViewer.pdfHighlightText("Absent passage"), /search is incomplete: could not read pages 2/,
 		"a pending-page miss must preserve the extraction failure instead of claiming a complete no-match");
 	failures.clear();
@@ -1388,7 +1702,305 @@ function assertSelectionStaysNearThePointerInBlankSpace() {
 	assert.deepEqual(placeInBlankSpace([box("E", 0, 80, 0), box("H", 84, 100, 0, true)], 108, 5, "E"), { run: "H", side: "after" });
 }
 
+// A PDF from a server that sends it only whole had 20 s to arrive: 8 MB at
+// 300 KB a second take 27 s and could never be opened. The time now counts
+// from the last bytes.
+async function assertPdfsThatKeepArrivingAreWaitedFor() {
+	const { getDocument } = await import("pdfjs-dist/legacy/build/pdf.mjs");
+	// 100 by 100, with a red square in the middle.
+	const onePagePdf = () => {
+		const draw = "1 0 0 rg 25 25 50 50 re f";
+		const objects = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << >> >>", `<< /Length ${draw.length} >>\nstream\n${draw}\nendstream`];
+		return new TextEncoder().encode(`%PDF-1.4\n${objects.map((object, index) => `${index + 1} 0 obj\n${object}\nendobj\n`).join("")}trailer << /Size 5 /Root 1 0 R >>\n%%EOF\n`);
+	};
+	const names = ["megabytes", "describePdfDownload", "pdfDownloadStatus", "pdfNotLoadedMessage", "getPdfDocumentWithTimeout", "isHttpsUrl", "decodeBase64PdfBytes", "openSavedPdfCopy", "savedPdfCopyOnceLoaded", "downloadPdfOrOpenSavedCopy"];
+	// answer: what background.js says to a message from the viewer.
+	const build = (answer = () => null) => {
+		let now = 0;
+		let timers = [];
+		const newTask = () => {
+			const task = { destroyed: false, onProgress: null, destroy: async () => { task.destroyed = true; } };
+			task.promise = new Promise((resolve, reject) => Object.assign(task, { resolve, reject }));
+			task.promise.catch(() => {});
+			return task;
+		};
+		const task = newTask(), copyTask = newTask();
+		const sent = [];
+		const setTimer = (run, ms, every = 0) => { const timer = { run, at: now + ms, every }; timers.push(timer); return timer; };
+		const clearTimer = (timer) => { if (timer) timer.cleared = true; timers = timers.filter((other) => other !== timer); };
+		const settle = async () => { for (let turn = 0; turn < 20; turn += 1) await Promise.resolve(); };
+		const statusElement = { textContent: "Loading PDF..." };
+		const dom = new JSDOM("<body></body>");
+		const viewer = loadFunctions(names, {
+			window: { setTimeout: setTimer, clearTimeout: clearTimer, setInterval: (run, ms) => setTimer(run, ms, ms), clearInterval: clearTimer },
+			chrome: { runtime: { sendMessage: async (message) => { sent.push([now, message]); return answer(message); } } },
+			Date: { now: () => now },
+			document: dom.window.document,
+			statusElement,
+			setStatus: (text) => { statusElement.textContent = text; },
+			getDocument: (options) => (options.data ? copyTask : task),
+			pdfDownload: null,
+			PDF_LOAD_TIMEOUT_MS: constant("PDF_LOAD_TIMEOUT_MS"),
+			SAVED_PDF_COPY_AFTER_MS: constant("SAVED_PDF_COPY_AFTER_MS"),
+			KEEP_PDF_PERMISSION_EVERY_MS: constant("KEEP_PDF_PERMISSION_EVERY_MS"),
+			PDF_TAB_LOAD_WAIT_MS: constant("PDF_TAB_LOAD_WAIT_MS"),
+			PDF_LOAD_PROGRESS_BYTES: constant("PDF_LOAD_PROGRESS_BYTES"),
+			PDF_LOAD_PATIENCE_MAX_BYTES: constant("PDF_LOAD_PATIENCE_MAX_BYTES"),
+		});
+		const pass = async (ms) => {
+			now += ms;
+			const due = timers.filter((timer) => timer.at <= now);
+			timers = timers.filter((timer) => timer.at > now || timer.every);
+			for (const timer of due) {
+				if (timer.cleared) continue;
+				timer.at = now + timer.every;
+				timer.run();
+				await settle();
+			}
+			await settle();
+		};
+		const start = (options = { url: "https://papers.example/slow.pdf" }) => {
+			const outcome = { done: "" };
+			(options.load || ((load) => viewer.getPdfDocumentWithTimeout(load, 20000)))(options).then((opened) => { outcome.done = "open"; outcome.opened = opened; }, (error) => { outcome.done = error.message; });
+			return outcome;
+		};
+		// `bytes` every second, as PDF.js reports them, until the load ends.
+		const stream = async (outcome, bytes, seconds, total, from = 0) => {
+			let loaded = from;
+			for (let second = 0; second < seconds && !outcome.done; second += 1) {
+				loaded += bytes;
+				task.onProgress?.({ loaded, total });
+				await pass(1000);
+			}
+			return loaded;
+		};
+		return { ...viewer, task, copyTask, sent, statusElement, dom, pass, start, stream, clock: () => now, pending: () => timers.length };
+	};
+	{
+		const h = build();
+		const outcome = h.start();
+		await h.stream(outcome, 300_000, 26, 8_000_000);
+		assert.equal(outcome.done, "", "still loading after 26 s, with bytes coming");
+		assert.equal(h.statusElement.textContent, "Loading PDF... 7.8 of 8.0 MB", "the reader sees how far it is");
+		assert.deepEqual(h.pdfDownloadStatus(), { progress: "7.8 of 8.0 MB", runningMs: 26000, quietMs: 1000, restMs: 641 }, "and so does whoever waits for the viewer");
+		h.task.resolve({});
+		await h.pass(0);
+		assert.equal(outcome.done, "open");
+		assert.equal(h.pending(), 0, "no time limit is left running");
+		assert.equal(h.task.onProgress, null, "bytes that arrive after the PDF has opened change no status line");
+		assert.equal(h.pdfDownloadStatus(), null);
+	}
+	{
+		const h = build();
+		const outcome = h.start();
+		await h.stream(outcome, 2_000_000, 2, 8_000_000);
+		await h.pass(18_000);
+		assert.equal(outcome.done, "", "19 s after the last bytes");
+		await h.pass(1000);
+		assert.equal(outcome.done, "Timed out loading the PDF.", "20 s after them, a download that stopped half-way has failed");
+		assert.equal(h.task.destroyed, true, "and its request is closed");
+	}
+	{
+		const h = build();
+		const outcome = h.start();
+		await h.pass(20_000);
+		assert.equal(outcome.done, "Timed out loading the PDF.", "a server that sends nothing gets the same 20 s as before");
+	}
+	{
+		// The retry with cookies counts the same way.
+		const h = build();
+		const outcome = h.start({ url: "https://papers.example/slow.pdf", withCredentials: true });
+		await h.stream(outcome, 300_000, 26, 8_000_000);
+		assert.equal(outcome.done, "");
+		assert.equal(h.pdfDownloadStatus().progress, "7.8 of 8.0 MB");
+	}
+	{
+		// Whoever waits is told when nothing has come, and for how long.
+		const h = build();
+		h.start();
+		await h.pass(9000);
+		assert.deepEqual(h.pdfDownloadStatus(), { progress: "", runningMs: 9000, quietMs: 9000, restMs: null });
+	}
+	const url = "https://papers.example/slow.pdf";
+	const kept = (message) => (message.savedCopyOnly ? { ok: true, dataBase64: btoa("%PDF-1.7") } : { ok: true });
+	const loadOrCopy = (h) => h.start({ url, load: ({ url: address }) => h.downloadPdfOrOpenSavedCopy({ url: address }) });
+	{
+		// The tab has the whole PDF and the browser kept it: no need to wait
+		// for a second download of it on a slow line.
+		const h = build(kept);
+		const outcome = loadOrCopy(h);
+		await h.stream(outcome, 100_000, 4, 8_000_000);
+		assert.deepEqual(h.sent, [], "a download that is soon done asks for nothing");
+		await h.stream(outcome, 100_000, 1, 8_000_000, 400_000);
+		assert.deepEqual(h.sent, [[5000, { type: "pdf-viewer:load-authorized-source", url, savedCopyOnly: true }]]);
+		assert.equal(h.pdfDownloadStatus().progress, "0.5 of 8.0 MB", "the download goes on beside it");
+		h.copyTask.resolve("the copy");
+		await h.pass(0);
+		assert.deepEqual([outcome.done, outcome.opened], ["open", "the copy"]);
+		assert.equal(h.task.destroyed, true, "the download is ended");
+		assert.equal(h.pending(), 0);
+		assert.equal(h.pdfDownloadStatus(), null);
+	}
+	{
+		// No copy: the download goes on, and so does the permission for the
+		// ways round it, which lasts two minutes.
+		const h = build((message) => (message.savedCopyOnly ? { ok: false, error: "The browser kept no copy of this PDF." } : { ok: true }));
+		const outcome = loadOrCopy(h);
+		await h.stream(outcome, 50_000, 140, 8_000_000);
+		assert.equal(outcome.done, "", "still loading");
+		assert.deepEqual(h.sent.map(([at, message]) => [at, message.type, message.stillDownloading]), [
+			[5000, "pdf-viewer:load-authorized-source", undefined],
+			...[20000, 40000, 60000, 80000, 100000, 120000, 140000].map((at) => [at, "pdf-viewer:authorize-credentialed-source", true]),
+		]);
+		h.task.reject(new Error("network error"));
+		await h.pass(0);
+		assert.equal(outcome.done, "network error");
+		await h.pass(60_000);
+		assert.equal(h.sent.length, 8, "and it is not kept alive after the download");
+	}
+	// The question came while the tab itself is still loading the PDF. The
+	// browser is asked for the copy from 5 s on and says no after 20 s each
+	// time, until the tab has it (tabDoneAt).
+	const whileTabLoads = (tabDoneAt = Infinity) => {
+		const asked = [];
+		const h = build((message) => {
+			if (!message.savedCopyOnly) return { ok: true };
+			return new Promise((resolve) => { asked.push({ at: h.clock(), resolve }); });
+		});
+		h.outcome = loadOrCopy(h);
+		h.asked = asked;
+		h.second = async (loaded, total) => {
+			if (loaded) h.task.onProgress?.({ loaded, total });
+			await h.pass(1000);
+			const last = asked.at(-1);
+			if (last && h.clock() >= tabDoneAt) last.resolve({ ok: true, dataBase64: btoa("%PDF-1.7") });
+			else if (last && h.clock() - last.at >= 20_000) last.resolve({ ok: false });
+			await h.pass(0);
+		};
+		return h;
+	};
+	{
+		const h = whileTabLoads(60_000);
+		h.copyTask.resolve("the copy");
+		for (let second = 1; second < 60; second += 1) await h.second(second * 100_000, 8_000_000);
+		assert.deepEqual([h.outcome.done, h.task.destroyed], ["", false], "the tab may never finish: the viewer's own download goes on beside it");
+		await h.second();
+		assert.deepEqual([h.outcome.opened, h.task.destroyed, h.pending()], ["the copy", true, 0], "the tab was first");
+		assert.deepEqual(h.asked.map(({ at }) => at), [5000, 25_000, 45_000]);
+	}
+	for (const [total, name] of [[8_000_000, "one that is nearly here goes on"], [undefined, "and one of unknown size: nobody can tell"]]) {
+		const h = whileTabLoads();
+		const real = getDocument({ data: onePagePdf(), verbosity: 0 });
+		const { destroy } = h.task;
+		h.task.destroy = async () => { await destroy(); await real.destroy(); };
+		for (let second = 1; second <= 26; second += 1) await h.second(second * 300_000, total);
+		assert.deepEqual([h.outcome.done, h.task.destroyed, h.asked.length], ["", false, 2], name);
+		h.task.resolve(await real.promise);
+		await h.second();
+		assert.equal(h.outcome.done, "open");
+		for (let second = 0; second < 30; second += 1) await h.second();
+		assert.equal(h.asked.length, 2, "nothing is asked for after that");
+		// The reader has the PDF open while its tab goes on loading: a page
+		// drawn now, or taken as a picture, still needs PDF.js.
+		const page = await h.outcome.opened.getPage(1);
+		const picture = h.outcome.opened.canvasFactory.create(100, 100);
+		await page.render({ canvasContext: picture.context, viewport: page.getViewport({ scale: 1 }) }).promise;
+		assert.deepEqual([...picture.context.getImageData(50, 50, 1, 1).data], [255, 0, 0, 255], "the opened PDF still draws");
+		await real.destroy();
+	}
+	{
+		const h = whileTabLoads();
+		while (!h.outcome.done && h.clock() < 300_000) await h.second(h.clock() < 140_000 ? 1000 + h.clock() * 100 : 0, 80_000_000);
+		assert.equal(h.outcome.done, "Timed out loading the PDF.", "neither comes: the ways round a failed download follow");
+		assert.equal(h.asked.length, 7, "a tab that never has it is not asked for ever");
+	}
+	{
+		// The download is done first: the copy is let go.
+		const h = build(kept);
+		const outcome = loadOrCopy(h);
+		await h.stream(outcome, 100_000, 5, 8_000_000);
+		h.task.resolve("the download");
+		await h.pass(0);
+		assert.equal(outcome.opened, "the download");
+		let released = false;
+		h.copyTask.resolve({ destroy: async () => { released = true; } });
+		await h.pass(0);
+		assert.equal(released, true);
+	}
+	{
+		// A copy that turns out not to open changes nothing for the download.
+		const h = build(kept);
+		const outcome = loadOrCopy(h);
+		await h.stream(outcome, 300_000, 6, 8_000_000);
+		h.copyTask.reject(new Error("Invalid PDF structure."));
+		await h.pass(0);
+		assert.equal(outcome.done, "");
+		assert.equal(h.pdfDownloadStatus().progress, "1.8 of 8.0 MB");
+	}
+	{
+		// Without https there is no copy to be had, as before.
+		const h = build(kept);
+		h.start({ load: () => h.downloadPdfOrOpenSavedCopy({ url: "http://papers.example/slow.pdf" }) });
+		await h.pass(19_000);
+		assert.deepEqual(h.sent, []);
+	}
+	assert.match(code, /return await downloadPdfOrOpenSavedCopy\(baseOptions\);\s+\} catch \(initialError\) \{/, "every web PDF goes this way");
+	{
+		const h = build();
+		const outcome = h.start();
+		const loaded = await h.stream(outcome, 2_000_000, 2, 8_000_000);
+		await h.stream(outcome, 1, 60, 8_000_000, loaded);
+		assert.equal(outcome.done, "Timed out loading the PDF.");
+		assert.equal(h.clock(), 21_000, "a byte now and then does not keep a load going");
+	}
+	{
+		// No Content-Length, and an address that never stops sending.
+		const h = build();
+		const outcome = h.start();
+		await h.stream(outcome, 20_000_000, 5, undefined);
+		assert.equal(h.statusElement.textContent, "Loading PDF... 100.0 MB");
+		assert.equal(h.pdfDownloadStatus().restMs, null);
+		await h.stream(outcome, 20_000_000, 100, undefined, 100_000_000);
+		assert.equal(outcome.done, "Timed out loading the PDF.");
+		assert.ok(h.clock() < 50_000, "an endless file ends at a size");
+	}
+	{
+		// Bytes already in memory: only opening them is timed, as before.
+		const h = build();
+		const outcome = h.start({ data: new Uint8Array(4) });
+		assert.equal(h.task.onProgress, null);
+		assert.equal(h.pdfDownloadStatus(), null);
+		await h.pass(20_000);
+		assert.equal(outcome.done, "Timed out loading the PDF.");
+	}
+	{
+		// A tool that needs the PDF is told that it is not here. An empty
+		// result read as a PDF without text: a scan.
+		const h = build();
+		const outcome = h.start();
+		assert.match(h.pdfNotLoadedMessage(), /^This PDF has not finished downloading, so nothing in it can be read/);
+		await h.stream(outcome, 300_000, 10, 8_000_000);
+		assert.match(h.pdfNotLoadedMessage(), /^This PDF has not finished downloading \(3\.0 of 8\.0 MB so far\), so nothing in it can be read/);
+		h.dom.window.document.body.innerHTML = '<section class="onhand-pdf-error">Timed out loading the PDF.</section>';
+		assert.equal(h.pdfNotLoadedMessage(), "Onhand PDF viewer failed to load the PDF: Timed out loading the PDF.");
+		const run = (pdfDocument) => loadFunctions(["runPdfToolkitMethod"], {
+			pdfDocument,
+			pdfNotLoadedMessage: () => "not here yet",
+			pdfSearch: () => "searched", pdfReadPages: () => "read", pdfCapturePageImage: () => "pictured", pdfGetSelectionInfo: () => "selection",
+		}).runPdfToolkitMethod;
+		for (const [method, answer] of [["searchPdf", "searched"], ["readPdfPages", "read"], ["capturePdfPageImage", "pictured"]]) {
+			await assert.rejects(run(null)(method, [{}]), /^Error: not here yet$/);
+			assert.equal(await run({ numPages: 3 })(method, [{}]), answer);
+		}
+		// The status command carries it to whoever waits.
+		const status = loadFunctions(["runViewerCommand"], { document: h.dom.window.document, statusElement: h.statusElement, pageCountElement: { textContent: "" }, pageInput: null, pdfDocument: null, pdfSections: [], sourceUrl: "", PDF_FETCHING_FROM_SITE_ATTRIBUTE: "x", pdfDownloadStatus: () => ({ progress: "3.0 of 8.0 MB" }) });
+		assert.deepEqual((await status.runViewerCommand({ command: "status" })).download, { progress: "3.0 of 8.0 MB" });
+		assert.equal(await run(null)("getSelectionInfo"), "selection", "what the reader has selected can still be asked");
+	}
+}
+
 assertZoomCommitKeepsScrollFromPreview();
+await assertPdfsThatKeepArrivingAreWaitedFor();
 assertZoomStretchesTextLayers();
 await assertTextLayersCarryTheirScale();
 assertSelectionStaysNearThePointerInBlankSpace();
@@ -1398,8 +2010,13 @@ assertPageRangesParse();
 await assertExtractionCoverage();
 await assertSectionsComeFromBookmarksOrNumberedHeadings();
 await assertHandedOverSelectionStaysUntilTheReaderClicks();
+await assertPagesInViewAreDrawnWhenTheBudgetIsSpent();
+await assertDrawingEndsWithPagesOfDifferentSizes();
 assertPagesInViewAreNamedWithoutTheirText();
 await assertLongPdfsKeepOnlyNearbyPageImages();
+assertOnlyTheTextOfUndrawnPagesWaits();
+assertAHiddenTabIsWatchedFromTheStart();
+await assertPdfJsLetsGoWhenDrawingStops();
 await assertUnrenderedPagesKeepTextWithoutBeingWalked();
 await assertPageTextsAreReadTogetherAndOnce();
 await assertAnimationFramesContinueInAHiddenTab();

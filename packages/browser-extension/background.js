@@ -5,7 +5,7 @@ import { uploadLiveImage, uploadLiveText } from "./live-responses-files.js";
 import { createPanelPageCapture } from "./panel-page-capture.js";
 import { ONHAND_EXTENSION_RUNTIME_REVISION } from "./runtime-revision.js";
 import { createOnhandBrowserRuntime } from "./onhand-runtime.bundle.js";
-import { searchPdfCorpus } from "./pdf-corpus-search.bundle.js";
+import { forgetLinkedPdfText, searchPdfCorpus } from "./pdf-corpus-search.bundle.js";
 
 const SCREENSHOT_DELAY_MS = 150;
 const SCRIPT_EXECUTION_TIMEOUT_MS = 2500;
@@ -558,8 +558,24 @@ async function refuseStuckPendingTab(tabId, options = {}) {
 	if (tabIsStuckPending(await chrome.tabs.get(tabId).catch(() => null))) throw new Error(TAB_STILL_LOADING_MESSAGE);
 }
 
+function tabIsAsleep(tab) {
+	return Boolean(tab?.discarded) || tab?.status === "unloaded";
+}
+
+// Waits for the page of a tab that was already open. The browser loads a
+// sleeping tab only when it is shown: waiting for one in the background without
+// reloading it ran out the whole limit (15 s) and returned it still asleep.
+// Not in Firefox, where a reload can leave such a tab blank.
+async function waitForOpenTab(tab, timeoutMs) {
+	if (!IS_FIREFOX && tabIsAsleep(tab)) {
+		log("Reloading a discarded tab", tab.id);
+		await chrome.tabs.reload(tab.id);
+	}
+	return await waitForTabComplete(tab.id, timeoutMs);
+}
+
 async function wakeTabForPageCommand(tab) {
-	const unloaded = Boolean(tab?.discarded) || tab?.status === "unloaded";
+	const unloaded = tabIsAsleep(tab);
 	const stillOpening = tab?.status === "loading" && (Boolean(tab.pendingUrl) || !tab.url || tab.url === "about:blank");
 	if (!tab?.id || (!unloaded && !stillOpening) || (unloaded && !tab.url)) return tab;
 	// Already found waiting on its site: the command is refused, not waited for.
@@ -571,7 +587,9 @@ async function wakeTabForPageCommand(tab) {
 	return await waitForTabComplete(tab.id, TAB_WAKE_TIMEOUT_MS);
 }
 
-async function resolveTargetTab(args = {}) {
+// loadsTab: the command shows the tab or sends it to another address, which
+// loads it. A tab found by its title is then not woken first.
+async function resolveTargetTab(args = {}, { loadsTab = false } = {}) {
 	if (typeof args.tabId === "number") {
 		return await wakeTabForPageCommand(await chrome.tabs.get(args.tabId));
 	}
@@ -590,7 +608,12 @@ async function resolveTargetTab(args = {}) {
 		if (!matches.length) {
 			throw new Error(`No tab matched ${titleNeedle ? `title "${args.titleContains}"` : ""}${titleNeedle && urlNeedle ? " and " : ""}${urlNeedle ? `URL "${args.urlContains}"` : ""}`);
 		}
-		return matches.find((tab) => tab.active) || matches[0];
+		const match = matches.find((tab) => tab.active) || matches[0];
+		if (loadsTab || IS_FIREFOX) return match;
+		const tab = await wakeTabForPageCommand(match);
+		// Its site did not answer: the command is refused, not waited for again.
+		if (tabIsAsleep(match)) markTabStuckPending(tab);
+		return tab;
 	}
 
 	const [tab] = await chrome.tabs.query(
@@ -684,7 +707,8 @@ const pendingOnhandPdfViewerFileGrants = new Map();
 // pdf-viewer.html is web-accessible, so never let an arbitrary page turn it
 // into an authenticated cross-origin fetcher. A retry is allowed only for the
 // exact HTTPS source + tab pair that this background explicitly handed off,
-// and the authorization is remembered only for that viewer tab's reloads.
+// and the authorization is remembered only for that viewer tab's reloads, and
+// for as long as that viewer's own download goes on.
 const ONHAND_PDF_VIEWER_CREDENTIAL_GRANT_TTL_MS = 2 * 60 * 1000;
 const ONHAND_PDF_VIEWER_CREDENTIAL_AUTH_STORAGE_KEY = "onhand:pdf-viewer-credential-auth";
 const pendingOnhandPdfViewerCredentialGrants = new Map();
@@ -697,6 +721,15 @@ const ONHAND_AUTHENTICATED_PDF_LOAD_TIMEOUT_MS = 45000;
 // While the viewer says the file is still coming from its site, whoever
 // waits for the viewer waits this long before calling it failed.
 const ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS = 70000;
+// While a PDF's bytes keep coming the wait goes on too, and ends this long
+// after the last of them.
+const ONHAND_PDF_VIEWER_QUIET_DOWNLOAD_MS = 10000;
+// One answer waits this long for PDFs that don't arrive, all of them together:
+// less when their size is unknown, as nobody can say then whether it is worth
+// it. After that each PDF gets a moment, or the usual wait if it will do.
+const ONHAND_PDF_DOWNLOADS_WAIT_MS = 70000;
+const ONHAND_PDF_DOWNLOADS_OF_UNKNOWN_SIZE_WAIT_MS = 30000;
+const ONHAND_PDF_DOWNLOAD_LEAST_WAIT_MS = 5000;
 const ONHAND_PDF_VIEWER_FETCHING_FROM_SITE_ATTRIBUTE = "data-onhand-pdf-fetching-from-site";
 const ONHAND_AUTHENTICATED_PDF_STREAM_CHUNK_BYTES = 4 * 1024 * 1024;
 const ONHAND_SAVED_PDF_COPY_STEP_TIMEOUT_MS = 4000;
@@ -726,7 +759,7 @@ function grantOnhandPdfViewerCredentialedSource(tabId, pdfUrl) {
 	}
 }
 
-async function authorizeOnhandPdfViewerCredentialedSource(sender, pdfUrl) {
+async function authorizeOnhandPdfViewerCredentialedSource(sender, pdfUrl, stillDownloading = false) {
 	const senderUrl = String(sender?.url || "");
 	if (!isOwnExtensionPdfViewerUrl(senderUrl)) return false;
 	const grantKey = onhandPdfViewerCredentialGrantKey(sender?.tab?.id, pdfUrl);
@@ -739,7 +772,15 @@ async function authorizeOnhandPdfViewerCredentialedSource(sender, pdfUrl) {
 			] || {};
 	} catch {}
 	const rememberedAt = Number(remembered[grantKey] || 0);
-	if (rememberedAt && Date.now() - rememberedAt <= ONHAND_PDF_VIEWER_CREDENTIAL_GRANT_TTL_MS) return true;
+	const allowed = rememberedAt && Date.now() - rememberedAt <= ONHAND_PDF_VIEWER_CREDENTIAL_GRANT_TTL_MS;
+	if (allowed && !stillDownloading) return true;
+	if (allowed) {
+		remembered[grantKey] = Date.now();
+		try {
+			await chrome.storage.session.set({ [ONHAND_PDF_VIEWER_CREDENTIAL_AUTH_STORAGE_KEY]: remembered });
+		} catch {}
+		return true;
+	}
 	if (rememberedAt) {
 		delete remembered[grantKey];
 		try {
@@ -818,7 +859,7 @@ async function readDebuggerStream(send, handle) {
 	return bytes;
 }
 
-async function loadAuthorizedPdfBytesFromTab(sender, pdfUrl) {
+async function loadAuthorizedPdfBytesFromTab(sender, pdfUrl, savedCopyOnly = false) {
 	if (!(await authorizeOnhandPdfViewerCredentialedSource(sender, pdfUrl))) {
 		throw new Error("The authenticated PDF retry was not authorized for this viewer tab.");
 	}
@@ -840,6 +881,7 @@ async function loadAuthorizedPdfBytesFromTab(sender, pdfUrl) {
 	// again, and once more, another way, after the file host refuses.
 	const saved = overPdfTab ? await loadSavedPdfCopyFromTabDocument(tabId, pdfUrl) : { bytes: null, documentType: "" };
 	let bytes = saved.bytes;
+	if (!bytes && savedCopyOnly) throw new Error("The browser kept no copy of this PDF.");
 	if (!bytes) {
 		try {
 			try {
@@ -2570,12 +2612,12 @@ function normalizeClipboardSelectionText(value) {
 		.trim();
 }
 
+// Spaces and line breaks don't count: a long paragraph is read in pieces, and
+// Chinese or Japanese has no space where it is split.
 function googleDocsExportTextContainsSelection(content, selectionText) {
-	const normalizedSelection = normalizeClipboardSelectionText(selectionText).toLowerCase();
-	if (!normalizedSelection) return false;
-	const normalizedDocument = normalizeClipboardSelectionText(content?.text || content?.markdown || "").toLowerCase();
-	if (!normalizedDocument) return false;
-	return normalizedDocument.includes(normalizedSelection);
+	const bare = (value) => String(value ?? "").replace(/\s+/g, "").toLowerCase();
+	const selection = bare(selectionText);
+	return Boolean(selection) && bare(content?.text || content?.markdown).includes(selection);
 }
 
 function getGoogleDocsTextEventCopyExpression() {
@@ -4471,6 +4513,10 @@ const PAGE_ARRIVAL_PATIENCE_MS = 2000;
 const PAGE_ARRIVAL_POLL_MS = 500;
 // How long a quote that is not on such a page yet is waited for.
 const PAGE_REST_WAIT_MS = 4000;
+// How old a page may get while its text still grows and is waited for.
+const PAGE_GROWTH_MAX_AGE_MS = 6000;
+// As much as the model is given of one read (READABLE_EXCERPT_MODEL_CHARS).
+const PAGE_READ_MODEL_CHARS = 8000;
 // Tabs whose page has fired it, so that an ordinary page is asked once.
 const arrivedTabs = new Set();
 const injectionTimings = new Map();
@@ -4493,7 +4539,7 @@ function readArrivalInPage() {
 		const { data, parentElement } = walker.currentNode;
 		if (!parentElement?.closest("script, style, noscript, template")) chars += data.trim().length;
 	}
-	return { arrivingMs: performance.now() - (responseStart - navigationStart), hasText: chars >= 200 };
+	return { arrivingMs: performance.now() - (responseStart - navigationStart), hasText: chars >= 200, hasSelection: Boolean(String(document.getSelection()).trim()) };
 }
 
 // Null also for a page that cannot be asked: the real script then reports why.
@@ -4544,6 +4590,30 @@ async function waitForRestOfPage(tabId, puttingBack) {
 	// Nothing more comes over a connection that broke off.
 	if (waitMs <= 0 || (await chrome.tabs.get(tabId)).status !== "loading") return false;
 	return await Promise.race([pageArrived(tabId), delay(waitMs).then(() => true)]);
+}
+
+// Reads a page again while more of its text comes, so that its first part is
+// not answered from. What has not grown in one look is not waited for (HTML
+// that never ends), nor is text beyond what the model is given of a read. Nor
+// is the rest of a page with a passage selected: the question is about that.
+async function readWhilePageGrows(tabId, enoughChars, read) {
+	let found = await read();
+	let arrived = null;
+	while (found.content?.unfinished && !found.content.truncated && found.content.text.length < enoughChars) {
+		// Null: it has finished since. Nothing: it no longer answers.
+		const arrival = await Promise.race([pageArrival(tabId), delay(SCRIPT_EXECUTION_TIMEOUT_MS)]);
+		if (arrival !== null && !(arrival?.arrivingMs < PAGE_GROWTH_MAX_AGE_MS && !arrival.hasSelection && (await chrome.tabs.get(tabId).catch(() => null))?.status === "loading")) break;
+		arrived ||= pageArrived(tabId);
+		if ((await Promise.race([arrived, delay(PAGE_ARRIVAL_POLL_MS)])) === false) break;
+		const next = await read().catch(() => null);
+		// Another page is in the tab now (the text of this one can be a frame's).
+		if (!next?.content || (next.content.url !== found.content.url && (await chrome.tabs.get(tabId).catch(() => null))?.url !== found.content.url)) break;
+		// Shorter when the article has begun and what came before it is left out.
+		const grew = next.content.root !== found.content.root || next.content.text.length > found.content.text.length;
+		found = next;
+		if (!grew || !arrival) break;
+	}
+	return found;
 }
 
 async function executeScriptInTab(tabId, func, args = []) {
@@ -5835,7 +5905,7 @@ const createPageToolkit = (options = {}) => {
 			style.id = styleId;
 			(document.head || document.documentElement).appendChild(style);
 		}
-		style.textContent = `
+		const css = `
 			${annotationFontFaces()}
 
 			/* Palette is scoped to Onhand nodes only so we never leak into the host page. */
@@ -6147,6 +6217,10 @@ const createPageToolkit = (options = {}) => {
 			  font-style: italic !important;
 			}
 		`;
+		// Each write makes the browser lay out the whole page again. A sheet that
+		// the page's security policy refused, or that a script emptied or switched
+		// off, still has its text.
+		if (style.textContent !== css || !style.sheet?.cssRules.length || style.sheet.disabled) style.textContent = css;
 		syncAnnotationThemeAttributes();
 	};
 
@@ -11739,6 +11813,7 @@ async function pruneNoteFrames(closedTabId = null) {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
 	pruneNoteFrames(tabId).catch(() => {});
+	forgetGoogleDocsTab(tabId);
 });
 
 // A page's own account of its notes has no words for a framed one; put them
@@ -11796,13 +11871,17 @@ async function executePageToolkitMethodViaScripting(tabId, methodName, args = []
 				return {
 					ok: false,
 					error: error?.message || String(error),
+					childFrames: window.length,
+					usesMathJax: Boolean(document.querySelector('script[src*="mathjax" i], mjx-container, .MathJax')),
 				};
 			}
 		},
 		[createPageToolkit.toString(), methodName, args, toolkitOptions, useToolkitFile],
 	);
 	if (!payload?.ok) {
-		throw new Error(payload?.error || `Page toolkit method failed: ${methodName}`);
+		throw Object.assign(new Error(payload?.error || `Page toolkit method failed: ${methodName}`), {
+			missed: isHighlightMiss(payload, methodName, args) ? [{ ...payload, frameId: 0 }] : [],
+		});
 	}
 	return payload.value;
 }
@@ -12676,6 +12755,8 @@ async function executePageToolkitMethodViaScriptingFrames(tabId, methodName, arg
 				return {
 					ok: false,
 					error: error?.message || String(error),
+					childFrames: window.length,
+					usesMathJax: Boolean(document.querySelector('script[src*="mathjax" i], mjx-container, .MathJax')),
 					url: location.href,
 					title: document.title,
 				};
@@ -12689,6 +12770,7 @@ async function executePageToolkitMethodViaScriptingFrames(tabId, methodName, arg
 			return {
 				...result,
 				frameId: entry?.frameId,
+				documentId: entry?.documentId,
 				frameUrl: frameUrlById.get(entry?.frameId) || result.url || "",
 				frameTitle: result.title || "",
 			};
@@ -12708,7 +12790,27 @@ async function executePageToolkitMethodViaScriptingFrames(tabId, methodName, arg
 		.map((payload) => payload.error)
 		.filter(Boolean)
 		.filter((message, index, all) => all.indexOf(message) === index);
-	throw new Error(errors.slice(0, 3).join("; ") || `No page toolkit frame could run ${methodName}`);
+	throw Object.assign(new Error(errors.slice(0, 3).join("; ") || `No page toolkit frame could run ${methodName}`), {
+		missed: payloads.filter((payload) => isHighlightMiss(payload, methodName, args)),
+	});
+}
+
+// The page went through its text for a quote and does not hold it. A quote that
+// is there but hidden, or a page around a PDF, gives another message. How far
+// MathJax is with a page can only be seen from the page's own scripts, where the
+// last of the routes looks.
+function isHighlightMiss(answer, methodName, args) {
+	return methodName === "highlightText" && args[1]?.searchOnce === true && answer?.error === `No visible text matched: ${args[0]}` && !answer.usesMathJax;
+}
+
+// Whether the frames that missed a quote are all the frames the tab has now. One
+// that failed, gave no answer or came in the meantime may still hold it. The
+// browser's list leaves out frames at a blob: address, so the number of frames
+// the pages themselves have must agree too.
+async function everyFrameMissed(tabId, missed = []) {
+	if (!missed.length || missed.length !== missed.reduce((count, miss) => count + miss.childFrames, 1)) return false;
+	const frames = await getAllFramesForTab(tabId).catch(() => []);
+	return frames.length > 0 && frames.every((frame) => missed.some((miss) => miss.frameId === frame.frameId && (!miss.documentId || miss.documentId === frame.documentId)));
 }
 
 async function executePageToolkitMethodViaGenericWebFrame(tabId, methodName, args = [], toolkitOptions = {}) {
@@ -13152,6 +13254,10 @@ async function runPageToolkitMethod(tabId, methodName, ...args) {
 			throw scriptError;
 		}
 		if (shouldTryGenericWebFramePageToolkit(methodName)) {
+			// The routes below search the same text again: a quote that is
+			// nowhere in the tab was looked for five times. Once every frame
+			// has said that it does not hold it, that is the answer.
+			if (await everyFrameMissed(tabId, scriptError?.missed)) throw scriptError;
 			try {
 				return await withOperationTimeout(
 					executePageToolkitMethodViaScriptingFrames(tabId, methodName, args, toolkitOptions),
@@ -13159,6 +13265,7 @@ async function runPageToolkitMethod(tabId, methodName, ...args) {
 					`Page toolkit web-frame scripting timed out: ${methodName}`,
 				);
 			} catch (scriptingFrameError) {
+				if (await everyFrameMissed(tabId, scriptingFrameError?.missed)) throw scriptError;
 				try {
 					return await withOperationTimeout(
 						executePageToolkitMethodViaGenericWebFrame(tabId, methodName, args, toolkitOptions),
@@ -13455,19 +13562,48 @@ async function readOnhandPdfViewerTabStatus(tabId, pdfUrl = "") {
 	);
 }
 
-async function waitForOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUrl = "") {
+// When a wait for the viewer ends, now that it has said how far the PDF is.
+// spentMs: what the answer has already waited for PDFs that did not arrive.
+function onhandPdfViewerDeadline(deadline, startedAt, timeoutMs, status, spentMs = 0) {
+	// The file is still coming from a site that is slow to send it.
+	if (status?.fetchingFromSite) return Math.max(deadline, startedAt + ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS - spentMs);
+	const download = status?.download;
+	if (!download?.progress) return deadline;
+	const sizeKnown = typeof download.restMs === "number";
+	const usual = startedAt + timeoutMs;
+	let latest = startedAt + Math.max(0, (sizeKnown ? ONHAND_PDF_DOWNLOADS_WAIT_MS : ONHAND_PDF_DOWNLOADS_OF_UNKNOWN_SIZE_WAIT_MS) - spentMs);
+	// Asked about once more, a download of unknown size gets no new 30 s.
+	if (!sizeKnown) latest = Math.min(latest, Date.now() - download.runningMs + ONHAND_PDF_DOWNLOADS_OF_UNKNOWN_SIZE_WAIT_MS);
+	const worthIt = sizeKnown ? Date.now() + download.restMs <= Math.max(usual, latest) : latest >= usual;
+	if (!worthIt) return Math.min(usual, Math.max(latest, startedAt + ONHAND_PDF_DOWNLOAD_LEAST_WAIT_MS));
+	return Math.max(usual, Math.min(latest, Date.now() - download.quietMs + ONHAND_PDF_VIEWER_QUIET_DOWNLOAD_MS));
+}
+
+function unfinishedPdfDownloadMessage(status) {
+	const download = status?.download;
+	// How much of it the tab has, the viewer can't tell.
+	if (status?.fetchingFromSite) return "The PDF has not finished downloading (its site is slow to send it).";
+	if (!download) return "";
+	if (!download.progress) return "The PDF has not finished downloading (nothing of it has arrived yet).";
+	const stalled = download.quietMs >= ONHAND_PDF_VIEWER_QUIET_DOWNLOAD_MS / 2 ? `, and nothing more for ${Math.round(download.quietMs / 1000)} seconds` : "";
+	return `The PDF has not finished downloading (${download.progress} so far${stalled}).`;
+}
+
+async function waitForOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUrl = "", pdfWait = null) {
 	const startedAt = Date.now();
 	let deadline = startedAt + timeoutMs;
 	let lastError = null;
-	while (Date.now() < deadline) {
+	let lastStatus = null;
+	while (Date.now() < deadline && !pdfWait?.signal?.aborted) {
+		lastStatus = null;
 		try {
 			const status = await readOnhandPdfViewerTabStatus(tabId, pdfUrl);
+			lastStatus = status;
 			if (status?.ready) return { ok: true, ...status };
 			if (status?.error) {
 				throw new Error(`Onhand PDF viewer failed to load the PDF: ${status.error}`);
 			}
-			// The file is still coming from a site that is slow to send it.
-			if (status?.fetchingFromSite) deadline = Math.max(deadline, startedAt + ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS);
+			deadline = onhandPdfViewerDeadline(deadline, startedAt, timeoutMs, status, pdfWait?.spentMs);
 		} catch (error) {
 			lastError = error;
 			// The viewer has given up on a web PDF, and waiting changes nothing:
@@ -13478,14 +13614,15 @@ async function waitForOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUrl = ""
 		}
 		await delay(150);
 	}
-	throw new Error(lastError?.message || "Timed out waiting for Onhand PDF viewer to finish rendering.");
+	throw new Error(unfinishedPdfDownloadMessage(lastStatus) || lastError?.message || "Timed out waiting for Onhand PDF viewer to finish rendering.");
 }
 
 const INLINE_VIEWER_PORT_GRACE_MS = 2000;
 
-async function waitForInlineOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUrl = "") {
+async function waitForInlineOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUrl = "", pdfWait = null) {
 	let deadline = Date.now() + timeoutMs;
 	let lastError = null;
+	let lastStatus = null;
 	const statusCommand = { command: "status" };
 	const expression = `(() => {
 		const error = document.querySelector(".onhand-pdf-error")?.textContent || "";
@@ -13504,6 +13641,7 @@ async function waitForInlineOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUr
 		const attemptStartedAt = Date.now();
 		try {
 			const value = await run();
+			lastStatus = value;
 			if (attempts.length < 24) attempts.push({ method, ms: Date.now() - attemptStartedAt, ready: Boolean(value?.ready) });
 			return value;
 		} catch (error) {
@@ -13512,15 +13650,15 @@ async function waitForInlineOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUr
 		}
 	};
 	const readyResult = (status, via) => ({ ok: true, ...status, via, waitedMs: Date.now() - startedAt, attempts });
-	while (Date.now() < deadline) {
+	while (Date.now() < deadline && !pdfWait?.signal?.aborted) {
+		lastStatus = null;
 		try {
 			const status = await timed("runtimePort", () => callOnhandPdfViewerFrameViaRuntimePort(tabId, statusCommand, "No Onhand PDF viewer runtime port found", pdfUrl));
 			if (status?.ready) return readyResult(status, "runtimePort");
 			if (status?.error) {
 				throw new Error(`Onhand PDF viewer failed to load the PDF: ${status.error}`);
 			}
-			// The file is still coming from a site that is slow to send it.
-			if (status?.fetchingFromSite) deadline = Math.max(deadline, startedAt + ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS);
+			deadline = onhandPdfViewerDeadline(deadline, startedAt, timeoutMs, status, pdfWait?.spentMs);
 			// The port answered; the viewer is still rendering. Poll it again.
 			await delay(150);
 			continue;
@@ -13540,7 +13678,7 @@ async function waitForInlineOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUr
 		try {
 			const status = await timed("bridge", () => callOnhandPdfViewerFrameViaBridge(tabId, statusCommand, "No Onhand PDF viewer frame context found", pdfUrl));
 			if (status?.ready) return readyResult(status, "bridge");
-			if (status?.fetchingFromSite) deadline = Math.max(deadline, startedAt + ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS);
+			deadline = onhandPdfViewerDeadline(deadline, startedAt, timeoutMs, status, pdfWait?.spentMs);
 			if (status?.error) {
 				throw new Error(`Onhand PDF viewer failed to load the PDF: ${status.error}`);
 			}
@@ -13548,7 +13686,7 @@ async function waitForInlineOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUr
 			try {
 				const status = await timed("scripting", () => evaluateInOnhandPdfViewerFrameViaScripting(tabId, expression, "No Onhand PDF viewer frame context found"));
 				if (status?.ready) return readyResult(status, "scripting");
-				if (status?.fetchingFromSite) deadline = Math.max(deadline, startedAt + ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS);
+				deadline = onhandPdfViewerDeadline(deadline, startedAt, timeoutMs, status, pdfWait?.spentMs);
 				if (status?.error) {
 					throw new Error(`Onhand PDF viewer failed to load the PDF: ${status.error}`);
 				}
@@ -13561,7 +13699,7 @@ async function waitForInlineOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUr
 						"No Onhand PDF viewer frame context found",
 					));
 					if (status?.ready) return readyResult(status, "matchingFrame");
-					if (status?.fetchingFromSite) deadline = Math.max(deadline, startedAt + ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS);
+					deadline = onhandPdfViewerDeadline(deadline, startedAt, timeoutMs, status, pdfWait?.spentMs);
 					if (status?.error) {
 						throw new Error(`Onhand PDF viewer failed to load the PDF: ${status.error}`);
 					}
@@ -13572,7 +13710,7 @@ async function waitForInlineOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUr
 		}
 		await delay(150);
 	}
-	throw new Error(lastError?.message || "Timed out waiting for inline Onhand PDF viewer to finish rendering.");
+	throw new Error(unfinishedPdfDownloadMessage(lastStatus) || lastError?.message || "Timed out waiting for inline Onhand PDF viewer to finish rendering.");
 }
 
 function pdfViewerReadyFailure(error) {
@@ -13582,20 +13720,22 @@ function pdfViewerReadyFailure(error) {
 	};
 }
 
-async function safeWaitForInlineOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUrl = "") {
-	try {
-		return await waitForInlineOnhandPdfViewerReady(tabId, timeoutMs, pdfUrl);
-	} catch (error) {
-		return pdfViewerReadyFailure(error);
-	}
+async function safeWaitForInlineOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUrl = "", pdfWait = null) {
+	return await countOnhandPdfViewerWait(pdfWait, timeoutMs, () => waitForInlineOnhandPdfViewerReady(tabId, timeoutMs, pdfUrl, pdfWait));
 }
 
-async function safeWaitForOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUrl = "") {
-	try {
-		return await waitForOnhandPdfViewerReady(tabId, timeoutMs, pdfUrl);
-	} catch (error) {
-		return pdfViewerReadyFailure(error);
-	}
+async function safeWaitForOnhandPdfViewerReady(tabId, timeoutMs = 15000, pdfUrl = "", pdfWait = null) {
+	return await countOnhandPdfViewerWait(pdfWait, timeoutMs, () => waitForOnhandPdfViewerReady(tabId, timeoutMs, pdfUrl, pdfWait));
+}
+
+// pdfWait.spentMs adds up over one answer (see ONHAND_PDF_DOWNLOADS_WAIT_MS).
+// A PDF that opened within the usual wait costs it nothing.
+async function countOnhandPdfViewerWait(pdfWait, timeoutMs, wait) {
+	const startedAt = Date.now();
+	const result = await wait().catch(pdfViewerReadyFailure);
+	const waitedMs = Date.now() - startedAt;
+	if (pdfWait && !(result.ok && waitedMs <= timeoutMs)) pdfWait.spentMs += waitedMs;
+	return result;
 }
 
 function canRunPageToolkitOnTab(tab) {
@@ -13705,19 +13845,23 @@ async function probeTabScriptable(tabId, timeoutMs = 5000) {
 	}
 }
 
+function navigatedPdfViewerState(opened) {
+	if (opened?.viewerReady?.ok !== false) return { opened: true };
+	return { opened: false, error: String(opened.viewerReady.error || "The PDF did not finish loading.").slice(0, 300) };
+}
+
 // A PDF that research opens in a new background tab is read and marked in the
 // Onhand viewer next. Agents spent a model step per batch of sources handing
 // each tab to the viewer (and the trajectory eval counted every such PDF as
 // opened twice), so the navigation mounts the viewer itself. Reused tabs,
 // visible tabs and non-PDF pages are left alone; if mounting fails the
 // navigation still stands and browser_open_pdf_in_onhand_viewer can retry.
-async function mountOnhandPdfViewerForBackgroundPdf(navigation, blocked) {
+async function mountOnhandPdfViewerForBackgroundPdf(navigation, blocked, pdfWait = null) {
 	const tab = navigation?.tab;
 	if (blocked || navigation?.createdNewTab !== true || !tab?.id || tab.active !== false || tab.status !== "complete" || !isLikelyPdfResourceUrl(tab.url)) return null;
 	try {
-		const opened = await openPdfInOnhandViewer({ tabId: tab.id, active: false, newTab: false, disableSelectionHandoff: true, freshBackgroundSource: true, newlyOpenedTab: true });
-		if (opened?.viewerReady?.ok === false) return { opened: false, error: String(opened.viewerReady.error || "The PDF did not finish loading.").slice(0, 300) };
-		return { opened: true };
+		const opened = await openPdfInOnhandViewer({ tabId: tab.id, active: false, newTab: false, disableSelectionHandoff: true, freshBackgroundSource: true, newlyOpenedTab: true, pdfWait });
+		return navigatedPdfViewerState(opened);
 	} catch (error) {
 		log("Mounting the Onhand PDF viewer after a background navigation failed", tab.url, error?.message || String(error));
 		return { opened: false, error: String(error?.message || error).slice(0, 300) };
@@ -13744,7 +13888,7 @@ async function navigateBrowser(args = {}) {
 				args.active !== false
 					? await focusTab(existingTab.id)
 					: waitForLoad && existingTab.status !== "complete"
-						? await waitForTabComplete(existingTab.id, timeoutMs)
+						? await waitForOpenTab(existingTab, timeoutMs)
 						: existingTab;
 			return {
 				tab,
@@ -13784,7 +13928,7 @@ async function navigateBrowser(args = {}) {
 		};
 	}
 
-	const targetTab = await resolveTargetTab(args);
+	const targetTab = await resolveTargetTab(args, { loadsTab: true });
 	const commits = watchMainFrameCommits();
 	let finalTab;
 	try {
@@ -13826,6 +13970,7 @@ async function openSavedAddressAfterNavigation(args, navigation, knownPdf = fals
 		timeoutMs: args.timeoutMs,
 		waitForLoad: args.waitForLoad,
 		disableSelectionHandoff: true,
+		pdfWait: args.pdfWait,
 	});
 	return {
 		tab: opened.tab,
@@ -13833,7 +13978,7 @@ async function openSavedAddressAfterNavigation(args, navigation, knownPdf = fals
 			createdNewTab: opened.opened === true,
 			reusedExistingTab: opened.alreadyOpen === true,
 			savedAddress: true,
-			onhandPdfViewer: { opened: true },
+			onhandPdfViewer: navigatedPdfViewerState(opened),
 		},
 	};
 }
@@ -14185,7 +14330,7 @@ async function openPdfInOnhandViewer(args = {}) {
 		const viewerReady =
 			existingStatus.ready || args.waitForLoad === false
 				? { ok: true, ...existingStatus }
-				: await safeWaitForInlineOnhandPdfViewerReady(sourceTab.id, reuseTimeoutMs, pdfUrl);
+				: await safeWaitForInlineOnhandPdfViewerReady(sourceTab.id, reuseTimeoutMs, pdfUrl, args.pdfWait);
 		const selectionHandoff = await getReuseSelectionHandoffResult(focusedTab.id);
 		return {
 			tab: simplifyTab(focusedTab),
@@ -14288,6 +14433,8 @@ async function openPdfInOnhandViewer(args = {}) {
 		let viewerTab;
 		let created = false;
 		if (existing && isOwnExtensionPdfViewerUrl(existing.url)) {
+			// Woken, the viewer asks for the file again.
+			if (!IS_FIREFOX && tabIsAsleep(existing)) grantOnhandPdfViewerCredentialedSource(existing.id, pdfUrl);
 			viewerTab = args.active === false ? existing : await focusTab(existing.id);
 		} else if (ownsSourceTab) {
 			grantOnhandPdfViewerCredentialedSource(sourceTab.id, pdfUrl);
@@ -14304,8 +14451,12 @@ async function openPdfInOnhandViewer(args = {}) {
 			viewerTab = await chrome.tabs.update(viewerTab.id, { url: viewerUrl });
 			created = true;
 		}
-		const loadedTab = waitForLoad ? await waitForTabComplete(viewerTab.id, timeoutMs, created ? viewerTabWait : {}) : await chrome.tabs.get(viewerTab.id);
-		const viewerReady = waitForLoad && isOwnExtensionPdfViewerUrl(loadedTab?.url) ? await safeWaitForOnhandPdfViewerReady(loadedTab.id, timeoutMs, pdfUrl) : null;
+		const loadedTab = !waitForLoad
+			? await chrome.tabs.get(viewerTab.id)
+			: created
+				? await waitForTabComplete(viewerTab.id, timeoutMs, viewerTabWait)
+				: await waitForOpenTab(viewerTab, timeoutMs);
+		const viewerReady = waitForLoad && isOwnExtensionPdfViewerUrl(loadedTab?.url) ? await safeWaitForOnhandPdfViewerReady(loadedTab.id, timeoutMs, pdfUrl, args.pdfWait) : null;
 		if (created && viewerReady?.ok === false && /failed to load the pdf/i.test(String(viewerReady.error || ""))) {
 			// The file is not a PDF Onhand can read: don't leave a tab that
 			// holds only an error.
@@ -14410,7 +14561,7 @@ async function openPdfInOnhandViewer(args = {}) {
 			const viewerTab = await chrome.tabs.update(finalTab.id, { url: viewerUrl });
 			const loadedTab = waitForLoad ? await waitForTabComplete(viewerTab.id, timeoutMs, viewerTabWait) : await chrome.tabs.get(viewerTab.id);
 			const viewerReady =
-				waitForLoad && isOwnExtensionPdfViewerUrl(loadedTab?.url) ? await safeWaitForOnhandPdfViewerReady(loadedTab.id, timeoutMs, pdfUrl) : null;
+				waitForLoad && isOwnExtensionPdfViewerUrl(loadedTab?.url) ? await safeWaitForOnhandPdfViewerReady(loadedTab.id, timeoutMs, pdfUrl, args.pdfWait) : null;
 			return {
 				tab: simplifyTab(loadedTab),
 				sourceTab: sourceTabSnapshot,
@@ -14429,7 +14580,7 @@ async function openPdfInOnhandViewer(args = {}) {
 		}
 		markStage("viewerInstall", stepStartedAt);
 		stepStartedAt = Date.now();
-		const viewerReady = waitForLoad ? await safeWaitForInlineOnhandPdfViewerReady(finalTab.id, timeoutMs, pdfUrl) : null;
+		const viewerReady = waitForLoad ? await safeWaitForInlineOnhandPdfViewerReady(finalTab.id, timeoutMs, pdfUrl, args.pdfWait) : null;
 		markStage("viewerReady", stepStartedAt);
 		// The link has expired and no copy of the file was found, but the
 		// browser's own view of the PDF is still under the viewer, and a reload
@@ -14461,7 +14612,7 @@ async function openPdfInOnhandViewer(args = {}) {
 
 	if (args.forceReload !== true && isOnhandPdfViewerLikeUrl(sourceTab.url) && extractPdfSourceUrlFromViewerLikeUrl(sourceTab.url) === pdfUrl) {
 		const focusedTab = args.active === false ? sourceTab : await focusTab(sourceTab.id);
-		const viewerReady = waitForLoad && isOwnExtensionPdfViewerUrl(focusedTab.url) ? await safeWaitForOnhandPdfViewerReady(focusedTab.id, timeoutMs, pdfUrl) : null;
+		const viewerReady = waitForLoad && isOwnExtensionPdfViewerUrl(focusedTab.url) ? await safeWaitForOnhandPdfViewerReady(focusedTab.id, timeoutMs, pdfUrl, args.pdfWait) : null;
 		const selectionHandoff = await getReuseSelectionHandoffResult(focusedTab.id);
 		return {
 			tab: simplifyTab(focusedTab),
@@ -14502,7 +14653,7 @@ async function openPdfInOnhandViewer(args = {}) {
 	const finalTab = waitForLoad ? await waitForTabComplete(targetTab.id, timeoutMs, viewerTabWait) : await chrome.tabs.get(targetTab.id);
 	let viewerReady = null;
 	if (waitForLoad && isOwnExtensionPdfViewerUrl(finalTab?.url)) {
-		viewerReady = await safeWaitForOnhandPdfViewerReady(finalTab.id, timeoutMs, pdfUrl);
+		viewerReady = await safeWaitForOnhandPdfViewerReady(finalTab.id, timeoutMs, pdfUrl, args.pdfWait);
 	}
 	const selectionHandoff = await getSelectionHandoffResult(finalTab.id);
 	return {
@@ -14522,35 +14673,119 @@ async function openPdfInOnhandViewer(args = {}) {
 	};
 }
 
-async function highlightGoogleDocsViaPdfViewer(sourceTab, args = {}) {
-	const pdfUrl = buildGoogleDocsPdfExportUrl(sourceTab?.url);
-	if (!pdfUrl) throw new Error("Could not build a Google Docs PDF export URL for this document.");
-	const handoff = await openPdfInOnhandViewer({
+// The viewers each answer opened for the Google Docs it marks. Each mark used
+// to export its document again and open one more tab. Kept in memory, without
+// anything of the document: tab numbers and a digest of its text. An answer
+// uses its own viewers only, as the document may have changed since another's.
+// The last four are kept, because chat apps make their calls side by side.
+const googleDocsAnswers = new Map();
+
+// answerId comes with a chat app's call; Onhand's own answer is named in pageMove.
+const googleDocsAnswerId = (args) => String(args.answerId || args.pageMove?.turn || "");
+
+function googleDocsAnswerFor(args = {}) {
+	const id = googleDocsAnswerId(args);
+	if (googleDocsAnswers.has(id)) return googleDocsAnswers.get(id);
+	const answer = { broughtViewerToFront: false, viewers: new Map(), markTabs: new Map() };
+	if (id) googleDocsAnswers.set(id, answer);
+	if (googleDocsAnswers.size > 4) googleDocsAnswers.delete(googleDocsAnswers.keys().next().value);
+	return answer;
+}
+
+async function openGoogleDocsViewer(sourceTab, pdfUrl, answer, args) {
+	const textDigest = googleDocsTextDigests.get(sourceTab.id);
+	const opening = openPdfInOnhandViewer({
 		...args,
 		tabId: sourceTab.id,
 		pdfUrl,
 		newTab: true,
 		waitForLoad: true,
-		active: args.active,
+		// An answer brings one viewer to the front. Another one (for a second
+		// document, or because the reader closed the first or is writing in the
+		// document) opens behind the tab they are on.
+		active: answer.broughtViewerToFront ? false : args.active,
+	}).then((handoff) => {
+		if (typeof handoff?.tab?.id !== "number") throw new Error("Could not open the Google Doc in Onhand's PDF viewer.");
+		return { tabId: handoff.tab.id, ready: handoff.viewerReady?.ok === true, textDigest };
 	});
-	const viewerTabId = handoff?.tab?.id;
-	if (typeof viewerTabId !== "number") {
-		throw new Error("Could not open the Google Doc in Onhand's PDF viewer.");
+	answer.broughtViewerToFront = true;
+	// Kept while it opens, so that a mark that stopped waiting for a slow export
+	// leaves it to the next one.
+	answer.viewers.set(pdfUrl, opening);
+	const viewer = await opening.catch(() => null);
+	if (!viewer?.ready) {
+		answer.viewers.delete(pdfUrl);
+		// One that only shows an error does not count, unless the reader closed it.
+		if (viewer && (await chrome.tabs.get(viewer.tabId).catch(() => null))) answer.broughtViewerToFront = false;
 	}
-	const annotation = await runPageToolkitMethod(viewerTabId, "highlightText", args.text, {
-		occurrence: args.occurrence,
-		clearExisting: args.clearExisting,
-		scrollIntoView: args.scrollIntoView,
-		exactOnly: args.exactOnly,
-		allowApproximate: args.allowApproximate,
-		reuseExisting: args.reuseExisting,
-		pdfAnchor: args.pdfAnchor,
-	});
-	const viewerTab = await chrome.tabs.get(viewerTabId);
+	return await opening;
+}
+
+// The viewer this answer opened for the document, or null if it is gone.
+async function openedGoogleDocsViewer(pdfUrl, answer) {
+	const viewer = await answer.viewers.get(pdfUrl)?.catch(() => null);
+	if (!viewer) return null;
+	const tab = await chrome.tabs.get(viewer.tabId).then(wakeTabForPageCommand).catch(() => null);
+	if (!pdfTabMatchesSource(tab, pdfUrl)) return null;
+	return (await safeWaitForOnhandPdfViewerReady(viewer.tabId, 15000, pdfUrl)).ok ? viewer : null;
+}
+
+async function highlightGoogleDocsViaPdfViewer(sourceTab, args = {}) {
+	const pdfUrl = buildGoogleDocsPdfExportUrl(sourceTab?.url);
+	if (!pdfUrl) throw new Error("Could not build a Google Docs PDF export URL for this document.");
+	const answer = googleDocsAnswerFor(args);
+	const opened = answer.viewers.has(pdfUrl) && (await openedGoogleDocsViewer(pdfUrl, answer));
+	let viewer = opened || (await openGoogleDocsViewer(sourceTab, pdfUrl, answer, args));
+	const place = (options = {}) =>
+		runPageToolkitMethod(viewer.tabId, "highlightText", args.text, {
+			occurrence: args.occurrence,
+			// The viewer holds this answer's marks only: asked to clear, it would lose them.
+			clearExisting: false,
+			scrollIntoView: args.scrollIntoView,
+			exactOnly: args.exactOnly,
+			allowApproximate: args.allowApproximate,
+			reuseExisting: args.reuseExisting,
+			pdfAnchor: args.pdfAnchor,
+			...pageMoveForTab(args.pageMove, { id: viewer.tabId }),
+			...options,
+		});
+	let annotation;
+	if (opened) {
+		// The passage may have been written since this viewer's export. That is
+		// looked up before a near match is taken or a miss is reported.
+		annotation = await place({ exactOnly: true }).catch(async (error) => {
+			if (!/No (?:visible|readable) text matched/i.test(String(error?.message || error))) throw error;
+			if (await googleDocsTextChangedSince(sourceTab, opened)) viewer = await openGoogleDocsViewer(sourceTab, pdfUrl, answer, args);
+			return await place();
+		});
+	} else {
+		annotation = await place();
+	}
+	if (annotation?.annotationId) answer.markTabs.set(annotation.annotationId, viewer.tabId);
+	const viewerTab = await chrome.tabs.get(viewer.tabId);
 	return {
 		tab: simplifyTab(viewerTab),
 		annotation,
 	};
+}
+
+// Nothing about a document is kept longer than its tab.
+function forgetGoogleDocsTab(tabId) {
+	googleDocsTextDigests.delete(tabId);
+	for (const { viewers } of googleDocsAnswers.values()) {
+		for (const [pdfUrl, opening] of viewers) {
+			opening.then((viewer) => viewer.tabId === tabId && viewers.get(pdfUrl) === opening && viewers.delete(pdfUrl), () => {});
+		}
+	}
+}
+
+// A note for a mark in a Google Doc goes where the mark is: to the viewer. Its
+// own answer is asked first: two viewers can give marks of one moment one id.
+async function googleDocsMarkTab(tab, args) {
+	const id = args.annotationId.trim();
+	const answers = [googleDocsAnswers.get(googleDocsAnswerId(args)), ...googleDocsAnswers.values()];
+	const viewerTabId = isGoogleDocsDocumentUrl(tab?.url) && answers.find((answer) => answer?.markTabs.has(id))?.markTabs.get(id);
+	return (viewerTabId && (await chrome.tabs.get(viewerTabId).catch(() => null))) || tab;
 }
 
 async function getCookiesForTab(tabId) {
@@ -15145,16 +15380,38 @@ function googleDocsTextExportUnsupportedPayload(tab, reason, exportUrl = "") {
 	};
 }
 
-function googleDocsTextExportPayloadFromText(tab, text, exportUrl, maxChars = 20000) {
+// A document's paragraphs in order: the blocks that startBlock counts. Text
+// pasted without breaks can be one paragraph longer than a read shows, so such
+// a paragraph is split: after a space or a Chinese or Japanese sentence mark,
+// and between any two characters if it has neither.
+function googleDocsExportParagraphs(text) {
+	const paragraphs = [];
+	for (const line of normalizeGoogleDocsExportText(text).split("\n")) {
+		let rest = line.trim();
+		while (rest.length > 4000) {
+			const head = rest.slice(0, 4000).replace(/[\uD800-\uDBFF]$/, "");
+			const end = head.search(/[\s。！？][^\s。！？]*$/) + 1 || head.length;
+			paragraphs.push(rest.slice(0, end).trimEnd());
+			rest = rest.slice(end).trimStart();
+		}
+		if (rest) paragraphs.push(rest);
+	}
+	return paragraphs;
+}
+
+function googleDocsTextExportPayloadFromText(tab, text, exportUrl, maxChars = 20000, startBlock = 0) {
 	const limit = Math.max(1000, Math.min(50000, Number(maxChars || 20000) || 20000));
-	const normalized = normalizeGoogleDocsExportText(text);
-	const truncatedText = normalized.length > limit ? `${normalized.slice(0, Math.max(0, limit - 1))}…` : normalized;
+	const first = Math.max(0, Math.min(100000, Math.floor(Number(startBlock) || 0)));
+	const paragraphs = googleDocsExportParagraphs(text);
 	const blocks = [];
 	let usedChars = 0;
-	for (const paragraph of truncatedText.split(/\n{2,}|\n/g).map((part) => part.trim()).filter(Boolean)) {
+	let lastWasCut = false;
+	for (const paragraph of paragraphs.slice(first)) {
 		if (usedChars >= limit || blocks.length >= 120) break;
-		const remaining = limit - usedChars;
-		const output = paragraph.length > remaining ? `${paragraph.slice(0, Math.max(0, remaining - 1))}…` : paragraph;
+		// The first one is given whole: reading on would skip the rest of it.
+		const remaining = blocks.length ? limit - usedChars : Infinity;
+		lastWasCut = paragraph.length > remaining;
+		const output = lastWasCut ? `${paragraph.slice(0, Math.max(0, remaining - 1))}…` : paragraph;
 		blocks.push({
 			tag: "p",
 			selector: "google-docs-export",
@@ -15163,6 +15420,7 @@ function googleDocsTextExportPayloadFromText(tab, text, exportUrl, maxChars = 20
 		usedChars += output.length + 2;
 	}
 	const markdown = blocks.map((block) => block.text).join("\n\n");
+	const emptyText = first > 0 ? "" : "Google Docs export returned no document body text.";
 	return {
 		surface: "google-docs",
 		source: "google-docs-export",
@@ -15172,10 +15430,13 @@ function googleDocsTextExportPayloadFromText(tab, text, exportUrl, maxChars = 20
 		root: "google-docs-export",
 		blockCount: blocks.length,
 		charCount: markdown.length,
-		truncated: normalized.length > limit,
+		truncated: lastWasCut || first + blocks.length < paragraphs.length,
+		pagingSupported: true,
+		startBlock: first,
+		totalBlocks: paragraphs.length,
 		blocks,
-		markdown: markdown || "Google Docs export returned no document body text.",
-		text: markdown || "Google Docs export returned no document body text.",
+		markdown: markdown || emptyText,
+		text: markdown || emptyText,
 	};
 }
 
@@ -15288,6 +15549,24 @@ function googleDocsViewportHeadingsPayloadFromExport(tab, content, options = {})
 	};
 }
 
+// A digest of the text each document's tab gave when it was last read.
+const googleDocsTextDigests = new Map();
+
+async function noteGoogleDocsTextDigest(tabId, text) {
+	const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+	googleDocsTextDigests.set(tabId, Array.from(new Uint8Array(digest)).join(","));
+}
+
+async function googleDocsTextChangedSince(tab, viewer) {
+	// A quote that misses is tried in other wordings right after. One look at
+	// the text serves them all, unless the document was read again since.
+	if (Date.now() - (viewer.textCheckedAt || 0) < 5000 && googleDocsTextDigests.get(tab.id) === viewer.textDigest) return false;
+	const content = await extractGoogleDocsTextExportForTab(tab);
+	if (content?.unsupported) return false;
+	viewer.textCheckedAt = Date.now();
+	return googleDocsTextDigests.get(tab.id) !== viewer.textDigest;
+}
+
 async function extractGoogleDocsTextExportForTab(tab, options = {}) {
 	if (!isGoogleDocsDocumentUrl(tab?.url)) return null;
 	const exportUrl = buildGoogleDocsTextExportUrl(tab.url);
@@ -15303,10 +15582,11 @@ async function extractGoogleDocsTextExportForTab(tab, options = {}) {
 		}
 		const contentType = String(response.headers?.get?.("content-type") || "");
 		const text = await response.text();
+		await noteGoogleDocsTextDigest(tab.id, text);
 		if (/text\/html/i.test(contentType) || /^\s*<!doctype html/i.test(text) || /^\s*<html[\s>]/i.test(text)) {
 			return googleDocsTextExportUnsupportedPayload(tab, "Google Docs returned an HTML page instead of document text.", exportUrl);
 		}
-		return googleDocsTextExportPayloadFromText(tab, text, exportUrl, options.maxChars);
+		return googleDocsTextExportPayloadFromText(tab, text, exportUrl, options.maxChars, options.startBlock);
 	} catch (error) {
 		return googleDocsTextExportUnsupportedPayload(tab, `Could not export this Google Doc as text: ${error?.message || String(error)}`, exportUrl);
 	}
@@ -17220,6 +17500,7 @@ async function handleCommandInner(name, args = {}) {
 				maxMatchesPerSlot: args.maxMatchesPerSlot,
 				concurrency: args.concurrency,
 				overallTimeoutMs: Math.max(100, remainingOverallMs()),
+				privateWindow: tab.incognito === true,
 			});
 			if (!corpus.readableSourceCount && corpus.failures?.length) {
 				console.warn("Onhand linked-PDF corpus search could not read any sources", corpus.failures.slice(0, 4));
@@ -17231,7 +17512,7 @@ async function handleCommandInner(name, args = {}) {
 			};
 		}
 		case "activate_tab": {
-			const tab = await resolveTargetTab(args);
+			const tab = await resolveTargetTab(args, { loadsTab: true });
 			const focusedTab = await focusTab(tab.id);
 			return {
 				tab: simplifyTab(focusedTab),
@@ -17264,7 +17545,7 @@ async function handleCommandInner(name, args = {}) {
 				if (navigation.savedAddress) return await openSavedAddressAfterNavigation(args, navigation);
 				const probeError = await probeTabScriptable(navigation.tab?.id);
 				const blocked = classifyBlockedNavigation(navigation.tab, probeError, navigation.addressFailed);
-				const onhandPdfViewer = await mountOnhandPdfViewerForBackgroundPdf(navigation, blocked);
+				const onhandPdfViewer = await mountOnhandPdfViewerForBackgroundPdf(navigation, blocked, args.pdfWait);
 				return {
 					tab: simplifyTab(navigation.tab),
 					navigation: {
@@ -17293,7 +17574,10 @@ async function handleCommandInner(name, args = {}) {
 						active: args.active !== false,
 						...(typeof args.windowId === "number" ? { windowId: args.windowId } : {}),
 					});
-					const openTimeoutMs = clampNumber(args.timeoutMs, 15000, { min: 100, max: 120000 }) * 2 + 5000;
+					const openTimeoutMs = Math.max(
+						clampNumber(args.timeoutMs, 15000, { min: 100, max: 120000 }) * 2 + 5000,
+						ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS + TAB_COMMAND_TIMEOUT_MS,
+					);
 					return await withTabCommand(detachedTab.id, async () => {
 						try {
 							return await openPdfInOnhandViewer({
@@ -17384,17 +17668,21 @@ async function handleCommandInner(name, args = {}) {
 		}
 		case "extract_content": {
 			const tab = await resolveReadTargetTab(args);
-			return await withTabCommand(tab.id, async () => {
+			return await readWhilePageGrows(tab.id, args.maxChars || PAGE_READ_MODEL_CHARS, () => withTabCommand(tab.id, async () => {
 				let content;
 				try {
 					const read = pageFunctionCall(extractReadableContentInPage, { maxChars: args.maxChars, query: args.query, startBlock: args.startBlock });
 					content =
-						(await extractGoogleDocsTextExportForTab(tab, { maxChars: args.maxChars })) ||
+						(await extractGoogleDocsTextExportForTab(tab, { maxChars: args.maxChars, startBlock: args.startBlock })) ||
 						(await evaluateInTab(tab.id, read.expression, read.options));
-					content = await maybeGetDebuggerFrameReadableContent(tab, content, {
-						maxChars: args.maxChars,
-						query: args.query,
-					});
+					// The end of a document can be a few words, or nothing. A search of
+					// the tab's frames for more would bring back its first part.
+					if (!(content?.source === "google-docs-export" && content.startBlock > 0)) {
+						content = await maybeGetDebuggerFrameReadableContent(tab, content, {
+							maxChars: args.maxChars,
+							query: args.query,
+						});
+					}
 				} catch (error) {
 					if (isUnreadableTabError(tab, error)) content = unsupportedTabPayload(tab, error);
 					else throw error;
@@ -17406,7 +17694,7 @@ async function handleCommandInner(name, args = {}) {
 					tab: simplifyTab(tab),
 					content: content && typeof content === "object" ? { ...content, ...found } : content,
 				};
-			});
+			}));
 		}
 		case "textbook_search": {
 			if (typeof args.query !== "string" || !args.query.trim()) {
@@ -17464,6 +17752,7 @@ async function handleCommandInner(name, args = {}) {
 					exactOnly: args.exactOnly,
 					allowApproximate: args.allowApproximate,
 					reuseExisting: args.reuseExisting,
+					searchOnce: args.searchOnce,
 					pdfAnchor: args.pdfAnchor,
 					anchor: args.anchor,
 					...pageMoveForTab(args.pageMove, tab),
@@ -17485,7 +17774,7 @@ async function handleCommandInner(name, args = {}) {
 			if (typeof args.note !== "string" || !args.note.trim()) {
 				throw new Error("show_note requires a non-empty 'note'");
 			}
-			const tab = await resolveTargetTab(args);
+			const tab = await googleDocsMarkTab(await resolveTargetTab(args), args);
 			return await withTabCommand(tab.id, async () => {
 				// framed: the note may quote another tab (an outside app wrote it),
 				// so its title and text must not be readable by this page. They go
@@ -18507,12 +18796,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 		}
 
 		if (message?.type === "pdf-viewer:authorize-credentialed-source") {
-			sendResponse({ ok: await authorizeOnhandPdfViewerCredentialedSource(_sender, message.url) });
+			sendResponse({ ok: await authorizeOnhandPdfViewerCredentialedSource(_sender, message.url, message.stillDownloading === true) });
 			return;
 		}
 
 		if (message?.type === "pdf-viewer:load-authorized-source") {
-			sendResponse({ ok: true, ...(await loadAuthorizedPdfBytesFromTab(_sender, message.url)) });
+			sendResponse({ ok: true, ...(await loadAuthorizedPdfBytesFromTab(_sender, message.url, message.savedCopyOnly === true)) });
 			return;
 		}
 
@@ -18659,7 +18948,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 			} catch (error) {
 				tabCaptureError = error?.message || String(error);
 			}
-			const { state: runtimeState, historyRevision, historyUnchanged } = await runtime.getSidebarState({
+			const { state: runtimeState, historyRevision, historyUnchanged, lastMessage } = await runtime.getSidebarState({
 				knownHistoryRevision: typeof message.knownHistoryRevision === "string" ? message.knownHistoryRevision : undefined,
 				activeUrl: resolvedTab?.url || "",
 			});
@@ -18708,6 +18997,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 				state,
 				historyRevision,
 				historyUnchanged,
+				lastMessage,
 			});
 			return;
 		}
@@ -18941,6 +19231,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 				targetWindowId: typeof message.windowId === "number" ? message.windowId : undefined,
 			});
 			await chrome.storage.local.remove(`onhandLiveTranscript:${response.deletedSessionId}`);
+			forgetLinkedPdfText();
 			sendResponse({
 				ok: true,
 				deletedSessionId: response.deletedSessionId,
