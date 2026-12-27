@@ -103933,6 +103933,7 @@ ${notice}` : text;
 					innerHeight,
 					scrollHeight,
 					textLength: ${withText ? '(document.body?.innerText || "").length' : 0},
+					windowHeight: window.innerHeight,
 					maxY
 				};
 			})()`
@@ -103944,6 +103945,7 @@ ${notice}` : text;
       innerHeight: Number(result.innerHeight || 0),
       scrollHeight: Number(result.scrollHeight || 0),
       textLength: Number(result.textLength || 0),
+      windowHeight: Number(result.windowHeight || result.innerHeight || 0),
       maxY: Number(result.maxY || 0)
     };
   }
@@ -104254,7 +104256,7 @@ ${notice}` : text;
     if (metrics.textLength >= RESTORE_PAGE_TEXT_CHARS) options.page.hasText = true;
     const scrolledFor = options.page?.scrolledFor;
     const heightThen = scrolledFor?.get(options.fallbackText);
-    if (heightThen !== void 0 && Math.abs(metrics.scrollHeight - heightThen) < metrics.innerHeight) return { result: null, lastError: null };
+    if (heightThen !== void 0 && Math.abs(metrics.scrollHeight - heightThen) < metrics.windowHeight) return { result: null, lastError: null };
     const positions = replayScrollScanPositions(metrics);
     const places = options.keepPlace && positions.length ? await readScrollPlaces(tabId) : null;
     const found = async (attempt) => {

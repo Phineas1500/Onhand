@@ -20470,6 +20470,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					innerHeight,
 					scrollHeight,
 					textLength: ${withText ? '(document.body?.innerText || "").length' : 0},
+					windowHeight: window.innerHeight,
 					maxY
 				};
 			})()`,
@@ -20481,6 +20482,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			innerHeight: Number(result.innerHeight || 0),
 			scrollHeight: Number(result.scrollHeight || 0),
 			textLength: Number(result.textLength || 0),
+			windowHeight: Number(result.windowHeight || result.innerHeight || 0),
 			maxY: Number(result.maxY || 0),
 		};
 	}
@@ -20827,7 +20829,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	//
 	// "readerSince", "page" (a session being put back): once the reader has used
 	// the page it is not scrolled, only searched. And it is scrolled through
-	// once for a passage, unless it has grown by a window since.
+	// once for a passage, unless it has grown by a window since ("innerHeight" is
+	// the tallest scrolling part, on a page wider than the window all of it).
 	async function scanPageForReplayHighlight(tabId: number, candidates: string[], options: any = {}) {
 		let metrics: Awaited<ReturnType<typeof readReplayScrollMetrics>>;
 		try {
@@ -20838,7 +20841,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		if (metrics.textLength >= RESTORE_PAGE_TEXT_CHARS) options.page.hasText = true;
 		const scrolledFor: Map<string, number> | undefined = options.page?.scrolledFor;
 		const heightThen = scrolledFor?.get(options.fallbackText);
-		if (heightThen !== undefined && Math.abs(metrics.scrollHeight - heightThen) < metrics.innerHeight) return { result: null, lastError: null };
+		if (heightThen !== undefined && Math.abs(metrics.scrollHeight - heightThen) < metrics.windowHeight) return { result: null, lastError: null };
 		const positions = replayScrollScanPositions(metrics);
 		const places = options.keepPlace && positions.length ? await readScrollPlaces(tabId) : null;
 		const found = async (attempt: { result: any; lastError: any }) => {

@@ -9381,12 +9381,13 @@ async function assertArtifactRestoreScrollsBeforeHighlightForVirtualizedPage() {
 // "Restore pages" on an open page that was left at 600 px. "holds" says whether
 // the page shows a quote now, "mark" what its mark is when not just the quote,
 // "scrolled" runs when the page is scrolled away from there, "height" is how
-// high it is now and "text" how many characters it shows, "reader" whether its
-// reader has used it, and a try to mark takes "tryMs". A quote inside a mark is
+// high it is now, "wide" whether it is wider than the window, "text" how many
+// characters it shows, "reader" whether its reader has used it (asked as the
+// background and the page ask), and a try to mark takes "tryMs". A quote inside a mark is
 // taken for marked, and a mark made later may be around an earlier one, so the
 // latest is asked first. "behind": an open page (tab 37) with the same quotes,
 // whose turn comes after this one's. "then" runs after the restore.
-async function restoreOntoPage({ quotes, more = [], holds, mark = () => ({}), scrolled = () => {}, removeFails = false, copy = true, height = () => 5600, text = () => 20000, reader = () => false, tryMs = 0, behind = false, then = async () => {} }) {
+async function restoreOntoPage({ quotes, more = [], holds, mark = () => ({}), scrolled = () => {}, removeFails = false, copy = true, height = () => 5600, wide = false, text = () => 20000, reader = () => false, tryMs = 0, behind = false, then = async () => {} }) {
 	installChromeStorageStub();
 	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
 	const url = "https://example.test/saved-page";
@@ -9411,13 +9412,16 @@ async function restoreOntoPage({ quotes, more = [], holds, mark = () => ({}), sc
 				return { candidates: [] };
 			}
 			if (/replay-source-presence/.test(expression)) return { present: false };
-			if (/maxY/.test(expression)) return { scrollX: 0, scrollY: 600, innerHeight: 800, scrollHeight: height(page), textLength: /innerText/.test(expression) ? text(page) : 0, maxY: height(page) - 800 };
+			if (/maxY/.test(expression)) return { scrollX: 0, scrollY: 600, innerHeight: wide ? height(page) : 800, windowHeight: /windowHeight: window\.innerHeight/.test(expression) ? 800 : 0, scrollHeight: height(page), textLength: /innerText/.test(expression) ? text(page) : 0, maxY: height(page) - 800 };
 			return true;
 		},
 	});
 	const runCommand = host.runCommand.bind(host);
 	host.runCommand = async (name, args) => {
-		if (name === "check_still_shown") return { known: true, items: [], pageMove: reader(page, args) ? { pageMoved: false, pageHeld: "reader" } : { pageMoved: true } };
+		if (name === "check_still_shown") {
+			if (!args.items?.length) return { known: false, items: [] };
+			return { known: true, items: [], pageMove: args.pageMove?.turn && (await reader(page, args)) ? { pageMoved: false, pageHeld: "reader" } : { pageMoved: true } };
+		}
 		if (name === "remove_annotations") {
 			if (removeFails) throw new Error("The page did not answer.");
 			return { removedCount: args.annotationIds.filter((id) => page.marks.delete(id)).length };
@@ -9565,7 +9569,26 @@ async function assertRestoreLeavesThePageToItsReader() {
 		}
 		const brought = await restore(3, (_text, page) => page.used && page.tries.length > page.used + 20);
 		assert.equal(brought.restoredPages[0].restoredAnnotations, 1, "text that the reader's own scrolling brings is marked");
+		// No answer is no reader. The time limit of the question passes at once here.
+		const { setTimeout } = globalThis;
+		globalThis.setTimeout = (run, ms, ...rest) => setTimeout(run, ms === 2500 ? 0 : ms, ...rest);
+		let limit;
+		try {
+			for (const [what, reader] of [["fails", () => Promise.reject(new Error("The page did not answer."))], ["gets no answer", () => new Promise(() => {})]]) {
+				const tooLong = new Promise((_resolve, reject) => (limit = setTimeout(() => reject(new Error(`a question that ${what} holds the restore up`)), 15000)));
+				const { page } = await Promise.race([restoreOntoPage({ copy, quotes: [LOST], holds: () => false, reader }), tooLong]);
+				clearTimeout(limit);
+				assert.deepEqual(page.went[36], alone, `a question that ${what} changes nothing`);
+			}
+		} finally {
+			clearTimeout(limit);
+			globalThis.setTimeout = setTimeout;
+		}
 	}
+	// A list may drop the mark again when the page leaves the place it was found at.
+	const drawn = await restoreOntoPage({ copy: false, quotes: [LOST], holds: (_text, page) => page.went[36].at(-1) === 2400, mark: () => ({ pageMoved: false }) });
+	assert.equal(drawn.restoredPages[0].restoredAnnotations, 1);
+	assert.equal(drawn.page.went[36].at(-1), 2400, "the page stays where a passage was found");
 	// The reader is on the page behind while the first one is looked through.
 	let usedAt = 0;
 	const { page } = await restoreOntoPage({
@@ -9595,9 +9618,11 @@ async function assertRestoreLooksThroughAPageOnce() {
 	assert.equal(looks(clock.page), 1, `the page is scrolled through once: ${clock.page.went[36]}`);
 	assert.deepEqual(clock.page.went[36].at(-1), 600, "and ends at its place");
 	const afterCopy = (page) => page.went[36].filter((place) => place === 600).length > 2;
-	for (const [grown, times] of [[799, 1], [800, 2]]) {
-		const { page } = await restore({ height: (current) => 5600 + (afterCopy(current) ? grown : 0) });
-		assert.equal(looks(page), times, `a page that has grown by ${grown} px is scrolled through ${times} times in all`);
+	for (const wide of [false, true]) {
+		for (const [grown, times] of [[799, 1], [800, 2]]) {
+			const { page } = await restore({ wide, height: (current) => 5600 + (afterCopy(current) ? grown : 0) });
+			assert.equal(looks(page), times, `a ${wide ? "wide " : ""}page that has grown by ${grown} px is scrolled through ${times} times in all`);
+		}
 	}
 	const two = await restore({ quotes: [LOST, "Nobody has painted the harbour office since the new council was elected."] });
 	assert.equal(looks(two.page), 2, "each lost passage has its look");
@@ -9626,17 +9651,17 @@ async function assertRestoreLooksThroughAPageOnce() {
 	}
 	const FOUND = "Nobody has painted the harbour office since the new council was elected.";
 	for (const [what, options, quick] of [
-		["an almost empty page", { text: () => 7 }, false],
-		["a high page of placeholders", { text: () => 600, height: () => 9000 }, false],
-		["a long page that lost every highlight", { quotes: [LOST, FOUND] }, true],
-		["a page of few words that holds one of its highlights", { text: () => 600, quotes: [LOST, FOUND], holds: (text) => text === FOUND }, true],
-		["a page whose text comes after its first look", { text: ({ tries }) => (Date.now() - tries[0].at > 6000 ? 20000 : 7), quotes: [LOST, FOUND] }, true],
+		["an almost empty page", { text: () => 7 }, "never"],
+		["a high page of placeholders", { text: () => 1999, height: () => 9000 }, "never"],
+		["a page of 2,000 characters that lost every highlight", { text: () => 2000, quotes: [LOST, FOUND] }, "always"],
+		["a page of few words that holds one of its highlights", { text: () => 600, quotes: [LOST, FOUND], holds: (text) => text === FOUND }, "always"],
+		["a page whose text comes after its first look", { text: ({ tries }) => (Date.now() - tries[0].at > 6000 ? 20000 : 7), quotes: [LOST, FOUND] }, "in the end"],
 	]) {
 		const { tries } = (await restore({ tryMs: 100, ...options })).page;
 		const late = tries.filter((attempt) => attempt.at - tries[0].at > 6000);
 		assert.ok(late.length > 20);
-		assert.equal(late.at(-1).searchOnce === true, quick, `${what}: ${quick ? "one search" : "every route"} after 6 s`);
-		if (!quick) assert.ok(!late.some((attempt) => attempt.searchOnce), `${what}: on every route to the end`);
+		const once = late.filter((attempt) => attempt.searchOnce).length;
+		assert.equal(!once ? "never" : once === late.length ? "always" : late.at(-1).searchOnce ? "in the end" : "sometimes", quick, `${what}, after 6 s: one search a wording ${quick}`);
 	}
 }
 
