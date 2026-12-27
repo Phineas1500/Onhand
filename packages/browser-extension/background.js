@@ -495,9 +495,9 @@ async function snapshotState(args = {}) {
 	};
 }
 
-async function focusTab(tabId) {
+async function focusTab(tabId, raiseWindow = true) {
 	const tab = await chrome.tabs.get(tabId);
-	if (typeof tab.windowId === "number") {
+	if (raiseWindow && typeof tab.windowId === "number") {
 		await chrome.windows.update(tab.windowId, { focused: true });
 	}
 	await chrome.tabs.update(tabId, { active: true });
@@ -17561,7 +17561,7 @@ async function handleCommandInner(name, args = {}) {
 		}
 		case "activate_tab": {
 			const tab = await resolveTargetTab(args, { loadsTab: true });
-			const focusedTab = await focusTab(tab.id);
+			const focusedTab = await focusTab(tab.id, args.raiseWindow !== false);
 			return {
 				tab: simplifyTab(focusedTab),
 			};
