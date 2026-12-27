@@ -9380,21 +9380,28 @@ async function assertArtifactRestoreScrollsBeforeHighlightForVirtualizedPage() {
 
 // "Restore pages" on an open page that was left at 600 px. "holds" says whether
 // the page shows a quote now, "mark" what its mark is when not just the quote,
-// "scrolled" runs when the page is scrolled away from there, "answer" may answer
-// a command in the page's stead. A quote inside a
-// mark is taken for marked, and a mark made later may be around an earlier one,
-// so the latest is asked first.
-async function restoreOntoPage({ quotes, more = [], copyMore = more, height = 5600, holds, mark = () => ({}), scrolled = () => {}, removeFails = false, answer = () => undefined, copy = true, keepMarksChecksMs, during = async () => {} }) {
+// "scrolled" runs when the page is scrolled away from there, "height" is how
+// high it is now, "reader" whether its reader has used it, and a try to mark
+// takes "tryMs". A quote inside a mark is taken for marked, and a mark made later
+// may be around an earlier one, so the latest is asked first. "behind": an open
+// page (tab 37) with the same quotes, whose turn comes after this one's. "then"
+// runs after the restore.
+async function restoreOntoPage({ quotes, more = [], holds, mark = () => ({}), scrolled = () => {}, removeFails = false, copy = true, height = () => 5600, reader = () => false, tryMs = 0, behind = false, then = async () => {} }) {
 	installChromeStorageStub();
 	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
 	const url = "https://example.test/saved-page";
 	const tab = replaySmokeTab({ id: 36, title: "Saved page", url });
-	const page = { places: 0, went: [], looseSearches: 0, tries: [], marks: new Map(), kinds: new Map(), notes: new Map(), made: 0 };
+	const page = { places: 0, went: { 36: [], 37: [] }, looseSearches: 0, tries: [], marks: new Map(), kinds: new Map(), notes: new Map(), made: 0 };
+	const tabs = [tab, ...(behind ? [replaySmokeTab({ id: 37, title: "Page behind", url: "https://example.test/page-behind" })] : [])];
+	const clock = Date.now;
+	let waited = 0;
 	const host = createReplayHost({
-		tabs: [tab],
-		runJsResult: ({ expression = "" }) => {
+		tabs,
+		runJsResult: ({ tabId, expression = "" }) => {
 			const targetY = /targetY = (\d+)/.exec(expression);
-			if (targetY) page.went.push(Number(targetY[1]));
+			if (targetY) page.went[tabId].push(Number(targetY[1]));
+			if (/"scroll-places-restore"/.test(expression)) page.went[tabId].push("back");
+			if (/"scroll-places"/.test(expression)) return { x: 0, y: 600, places: [] };
 			if (targetY && Number(targetY[1]) !== 600) {
 				page.places += 1;
 				scrolled(page);
@@ -9404,68 +9411,68 @@ async function restoreOntoPage({ quotes, more = [], copyMore = more, height = 56
 				return { candidates: [] };
 			}
 			if (/replay-source-presence/.test(expression)) return { present: false };
-			if (/"scroll-places-restore"/.test(expression)) page.went.push("back");
-			if (/"scroll-places"/.test(expression)) return { x: 0, y: 600, places: [] };
-			if (/maxY/.test(expression)) return { scrollX: 0, scrollY: 600, innerHeight: 800, scrollHeight: height, maxY: height - 800 };
+			if (/maxY/.test(expression)) return { scrollX: 0, scrollY: 600, innerHeight: 800, scrollHeight: height(page), maxY: height(page) - 800 };
 			return true;
 		},
 	});
 	const runCommand = host.runCommand.bind(host);
 	host.runCommand = async (name, args) => {
-		const own = await answer(name, args, page);
-		if (own !== undefined) return own;
+		if (name === "check_still_shown") return { known: true, items: [], pageMove: reader(page, args) ? { pageMoved: false, pageHeld: "reader" } : { pageMoved: true } };
 		if (name === "remove_annotations") {
 			if (removeFails) throw new Error("The page did not answer.");
 			return { removedCount: args.annotationIds.filter((id) => page.marks.delete(id)).length };
 		}
 		if (name === "show_note") page.notes.set(args.annotationId, args.note);
+		if (name === "scroll_to_annotation" && !page.marks.has(args.annotationId)) throw new Error(`No annotation: ${args.annotationId}`);
 		if (name !== "highlight_text") return await runCommand(name, args);
 		await new Promise((resolve) => setTimeout(resolve, 4));
-		page.tries.push({ ...args, early: !page.looseSearches && !page.places });
+		page.tries.push({ ...args, early: !page.looseSearches && !page.places, at: Date.now() });
+		waited += tryMs;
 		const standing = [...page.marks].reverse().find(([, text]) => text.includes(args.text));
 		if (standing) return { tab, annotation: { annotationId: standing[0], kind: page.kinds.get(standing[0]), matchedText: standing[1], reusedExisting: true } };
-		if (!holds(args.text, page, args)) throw new Error(`No visible text matched: ${args.text}`);
+		if (!holds(args.text, page)) throw new Error(`No visible text matched: ${args.text}`);
 		const annotation = { annotationId: `made-${(page.made += 1)}`, kind: "inline", matchedText: args.text, ...mark(args.text, page) };
 		page.marks.set(annotation.annotationId, annotation.matchedText);
 		page.kinds.set(annotation.annotationId, annotation.kind);
 		return { tab, annotation };
 	};
-	host.keepMarksChecksMs = keepMarksChecksMs;
 	const runtime = createOnhandBrowserRuntime(host);
 	await runtime.updateSettings({ aiProvider: "onhand-smoke", aiModel: "onhand-smoke-1", aiApiKey: "test", authMode: "api-key" });
 	const store = getStoredStore();
 	const session = store.sessions[store.currentSessionId];
 	const now = new Date().toISOString();
 	session.pageActions = quotes.map((quote, index) => ({ key: `highlight:saved-${index}`, type: "annotation", label: "Highlighted text", detail: quote, citationText: quote, annotationId: `saved-${index}`, tabId: 36, title: tab.title, url, ...more[index] }));
-	if (copy) session.artifactIds = ["artifact_saved_page"];
+	if (copy) session.artifactIds = tabs.map((_tab, at) => `artifact_saved_page${at || ""}`);
 	await globalThis.chrome.storage.local.set({
 		...storedStoreEntries(store),
 		onhandBrowserArtifacts: {
-			artifact_saved_page: {
-				id: "artifact_saved_page",
+			...Object.fromEntries(tabs.map((savedTab, at) => [`artifact_saved_page${at || ""}`, {
+				id: `artifact_saved_page${at || ""}`,
 				createdAt: now,
 				updatedAt: now,
 				sessionId: session.id,
 				label: "saved page",
-				tab,
-				page: { title: tab.title, url, scrollX: 0, scrollY: 600, annotations: quotes.map((quote, index) => ({ annotationId: `saved-${index}`, kind: "inline", matchedText: quote, note: { text: `Note ${index}` }, ...copyMore[index] })) },
-			},
+				tab: savedTab,
+				page: { title: savedTab.title, url: savedTab.url, scrollX: 0, scrollY: 600, annotations: quotes.map((quote, index) => ({ annotationId: `saved-${index}`, kind: "inline", matchedText: quote, note: { text: `Note ${index}` }, ...more[index] })) },
+			}])),
 		},
 	});
-	page.restoredAt = Date.now();
-	const { restoredPages } = await runtime.restoreSession();
-	page.restoredIn = Date.now() - page.restoredAt;
-	await during({ runtime, page });
-	return { restoredPages, page };
+	Date.now = () => clock() + waited;
+	try {
+		const { restoredPages } = await runtime.restoreSession();
+		await then(runtime, page);
+		return { restoredPages, page };
+	} finally {
+		Date.now = clock;
+	}
 }
-
-const HERONS = "The herons wait beside the weir until the lamps along the river go out, and the first boats leave the harbour.";
-const SWALLOWS = "Swallows nest under the northern arch, where the stone keeps the warmth of the afternoon until morning.";
 
 // Looking for a passage that is gone takes seconds, so the marks that are on
 // the page stand before it starts. After its turn a passage has the mark that
 // it would have had without that, and no second one.
 async function assertRestoreMarksWhatIsOnThePageFirst() {
+	const HERONS = "The herons wait beside the weir until the lamps along the river go out, and the first boats leave the harbour.";
+	const SWALLOWS = "Swallows nest under the northern arch, where the stone keeps the warmth of the afternoon until morning.";
 	const OTTERS = "Otters sleep on the slipway below the boathouse in the first light of the day.";
 	const GONE = "Nobody has painted the harbour office since the new council was elected.";
 	const OTHER = "Tickets for the ferry are sold at the kiosk.";
@@ -9540,201 +9547,82 @@ async function assertRestoreMarksWhatIsOnThePageFirst() {
 	}
 }
 
-// The reader's own use of the page ends the restore's scrolling (G20), not its
-// looking: what their scrolling brings is still marked.
+// Once the reader has used the page, nothing scrolls it: not the look for a lost
+// passage, not the way back from it, not the jump to the saved place. The passage
+// is still tried, and text that the reader's own scrolling brings is marked. What
+// they did before the restore began does not count.
 async function assertRestoreLeavesThePageToItsReader() {
-	const restore = async ({ readerAfter, holds }) => {
-		const startedAt = Date.now();
-		return await restoreOntoPage({
-			quotes: [HERONS],
-			holds,
-			answer: (name, args, page) => {
-				if (name !== "check_still_shown") return undefined;
-				assert.ok(args.pageMove.since >= startedAt && args.pageMove.since <= Date.now(), "only what the reader does after the restore began counts");
-				const reader = page.went.length > readerAfter;
-				page.triesBeforeReader ??= reader ? page.tries.length : undefined;
-				return { known: true, items: [], pageMove: reader ? { pageMoved: false, pageHeld: "reader" } : { pageMoved: true } };
-			},
-		});
-	};
-	const alone = await restore({ readerAfter: Infinity, holds: () => false });
-	assert.ok(alone.page.went.length > 8 && alone.page.went.includes(4800), "without the reader the page is looked through");
-	const used = await restore({ readerAfter: 3, holds: () => false });
-	assert.equal(used.page.went.length, 4, `the page stays where the reader has it: ${used.page.went}`);
-	assert.ok(used.page.tries.length > used.page.triesBeforeReader, "and the passage is still looked for");
-	const brought = await restore({ readerAfter: 3, holds: (_text, page) => page.triesBeforeReader !== undefined && page.tries.length > page.triesBeforeReader + 20 });
-	assert.equal(brought.restoredPages[0].restoredAnnotations, 1, "text that the reader's own scrolling brings is marked");
-	assert.equal(brought.page.went.length, 4);
-}
-
-const textMark = (mark, whole = true) => ({ mark: String(mark), whole });
-
-// A page whose text stays as it is while it is scrolled through is scrolled
-// through once, and goes back to its place.
-async function assertRestoreScrollsAStillPageOnce() {
-	const restore = (whole) =>
-		restoreOntoPage({
-			quotes: [HERONS, SWALLOWS],
-			holds: (text, page) => {
-				page.swallowsAt ??= SWALLOWS.startsWith(text) ? page.went.length : undefined;
-				return SWALLOWS.startsWith(text);
-			},
-			answer: (name) => (name === "page_text_mark" ? textMark("same", whole) : undefined),
-		});
-	const { restoredPages, page } = await restore(true);
-	assert.equal(restoredPages[0].restoredAnnotations, 1);
-	assert.equal(restoredPages[0].failedCount, 2, "both looks report the passage that is gone");
-	assert.equal(page.swallowsAt, 1, "the mark that is on the page stands before the page is looked through for the other");
-	assert.equal(page.went.filter((place) => place === 4800).length, 1, `the page is scrolled through once: ${page.went}`);
-	assert.deepEqual(page.went.slice(-2), ["back", 600], "and ends at its place");
-	assert.ok(page.tries.length < 120, `a wording is not tried again on the same text (${page.tries.length} tries)`);
-	const unseen = await restore(false);
-	assert.equal(unseen.page.went.filter((place) => place === 4800).length, 2, "text in a frame that cannot be read may have changed: both looks, as before");
-	const pdf = await restoreOntoPage({
-		quotes: [HERONS],
-		more: [{ pdfAnchor: { pageNumber: 2, textQuote: { exact: HERONS } } }],
-		holds: () => false,
-		answer: (name) => (name === "page_text_mark" ? textMark("same") : undefined),
-	});
-	assert.equal(pdf.page.went.filter((place) => place === 4800).length, 2, "nor is all of a PDF's text there at once");
-	assert.equal(pdf.page.tries.some((attempt) => attempt.searchOnce), false);
-	// Only the conversation knows the text around the passage, not the copy.
-	const byContext = await restoreOntoPage({
-		quotes: [HERONS],
-		copyMore: [],
-		more: [{ anchor: { exact: HERONS, prefix: "At dusk ", suffix: " Then the mist comes." } }],
-		holds: (_text, _page, args) => Boolean(args.anchor),
-		answer: (name) => (name === "page_text_mark" ? textMark("same") : undefined),
-	});
-	assert.equal(byContext.restoredPages[0].restoredAnnotations, 1, "a passage missed without its context is tried again with it");
-}
-
-// A list can draw its rows a moment after the scroll that asks for them. Each
-// place of such a page gets the time that the tries used to take.
-async function assertRestoreGivesLateRowsTime() {
-	const restore = async (place, tryTakes) => {
-		const at = [];
-		const rowsOf = (page) => {
-			if (at.length < page.went.length) at.push(Date.now());
-			const drawn = page.went.findLastIndex((_place, index) => (at[index + 1] || Date.now()) - at[index] >= 300);
-			return page.went[drawn];
-		};
-		return await restoreOntoPage({
-			quotes: [HERONS],
-			holds: (_text, page) => rowsOf(page) === place,
-			answer: async (name, _args, page) => {
-				if (name === "highlight_text") await new Promise((resolve) => setTimeout(resolve, tryTakes));
-				return name === "page_text_mark" ? textMark(rowsOf(page)) : undefined;
-			},
-		});
-	};
-	const { restoredPages, page } = await restore(1200, 0);
-	assert.equal(restoredPages[0].restoredAnnotations, 1, "a row that comes 300 ms after the scroll is marked");
-	assert.equal(page.went.at(-2), 1200);
-	// A slow computer spends long at the first place, where nothing was scrolled.
-	const slow = await restore(0, 90);
-	assert.equal(slow.restoredPages[0].restoredAnnotations, 1);
-	assert.equal(slow.page.went.includes(4800), false, "a slow computer waits for the rows as well");
-}
-
-// Text that comes after a restore has ended is still marked, without a scroll,
-// and the panel hears of it. Another session ends the wait.
-async function assertRestoreMarksTextThatComesLater() {
-	const restore = (during, height) => {
-		let mark = "early";
-		return restoreOntoPage({
-			quotes: [HERONS],
-			height,
-			copy: false,
-			keepMarksChecksMs: [1500, 4000, 8000],
-			holds: () => mark === "late",
-			answer: (name, _args, page) => {
-				if (name === "capture_state") return { tab: replaySmokeTab({ id: 36, title: "Saved page", url: "https://example.test/saved-page" }), page: { annotations: [] } };
-				if (name !== "page_text_mark") return undefined;
-				page.asked = (page.asked || 0) + 1;
-				return textMark(mark);
-			},
-			during: (context) => during({ ...context, bringText: (text = "late") => (mark = text) }),
-		});
-	};
-	await restore(async ({ runtime, page, bringText }) => {
-		const places = page.went.length;
-		await new Promise((resolve) => setTimeout(resolve, 1200));
-		const tries = page.tries.length;
-		bringText();
-		await new Promise((resolve) => setTimeout(resolve, 700));
-		assert.equal(page.tries.length, tries + 1, "it is looked for when the text changes");
-		assert.equal(page.went.length, places, "and the page stays where it is");
-		const { state } = await runtime.getSidebarState();
-		assert.ok(state.lateHighlightAt >= page.restoredAt + page.restoredIn, "the panel hears that a missing highlight was found");
-		assert.notEqual(state.pageActions.find((action) => action.type === "annotation").annotationId, "saved-0", "and its link leads to the new mark");
-	});
-	await restore(async ({ runtime, page, bringText }) => {
-		await runtime.startNewSession();
-		const [asked, tries] = [page.asked, page.tries.length];
-		bringText();
-		await new Promise((resolve) => setTimeout(resolve, 1200));
-		assert.ok(page.asked <= asked + 1 && page.tries.length === tries, "a page is left alone once another session is opened");
-	});
-	// Text that changes again and again, without the passage: one more look.
-	await restore(async ({ page, bringText }) => {
-		for (const [text, waitMs] of [["one advert", 2500], ["another advert", 300], ["a third advert", 300]]) {
-			const [tries, scrolls] = [page.tries.length, page.went.length];
-			bringText(text);
-			while (page.tries.length === tries) await new Promise((resolve) => setTimeout(resolve, 100));
-			await new Promise((resolve) => setTimeout(resolve, waitMs));
-			assert.equal(page.went.length > scrolls, text === "one advert", "the page is scrolled through again the first time its text changes, and not after that");
+	const LOST = "The herons wait beside the weir until the lamps along the river go out.";
+	const startedAt = Date.now();
+	for (const copy of [true, false]) {
+		const restore = (usedAfter, holds = () => false) => restoreOntoPage({ copy, quotes: [LOST], holds, reader: (page, { pageMove }) => (page.used ||= (page.went[36].length >= usedAfter || pageMove.since < startedAt) && page.tries.length) });
+		const alone = (await restore(Infinity)).page.went[36];
+		assert.ok(alone.includes(4800) && alone.at(-1) === (copy ? 600 : "back"), `without the reader the page is looked through and put back: ${alone}`);
+		for (const usedAfter of [3, alone.length - 1]) {
+			const { page } = await restore(usedAfter);
+			assert.deepEqual(page.went[36], alone.slice(0, usedAfter), "the page stays where the reader has it");
+			if (usedAfter === 3) assert.ok(page.tries.length > page.used + 20, "and the passage is still tried");
 		}
-		assert.equal(page.went.at(-1), "back", "and goes back to its place");
-	}, 1500);
-	// None of a page's marks is there yet: it is waited for before the saved
-	// copy is opened in its place.
-	const { restoredPages, page } = await restoreOntoPage({
-		quotes: [HERONS],
-		holds: (_text, page) => Date.now() - page.restoredAt > 4500,
-		answer: (name, _args, page) => (name === "page_text_mark" ? textMark(Date.now() - page.restoredAt > 4500) : undefined),
-	});
-	assert.deepEqual([restoredPages[0].restoredAnnotations, restoredPages[0].snapshotFallback], [1, null], "text that comes while the page is waited for is marked");
-	assert.equal(page.went.filter((place) => place === 4800).length, 1);
-	// Not in the turn of the first one: the next may be there, only changed.
-	const next = await restoreOntoPage({
-		quotes: [HERONS, `Nobody has painted the harbour office. ${SWALLOWS}`],
-		holds: (text, page) => text === SWALLOWS && Boolean((page.foundAt ??= Date.now())),
-		answer: (name) => (name === "page_text_mark" ? textMark("same") : undefined),
-	});
-	assert.equal(next.restoredPages[0].restoredAnnotations, 1);
-	assert.ok(next.page.foundAt - next.page.restoredAt < 6000, `a changed passage does not wait for the missing one before it (${next.page.foundAt - next.page.restoredAt} ms)`);
-	// Text that comes for the first one when all have had their turn.
-	const firstLate = await restoreOntoPage({
-		quotes: [HERONS, SWALLOWS],
-		height: 1500,
-		holds: (text, page) => text === HERONS && page.late,
-		answer: (name, _args, page) => (name === "page_text_mark" ? textMark((page.late ||= Date.now() - page.restoredAt > 4500)) : undefined),
-	});
-	assert.deepEqual([firstLate.restoredPages[0].restoredAnnotations, firstLate.restoredPages[0].failedCount, firstLate.restoredPages[0].snapshotFallback], [1, 2, null], "all of them are tried again");
-	// A page that says "Loading" cannot be scrolled.
-	const loading = await restoreOntoPage({
-		quotes: [HERONS, SWALLOWS],
-		height: 800,
-		holds: (text, page) => text === SWALLOWS && Date.now() - page.restoredAt > 1300,
-		answer: (name, _args, page) => (name === "page_text_mark" ? textMark(Date.now() - page.restoredAt > 1300) : undefined),
-	});
-	assert.deepEqual([loading.restoredPages[0].restoredAnnotations, loading.restoredPages[0].snapshotFallback], [1, null], "a page that is still empty gets time to bring its text");
-	// On a slow computer the tries alone take longer than that.
-	const slowTries = await restoreOntoPage({
-		quotes: [HERONS],
-		height: 800,
-		holds: (text, page) => text === HERONS && Date.now() - page.restoredAt > 1000,
-		answer: async (name, _args, page) => {
-			if (name === "highlight_text") await new Promise((resolve) => setTimeout(resolve, 150));
-			return name === "page_text_mark" ? textMark(Date.now() - page.restoredAt > 1000) : undefined;
+		const brought = await restore(3, (_text, page) => page.used && page.tries.length > page.used + 20);
+		assert.equal(brought.restoredPages[0].restoredAnnotations, 1, "text that the reader's own scrolling brings is marked");
+	}
+	// The reader is on the page behind while the first one is looked through.
+	let usedAt = 0;
+	const { page } = await restoreOntoPage({
+		quotes: [LOST],
+		behind: true,
+		holds: () => false,
+		reader: (current, { tabId, pageMove }) => {
+			if (current.went[36].length === 3) usedAt ||= Date.now();
+			return tabId === 37 && usedAt >= pageMove.since;
 		},
 	});
-	assert.deepEqual([slowTries.restoredPages[0].restoredAnnotations, slowTries.restoredPages[0].failedCount], [1, 0], "text that came while the wordings were tried is seen");
-	const signIn = await restoreOntoPage({ quotes: [HERONS, SWALLOWS], height: 800, holds: () => false, answer: (name) => (name === "page_text_mark" ? textMark("sign in") : undefined) });
-	assert.ok(signIn.page.restoredIn < 2 * 800 + 2500, `but not for long (${signIn.page.restoredIn} ms)`);
-	const short = await restoreOntoPage({ quotes: [HERONS], height: 1500, holds: () => false, answer: (name) => (name === "page_text_mark" ? textMark("sign in") : undefined) });
-	assert.ok(short.restoredPages[0].failedCount && short.page.restoredIn < 7 * 600 + 3500, `but a short page not as long as a long one (${short.page.restoredIn} ms)`);
+	assert.ok(usedAt && page.went[36].includes(4800));
+	assert.deepEqual(page.went[37].slice(1), [], "a page whose turn comes later knows of it: after its first jump it is not scrolled");
+}
+
+// A lost passage is looked for on the whole page once in a restore, and again
+// when the page has grown by a window. In a page's first 6 s every try takes every
+// route (that gives a page time to bring its text), after that a try is one search.
+async function assertRestoreLooksThroughAPageOnce() {
+	const LOST = "The herons wait beside the weir until the lamps along the river go out.";
+	const looks = (page, tabId = 36) => page.went[tabId].filter((place) => place === 0).length;
+	const restore = (options) => restoreOntoPage({ quotes: [LOST], holds: () => false, ...options });
+	// Its text changes all the time, and its height a little: a running clock.
+	const clock = await restore({ height: (page) => 5600 + (page.tries.length % 40) });
+	assert.equal(clock.restoredPages.at(-1).failedCount, 2, "both steps of the restore report it");
+	assert.equal(looks(clock.page), 1, `the page is scrolled through once: ${clock.page.went[36]}`);
+	assert.deepEqual(clock.page.went[36].at(-1), 600, "and ends at its place");
+	const afterCopy = (page) => page.went[36].filter((place) => place === 600).length > 2;
+	for (const [grown, times] of [[799, 1], [800, 2]]) {
+		const { page } = await restore({ height: (current) => 5600 + (afterCopy(current) ? grown : 0) });
+		assert.equal(looks(page), times, `a page that has grown by ${grown} px is scrolled through ${times} times in all`);
+	}
+	const two = await restore({ quotes: [LOST, "Nobody has painted the harbour office since the new council was elected."] });
+	assert.equal(looks(two.page), 2, "each lost passage has its look");
+	const pdfAnchor = { pageNumber: 2, textQuote: { exact: LOST } };
+	const pdf = await restore({ tryMs: 100, more: [{ pdfAnchor }] });
+	assert.equal(looks(pdf.page), 2, "a PDF brings its text as it is scrolled: both looks, as before");
+	assert.ok(pdf.page.tries.at(-1).at - pdf.page.tries[0].at > 9000 && !pdf.page.tries.some((attempt) => attempt.searchOnce), "on every route");
+
+	const { page } = await restore({
+		tryMs: 100,
+		behind: true,
+		more: [{ artifactId: "artifact_saved_page" }],
+		then: async (runtime, current) => {
+			const before = current.tries.length;
+			await runtime.activateAction("highlight:saved-0").catch(() => {});
+			const clicked = current.tries.splice(before);
+			assert.ok(clicked.length > 80 && !clicked.some((attempt) => attempt.searchOnce), "a click on the citation looks for it as before");
+		},
+	});
+	for (const tabId of [36, 37]) {
+		const tries = page.tries.filter((attempt) => attempt.tabId === tabId);
+		const early = tries.filter((attempt) => attempt.at - tries[0].at < 5900);
+		const late = tries.filter((attempt) => attempt.at - tries[0].at > 6000);
+		assert.ok(early.length > 30 && late.length > 20);
+		assert.ok(!early.some((attempt) => attempt.searchOnce) && late.every((attempt) => attempt.searchOnce), `page ${tabId}: every route for 6 s, then one search`);
+	}
 }
 
 async function assertArtifactRestoreUsesSavedScrollContainerForVirtualizedPage() {
@@ -10119,7 +10007,7 @@ async function assertArtifactRestoreUsesStrictReusableMatchingForShortMath() {
 	assert.equal(highlightCalls.at(-1)?.args.exactOnly, true);
 	assert.equal(highlightCalls.at(-1)?.args.allowApproximate, false);
 	assert.equal(highlightCalls.at(-1)?.args.reuseExisting, true);
-	assert.equal(highlightCalls.at(-1)?.args.searchOnce, true, "a restore does not search on every route: it waits instead");
+	assert.equal(highlightCalls.at(-1)?.args.searchOnce, undefined, "a mark being put back is looked for on every route");
 	assert.equal(restoreCalls.some((call) => call.name === "show_note" && call.args.annotationId === "replay-highlight"), true);
 }
 
@@ -16500,9 +16388,7 @@ async function main() {
 	await assertArtifactRestoreScrollsBeforeHighlightForVirtualizedPage();
 	await assertRestoreMarksWhatIsOnThePageFirst();
 	await assertRestoreLeavesThePageToItsReader();
-	await assertRestoreScrollsAStillPageOnce();
-	await assertRestoreGivesLateRowsTime();
-	await assertRestoreMarksTextThatComesLater();
+	await assertRestoreLooksThroughAPageOnce();
 	await assertArtifactRestoreUsesSavedScrollContainerForVirtualizedPage();
 	await assertArtifactRestoreUsesVisibleFallbackForSplitChatText();
 	await assertArtifactRestoreReportsAbsentLiveSourceText();
