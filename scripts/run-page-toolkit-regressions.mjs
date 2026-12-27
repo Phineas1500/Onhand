@@ -4443,6 +4443,77 @@ async function assertReadableContentPagesThroughLongPages() {
 	assert.equal(continued.blocks[0].text, full.blocks[5].text, "startBlock N resumes at block N of the query-less stream");
 }
 
+async function assertReadableContentReadsLongTablesAndCodeToTheEnd() {
+	// A table used to end after 18 rows and a listing after 3,000 characters,
+	// with nothing to say so, and the read was reported as complete (ONH-101,
+	// ONH-103).
+	const declaration = await loadBackgroundFunction("extractReadableContentInPage");
+	const open = (body) => {
+		const dom = new JSDOM(`<!doctype html><html><head><title>Long blocks</title></head><body>${body}</body></html>`, { url: "https://example.test/long-blocks", pretendToBeVisual: true, runScripts: "outside-only" });
+		return dom.window.eval(`(${declaration})`);
+	};
+	const readAll = async (extract, maxChars = 8000) => {
+		const blocks = [];
+		for (let guard = 0; guard < 60; guard += 1) {
+			const content = await extract({ maxChars, startBlock: blocks.length });
+			assert.ok(content.blocks.length > 0 || blocks.length > 0);
+			blocks.push(...(content.truncated ? content.blocks.slice(0, -1) : content.blocks));
+			if (!content.truncated) return blocks;
+			assert.ok(content.blocks.length > 1, "each part moves on");
+		}
+		throw new Error("the read never ended");
+	};
+	const prose = (text) => `<p>${text} ${"This paragraph has words enough to count as the page's own text. ".repeat(4)}</p>`;
+	const rowsOf = (from, to, note = "") => Array.from({ length: to - from + 1 }, (_, index) => `<tr><td>City ${from + index}</td><td>${(from + index) * 1000}${note}</td></tr>`).join("");
+	const table = (rows) => `<table><caption>Cities by size</caption><thead><tr><th>City</th><th>People</th></tr></thead><tbody>${rows}</tbody></table>`;
+
+	// Read in order: every row once, each block under the table's heading.
+	const long = open(`<main>${prose("Before.")}${table(rowsOf(1, 60))}${prose("After.")}</main>`);
+	const blocks = await readAll(long, 1500);
+	const tableTexts = blocks.filter((block) => block.tag === "table").map((block) => block.text);
+	assert.match(tableTexts[0], /^Table: Cities by size\n\| City \| People \|\n\| City 1 \| 1000 \|\n/);
+	assert.deepEqual([...tableTexts.join("\n").matchAll(/^\| City (\d+) \|/gm)].map((match) => Number(match[1])), Array.from({ length: 60 }, (_, index) => index + 1), "every row is read once, in order");
+	let next = Number(tableTexts[0].match(/\| City (\d+) \| \d+ \|\n\(The table goes on\.\)$/)[1]) + 1;
+	for (const [index, text] of tableTexts.slice(1).entries()) {
+		const [, from, to] = text.match(/^Table, rows (\d+)-(\d+):\n\| City \| People \|\n/).map(Number);
+		assert.equal(from, next, "a block says which rows it holds");
+		assert.ok(text.includes(`| City ${from} |`) && text.includes(`| City ${to} |`) && !text.includes(`| City ${to + 1} |`));
+		assert.equal(text.endsWith("(The table goes on.)"), index < tableTexts.length - 2, "only the last block does not go on");
+		next = to + 1;
+	}
+	assert.match(blocks.at(-1).text, /^After\./, "the text after the table is read too");
+
+	// A table that fits is one block, as before.
+	const short = (await open(`<main>${prose("Before.")}${table(rowsOf(1, 16))}</main>`)({ maxChars: 8000 })).blocks.filter((block) => block.tag === "table");
+	assert.equal(short.length, 1);
+	assert.doesNotMatch(short[0].text, /goes on|Table, rows/);
+
+	// A question about a row far down gets the block with that row, and the
+	// table's other blocks do not push the page's own text out.
+	const asked = await open(`<main>${table(rowsOf(1, 400, " people"))}${prose("Zanzibar is no city 377.")}</main>`)({ maxChars: 6000, query: "people in 377" });
+	const askedFor = asked.blocks.slice(0, 4).map((block) => block.text).join("\n");
+	assert.match(askedFor, /\| City 377 \| 377000 people \|/);
+	assert.match(askedFor, /Zanzibar is no city 377\./);
+
+	// A cell that is cut says so.
+	const wide = (await open(`<main>${prose("Before.")}${table(`<tr><td>City 1</td><td>${"word ".repeat(60)}</td></tr>`)}</main>`)({ maxChars: 8000 })).blocks.find((block) => block.tag === "table");
+	assert.match(wide.text, /word… \|$/);
+
+	// A text file open in the browser is one big <pre>. Lines that repeat, and
+	// a line longer than a block, are all kept.
+	const lines = Array.from({ length: 900 }, (_, index) => (index % 3 ? "0000 idle, nothing to report" : `line ${index} ${"=".repeat(index % 40)}`));
+	lines[450] = `minified ${Array.from({ length: 1500 }, (_, index) => `f${index}();`).join("")}`;
+	const file = (await readAll(open(`<pre>${lines.join("\n")}</pre>`))).filter((block) => block.tag === "pre").map((block) => block.text.replace(/^```\n|\n```$/g, ""));
+	assert.ok(file.length > 10 && file.every((text) => text.length <= 3000));
+	assert.equal(file.join("").replace(/\s+/g, ""), lines.join("").replace(/\s+/g, ""), "the whole file is read");
+	const repeated = (await readAll(open(`<main>${prose("Before.")}<pre>${"the same line again\n".repeat(600)}</pre></main>`))).filter((block) => block.tag === "pre");
+	assert.equal(repeated.map((block) => block.text).join("\n").match(/the same line again/g).length, 600);
+
+	const listing = `<pre>${"let value = 1;\n".repeat(150)}</pre>`;
+	const twice = (await open(`<main>${prose("Before.")}${listing}${listing}</main>`)({ maxChars: 20000 })).blocks.filter((block) => block.tag === "pre");
+	assert.equal(twice.length, 1, "a listing of up to 3,000 characters stays one block, and a copy of it is read once");
+}
+
 // A chat app reads a long page through the connector in parts. Found on a
 // real interview page: the part's last paragraph was cut and the next part
 // began after it, so the rest of that paragraph never arrived.
@@ -8394,6 +8465,7 @@ async function main() {
 	await assertVisibleRegionMatchFindsNamedFigure();
 	await assertVisibleRegionClipUsesDocumentCoordinates();
 	await assertReadableContentPagesThroughLongPages();
+	await assertReadableContentReadsLongTablesAndCodeToTheEnd();
 	await assertConnectorReadsLongPagesWithoutLosingText();
 	await assertLineBreakParagraphsSplitAndStayHighlightable();
 	await assertReadableContentIncludesDisplayEquations();
