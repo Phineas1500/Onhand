@@ -12838,8 +12838,8 @@ async function executePageToolkitMethodViaScriptingFrames(tabId, methodName, arg
 	// only the picked payload afterwards would discard a dominant body frame
 	// whenever a non-dominant embed happens to have longer text.
 	const visibleTextFrameAreas = methodName === "getVisibleText" ? await getFrameViewportAreasForTab(tabId) : null;
-	// Text is waited for; a frame that still loads has none of Onhand's marks yet.
-	const frameIds = await answeringFrameIds(tabId, !["captureState", "clearAnnotations", "checkStillShown"].includes(methodName));
+	// A frame that still loads may hold the text; it has none of Onhand's marks yet.
+	const frameIds = await answeringFrameIds(tabId, ["highlightText", "getVisibleText"].includes(methodName));
 	await ensurePageToolkitFactoryFileInFrames(tabId, frameIds).catch(() => {});
 	const results = await executeScriptInAllFrames(
 		tabId,

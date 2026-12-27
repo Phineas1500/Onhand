@@ -8688,7 +8688,25 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 	file.failsWith = "Could not load file: 'page-toolkit-content.js'.";
 	await assert.rejects(file.ensurePageToolkitFactoryFileInFrames(7, [0, 3]), /Could not load file/, "what is wrong with the work itself is not taken for a frame that has gone");
 	const toolkitCall = await loadBackgroundFunction("executePageToolkitMethodViaScriptingFrames");
-	assert.match(toolkitCall, /const frameIds = await answeringFrameIds\(tabId, !\["captureState", "clearAnnotations", "checkStillShown"\]\.includes\(methodName\)\);\s*await ensurePageToolkitFactoryFileInFrames\(tabId, frameIds\)[\s\S]*\[createPageToolkit\.toString\(\), methodName, args, toolkitOptions\],\s*frameIds,/);
+	const callWith = async (methodName) => {
+		const seen = {};
+		await new Function("deps", `with (deps) { ${toolkitCall}\nreturn executePageToolkitMethodViaScriptingFrames; }`)({
+			getAllFramesForTab: async () => [],
+			getFrameViewportAreasForTab: async () => new Map(),
+			createPageToolkit: () => ({}),
+			answeringFrameIds: async (tabId, patient) => ((seen.patient = patient), [0, 3]),
+			ensurePageToolkitFactoryFileInFrames: async (tabId, frameIds) => (seen.file = frameIds),
+			executeScriptInAllFrames: async (tabId, func, args, frameIds) => ((seen.work = frameIds), []),
+			aggregateClearAnnotationFrameValues: () => ({}),
+			mergeStillShownFrameValues: () => ({}),
+			pickBestPageToolkitFramePayload: () => ({ value: {} }),
+			annotatePageToolkitFrameValue: () => ({}),
+		})(7, methodName);
+		return seen;
+	};
+	for (const [methodName, patient] of Object.entries({ highlightText: true, getVisibleText: true, showNote: false, scrollToAnnotation: false, removeAnnotations: false, clearAnnotations: false, captureState: false, checkStillShown: false })) {
+		assert.deepEqual(await callWith(methodName), { patient, file: [0, 3], work: [0, 3] }, `${methodName}: a frame that still loads is waited for only for its text`);
+	}
 	assert.equal(background.split("allFrames: true").length, 2, "all frames are named in one call only, and that one asks a question");
 	console.log("One silent frame does not hold the others passed");
 }
