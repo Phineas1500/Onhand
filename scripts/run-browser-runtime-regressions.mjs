@@ -3867,6 +3867,21 @@ async function assertNoPageChangesIsEnforced() {
 	assert.match(realFailure, /PDF selection handoff failed: The selection frame was detached/, "a real handoff failure is still reported");
 }
 
+async function assertAnswerTablesKeepTheirSeparator() {
+	// " --- " inside a line was taken for a horizontal rule, also in a table's
+	// "| --- | --- |" row, and the table showed as loose pipes (ONH-106).
+	const { __browserRuntimeTest } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+	const sanitize = __browserRuntimeTest.sanitizeAssistantVisibleReplyForTest;
+	for (const separator of ["| --- | --- |", "| --- | ---: |", "| :--- | --- |", "|---|---|", "| ----- | ----- |", "--- | ---", "  | --- | --- |"]) {
+		const table = `| Step | Detail |\n${separator}\n| Create | Pass a URL. |\n| Await | Check \`ok\`. |`;
+		const cleaned = sanitize(`Here is the flow.\n\n${table}\n\nThat is all.`);
+		assert.ok(cleaned.split("\n").map((line) => line.trim()).join("\n").includes(table.split("\n").map((line) => line.trim()).join("\n")), `${separator} stays under its header:\n${cleaned}`);
+	}
+	assert.match(sanitize("Scores:\n\n| Name | Score |\n| --- | --- |\n| Ann | --- |\n| Bo | 4 |"), /\| Ann \| --- \|\n\| Bo \| 4 \|/, "a cell of dashes stays a cell");
+	assert.equal(sanitize("First part. --- Second part."), "First part.\n\nSecond part.", "a rule glued into prose is still dropped");
+	assert.equal(sanitize("First part.\n\n---\n\nSecond part."), "First part.\n\nSecond part.", "and so is one on its own line");
+}
+
 async function assertQuizRepliesKeepAnswersAndFencesIntact() {
 	const { __browserRuntimeTest } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
 	const { sanitizeAssistantVisibleReplyForTest: sanitize, buildReasoningProfileForTest: buildProfile } = __browserRuntimeTest;
@@ -16348,6 +16363,7 @@ async function main() {
 	await assertSelectionFormatting();
 	await assertDocumentReviewMarkupLane();
 	await assertPageNoteTakingLane();
+	await assertAnswerTablesKeepTheirSeparator();
 	await assertQuizRepliesKeepAnswersAndFencesIntact();
 	await assertWeakApproximateRetryLandingsAreRejected();
 	await assertNoPageChangesIsEnforced();

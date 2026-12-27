@@ -6973,7 +6973,14 @@ function stripLeadingFiller(value: string) {
 function stripHorizontalRuleSeparators(value: string) {
 	return String(value || "")
 		.replace(/^\s*(?:-{3,}|_{3,}|\*{3,})\s*$/gm, "\n")
-		.replace(/[ \t]+(?:-{3,}|_{3,}|\*{3,})[ \t]+/g, "\n\n");
+		.split("\n")
+		.map((line) => {
+			// In a table row the dashes are cells. Without its "| --- | --- |"
+			// row, a table shows as loose pipes.
+			const tableRow = /^\s*\|/.test(line) || (line.includes("|") && /^[\s|:-]+$/.test(line));
+			return tableRow ? line : line.replace(/[ \t]+(?:-{3,}|_{3,}|\*{3,})[ \t]+/g, "\n\n");
+		})
+		.join("\n");
 }
 
 function normalizeMarkdownBlockBoundaries(value: string) {
