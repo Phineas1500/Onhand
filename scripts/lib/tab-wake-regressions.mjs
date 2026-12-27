@@ -165,7 +165,8 @@ export async function runSleepingTabReuseRegressions() {
 			chrome, log: () => {}, IS_FIREFOX: isFirefox, FIREFOX_NAVIGATION_DROPPED: "dropped", isOwnExtensionPdfViewerUrl: (url) => String(url).startsWith(viewer), assertSafeBrowserNavigationUrl: () => {}, isHttpLikeUrl: (url) => /^https?:/i.test(String(url)),
 			clampNumber: (value, fallback) => value ?? fallback, TAB_WAKE_TIMEOUT_MS: 400, TAB_COMPLETE_POLL_MS: 20, TAB_NAVIGATION_START_GRACE_MS: 200,
 			STUCK_PENDING_TAB_MEMORY_MS: 60000, stuckPendingTabs,
-			safeWaitForOnhandPdfViewerReady: async (id, timeoutMs, pdfUrl, { signal }) => { calls.viewers.push([id, tabs.get(id).status, signal.aborted]); },
+			extractPdfSourceUrlFromViewerLikeUrl: (url) => new URL(url).searchParams.get("url"),
+			safeWaitForOnhandPdfViewerReady: async (id, timeoutMs, pdfUrl, { signal }) => { calls.viewers.push([id, tabs.get(id).status, pdfUrl, signal.aborted]); },
 		};
 		const api = new Function(...Object.keys(dependencies), `${functions}\nreturn { navigate: navigateBrowser, resolve: resolveTargetTab };`)(...Object.values(dependencies));
 		return { ...api, calls, tabs, listeners, endListeners, stuckPendingTabs };
@@ -213,10 +214,12 @@ export async function runSleepingTabReuseRegressions() {
 	{
 		// Firefox: Onhand's PDF viewer has nothing to read until its PDF is there.
 		// A read of a sleeping one said that the PDF had not finished downloading.
-		const h = browser([front, { ...asleep, status: "complete", url: `${viewer}?url=1` }], { isFirefox: true });
+		const paper = "https://example.test/paper.pdf";
+		const h = browser([front, { ...asleep, status: "complete", url: `${viewer}?url=${paper}` }], { isFirefox: true });
 		await h.resolve({ tabId: 7 });
 		await h.resolve({ tabId: 7 });
-		assert.deepEqual(h.calls.viewers, [[7, "complete", false]], "waited for once, after the wake");
+		// Without its address, a PDF that cannot be loaded is waited for all the same.
+		assert.deepEqual(h.calls.viewers, [[7, "complete", paper, false]], "waited for once, after the wake");
 	}
 	{
 		// Awake, or on its way: nothing is loaded again.

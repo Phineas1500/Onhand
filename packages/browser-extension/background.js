@@ -610,7 +610,8 @@ async function wakeTabForPageCommand(tab) {
 	// The viewer is open before its PDF is, and has nothing to read until then.
 	// In Chrome the command itself waits for it.
 	if (IS_FIREFOX && unloaded && isOwnExtensionPdfViewerUrl(opened.url)) {
-		await safeWaitForOnhandPdfViewerReady(opened.id, TAB_WAKE_TIMEOUT_MS, "", { spentMs: 0, signal: AbortSignal.timeout(TAB_WAKE_TIMEOUT_MS) });
+		const pdfUrl = extractPdfSourceUrlFromViewerLikeUrl(opened.url);
+		await safeWaitForOnhandPdfViewerReady(opened.id, TAB_WAKE_TIMEOUT_MS, pdfUrl, { spentMs: 0, signal: AbortSignal.timeout(TAB_WAKE_TIMEOUT_MS) });
 	}
 	return opened;
 }
