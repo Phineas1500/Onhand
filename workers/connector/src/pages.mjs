@@ -184,7 +184,7 @@ export function reviewSignInPage({ next = "", error = "", status = 200 }) {
 		title: "Review sign-in",
 		status,
 		body: `<h1>Review sign-in</h1>
-<p>For the people who review Onhand for a store or an app directory, with the email and password from the review notes. This account has no browser: it answers from two sample pages.</p>
+<p>Use the email and password from the review notes. This account uses two sample pages for open tabs. Public sources get direct highlight links without a browser.</p>
 ${notice(error)}
 <form method="post" action="/signin/review">
 ${hidden("next", next)}
@@ -226,7 +226,7 @@ export function consentPage({ details, scopes, handle, user, formToken, hasBrows
 	const name = escapeHtml(details.clientName);
 	const showSetup = !user.demo && !hasBrowser;
 	const canHighlight = scopes.includes("pages:highlight");
-	const scopeText = user.demo ? { "pages:read": "Read the two sample pages", "pages:highlight": "Highlight passages and add notes on the sample pages" } : SCOPE_TEXT;
+	const scopeText = user.demo ? { "pages:read": "Read the two sample pages", "pages:highlight": "Create highlight links for public sources and mark passages on the sample pages" } : SCOPE_TEXT;
 	const origin = details.clientDomain ? `Published by <strong>${escapeHtml(details.clientDomain)}</strong>.` : "This app gave its own name, which Onhand cannot check.";
 	// Reading is what connecting means, so it is stated; highlighting is a
 	// choice, and is left out when the app asked for reading alone.
@@ -247,16 +247,16 @@ ${details.redirectIsLoopback ? `<p class="notice"><strong>This gives access to a
 ${hidden("handle", handle)}${hidden("form", formToken)}
 <div class="card">
 ${permissions}
-${!user.demo && canHighlight ? `<p class="muted">Without a connected browser, links include the quoted words. Anyone with the link can see them.</p>` : ""}
+${canHighlight ? `<p class="muted">Without a connected browser, links include the quoted words. Anyone with the link can see them.</p>` : ""}
 </div>
-${user.demo ? `<p class="notice">This is the review account. It has no browser. The app will be answered from two sample pages.</p>` : ""}
-${showSetup ? EXTENSION_TIP : ""}
+${user.demo ? `<p class="notice">This is the review account. It uses two sample pages for tab requests and cannot connect to a browser.</p>` : ""}
 <div class="actions">
 <button class="primary" name="decision" value="approve" type="submit">Allow</button>
 <button name="decision" value="deny" type="submit">Cancel</button>
 </div>
 </form>
 ${showSetup && canHighlight ? `<div class="card example">${FIRST_QUESTION}</div>` : ""}
+${showSetup ? EXTENSION_TIP : ""}
 <p class="muted" style="margin-top:1.5rem">Signed in as ${escapeHtml(user.email)}. You can change this or disconnect ${name} at any time on your <a href="/account">account page</a>.</p>`,
 	});
 }
@@ -316,7 +316,7 @@ const dateText = (ms) => new Date(Number(ms)).toISOString().slice(0, 10);
 export function accountPage({ user, browsers, apps, formToken, notice: note = "" }) {
 	const review = Boolean(user.demo);
 	const browserRows = review
-		? `<p class="muted">None, and none can be connected. This is the review account: a chat app connected to it is answered from two sample pages. To use Onhand with your own pages, sign out and sign in with your own email.</p>`
+		? `<p class="muted">None, and none can be connected. The review account uses two sample pages for tab requests. To use Onhand with your own pages, sign out and sign in with your own email.</p>`
 		: browsers.length
 			? `<ul class="plain">${browsers
 					.map(
@@ -328,7 +328,7 @@ export function accountPage({ user, browsers, apps, formToken, notice: note = ""
 	const appState = (app) =>
 		review
 			? app.highlight
-				? "Reads the sample pages, highlights and adds notes on them"
+				? "Creates source links and can read and highlight the sample pages"
 				: "Reads the sample pages. Highlights and notes are off"
 			: app.highlight
 				? "Creates source links and can read and highlight connected tabs"

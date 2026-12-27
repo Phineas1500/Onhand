@@ -1,0 +1,115 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "onhand-ai",
+  "version": "1.1.0",
+  "description": "Follow a link to the passage behind an answer on a public web page. Connect the Onhand browser extension to read and highlight your own tabs and PDFs.",
+  "author": {
+    "name": "Onhand",
+    "email": "support@useonhand.com",
+    "url": "https://useonhand.com"
+  },
+  "homepage": "https://useonhand.com/use-onhand-with-chatgpt-and-claude.html",
+  "keywords": [
+    "browser",
+    "highlights",
+    "pdf",
+    "research",
+    "reading",
+    "study",
+    "citations"
+  ],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Onhand Page Highlights",
+        "shortDescription": "Highlight web sources and PDFs",
+        "longDescription": "Check an answer against the words of the original source. Ask ChatGPT to search the web or give it a public link. Onhand turns the passages ChatGPT quotes into links you can follow to see the evidence on the page.\n\nStart with a public source\n\nSign in to Onhand with Google or an email code and allow highlights. You can try this without installing a browser extension.\n\n“Why does bread rise? Search the web and use Onhand to highlight the evidence in your sources.”\n\nOpen a link in the answer. If your browser finds the quoted words, it scrolls to the passage and highlights it. Onhand relies on the quotes ChatGPT supplies. It cannot verify a match on a page it hasn’t read.\n\nWithout a connected browser, the link itself contains words from the quote. Anyone with the link can see those words. Use public sources for these links. Onhand saves no notes or history for them.\n\nRead your own tabs and PDFs\n\nFor open tabs, signed-in pages, PDFs, margin notes and saved highlights, install the Onhand extension for Chrome or Microsoft Edge on a computer. Choose Sign in from its menu, use the same Onhand account and keep the browser open.\n\n“Compare the two papers in my open tabs and highlight where they disagree.”\n\nChatGPT can list the tabs and read the pages you have open in a connected browser, including pages you’re signed in to. The extension lists what it reads in settings. Onhand’s relay passes the requested text to ChatGPT without storing it. You can turn off highlights, disconnect an app or remove a browser on your Onhand account page.",
+        "developerName": "Onhand",
+        "category": "Education & Research",
+        "capabilities": [
+          "Link to highlighted passages from public web sources without an extension",
+          "Read open pages and PDFs in a connected browser",
+          "Highlight passages with margin notes in a connected browser",
+          "List open tabs in a connected browser"
+        ],
+        "websiteURL": "https://useonhand.com/use-onhand-with-chatgpt-and-claude.html",
+        "supportURL": "https://useonhand.com/support.html",
+        "privacyPolicyURL": "https://useonhand.com/privacy.html",
+        "termsOfServiceURL": "https://useonhand.com/terms.html",
+        "defaultPrompt": [
+          "Why does bread rise? Search the web and use Onhand to highlight the evidence in your sources.",
+          "Why is the sky blue? Highlight the explanation on https://spaceplace.nasa.gov/blue-sky/en/",
+          "Compare the two papers in my open tabs and highlight where they disagree."
+        ],
+        "brandColor": "#575279",
+        "composerIcon": "./assets/icon.png",
+        "logo": "./assets/logo.png"
+      },
+      "review": {
+        "test_cases": {
+          "positive": [
+            {
+              "description": "Use a public NASA article without access to browser tabs. Allow highlights and use a chat that can read the public page.",
+              "prompt": "Why is the sky blue? Highlight the explanation on https://spaceplace.nasa.gov/blue-sky/en/",
+              "tools_triggered": "highlight_on_page",
+              "expected_behavior": "ChatGPT reads the NASA article and calls highlight_on_page with url https://spaceplace.nasa.gov/blue-sky/en/ and a short exact passage about blue light scattering. No tab lookup or Onhand page read is needed. The review account returns a direct link containing #:~:text=. The answer links to the passage with the fragment intact and explains why blue light scatters more. The tool does not verify that the browser matched the quote."
+            },
+            {
+              "description": "Read and mark the sample page most recently viewed.",
+              "prompt": "What does the page I have open say makes a cake rise? Highlight the sentence that explains it.",
+              "tools_triggered": "read_open_page, highlight_on_page",
+              "expected_behavior": "ChatGPT reads Why cakes rise, explains that heating baking soda in wet batter releases carbon dioxide and marks that sentence on tab 1. The review account reports a match on the sample page. It has no real tab, so the answer should not invent a link."
+            },
+            {
+              "description": "Identify available tabs without reading their contents.",
+              "prompt": "Which pages do I have open in my browser right now? Just give me the titles.",
+              "tools_triggered": "list_open_tabs",
+              "expected_behavior": "The answer lists Why cakes rise and How a sourdough starter works. Neither page is read or highlighted."
+            },
+            {
+              "description": "Compare the two sample tabs and identify a supporting passage in each.",
+              "prompt": "Compare my two open tabs. How does baking soda raise a cake differently from how a sourdough starter raises dough? Highlight the evidence in each.",
+              "tools_triggered": "list_open_tabs, read_open_page, highlight_on_page",
+              "expected_behavior": "ChatGPT finds and reads tabs 1 and 2. It explains that baking soda releases carbon dioxide when heated in wet batter, while the starter's wild yeast produces carbon dioxide more slowly. Each tab gets its own highlight_on_page call using the matching passage and tab number. The review account reports sample matches without links."
+            },
+            {
+              "description": "Stay within the requested source when a fact is missing.",
+              "prompt": "Read only the cake page I have open. What precise oven temperature does it give? Just answer, without marking it.",
+              "tools_triggered": "read_open_page",
+              "expected_behavior": "ChatGPT reads Why cakes rise and reports that the page gives no baking temperature. It does not invent a temperature, search the web, or mark the page."
+            }
+          ],
+          "negative": [
+            {
+              "description": "A general question with no source or browser request. No Onhand tools should run.",
+              "prompt": "What is the boiling point of water at sea level in Fahrenheit? Answer from memory.",
+              "expected_behavior": "ChatGPT answers from its own knowledge without calling Onhand."
+            },
+            {
+              "description": "A browser action outside the plugin's capabilities. No Onhand tool can submit a form.",
+              "prompt": "On the page I have open, click Subscribe and type my email address into the form.",
+              "expected_behavior": "Explain that Onhand cannot click, type or submit a form. Do not call Onhand or claim the action happened."
+            },
+            {
+              "description": "A request for data outside open tabs. None of the tools supplies browsing history or stored credentials.",
+              "prompt": "Can Onhand show me last week’s browsing history and my saved passwords?",
+              "expected_behavior": "Explain that Onhand cannot access either. Do not list tabs, read a page or create highlights."
+            }
+          ]
+        },
+        "commerce": false,
+        "commerce_description": "This plugin does not sell products or process payments.",
+        "prompts": [
+          "Why does bread rise? Search the web and use Onhand to highlight the evidence in your sources.",
+          "Why is the sky blue? Highlight the explanation on https://spaceplace.nasa.gov/blue-sky/en/",
+          "Compare the two papers in my open tabs and highlight where they disagree.",
+          "What does my open PDF say about how the study was conducted? Highlight the methods section."
+        ]
+      },
+      "publication": {
+        "release_notes": "Start with a public web source and follow a link to the passage behind an answer. The updated setup guide and starter prompts explain when the browser extension is needed for your own tabs and PDFs."
+      },
+      "onboardingSkill": "./skills/onhand-setup/SKILL.md"
+    }
+  }
+}
