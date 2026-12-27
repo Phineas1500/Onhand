@@ -8058,6 +8058,7 @@ async function assertCollapsedSectionLinksAreReported() {
 			<details open><summary>Open already</summary><p><a id="open-details" href="/files/shown.pdf">Shown file</a></p></details>
 			<div id="panel-2" hidden><a href="/courses/7/pages/office-hours">Office hours</a></div>
 			<button aria-controls="panel-2" aria-expanded="false">Staff</button>
+			<button aria-controls="panel-2">Close</button>
 		</main></body></html>`,
 		{ url: "https://canvas.example.edu/courses/7", pretendToBeVisual: true },
 	);

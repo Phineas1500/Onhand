@@ -15328,20 +15328,6 @@ function collectCollapsedSectionLinksInPage(options = {}) {
 		return searched.get(key);
 	};
 	const shownBefore = new Map();
-	const nearestShownBefore = (part) => {
-		const passed = [part];
-		let previous = part.previousElementSibling;
-		while (previous && !shown(previous)) {
-			if (shownBefore.has(previous)) {
-				previous = shownBefore.get(previous);
-				break;
-			}
-			passed.push(previous);
-			previous = previous.previousElementSibling;
-		}
-		for (const element of passed) shownBefore.set(element, previous);
-		return previous;
-	};
 	const partName = (part) => {
 		if (part instanceof HTMLDetailsElement) return labelText(part.querySelector("summary"));
 		const labelledBy = part.getAttribute("aria-labelledby");
@@ -15355,7 +15341,9 @@ function collectCollapsedSectionLinksInPage(options = {}) {
 		// heading of the block that wraps it. The page's title and the page's
 		// own block do not count: a hidden menu under the title is not a section.
 		const headings = 'h1, h2, h3, h4, h5, h6, [role="heading"], legend';
-		const previous = nearestShownBefore(part);
+		let previous = part.previousElementSibling;
+		while (previous && !shown(previous)) previous = shownBefore.has(previous) ? shownBefore.get(previous) : previous.previousElementSibling;
+		shownBefore.set(part, previous);
 		if (previous?.matches(headings) && previous.tagName !== "H1") return labelText(previous);
 		let scope = part.parentElement;
 		for (let depth = 0; scope && depth < 4 && !scope.matches('body, main, article, [role="main"]'); depth += 1, scope = scope.parentElement) {
