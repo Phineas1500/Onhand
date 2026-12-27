@@ -15850,24 +15850,68 @@ async function extractReadableContentInPage(options = {}) {
 		for (const br of Array.from(clone.querySelectorAll("br"))) br.replaceWith(" ");
 		return clone.textContent || "";
 	};
-	const tableMarkdown = (table, maxRows = 18, maxTableChars = 2400) => {
-		if (!(table instanceof Element)) return "";
-		const rows = [];
+	const TABLE_CELL_CHARS = 220;
+	const tableCaption = (table) => {
 		const caption = normalize(table.querySelector("caption")?.textContent || "");
-		if (caption) rows.push(`Table: ${caption}`);
-		for (const row of Array.from(table.querySelectorAll("tr"))) {
-			if (!(row instanceof Element) || !isVisible(row)) continue;
-			const cells = Array.from(row.children || [])
-				.filter((cell) => cell instanceof Element && /^(td|th)$/i.test(cell.tagName) && isVisible(cell))
-				.map((cell) => normalize(cellTextWithBreaks(cell)).slice(0, 220))
-				.filter(Boolean);
-			if (!cells.length) continue;
-			rows.push(`| ${cells.join(" | ")} |`);
-			if (rows.length >= maxRows) break;
+		return caption ? `Table: ${caption}` : "";
+	};
+	// One row at a time: a table can hold thousands, and a read that is full
+	// needs no more of them.
+	function* tableRows(table) {
+		for (const row of table.querySelectorAll("tr")) {
+			if (!isVisible(row)) continue;
+			const cells = Array.from(row.children).filter((cell) => /^(td|th)$/i.test(cell.tagName) && isVisible(cell));
+			const texts = cells
+				.map((cell) => normalize(cellTextWithBreaks(cell)))
+				.filter(Boolean)
+				.map((text) => (text.length > TABLE_CELL_CHARS ? `${text.slice(0, TABLE_CELL_CHARS - 1)}…` : text));
+			if (texts.length) yield { text: `| ${texts.join(" | ")} |`, isHeading: cells.every((cell) => /^th$/i.test(cell.tagName)) };
 		}
-		const text = rows.join("\n");
+	}
+	const tableSnippet = (table, maxRows, maxTableChars) => {
+		const lines = [tableCaption(table)].filter(Boolean);
+		for (const row of tableRows(table)) {
+			lines.push(row.text);
+			if (lines.length >= maxRows) break;
+		}
+		const text = lines.join("\n");
 		return text.length > maxTableChars ? `${text.slice(0, Math.max(0, maxTableChars - 1))}…` : text;
 	};
+	// A data table as the blocks it is read in. It used to end after 18 rows
+	// without a word, so a row further down was reported as not in the table.
+	// Each block after the first says which rows it holds, under the table's
+	// own heading. "own" is what a block adds, for matching a query: the
+	// heading above every block would make them all match alike.
+	const TABLE_BLOCK_LINES = 18;
+	const TABLE_BLOCK_CHARS = 2400;
+	const TABLE_HEADING_ROWS = 2;
+	function* tableBlocks(table) {
+		const heading = [];
+		let lines = [tableCaption(table)].filter(Boolean);
+		let chars = lines.join("").length;
+		let rows = 0;
+		let firstRow = 1;
+		const block = (goesOn) => {
+			const own = lines.join("\n");
+			const text = [...(firstRow > 1 ? [`Table, rows ${firstRow}-${rows}:`, ...heading] : []), own, ...(goesOn ? ["(The table goes on.)"] : [])].join("\n");
+			return { text, own };
+		};
+		for (const row of tableRows(table)) {
+			const isHeading = row.isHeading && !rows && heading.length < TABLE_HEADING_ROWS;
+			const full = lines.length + (firstRow > 1 ? heading.length : 0) >= TABLE_BLOCK_LINES || chars + row.text.length > TABLE_BLOCK_CHARS;
+			if (full && rows >= firstRow) {
+				yield block(true);
+				lines = [];
+				chars = heading.join("").length;
+				firstRow = rows + 1;
+			}
+			lines.push(row.text);
+			chars += row.text.length + 1;
+			if (isHeading) heading.push(row.text);
+			else rows += 1;
+		}
+		if (lines.length) yield block(false);
+	}
 	const queryScore = (value) => {
 		if (!queryTokens.length) return 0;
 		const text = normalize(value).toLowerCase();
@@ -15961,7 +16005,7 @@ async function extractReadableContentInPage(options = {}) {
 			if (isHeadingElement(element)) return true;
 			const tag = element.tagName.toLowerCase();
 			if (tag === "table") {
-				append(tableMarkdown(element, 8, maxSnippetChars));
+				append(tableSnippet(element, 8, maxSnippetChars));
 				return false;
 			}
 			if (["p", "li", "blockquote", "pre", "figcaption", "caption"].includes(tag)) {
@@ -16201,7 +16245,11 @@ async function extractReadableContentInPage(options = {}) {
 		const chunks = [];
 		let current = [];
 		let length = 0;
-		for (const line of String(code || "").split("\n")) {
+		// A line longer than a whole chunk (minified code) is read in pieces.
+		const lines = String(code || "")
+			.split("\n")
+			.flatMap((line) => (line.length > maxChunkChars ? line.match(new RegExp(`.{1,${maxChunkChars}}`, "gsu")) : [line]));
+		for (const line of lines) {
 			if (length + line.length + 1 > maxChunkChars && current.length) {
 				chunks.push(current.join("\n"));
 				current = [];
@@ -16214,7 +16262,6 @@ async function extractReadableContentInPage(options = {}) {
 		return chunks;
 	};
 	const blockTextFor = (tag, element) => {
-		if (tag === "table") return tableMarkdown(element);
 		if (tag === "li") return listItemOwnText(element);
 		if (/^h[1-6]$/.test(tag)) return headingOwnText(element);
 		return visibleBlockText(element);
@@ -16233,9 +16280,11 @@ async function extractReadableContentInPage(options = {}) {
 			return;
 		}
 		const prefix = /^h[1-6]$/.test(kind) ? `${"#".repeat(Number(kind.slice(1)) || 2)} ` : kind === "li" || kind === "option" ? "- " : kind === "blockquote" ? "> " : "";
+		// Code keeps the indentation of its first line: a block can begin in the
+		// middle of a function.
 		const body =
 			kind === "pre"
-				? `\`\`\`\n${String(text || "").trim().slice(0, 3000)}\n\`\`\``
+				? `\`\`\`\n${String(text || "").replace(/^(?:[^\S\n]*\n)+/, "").trimEnd()}\n\`\`\``
 				: kind === "table"
 					? String(text || "").trim()
 					: `${prefix}${clean}`;
@@ -16248,6 +16297,23 @@ async function extractReadableContentInPage(options = {}) {
 			text: output,
 		});
 		usedChars += output.length + 2;
+	};
+	// A long listing, or a text file open in the browser (one big <pre>), is
+	// read in several blocks. It used to end after 3,000 characters without a
+	// word. Its blocks are all kept, also one that says the same as another.
+	const CODE_BLOCK_CHARS = 3000;
+	const pushCode = (code, element) => {
+		if (String(code || "").trim().length <= CODE_BLOCK_CHARS) {
+			pushBlock("pre", code, element);
+			return;
+		}
+		const key = normalize(code).toLowerCase();
+		if (seen.has(key)) return;
+		seen.add(key);
+		for (const chunk of codeChunks(code)) {
+			if (usedChars >= maxChars) break;
+			pushBlock("pre", chunk, element, true);
+		}
 	};
 
 	const googleDocsContent = await fetchGoogleDocsExportContent();
@@ -16279,29 +16345,32 @@ async function extractReadableContentInPage(options = {}) {
 			if (isInsideIgnored(element) && !["pre"].includes(element.tagName.toLowerCase())) continue;
 			const tag = element.tagName.toLowerCase();
 			if (tag === "table" && isLayoutTable(element)) continue;
-			const text = blockTextFor(tag, element);
-			const score = queryScore(text);
-			if (score <= 0) continue;
-			relevant.push({ tag, text, element, score, index: index++ });
+			for (const { text, own } of tag === "table" ? tableBlocks(element) : [{ text: blockTextFor(tag, element) }]) {
+				const score = queryScore(own ?? text);
+				if (score <= 0) continue;
+				relevant.push({ tag, text, own: own ?? text, element, score, index: index++ });
+			}
 		}
 		const relevantBudget = Math.min(maxChars, Math.max(3000, Math.floor(maxChars * 0.45)));
 		const sortedRelevant = relevant.sort((left, right) => right.score - left.score || left.index - right.index);
-		const orderedRelevant = [];
-		const seenRelevant = new Set();
-		const pushRelevant = (item) => {
-			if (!item || seenRelevant.has(item.element)) return;
-			seenRelevant.add(item.element);
-			orderedRelevant.push(item);
+		const chosen = new Set();
+		const chosenElements = new Set();
+		const choose = (item) => {
+			chosen.add(item);
+			chosenElements.add(item.element);
 		};
+		// Of a long table: the best block for each word asked about, or else
+		// one, so that its other blocks do not crowd out the rest of the page.
 		for (const token of queryTokens) {
-			pushRelevant(sortedRelevant.find((item) => queryTokenMatches(item.text, token)));
+			const best = sortedRelevant.find((item) => queryTokenMatches(item.own, token));
+			if (best) choose(best);
 		}
-		for (const item of sortedRelevant) pushRelevant(item);
+		for (const item of sortedRelevant) if (!chosenElements.has(item.element)) choose(item);
 		const perRelevantSnippetBudget = Math.min(
 			1800,
 			Math.max(650, Math.floor(relevantBudget / Math.max(2, Math.min(8, queryTokens.length + 1)))),
 		);
-		for (const item of orderedRelevant.slice(0, 18)) {
+		for (const item of [...chosen].slice(0, 18)) {
 			if (usedChars >= relevantBudget) break;
 			const text =
 				item.tag === "table"
@@ -16470,7 +16539,7 @@ async function extractReadableContentInPage(options = {}) {
 		// even though it is exactly what a sighted reader sees.
 		if (element instanceof Element && element.matches(CODE_VIEWER_ROOT_SELECTOR)) {
 			if (element.parentElement?.closest(CODE_VIEWER_ROOT_SELECTOR)) continue;
-			for (const chunk of codeChunks(codeViewerText(element))) pushBlock("pre", chunk, element);
+			pushCode(codeViewerText(element), element);
 			continue;
 		}
 		if (!(element instanceof Element) || !isVisible(element)) continue;
@@ -16495,9 +16564,23 @@ async function extractReadableContentInPage(options = {}) {
 		if (tag === "table" && isLayoutTable(element)) {
 			for (const row of Array.from(element.rows || [])) {
 				for (const cell of Array.from(row.cells || [])) {
-					for (const block of layoutCellBlocks(cell)) pushBlock(block.tag, block.text, cell);
+					for (const block of layoutCellBlocks(cell)) {
+						if (block.tag === "pre") pushCode(block.text, cell);
+						else pushBlock(block.tag, block.text, cell);
+					}
 				}
 			}
+			continue;
+		}
+		if (tag === "table") {
+			for (const block of tableBlocks(element)) {
+				if (usedChars >= maxChars) break;
+				pushBlock(tag, block.text, element);
+			}
+			continue;
+		}
+		if (tag === "pre") {
+			pushCode(blockTextFor(tag, element), element);
 			continue;
 		}
 		const parts = tag === "p" || tag === "blockquote" ? lineBreakParagraphs(element) : null;
