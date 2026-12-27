@@ -526,7 +526,7 @@ async function main() {
 	console.log("PDF toolkit sweep: PASS");
 }
 
-main().catch((error) => {
+await main().catch((error) => {
 	console.error(`pdf-toolkit-sweep: ${error?.message || error}`);
 	process.exitCode = 1;
 });

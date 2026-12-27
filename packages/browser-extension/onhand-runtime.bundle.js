@@ -100787,8 +100787,12 @@ function createOnhandBrowserRuntime(host) {
     );
     return { events, failures: Number(stored?.failures) || 0, retryAt: Number(stored?.retryAt) || 0 };
   }
+  async function dropDiagnosticsUnlessShared(queue) {
+    if (!diagnosticsSharingAllowed((await loadSettings()).settings)) queue.events = [];
+    return queue.events.length > 0;
+  }
   async function writeDiagnosticsQueue(queue) {
-    if (queue.events.length) await chrome.storage.local.set({ [DIAGNOSTICS_QUEUE_STORAGE_KEY]: queue });
+    if (await dropDiagnosticsUnlessShared(queue)) await chrome.storage.local.set({ [DIAGNOSTICS_QUEUE_STORAGE_KEY]: queue });
     else await chrome.storage.local.remove(DIAGNOSTICS_QUEUE_STORAGE_KEY);
   }
   function withDiagnosticsQueue(work) {
@@ -100813,7 +100817,7 @@ function createOnhandBrowserRuntime(host) {
       queue.events.splice(0, Math.max(0, queue.events.length - DIAGNOSTICS_QUEUE_MAX_EVENTS));
       if (!queue.retryAt) queue.retryAt = Date.now() + DIAGNOSTICS_RETRY_DELAYS_MS[0];
       await writeDiagnosticsQueue(queue);
-      scheduleDiagnosticsRetry(queue.retryAt);
+      if (queue.events.length) scheduleDiagnosticsRetry(queue.retryAt);
     });
   }
   async function sendQueuedDiagnostics({ connected = false } = {}) {
@@ -100821,10 +100825,6 @@ function createOnhandBrowserRuntime(host) {
       const queue = await readDiagnosticsQueue();
       if (!queue.events.length) return { sent: 0, waiting: 0 };
       await firefoxTechnicalDataConsentReady;
-      if (!diagnosticsSharingAllowed((await loadSettings()).settings)) {
-        await writeDiagnosticsQueue({ events: [], failures: 0, retryAt: 0 });
-        return { sent: 0, waiting: 0 };
-      }
       const now = Date.now();
       queue.events = queue.events.filter((entry) => now - entry.queuedAt < DIAGNOSTICS_QUEUE_MAX_AGE_MS && entry.tries < DIAGNOSTICS_MAX_TRIES);
       if (!connected && now < queue.retryAt) {
@@ -100834,7 +100834,7 @@ function createOnhandBrowserRuntime(host) {
       }
       const baseUrl = await getFreeTierBaseUrl();
       let sent = 0;
-      while (queue.events.length) {
+      while (await dropDiagnosticsUnlessShared(queue)) {
         const entry = queue.events[0];
         const outcome = await postDiagnosticsEvent(baseUrl, { ...entry.payload, attempt: entry.tries });
         if (outcome === "retry") {
@@ -100883,6 +100883,7 @@ function createOnhandBrowserRuntime(host) {
         source: telemetrySource
       })
     };
+    if (!diagnosticsSharingAllowed((await loadSettings()).settings)) return false;
     const outcome = await postDiagnosticsEvent(baseUrl, payload);
     if (outcome === "retry") await queueDiagnosticsEvent(payload).catch(() => {
     });
@@ -102943,7 +102944,7 @@ ${notice}` : text;
     } catch {
     }
     if (activeRequest.settings?.aiProvider === ONHAND_FREE_PROVIDER) void refreshFreeTierUsage();
-    if (finalError) {
+    if (finalError && diagnosticsSharingAllowed((await loadSettings()).settings)) {
       captureSentryException(finalError, activeRequest.settings, "prompt_failed", {
         error_kind: classifyTelemetryError(finalError),
         request_source: requestSource,

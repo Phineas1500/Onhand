@@ -19,6 +19,19 @@ export async function runDiagnosticsDeliveryRegressions({ installChromeStorageSt
 	const data = storage.data;
 	const originalFetch = globalThis.fetch;
 	const originalNow = Date.now;
+	// A runtime whose event did not arrive tries again later, with the storage
+	// that all of them share here. The cases below end the earlier ones first.
+	const originalSetTimeout = globalThis.setTimeout;
+	const timers = [];
+	globalThis.setTimeout = (...args) => {
+		const timer = originalSetTimeout(...args);
+		timers.push(timer);
+		return timer;
+	};
+	const endEarlierRuntimes = async () => {
+		await settle();
+		for (const timer of timers.splice(0)) clearTimeout(timer);
+	};
 	let now = Date.parse("2026-11-24T12:00:00Z");
 	Date.now = () => now;
 	data.onhandFreeTierBaseUrl = "https://free.test/v1";
@@ -35,7 +48,7 @@ export async function runDiagnosticsDeliveryRegressions({ installChromeStorageSt
 		const answer = answers.length > 1 ? answers.shift() : answers[0];
 		return answer();
 	};
-	const newRuntime = (host = {}) => createOnhandBrowserRuntime({ ...createReplayHost(), ...host });
+	const newRuntime = (host = {}, bundle = { createOnhandBrowserRuntime }) => bundle.createOnhandBrowserRuntime({ ...createReplayHost(), ...host });
 	const settle = async () => { for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
 	const offline = () => { throw new TypeError("Failed to fetch"); };
 	try {
@@ -184,16 +197,161 @@ export async function runDiagnosticsDeliveryRegressions({ installChromeStorageSt
 		assert.equal(sent.length, 0);
 		assert.equal(Object.hasOwn(data, QUEUE_KEY), false);
 
+		await assertSharingEndsWhileSending({ storage, newRuntime, share, settle, endEarlierRuntimes, sent, now, answerWith: (answer) => { answers = [answer]; } });
 		await assertActiveDay();
 		await assertAnswerFeedback({ data, newRuntime, share, settle });
 	} finally {
+		await endEarlierRuntimes();
+		globalThis.setTimeout = originalSetTimeout;
 		globalThis.fetch = originalFetch;
 		Date.now = originalNow;
 		delete data.onhandFreeTierBaseUrl;
 		delete data[QUEUE_KEY];
 		data.onhandBrowserRuntime.settings = baseSettings;
 	}
+	await assertSharingEndsDuringAnswer({ data, newRuntime, share, settle });
 	console.log("Diagnostics delivery: event ids, build marks, retries, giving up, sharing turned off, the daily event and answer feedback passed");
+}
+
+// Sharing is turned off while an event is on its way. That one can't be called
+// back, but no other is sent, and it is not kept to be sent again. In Chrome it
+// is Onhand's own setting, in Firefox the browser's, which is read as the
+// runtime's file loads.
+async function assertSharingEndsWhileSending({ storage, newRuntime, share, settle, endEarlierRuntimes, sent, now, answerWith }) {
+	const { data } = storage;
+	const hadBrowser = Object.getOwnPropertyDescriptor(globalThis, "browser");
+	const originalSet = storage.set;
+	let granted = true;
+	let onRemoved;
+	globalThis.browser = {
+		runtime: { getBrowserInfo: async () => ({ name: "Firefox" }) },
+		permissions: {
+			getAll: async () => ({ data_collection: granted ? ["technicalAndInteraction"] : [] }),
+			onAdded: { addListener() {} },
+			onRemoved: { addListener(listener) { onRemoved = listener; } },
+		},
+	};
+	try {
+		// Until Firefox has said whether it is shared, what waits stays: it is neither sent nor thrown away.
+		let answer;
+		const answered = new Promise((resolve) => { answer = resolve; });
+		const { getAll } = globalThis.browser.permissions;
+		globalThis.browser.permissions.getAll = async () => { await answered; return await getAll(); };
+		const firefox = await import("../../packages/browser-extension/onhand-runtime.bundle.js?diagnostics-firefox");
+		await endEarlierRuntimes();
+		data[QUEUE_KEY] = { events: [{ payload: { event_name: "session_started", event_id: "e1" }, queuedAt: now, tries: 1 }], failures: 0, retryAt: 0 };
+		sent.length = 0;
+		answerWith(accepted);
+		const early = newRuntime({}, firefox).sendQueuedDiagnostics();
+		await settle();
+		assert.equal(sent.length, 0);
+		assert.equal(data[QUEUE_KEY].events.length, 1);
+		answer();
+		assert.deepEqual(await early, { sent: 1, waiting: 0 });
+		for (const [browser, start, turnOff] of [
+			["Chrome", () => newRuntime(), (runtime) => runtime.updateSettings({ diagnosticsEnabled: false })],
+			["Firefox", () => newRuntime({}, firefox), async () => { granted = false; onRemoved(); await settle(); }],
+		]) {
+			for (const [label, waiting, offDuring, arrives, run, result] of [
+				["in the middle of the queue", 40, 5, true, (runtime) => runtime.sendQueuedDiagnostics(), { sent: 5, waiting: 0 }],
+				["during the last waiting event", 1, 1, false, (runtime) => runtime.sendQueuedDiagnostics(), { sent: 0, waiting: 0 }],
+				["during a new event", 0, 1, false, (runtime) => runtime.trackEvent("session_started", { result: "ok" }), { tracked: true }],
+			]) {
+				await endEarlierRuntimes();
+				share(true);
+				granted = true;
+				const runtime = start();
+				onRemoved();
+				await settle();
+				if (waiting) data[QUEUE_KEY] = { events: Array.from({ length: waiting }, (_, i) => ({ payload: { event_name: "session_started", event_id: `e${i + 1}` }, queuedAt: now, tries: 1 })), failures: 0, retryAt: 0 };
+				sent.length = 0;
+				let off = false;
+				const kept = [];
+				storage.set = async (values) => {
+					if (off && values[QUEUE_KEY]) kept.push(values[QUEUE_KEY].events.length);
+					return await originalSet.call(storage, values);
+				};
+				answerWith(async () => {
+					if (sent.length !== offDuring) return accepted();
+					await turnOff(runtime);
+					off = true;
+					if (!arrives) throw new TypeError("Failed to fetch");
+					return accepted();
+				});
+				assert.deepEqual(await run(runtime), result, `${browser}, ${label}`);
+				assert.equal(off, true);
+				await settle();
+				assert.equal(sent.length, offDuring, `${browser}, ${label}: nothing is sent after sharing is turned off`);
+				assert.deepEqual(kept, [], `${browser}, ${label}: nothing is kept after it either`);
+				assert.equal(Object.hasOwn(data, QUEUE_KEY), false, `${browser}, ${label}: nothing waits`);
+			}
+		}
+		// It ends while a new event is still being put together: that one stays here too.
+		await endEarlierRuntimes();
+		share(true);
+		const runtime = newRuntime();
+		sent.length = 0;
+		answerWith(accepted);
+		const originalGet = storage.get;
+		let ending;
+		storage.get = async (keys) => {
+			if (!ending && keys && Object.hasOwn(Object(keys), "onhandFreeTierBaseUrl")) await (ending = runtime.updateSettings({ diagnosticsEnabled: false }));
+			return await originalGet.call(storage, keys);
+		};
+		try {
+			assert.deepEqual(await runtime.trackEvent("session_started", { result: "ok" }), { tracked: false });
+		} finally {
+			storage.get = originalGet;
+		}
+		assert.ok(ending);
+		assert.equal(sent.length, 0);
+	} finally {
+		storage.set = originalSet;
+		if (hadBrowser) Object.defineProperty(globalThis, "browser", hadBrowser);
+		else delete globalThis.browser;
+	}
+}
+
+// Sharing is turned off while an answer is on its way, and the answer fails:
+// neither the event for it nor an error report is sent. The second time it
+// stays on, and both are.
+async function assertSharingEndsDuringAnswer({ data, newRuntime, share, settle }) {
+	const { fetch } = globalThis;
+	const { settings } = data.onhandBrowserRuntime;
+	data.onhandFreeTierBaseUrl = "https://free.test/v1";
+	let runtime;
+	let ends = true;
+	let failed = false;
+	let sent = [];
+	globalThis.fetch = async (url) => {
+		if (!String(url).includes("openrouter.ai")) {
+			if (failed) sent.push(String(url).includes("sentry.io") ? "error report" : "event");
+			return accepted();
+		}
+		if (ends) await runtime.updateSettings({ diagnosticsEnabled: false });
+		failed = true;
+		return Response.json({ error: { message: "This model has a fault", code: 400 } }, { status: 400 });
+	};
+	try {
+		// Error reporting keeps the fetch it was started with.
+		const bundle = await import("../../packages/browser-extension/onhand-runtime.bundle.js?diagnostics-answer");
+		for (ends of [true, false]) {
+			share(true);
+			runtime = newRuntime({}, bundle);
+			await runtime.updateSettings({ aiProvider: "openrouter", aiModel: "deepseek/deepseek-v4-flash", authMode: "api-key", aiApiKeys: { openrouter: "sk-or-test" }, experimentalModelLaneClassifier: false });
+			failed = false;
+			sent = [];
+			await runtime.submitPrompt({ prompt: "What is this page about?", displayPrompt: "What is this page about?", attachments: [] });
+			for (let i = 0; i < 100 && (await runtime.getState()).activeRequestId; i += 1) await new Promise((resolve) => setTimeout(resolve, 100));
+			await new Promise((resolve) => setTimeout(resolve, 500));
+			await settle();
+			assert.deepEqual([...new Set(sent)].sort(), ends ? [] : ["error report", "event"]);
+		}
+	} finally {
+		globalThis.fetch = fetch;
+		delete data.onhandFreeTierBaseUrl;
+		data.onhandBrowserRuntime.settings = settings;
+	}
 }
 
 // background.js sends extension_active once a UTC day, with the uninstall

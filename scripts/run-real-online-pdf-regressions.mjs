@@ -424,7 +424,7 @@ const timeout = setTimeout(() => {
 }, OVERALL_TIMEOUT_MS);
 timeout.unref();
 
-run()
+await run()
 	.then((outcome) => {
 		if (outcome !== "skipped") console.log("Real online PDF regressions: PASS");
 		process.exit(0);

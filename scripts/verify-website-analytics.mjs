@@ -322,7 +322,7 @@ async function main() {
 	console.log(`events: ${Object.values(EXPECTED_EVENTS).join(", ")}`);
 }
 
-main().catch((error) => {
+await main().catch((error) => {
 	console.error(error.message);
 	process.exit(1);
 });
