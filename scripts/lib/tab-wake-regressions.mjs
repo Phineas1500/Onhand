@@ -7,7 +7,7 @@ import { readFile } from "node:fs/promises";
 // run here against a fake chrome.tabs; no real browser is controlled.
 export async function runTabWakeRegressions() {
 	const source = await readFile(new URL("../../packages/browser-extension/background.js", import.meta.url), "utf8");
-	const functions = ["tabNavigationIsPending", "pendingTabAddress", "tabIsStuckPending", "markTabStuckPending", "refuseStuckPendingTab", "tabIsAsleep", "isOwnExtensionPdfViewerUrl", "waitForOpenTab", "wakeTabForPageCommand", "waitForTabComplete", "withOperationTimeout", "withTabCommand"].map((name) => {
+	const functions = ["tabNavigationIsPending", "pendingTabAddress", "tabIsStuckPending", "markTabStuckPending", "refuseStuckPendingTab", "tabIsAsleep", "waitForOpenTab", "wakeTabForPageCommand", "waitForTabComplete", "withOperationTimeout", "withTabCommand"].map((name) => {
 		const match = new RegExp(`^(?:async )?function ${name}\\(`, "m").exec(source);
 		assert.ok(match, `Missing production function ${name}`);
 		return source.slice(match.index, source.indexOf("\n}", match.index) + 2);
