@@ -1,4 +1,4 @@
-import "./lib/skip-idle-time.mjs"; // first, so everything after it uses the test clock
+import { passTime } from "./lib/skip-idle-time.mjs"; // first, so everything after it uses the test clock
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -3131,6 +3131,93 @@ async function assertTextbookReaderSearchUsesGenericSearchUi() {
 	const noResult = await searchTextbookReaderInPage({ query: "quantum llama positional hyperweaving", maxResults: 4, timeoutMs: 300, readyTimeoutMs: 300 });
 	assert.equal(noResult.ok, true);
 	assert.equal(noResult.resultCount, 0);
+}
+
+async function assertTextbookSearchStopsWhereThereIsNoSearch() {
+	const declaration = await loadBackgroundFunction("searchTextbookReaderInPage");
+	const address = "https://books.example.test/heat";
+	const chapter = `<main><h2>Heat</h2>${"<p>Warm water holds less oxygen than cold water.</p>".repeat(20)}</main>`;
+	// `before` runs just before the search; a search box comes `boxMs` into it.
+	const search = async ({ html = chapter, loadedAgo = 60000, loads = true, before, boxMs = 9000, readyTimeoutMs, knownReader }) => {
+		const { window } = new JSDOM(`<!doctype html>${html}`, { url: address, pretendToBeVisual: true, runScripts: "outside-only" });
+		window.HTMLElement.prototype.getBoundingClientRect = () => ({ x: 0, y: 0, top: 0, left: 0, right: 32, bottom: 32, width: 32, height: 32 });
+		Object.defineProperty(window.HTMLElement.prototype, "innerText", { get() { return this.textContent; } });
+		const loadEventEnd = loads ? window.performance.now() + 1 : 0;
+		window.performance.getEntriesByType = (type) => (type === "navigation" ? [{ name: address, loadEventEnd }] : []);
+		await new Promise((resolve) => setTimeout(resolve, loadedAgo));
+		before?.(window);
+		setTimeout(() => window.document.body.insertAdjacentHTML("afterbegin", '<input type="search" aria-label="Search this book">'), boxMs);
+		const startedAt = Date.now();
+		const result = await window.eval(`(${declaration})`)({ query: "oxygen", timeoutMs: 800, readyTimeoutMs, knownReader });
+		return { found: result.capabilities.hasSearchInput, waited: Date.now() - startedAt };
+	};
+
+	// This used to take 10 s.
+	const read = await search({});
+	assert.ok(!read.found && read.waited <= 1000, `a chapter read for a minute: a second is enough (waited ${read.waited}ms)`);
+	assert.equal((await search({ boxMs: 700 })).found, true, "a box that comes in that second is used");
+	assert.ok((await search({ readyTimeoutMs: 300 })).waited <= 500, "a shorter wait asked for stays short");
+
+	// A huge page takes long to look through. That is part of the wait, or the
+	// search would go past the time its caller gives it.
+	const slowLook = (window) => {
+		const { document } = window;
+		const queryAll = document.querySelectorAll;
+		document.querySelectorAll = (selector) => {
+			document.querySelectorAll = queryAll;
+			passTime(2000);
+			return document.querySelectorAll(selector);
+		};
+	};
+	const huge = await search({ loads: false, before: slowLook, boxMs: 60000 });
+	assert.ok(huge.waited >= 10000 && huge.waited < 10500, `the whole wait is 10 s with the first look (waited ${huge.waited}ms)`);
+
+	// A link has no form label, and looking for one goes through the whole page.
+	const labelsAskedFor = new Set();
+	const noteLabels = (window) => {
+		const { document } = window;
+		const query = document.querySelector.bind(document);
+		document.querySelector = (selector) => {
+			if (selector.startsWith("label[for=")) labelsAskedFor.add(selector);
+			return query(selector);
+		};
+	};
+	await search({ html: `${chapter}<a id="next" href="#next">Next chapter</a><input id="mail" aria-label="Your address">`, before: noteLabels });
+	assert.deepEqual([...labelsAskedFor], ['label[for="mail"]'], "only the field's label is asked for");
+
+	// Pages whose box may still come have as long as ever.
+	for (const [label, page] of [
+		["loaded a moment ago", { loadedAgo: 5000 }],
+		["loaded a moment ago, and a short wait asked for", { loadedAgo: 5000, readyTimeoutMs: 3000, boxMs: 2500 }],
+		["still loading after a minute", { loads: false }],
+		["loaded for less than the wait asked for", { loadedAgo: 15000, readyTimeoutMs: 20000 }],
+		["another chapter without a load", { before: (window) => window.history.pushState(null, "", "/salt") }],
+		["another chapter in the address's query", { before: (window) => window.history.pushState(null, "", "?chapter=salt") }],
+		["another chapter in the address's fragment", { before: (window) => { window.location.hash = "#/salt"; } }],
+		["an app back at the address it was loaded with", { before: (window) => window.history.replaceState({ index: 0 }, "") }],
+		["little text yet", { html: `<main>${"<p>Opening your book</p>".repeat(20)}</main>` }],
+		["a place kept for the box", { html: `<div class="topSearch"></div>${chapter}` }],
+		["a hidden box that says find", { html: `<input hidden aria-label="Find in book">${chapter}` }],
+		["a hidden box with a label of its own", { html: `<label hidden for="q">Search this book</label><input hidden id="q">${chapter}` }],
+		["a hidden box with its name in another element", { html: `<b hidden id="q-name">Find in this book</b><input hidden aria-labelledby="q-name">${chapter}` }],
+		["a hidden box named for tests only", { html: `<input hidden data-testid="search-book">${chapter}` }],
+		["a hidden link", { html: `<a hidden href="#q">Search inside</a>${chapter}` }],
+		["a reader site that Onhand knows", { knownReader: true }],
+		["text that goes for a moment in the second that is left", {
+			before: (window) => {
+				const main = window.document.querySelector("main");
+				const text = main.innerHTML;
+				setTimeout(() => { main.textContent = "Loading"; }, 500);
+				setTimeout(() => { main.innerHTML = text; }, 2000);
+			},
+		}],
+		["another chapter in the second that is left", { before: (window) => setTimeout(() => window.history.pushState(null, "", "/salt"), 500) }],
+	]) {
+		const { found, waited } = await search(page);
+		assert.ok(found && waited >= (page.boxMs ?? 9000), `${label}: a box that comes late is found (found ${found}, waited ${waited}ms)`);
+	}
+	const source = await readSourceFile("packages/browser-extension/background.js");
+	assert.match(source, /pageFunctionCall\(searchTextbookReaderInPage, \{[^}]*knownReader: isLikelyOnlineTextbookReaderTab\(targetTab\)/, "the search is told of a reader site that Onhand knows");
 }
 
 async function loadGoogleDocsBackgroundExportHelpers(fetchImpl) {
@@ -8495,6 +8582,7 @@ async function main() {
 	await assertReadableContentMatchesHighlightableSurface();
 	await assertReadableContentQuerySnippetsCoverDistantTerms();
 	await assertTextbookReaderSearchUsesGenericSearchUi();
+	await assertTextbookSearchStopsWhereThereIsNoSearch();
 	await assertGoogleDocsBackgroundExportReadsText();
 	await assertGoogleDocsBackgroundExportDoesNotReturnHtml();
 	await assertGoogleDocsBackgroundVisiblePayloadsUseExportShape();

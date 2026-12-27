@@ -1096,8 +1096,9 @@ globalThis.__onhandPageFunctions = {
 			.map((id) => normalize(document.getElementById(id)?.textContent || ""))
 			.filter(Boolean)
 			.join(" ");
+		// Not for a link, which has no such label: this searches the whole page.
 		const labelFor =
-			element.id && document.querySelector(`label[for="${cssEscape(element.id)}"]`)
+			element.id && element.localName !== "a" && document.querySelector(`label[for="${cssEscape(element.id)}"]`)
 				? normalize(document.querySelector(`label[for="${cssEscape(element.id)}"]`)?.textContent || "")
 				: "";
 		const wrappingLabel = normalize(element.closest("label")?.textContent || "");
@@ -1186,7 +1187,7 @@ globalThis.__onhandPageFunctions = {
 		if (/\bclose|clear|cancel|delete|remove\b/.test(text)) score -= 30;
 		return score;
 	};
-	const findSearchControls = () => {
+	const findSearchControls = ({ hiddenToo = false } = {}) => {
 		const selector = [
 			"input",
 			"textarea",
@@ -1203,13 +1204,11 @@ globalThis.__onhandPageFunctions = {
 			"[id*='search' i]",
 		].join(",");
 		return allElements(selector)
-			.filter(isVisible)
-			.map((element, index) => ({
-				element,
-				index,
-				label: elementLabel(element),
-				score: searchIntentScore(elementLabel(element), element),
-			}))
+			.filter((element) => hiddenToo || isVisible(element))
+			.map((element, index) => {
+				const label = elementLabel(element);
+				return { element, index, label, score: searchIntentScore(label, element) };
+			})
 			.filter((entry) => entry.score > 0)
 			.sort((left, right) => right.score - left.score || left.index - right.index);
 	};
@@ -1383,10 +1382,29 @@ globalThis.__onhandPageFunctions = {
 		return lastResults;
 	};
 	const waitForSearchShell = async () => {
-		const deadline = Date.now() + readyTimeoutMs;
+		const wholeWait = Date.now() + readyTimeoutMs;
 		let controls = findSearchControls();
 		let input = findSearchInput();
-		while (!input && !controls.length && Date.now() < deadline) {
+		// A reader app may draw its search box after the load, so a page without
+		// one is watched for readyTimeoutMs. A plain page that has long had that
+		// time gets one more second. Not on the reader sites Onhand knows: some
+		// show their toolbar only on a scroll.
+		const hasHadItsTime = () => {
+			const load = performance.getEntriesByType?.("navigation")[0];
+			return !options.knownReader && Boolean(load?.loadEventEnd) && performance.now() - load.loadEventEnd >= Math.max(10000, readyTimeoutMs)
+				// An app that put another chapter in without a load has another address or a state.
+				&& load.name === location.href && history.state == null
+				// Little text: the book is still being fetched, or it is in a frame.
+				&& (document.body?.innerText || "").length >= 600
+				// A hidden box, or a place named for one.
+				&& !document.querySelector("[id*='search' i], [class*='search' i], [role*='search' i]") && !findSearchControls({ hiddenToo: true }).length;
+		};
+		let deadline = !input && !controls.length && hasHadItsTime() ? Date.now() + 1000 : wholeWait;
+		while (!input && !controls.length && Date.now() < wholeWait) {
+			if (Date.now() >= deadline) {
+				if (hasHadItsTime()) break;
+				deadline = wholeWait;
+			}
 			await wait(250);
 			controls = findSearchControls();
 			input = findSearchInput();
