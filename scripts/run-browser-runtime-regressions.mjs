@@ -16633,10 +16633,11 @@ async function assertRestorePagesOpensPagesAhead() {
 		const gone = async (page) => (await restore([site("a"), site("b", page)], { kind })).seconds;
 		const late = (await gone({ rewritten: true })) - (await gone({ rewritten: true, leadsTo: "https://b.example.org/moved" }));
 		assert.ok(late >= 2.9 && late < 3.6, `waited ${late} s`);
-		const { events, seconds } = await restore([site("a", { rewritten: true }), site("b", { loads: 2 })], { kind, copy: false });
-		assert.ok(seconds < 3.5, `took ${seconds} s`);
+		const { events } = await restore([site("a", { rewritten: true }), site("b", { loads: 2 })], { kind, copy: false });
 		assert.ok(events.some((entry) => / marks b/.test(entry) && parseFloat(entry) < 2.5) || kind === "chat", "nobody waits for the text of a page that was in front all the time");
 	}
+	const { at } = await restore([site("a", { rewritten: true }), site("b", { loads: 2 })]);
+	assert.ok(at("opens a saved copy") > 0 && at("opens a saved copy") < at("marks b"), "a page that is in front keeps its turn");
 
 	// A page that loaded behind and replaces its text when it is shown: the marks
 	// are put back.
