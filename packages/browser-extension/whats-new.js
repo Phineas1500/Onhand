@@ -8,6 +8,14 @@
 // releases sees the newest few lines.
 globalThis.ONHAND_WHATS_NEW = Object.freeze([
 	{
+		version: "0.5.7",
+		items: [
+			"Answers start sooner, and pages stay smooth: Onhand does far less work on long pages, big PDFs and pages that are still loading.",
+			"Large PDFs open on slow connections, long Google Docs are read to the end, and an Onhand Free answer survives a short connection loss.",
+			"Firefox: links open in new tabs again, sleeping tabs can be read, and a long answer is kept when you close the sidebar.",
+		],
+	},
+	{
 		version: "0.5.6",
 		items: [
 			"Exercises that show one question at a time: Onhand sees the buttons in view and what each click changed, so it gets further through them.",
