@@ -89,6 +89,17 @@ export async function runOptionsPageRegressions() {
 	assert.deepEqual({ ...saved.aiApiKeys }, { ...saved.aiApiKeys, ...SAVED.aiApiKeys }, "the saved keys go back as they were");
 	slow.dom.window.close();
 
+	// A profile from an older version, before the background has upgraded it: a
+	// save must not turn the old default for the intent check into a choice.
+	for (const [marker, expected] of [[{}, true], [{ modelLaneClassifierDefaultMigrated: true }, false]]) {
+		const older = await openOptions({ status: () => new Promise(() => {}), readSettings: async () => ({ settings: { ...SAVED, experimentalModelLaneClassifier: false, ...marker } }) });
+		await until(() => !locked(older), "the page to open");
+		change(older, "followUpSuggestionsEnabled");
+		await until(() => older.saves().length, "a change to be saved");
+		assert.equal(older.saves()[0].experimentalModelLaneClassifier, expected, JSON.stringify(marker));
+		older.dom.window.close();
+	}
+
 	// The background never answers for its status: the settings still open.
 	const failing = await openOptions({ status: async () => { throw new Error("Could not establish connection."); }, readSettings: async () => ({ settings: SAVED }) });
 	await failing.started;

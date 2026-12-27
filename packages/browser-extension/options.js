@@ -453,8 +453,9 @@ async function loadForm() {
 	followUpSuggestionsEnabledInput.checked = runtimeSettings.followUpSuggestionsEnabled !== false;
 	// Default-on (see DEFAULT_SETTINGS): unset storage must render CHECKED, or
 	// the first autosave would write an explicit false and silently opt the
-	// user out before their first turn.
-	experimentalModelLaneClassifierInput.checked = runtimeSettings.experimentalModelLaneClassifier !== false;
+	// user out before their first turn. A false saved without the marker is the
+	// old default and no choice, as the runtime reads it too.
+	experimentalModelLaneClassifierInput.checked = runtimeSettings.modelLaneClassifierDefaultMigrated !== true || runtimeSettings.experimentalModelLaneClassifier !== false;
 	const modelProviderId = isCodexSignInMode() ? CODEX_PROVIDER : isFreeTierMode() ? FREE_TIER_PROVIDER : providerInput.value;
 	aiModelInput.value = runtimeSettings.aiModel || getProviderDefaultModel(modelProviderId);
 	syncAuthModeFields();
