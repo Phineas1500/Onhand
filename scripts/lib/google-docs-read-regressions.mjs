@@ -42,6 +42,7 @@ export async function runGoogleDocsReadRegressions({ installChromeStorageStub })
 			isUnreadableTabError: () => false,
 			searchResultLinksForTab: async () => null,
 			collapsedSectionLinksForTab: async () => null,
+			leftOutNote: () => ({}),
 			simplifyTab: (value) => ({ ...value }),
 		};
 		[h.run, h.holds] = new Function(...Object.keys(dependencies), `${functions}\nreturn [async (args) => { switch ("extract_content") { ${command} } }, googleDocsExportTextContainsSelection];`)(...Object.values(dependencies));
