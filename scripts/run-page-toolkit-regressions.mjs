@@ -674,6 +674,17 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	assert.equal((await clearedWithout.run(7, "clearAnnotations")).clearedTotal, 3, "without a debugger, what the other frames cleared is the answer");
 	const lazyOnly = makeToolkit({ ...oneSilent, heldPages: new Map([[7, { silent: new Set() }]]), debuggerFrames: new Error("not wanted") });
 	assert.equal((await lazyOnly.run(7, "clearAnnotations")).clearedTotal, 3, "a frame with no page in it yet has nothing to clear");
+	// The same when the page's own frame would not run the script.
+	const refused = { ...oneSilent, scripting: new Error("the script was refused") };
+	for (const [more, clearedTotal, calls] of [
+		[{ debuggerFrames: { clearedTotal: 1 } }, 2, ["scripting", "frames", "debugger, frames"]],
+		[{ debuggerFrames: new Error("Cannot attach to this target."), hasDebugger: false }, 1, ["scripting", "frames", "debugger, frames"]],
+		[{ debuggerFrames: new Error("not wanted"), heldPages: new Map() }, 1, ["scripting", "frames"]],
+	]) {
+		const past = makeToolkit({ ...refused, ...more });
+		assert.equal((await past.run(7, "clearAnnotations")).clearedTotal, clearedTotal);
+		assert.deepEqual(past.calls, calls);
+	}
 
 	// The panel's snapshot of a page with no marks, taken every few seconds: one
 	// question to its frames settles it, and neither the toolkit in every frame

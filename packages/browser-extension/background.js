@@ -13392,6 +13392,7 @@ async function runPageToolkitMethod(tabId, methodName, ...args) {
 		if (shouldAggregateGenericWebFramePageToolkit(methodName)) {
 			let scriptingFramePayload = null;
 			let scriptingFrameError = null;
+			let clearedPayload = null;
 			try {
 				scriptingFramePayload = await withOperationTimeout(
 					executePageToolkitMethodViaScriptingFrames(tabId, methodName, args, toolkitOptions),
@@ -13404,7 +13405,9 @@ async function runPageToolkitMethod(tabId, methodName, ...args) {
 			if (methodName === "clearAnnotations") {
 				const frameCount = Number(scriptingFramePayload?.pageToolkitFrameFallback?.frameCount || 0);
 				if (frameCount > 0 || Number(scriptingFramePayload?.clearedTotal || 0) > 0) {
-					return scriptingFramePayload;
+					// Except for a frame that gave no answer, as above.
+					if (!heldPages.get(tabId)?.silent.size) return scriptingFramePayload;
+					clearedPayload = scriptingFramePayload;
 				}
 			} else if (methodName === "captureState") {
 				const frameCount = Number(scriptingFramePayload?.pageToolkitFrameFallback?.frameCount || 0);
@@ -13413,12 +13416,14 @@ async function runPageToolkitMethod(tabId, methodName, ...args) {
 				}
 			}
 			try {
-				return await withOperationTimeout(
+				const debuggerFramePayload = await withOperationTimeout(
 					executePageToolkitMethodViaGenericWebFrames(tabId, methodName, args, toolkitOptions),
 					pageToolkitFrameTimeoutMs,
 					`Page toolkit web-frame debugger timed out: ${methodName}`,
 				);
+				return clearedPayload ? mergeClearAnnotationResults(clearedPayload, debuggerFramePayload) : debuggerFramePayload;
 			} catch (debuggerFrameError) {
+				if (clearedPayload) return clearedPayload;
 				log(
 					"Page toolkit aggregate frame fallback failed",
 					methodName,
