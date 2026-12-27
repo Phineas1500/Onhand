@@ -16444,9 +16444,10 @@ async function inMadeUpTime(work) {
 // "Restore pages" with pages that take their time. `pages`, by address: after
 // how many seconds the page has loaded (`loads`), whether its text is there
 // before that (`hangs`), the address its site sends the tab to (`leadsTo`), how
-// many seconds after it is first shown it has its text (`drawn`) or replaces it
-// (`redraws`, only after it loaded behind), and its passages (`marks`, which it
-// has unless it is `rewritten`; `also`: others that it has). `kind`: the session
+// many seconds after it is first shown it has its text (`drawn`; by passage: only
+// that one comes late, or never) or replaces it (`redraws`, only after it loaded
+// behind), and its passages (`marks`, which it has unless it is `rewritten`;
+// `also`: other text that it has from the start). `kind`: the session
 // keeps the pages as they were ("saved", with or without a `copy`), only its
 // marks ("marks"), or a chat app's passages ("chat"). `open`: addresses that are
 // open already. `twice`: restored a second time. `settle`: how many seconds later
@@ -16470,16 +16471,17 @@ async function restoreSlowPages(pages, { kind = "saved", copy = true, open = [],
 		const tabs = [{ address: "https://reader.example.org/news", page: {}, marks: new Set() }, ...open.map((address) => ({ address, page: {}, marks: new Set() }))]
 			.map((tab, index) => ({ ...tab, tab: { id: 10 + index, windowId: 3, active: index === 0, title: "", url: tab.address, status: "complete" } }));
 		// A page that waits to be shown starts to draw once it has loaded and is in front.
-		const draws = (state) => { if (state.tab.active && state.tab.status === "complete") state.textAt ??= Date.now() + (state.page.drawn || 0) * 1000; };
+		const draws = (state) => { if (state.tab.active && state.tab.status === "complete") state.seen ??= Date.now(); };
 		const show = (shown) => {
 			for (const { tab } of tabs) tab.active = tab === shown.tab;
 			draws(shown);
 			if (shown.behind && shown.page.redraws !== undefined) setTimeout(() => shown.marks.clear(), shown.page.redraws * 1000);
 			shown.behind = false;
 		};
-		const holds = (state, text) => {
-			const { rewritten, marks = [], also = [] } = pages[state.tab.url.replace("//www.", "//")] || {};
-			return !rewritten && [...marks, ...also].includes(text) && (state.page.drawn === undefined || state.textAt <= Date.now());
+		const textOf = (state) => {
+			const { rewritten, marks = [], also = [], drawn } = pages[state.tab.url === state.renamed ? state.address : state.tab.url.replace("//www.", "//")] || {};
+			const comes = (text) => (typeof drawn === "object" ? drawn[text] : drawn);
+			return rewritten ? [] : [...also, ...marks.filter((text) => comes(text) === undefined || state.seen + comes(text) * 1000 <= Date.now())];
 		};
 		const named = (name) => tabs.find(({ address }) => nameOf(address) === name);
 		const browser = {
@@ -16489,6 +16491,7 @@ async function restoreSlowPages(pages, { kind = "saved", copy = true, open = [],
 			show: (name) => show(named(name)),
 			close: (name) => tabs.splice(tabs.indexOf(named(name)), 1),
 			goes: (name, url) => { named(name).tab.url = url; },
+			renames: (name, url) => { named(name).tab.url = named(name).renamed = url; },
 		};
 		const host = createReplayHost({ tabs: [replaySmokeTab()] });
 		host.keepMarksChecksMs = settle ? [1500, 4000, 8000] : [];
@@ -16523,13 +16526,13 @@ async function restoreSlowPages(pages, { kind = "saved", copy = true, open = [],
 				happens("shows", state.address);
 			}
 			if (name === "check_still_shown") {
-				const text = Object.values(pages).flatMap(({ marks }) => marks).find((mark) => args.items[0].pieces?.every((piece) => mark.includes(piece)));
-				return args.pageMove ? {} : { known: true, items: [{ key: args.items[0].key, pieces: 1, found: holds(state, text) ? 1 : 0 }] };
+				const text = textOf(state);
+				return args.pageMove ? {} : { known: true, items: args.items.map(({ key, pieces }) => ({ key, pieces: pieces.length, found: pieces.filter((piece) => text.some((has) => has.includes(piece))).length })) };
 			}
 			if (name === "capture_state") return { tab: { ...state.tab }, page: { annotations: [...state.marks].map((text) => ({ annotationId: `live ${text}` })) } };
 			if (name === "clear_annotations") state.marks.clear();
 			if (name === "highlight_text") {
-				if (!holds(state, args.text)) throw new Error(`No visible text matched: ${args.text}`);
+				if (!textOf(state).includes(args.text)) throw new Error(`No visible text matched: ${args.text}`);
 				if (!state.marks.has(args.text)) happens("marks", state.address);
 				state.marks.add(args.text);
 				await new Promise((resolve) => setTimeout(resolve, 100));
@@ -16638,6 +16641,47 @@ async function assertRestorePagesOpensPagesAhead() {
 	}
 	const { at } = await restore([site("a", { rewritten: true }), site("b", { loads: 2 })]);
 	assert.ok(at("opens a saved copy") > 0 && at("opens a saved copy") < at("marks b"), "a page that is in front keeps its turn");
+
+	// It has as long as it would have had in front: its own loading time, but at
+	// least 3 s. One that never finishes loading has 3 s.
+	for (const kind of kinds) {
+		const slow = await restore([site("a"), site("b", { loads: 7, drawn: 6 }), site("c")], { kind });
+		assert.deepEqual(slow.found, [1, 1, 1], kind);
+		const gone = async (page) => (await restore([site("a"), site("b", { ...page, drawn: 99 })], { kind })).seconds;
+		assert.ok((await gone({ loads: 7 })) - (await gone({ loads: 1 })) < 6 + 4.6, "no longer than that");
+		assert.ok((await gone({ loads: undefined, hangs: true })) - (await gone({ loads: 14 })) < 1.5 - 10, "a page that never finishes");
+	}
+
+	// Each of its passages is waited for, in full: also one that comes after the
+	// others, or that begins with words that are there already.
+	for (const kind of kinds) {
+		const [first, last] = [passage("b"), "The garden of this house has room for twenty hives, and every one of them is full of bees in summer."];
+		const { tabs } = await restore([site("a"), site("b", { marks: [first, last], drawn: { [last]: 1 } }), site("c", { marks: [last], drawn: 1, also: ["The garden of this house has room for twenty hives, and a pond."] })], { kind });
+		assert.deepEqual(tabs.map(([, marks]) => marks.length), [1, 2, 1], kind);
+	}
+
+	// Two saved states of one page are restored in the order they were saved in,
+	// also when the page lacks the passage of the first.
+	for (const kind of ["saved", "marks"]) {
+		const [older, newer] = [passage("older"), passage("newer")];
+		const { events, tabs } = await restore([site("a"), ["https://b.example.org/b", { marks: [older], drawn: { [older]: 99 }, also: [newer], loads: 1 }], ["https://b.example.org/b?utm_source=x", { marks: [newer], loads: 1 }], site("c")], { kind });
+		assert.deepEqual(tabs.filter(([, marks]) => marks.includes(newer)).length, 1, `${kind}: the marks of the newer state stay\n${events.join("\n")}`);
+	}
+
+	// A page that changes its own address while it waits is not opened again.
+	for (const kind of kinds) {
+		const { found, navigations } = await restore([site("a", { loads: 3 }), site("b", { loads: 3 }), site("c", { loads: 3 })], { kind, during: (event, browser) => { if (event === "marks a") browser.renames("b", "https://b.example.org/b/all-about-bees"); } });
+		assert.deepEqual([found, navigations.length], [[1, 1, 1], 3], kind);
+	}
+
+	// Pages that were set aside go on once nothing else has become ready for 3 s,
+	// but not before there is a page to mark.
+	for (const kind of kinds) {
+		const { events } = await restore([site("a"), site("b", { drawn: 1 }), site("c"), site("d", { loads: 12 })], { kind });
+		assert.ok(events.some((entry) => / marks b/.test(entry) && parseFloat(entry) < 6.5), `${kind}\n${events.join("\n")}`);
+		const signs = await restore([site("s", signIn), site("t", signIn), site("a", { loads: 6 })], { kind });
+		assert.ok(signs.at("marks a") < signs.at("shows s") || signs.at("shows s") < 0, "a sign-in waits for the first page with its passages");
+	}
 
 	// A page that loaded behind and replaces its text when it is shown: the marks
 	// are put back.
