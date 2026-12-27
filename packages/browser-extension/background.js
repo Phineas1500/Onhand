@@ -12024,10 +12024,13 @@ async function getInjectableFrameIds(tabId) {
 }
 
 // How long a frame that gives no answer is waited for: by a command that can do
-// without it, and by one that looks for text, which a frame that still loads or
-// is busy may hold.
+// without it, by one about marks when the frame holds one, and by one that looks
+// for text, which a frame that still loads or is busy may hold.
 const FRAME_ANSWER_WAIT_MS = 500;
+const FRAME_MARK_WAIT_MS = 1500;
 const FRAME_TEXT_WAIT_MS = 8000;
+// The frames that Onhand has seen a mark in. A frame id is never used twice.
+const markedFrames = new Set();
 // By tab: a page that has a frame that does not answer (the document's own start
 // time says which page), since when that is known, and the listed frames that
 // were asked and have not answered.
@@ -12039,7 +12042,7 @@ const heldPages = new Map();
 // with a question that does nothing: work that has run in some of the frames
 // could not be sent again. A silent frame gets its time once, counted from when
 // it fell silent, and is then left out until it has answered.
-async function answeringFrameIds(tabId, patient = true) {
+async function answeringFrameIds(tabId, patient = true, markWaitMs = FRAME_MARK_WAIT_MS) {
 	const startedAt = Date.now();
 	const timing = await injectionTiming(tabId);
 	const ask = (target) => chrome.scripting.executeScript({ ...timing, target: { tabId, ...target }, func: () => performance.timeOrigin });
@@ -12054,7 +12057,8 @@ async function answeringFrameIds(tabId, patient = true) {
 				answer.then(() => silent.delete(frameId));
 			}
 			const { since, answer } = silent.get(frameId);
-			const until = Math.max(since + FRAME_ANSWER_WAIT_MS, forText ? Math.min(since, startedAt) + FRAME_TEXT_WAIT_MS : 0);
+			const waitMs = forText ? FRAME_TEXT_WAIT_MS : markedFrames.has(frameId) ? markWaitMs : 0;
+			const until = Math.max(since + FRAME_ANSWER_WAIT_MS, Math.min(since, startedAt) + waitMs);
 			return (await Promise.race([answer, delay(until - Date.now())])) ? [frameId] : [];
 		});
 		return (await Promise.all(answers)).flat();
@@ -12082,7 +12086,7 @@ async function answeringFrameIds(tabId, patient = true) {
 	}
 	// A frame with no page in it yet is not in the browser's list.
 	while (heldPages.get(tabId) === held && Date.now() - held.since < FRAME_TEXT_WAIT_MS && (await chrome.tabs.get(tabId)).status === "loading") await delay(100);
-	return heldPages.get(tabId) === held ? await askListed(true) : await answeringFrameIds(tabId, patient);
+	return heldPages.get(tabId) === held ? await askListed(true) : await answeringFrameIds(tabId, patient, markWaitMs);
 }
 
 async function runInFrames(tabId, frameIds, injection) {
@@ -12836,15 +12840,20 @@ async function ensurePageToolkitFactoryFileInFrames(tabId, frameIds) {
 	await runInFrames(tabId, frameIds, { files: ["page-toolkit-content.js"] });
 }
 
-async function executePageToolkitMethodViaScriptingFrames(tabId, methodName, args = [], toolkitOptions = {}) {
+async function executePageToolkitMethodViaScriptingFrames(tabId, methodName, args = [], toolkitOptions = {}, onlyFrameIds = null) {
 	const frameInfos = await getAllFramesForTab(tabId).catch(() => []);
 	const frameUrlById = new Map(frameInfos.map((frame) => [frame.frameId, frame.url || ""]));
 	// Dominance must be part of frame SELECTION for visible text: filtering
 	// only the picked payload afterwards would discard a dominant body frame
 	// whenever a non-dominant embed happens to have longer text.
 	const visibleTextFrameAreas = methodName === "getVisibleText" ? await getFrameViewportAreasForTab(tabId) : null;
-	// These three have another way to a frame that gives no answer, or say that they are not sure.
-	const frameIds = await answeringFrameIds(tabId, !["captureState", "clearAnnotations", "checkStillShown"].includes(methodName));
+	const frameIds = onlyFrameIds || (await answeringFrameIds(tabId, !["captureState", "clearAnnotations", "checkStillShown"].includes(methodName)));
+	if (methodName === "clearAnnotations" && !onlyFrameIds) {
+		// A frame that is still busy loses its marks as soon as it is free.
+		for (const frameId of heldPages.get(tabId)?.silent.keys() || []) {
+			executePageToolkitMethodViaScriptingFrames(tabId, methodName, args, toolkitOptions, [frameId]).catch(() => {});
+		}
+	}
 	await ensurePageToolkitFactoryFileInFrames(tabId, frameIds).catch(() => {});
 	const results = await executeScriptInAllFrames(
 		tabId,
@@ -12889,6 +12898,7 @@ async function executePageToolkitMethodViaScriptingFrames(tabId, methodName, arg
 			(payload) =>
 				!visibleTextFrameAreas || payload.frameId === 0 || frameAreaIsDominant(visibleTextFrameAreas, payload.frameId),
 		);
+	for (const { ok, value, frameId } of payloads) if (ok && (methodName === "highlightText" || value?.annotationCount > 0)) markedFrames.add(frameId);
 	if (methodName === "clearAnnotations") return aggregateClearAnnotationFrameValues(payloads.filter((payload) => payload.ok));
 	if (methodName === "checkStillShown") return mergeStillShownFrameValues(payloads.filter((payload) => payload.ok), payloads.filter((payload) => !payload.ok).length);
 	const bestPayload = pickBestPageToolkitFramePayload(payloads, methodName, args);
@@ -12943,10 +12953,11 @@ async function lookForMarksInTabFrames(tabId) {
 	const webFrames = (await getAllFramesForTab(tabId)).filter((frame) => frameOrContextLooksLikeGenericWebFrame(frame, null));
 	const results = await executeScriptInAllFrames(tabId, () => ({
 		marks: document.querySelectorAll("[data-onhand-highlight-kind]").length + Number(window.__onhandPdfAnnotationRegistry?.size || 0),
-	}), [], await answeringFrameIds(tabId, false));
+	}), [], await answeringFrameIds(tabId, false, 5000));
 	const marksByFrame = new Map(
 		results.filter((entry) => typeof entry?.result?.marks === "number").map((entry) => [entry.frameId, entry.result.marks]),
 	);
+	for (const [frameId, marks] of marksByFrame) if (marks > 0) markedFrames.add(frameId);
 	return {
 		found: [...marksByFrame.values()].some((marks) => marks > 0),
 		complete: webFrames.length > 0 && webFrames.every((frame) => marksByFrame.has(frame.frameId)),

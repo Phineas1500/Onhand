@@ -633,7 +633,9 @@ async function assertPageStepsRunWithoutTheDebugger() {
 			getFrameViewportAreasForTab: async () => new Map(),
 			getAllFramesForTab: async () => tabFrames,
 			heldPages,
-			answeringFrameIds: async (tabId, patient) => {
+			markedFrames: new Set(),
+			answeringFrameIds: async (tabId, patient, markWaitMs) => {
+				assert.equal(markWaitMs, 5000, "what is saved of a page waits longest for a busy frame with marks");
 				if (patient) calls.push("frames that still load are waited for");
 				return Object.keys(marksInFrames || {}).map(Number);
 			},
@@ -8596,8 +8598,8 @@ async function assertReadsOfAnUnfinishedPageSaySo() {
 // panel's look at such a page took 8.6 s each time, a quote that was not there 12 s.
 async function assertASilentFrameDoesNotHoldTheOthers() {
 	const background = await readSourceFile("packages/browser-extension/background.js");
-	const constants = ["FRAME_ANSWER_WAIT_MS", "FRAME_TEXT_WAIT_MS"].map((name) => new RegExp(`^const ${name} = \\d+;`, "m").exec(background)?.[0]);
-	const [answerWaitMs, textWaitMs] = constants.map((line) => Number(/\d+/.exec(line)[0]));
+	const constants = ["FRAME_ANSWER_WAIT_MS", "FRAME_MARK_WAIT_MS", "FRAME_TEXT_WAIT_MS"].map((name) => new RegExp(`^const ${name} = \\d+;`, "m").exec(background)?.[0]);
+	const [answerWaitMs, markWaitMs, textWaitMs] = constants.map((line) => Number(/\d+/.exec(line)[0]));
 	const declarations = await Promise.all(["delay", "getAllFramesForTab", "isInjectableFrameUrl", "getInjectableFrameIds", "isRestrictedScriptingError", "answeringFrameIds", "runInFrames", "executeScriptInFramesWithFallback", "ensurePageToolkitFactoryFileInFrames"].map(loadBackgroundFunction));
 	const FRAME = "https://course.example.test/lesson";
 	const never = Infinity;
@@ -8631,7 +8633,7 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 				},
 			},
 		};
-		const api = new Function("chrome", "injectionTiming", `${constants.join("\n")}\nconst heldPages = new Map();\n${declarations.join("\n")}\nreturn { answeringFrameIds, executeScriptInFramesWithFallback, ensurePageToolkitFactoryFileInFrames, heldPages };`)(chrome, async () => ({}));
+		const api = new Function("chrome", "injectionTiming", `${constants.join("\n")}\nconst heldPages = new Map();\nconst markedFrames = new Set();\n${declarations.join("\n")}\nreturn { answeringFrameIds, executeScriptInFramesWithFallback, ensurePageToolkitFactoryFileInFrames, heldPages, markedFrames };`)(chrome, async () => ({}));
 		// The work of a command, in which frames it ran, and how long it took.
 		tab.work = async (patient) => {
 			const startedAt = performance.now();
@@ -8689,6 +8691,15 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 	const busy = makeTab([{ frameId: 3, at: 5000 }]);
 	assert.deepEqual(await busy.work(false), { ran: [0], ms: 2 * answerWaitMs });
 	assert.deepEqual(await busy.work(), { ran: [0, 3], ms: 5000 - 2 * answerWaitMs }, "also when a command that did not wait has found it silent");
+	// A command about marks waits a little longer for a frame that holds one, never for an advert.
+	const busyWithMark = (busyMs) => {
+		const tab = makeTab([{ frameId: 3, at: busyMs }, { frameId: 5, at: never }]);
+		tab.markedFrames.add(3);
+		return tab;
+	};
+	assert.deepEqual(await busyWithMark(1300).work(false), { ran: [0, 3], ms: 1300 });
+	assert.deepEqual(await busyWithMark(3000).work(false), { ran: [0], ms: markWaitMs });
+	assert.deepEqual((await busyWithMark(3000).answeringFrameIds(7, false, 5000)).sort(), [0, 3], "the state, which is saved, waits longest");
 	const busyBesideAnAdvert = makeTab([{ frameId: 5, at: never }]);
 	await busyBesideAnAdvert.work();
 	busyBesideAnAdvert.frames.push({ frameId: 3, url: FRAME, listed: true, at: textWaitMs + 4000 });
@@ -8749,25 +8760,37 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 	file.failsWith = "Could not load file: 'page-toolkit-content.js'.";
 	await assert.rejects(file.ensurePageToolkitFactoryFileInFrames(7, [0, 3]), /Could not load file/, "what is wrong with the work itself is not taken for a frame that has gone");
 	const toolkitCall = await loadBackgroundFunction("executePageToolkitMethodViaScriptingFrames");
-	const callWith = async (methodName) => {
-		const seen = {};
+	const callWith = async (methodName, value = {}, silent = []) => {
+		const seen = { work: [] };
+		const markedFrames = new Set();
 		await new Function("deps", `with (deps) { ${toolkitCall}\nreturn executePageToolkitMethodViaScriptingFrames; }`)({
+			markedFrames,
+			heldPages: new Map([[7, { silent: new Map(silent.map((frameId) => [frameId, {}])) }]]),
 			getAllFramesForTab: async () => [],
 			getFrameViewportAreasForTab: async () => new Map(),
 			createPageToolkit: () => ({}),
 			answeringFrameIds: async (tabId, patient) => ((seen.patient = patient), [0, 3]),
-			ensurePageToolkitFactoryFileInFrames: async (tabId, frameIds) => (seen.file = frameIds),
-			executeScriptInAllFrames: async (tabId, func, args, frameIds) => ((seen.work = frameIds), []),
+			ensurePageToolkitFactoryFileInFrames: async (tabId, frameIds) => (seen.file ??= frameIds),
+			executeScriptInAllFrames: async (tabId, func, args, frameIds) => {
+				seen.work.push(...frameIds);
+				if (silent.includes(frameIds[0])) return await new Promise(() => {});
+				return [{ frameId: 0, result: { ok: false, error: "not here" } }, { frameId: 3, result: { ok: true, value } }];
+			},
 			aggregateClearAnnotationFrameValues: () => ({}),
 			mergeStillShownFrameValues: () => ({}),
+			isHighlightMiss: () => false,
+			frameAreaIsDominant: () => true,
 			pickBestPageToolkitFramePayload: () => ({ value: {} }),
 			annotatePageToolkitFrameValue: () => ({}),
 		})(7, methodName);
-		return seen;
+		return { ...seen, marked: [...markedFrames] };
 	};
 	for (const [methodName, patient] of Object.entries({ highlightText: true, getVisibleText: true, showNote: true, scrollToAnnotation: true, removeAnnotations: true, clearAnnotations: false, captureState: false, checkStillShown: false })) {
-		assert.deepEqual(await callWith(methodName), { patient, file: [0, 3], work: [0, 3] }, `${methodName}: a silent frame is waited for unless the command has another way to it`);
+		assert.deepEqual(await callWith(methodName), { patient, file: [0, 3], work: [0, 3], marked: methodName === "highlightText" ? [3] : [] }, `${methodName}: a silent frame is waited for unless the command has another way to it`);
 	}
+	assert.deepEqual((await callWith("captureState", { annotationCount: 2 })).marked, [3], "a frame seen with marks in it");
+	assert.deepEqual((await callWith("clearAnnotations", {}, [5, 6])).work.sort(), [0, 3, 5, 6], "the silent ones are left the order to clear, and not waited for");
+	assert.deepEqual((await callWith("highlightText", {}, [5, 6])).work, [0, 3], "nothing else is left with them");
 	assert.equal(background.split("allFrames: true").length, 2, "all frames are named in one call only, and that one asks a question");
 	console.log("One silent frame does not hold the others passed");
 }
