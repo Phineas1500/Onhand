@@ -9381,12 +9381,12 @@ async function assertArtifactRestoreScrollsBeforeHighlightForVirtualizedPage() {
 // "Restore pages" on an open page that was left at 600 px. "holds" says whether
 // the page shows a quote now, "mark" what its mark is when not just the quote,
 // "scrolled" runs when the page is scrolled away from there, "height" is how
-// high it is now, "reader" whether its reader has used it, and a try to mark
-// takes "tryMs". A quote inside a mark is taken for marked, and a mark made later
-// may be around an earlier one, so the latest is asked first. "behind": an open
-// page (tab 37) with the same quotes, whose turn comes after this one's. "then"
-// runs after the restore.
-async function restoreOntoPage({ quotes, more = [], holds, mark = () => ({}), scrolled = () => {}, removeFails = false, copy = true, height = () => 5600, reader = () => false, tryMs = 0, behind = false, then = async () => {} }) {
+// high it is now and "text" how many characters it shows, "reader" whether its
+// reader has used it, and a try to mark takes "tryMs". A quote inside a mark is
+// taken for marked, and a mark made later may be around an earlier one, so the
+// latest is asked first. "behind": an open page (tab 37) with the same quotes,
+// whose turn comes after this one's. "then" runs after the restore.
+async function restoreOntoPage({ quotes, more = [], holds, mark = () => ({}), scrolled = () => {}, removeFails = false, copy = true, height = () => 5600, text = () => 20000, reader = () => false, tryMs = 0, behind = false, then = async () => {} }) {
 	installChromeStorageStub();
 	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
 	const url = "https://example.test/saved-page";
@@ -9411,7 +9411,7 @@ async function restoreOntoPage({ quotes, more = [], holds, mark = () => ({}), sc
 				return { candidates: [] };
 			}
 			if (/replay-source-presence/.test(expression)) return { present: false };
-			if (/maxY/.test(expression)) return { scrollX: 0, scrollY: 600, innerHeight: 800, scrollHeight: height(page), maxY: height(page) - 800 };
+			if (/maxY/.test(expression)) return { scrollX: 0, scrollY: 600, innerHeight: 800, scrollHeight: height(page), textLength: /innerText/.test(expression) ? text(page) : 0, maxY: height(page) - 800 };
 			return true;
 		},
 	});
@@ -9583,7 +9583,8 @@ async function assertRestoreLeavesThePageToItsReader() {
 
 // A lost passage is looked for on the whole page once in a restore, and again
 // when the page has grown by a window. In a page's first 6 s every try takes every
-// route (that gives a page time to bring its text), after that a try is one search.
+// route (that gives a page time to bring its text), after that a try is one search,
+// but not on a page that still holds next to no text.
 async function assertRestoreLooksThroughAPageOnce() {
 	const LOST = "The herons wait beside the weir until the lamps along the river go out.";
 	const looks = (page, tabId = 36) => page.went[tabId].filter((place) => place === 0).length;
@@ -9622,6 +9623,20 @@ async function assertRestoreLooksThroughAPageOnce() {
 		const late = tries.filter((attempt) => attempt.at - tries[0].at > 6000);
 		assert.ok(early.length > 30 && late.length > 20);
 		assert.ok(!early.some((attempt) => attempt.searchOnce) && late.every((attempt) => attempt.searchOnce), `page ${tabId}: every route for 6 s, then one search`);
+	}
+	const FOUND = "Nobody has painted the harbour office since the new council was elected.";
+	for (const [what, options, quick] of [
+		["an almost empty page", { text: () => 7 }, false],
+		["a high page of placeholders", { text: () => 600, height: () => 9000 }, false],
+		["a long page that lost every highlight", { quotes: [LOST, FOUND] }, true],
+		["a page of few words that holds one of its highlights", { text: () => 600, quotes: [LOST, FOUND], holds: (text) => text === FOUND }, true],
+		["a page whose text comes after its first look", { text: ({ tries }) => (Date.now() - tries[0].at > 6000 ? 20000 : 7), quotes: [LOST, FOUND] }, true],
+	]) {
+		const { tries } = (await restore({ tryMs: 100, ...options })).page;
+		const late = tries.filter((attempt) => attempt.at - tries[0].at > 6000);
+		assert.ok(late.length > 20);
+		assert.equal(late.at(-1).searchOnce === true, quick, `${what}: ${quick ? "one search" : "every route"} after 6 s`);
+		if (!quick) assert.ok(!late.some((attempt) => attempt.searchOnce), `${what}: on every route to the end`);
 	}
 }
 

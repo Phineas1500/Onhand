@@ -103916,7 +103916,7 @@ ${notice}` : text;
       return false;
     }
   }
-  async function readReplayScrollMetrics(tabId) {
+  async function readReplayScrollMetrics(tabId, withText = false) {
     const response = await host.runCommand("run_js", {
       tabId,
       expression: `(() => {
@@ -103932,6 +103932,7 @@ ${notice}` : text;
 					scrollY,
 					innerHeight,
 					scrollHeight,
+					textLength: ${withText ? '(document.body?.innerText || "").length' : 0},
 					maxY
 				};
 			})()`
@@ -103942,6 +103943,7 @@ ${notice}` : text;
       scrollY: Number(result.scrollY || 0),
       innerHeight: Number(result.innerHeight || 0),
       scrollHeight: Number(result.scrollHeight || 0),
+      textLength: Number(result.textLength || 0),
       maxY: Number(result.maxY || 0)
     };
   }
@@ -104025,6 +104027,7 @@ ${notice}` : text;
     }
     return unique;
   }
+  const RESTORE_PAGE_TEXT_CHARS = 2e3;
   const RESTORE_EVERY_ROUTE_MS = 6e3;
   async function tryReplayHighlightCandidates(tabId, candidates, options = {}) {
     let lastError = null;
@@ -104039,10 +104042,11 @@ ${notice}` : text;
           exactOnly: true,
           allowApproximate: false,
           reuseExisting: true,
-          ...options.page && Date.now() - options.page.since > RESTORE_EVERY_ROUTE_MS ? { searchOnce: true } : {},
+          ...options.page?.hasText && Date.now() - options.page.since > RESTORE_EVERY_ROUTE_MS ? { searchOnce: true } : {},
           ...options.anchor ? { anchor: options.anchor } : {},
           ...options.pageMove ? { pageMove: options.pageMove } : {}
         });
+        if (options.page) options.page.hasText = true;
         return { result, lastError: null };
       } catch (error2) {
         lastError = error2;
@@ -104243,10 +104247,11 @@ ${notice}` : text;
   async function scanPageForReplayHighlight(tabId, candidates, options = {}) {
     let metrics;
     try {
-      metrics = await readReplayScrollMetrics(tabId);
+      metrics = await readReplayScrollMetrics(tabId, Boolean(options.page && !options.page.hasText));
     } catch (error2) {
       return { result: null, lastError: error2 };
     }
+    if (metrics.textLength >= RESTORE_PAGE_TEXT_CHARS) options.page.hasText = true;
     const scrolledFor = options.page?.scrolledFor;
     const heightThen = scrolledFor?.get(options.fallbackText);
     if (heightThen !== void 0 && Math.abs(metrics.scrollHeight - heightThen) < metrics.innerHeight) return { result: null, lastError: null };

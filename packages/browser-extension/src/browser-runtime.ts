@@ -20453,7 +20453,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		}
 	}
 
-	async function readReplayScrollMetrics(tabId: number) {
+	async function readReplayScrollMetrics(tabId: number, withText = false) {
 		const response = await host.runCommand("run_js", {
 			tabId,
 			expression: `(() => {
@@ -20469,6 +20469,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					scrollY,
 					innerHeight,
 					scrollHeight,
+					textLength: ${withText ? '(document.body?.innerText || "").length' : 0},
 					maxY
 				};
 			})()`,
@@ -20479,6 +20480,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			scrollY: Number(result.scrollY || 0),
 			innerHeight: Number(result.innerHeight || 0),
 			scrollHeight: Number(result.scrollHeight || 0),
+			textLength: Number(result.textLength || 0),
 			maxY: Number(result.maxY || 0),
 		};
 	}
@@ -20572,11 +20574,13 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	}
 
 	// A session being put back, and what is known of its pages: since when their
-	// marks are looked for, and how high a page was when it was scrolled through
-	// for a passage.
-	type SessionRestore = { readerSince: number; pages: Map<number, { since: number; scrolledFor: Map<string, number> }> };
+	// marks are looked for, how high a page was when it was scrolled through for a
+	// passage, and whether its text has come: it holds a passage, or more than a
+	// frame of menus and placeholders does.
+	type SessionRestore = { readerSince: number; pages: Map<number, { since: number; scrolledFor: Map<string, number>; hasText?: boolean }> };
+	const RESTORE_PAGE_TEXT_CHARS = 2000;
 	// A page may still bring its text, and searching on every route gives it time
-	// to. After this long, one search a wording is enough.
+	// to. After this long, one search a wording is enough on a page that has text.
 	const RESTORE_EVERY_ROUTE_MS = 6000;
 
 	async function tryReplayHighlightCandidates(tabId: number, candidates: string[], options: any = {}) {
@@ -20592,10 +20596,11 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					exactOnly: true,
 					allowApproximate: false,
 					reuseExisting: true,
-					...(options.page && Date.now() - options.page.since > RESTORE_EVERY_ROUTE_MS ? { searchOnce: true } : {}),
+					...(options.page?.hasText && Date.now() - options.page.since > RESTORE_EVERY_ROUTE_MS ? { searchOnce: true } : {}),
 					...(options.anchor ? { anchor: options.anchor } : {}),
 					...(options.pageMove ? { pageMove: options.pageMove } : {}),
 				});
+				if (options.page) options.page.hasText = true;
 				return { result, lastError: null };
 			} catch (error) {
 				lastError = error;
@@ -20826,10 +20831,11 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	async function scanPageForReplayHighlight(tabId: number, candidates: string[], options: any = {}) {
 		let metrics: Awaited<ReturnType<typeof readReplayScrollMetrics>>;
 		try {
-			metrics = await readReplayScrollMetrics(tabId);
+			metrics = await readReplayScrollMetrics(tabId, Boolean(options.page && !options.page.hasText));
 		} catch (error) {
 			return { result: null, lastError: error };
 		}
+		if (metrics.textLength >= RESTORE_PAGE_TEXT_CHARS) options.page.hasText = true;
 		const scrolledFor: Map<string, number> | undefined = options.page?.scrolledFor;
 		const heightThen = scrolledFor?.get(options.fallbackText);
 		if (heightThen !== undefined && Math.abs(metrics.scrollHeight - heightThen) < metrics.innerHeight) return { result: null, lastError: null };
