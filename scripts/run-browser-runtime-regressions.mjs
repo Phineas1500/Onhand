@@ -16602,10 +16602,12 @@ async function assertRestorePagesOpensPagesAhead() {
 
 	// Pages that show their text but go on loading: the first is marked after its
 	// 15 s, as before. Once there is a page to mark, those that load side by side
-	// (on a slow connection) have 15 s for each of them.
+	// (on a slow connection) have 15 s for each of them. A sign-in is no such page.
 	{
 		const hanging = await restore([..."abc"].map((name) => site(name, { loads: undefined, hangs: true })));
 		assert.deepEqual([hanging.found, hanging.events.find((entry) => / marks /.test(entry))], [[1, 1, 1], "15 marks a"]);
+		const { events } = await restore([site("s", signIn), ...[..."ab"].map((name) => site(name, { loads: undefined, hangs: true }))]);
+		assert.equal(events.find((entry) => / marks /.test(entry)), "15 marks a");
 		const slow = await restore([site("a"), ...[..."bcd"].map((name) => site(name, { loads: 40 }))]);
 		assert.deepEqual(slow.found, [1, 1, 1, 1]);
 	}
@@ -16629,8 +16631,8 @@ async function assertRestorePagesOpensPagesAhead() {
 		const gone = async (page) => (await restore([site("a"), site("b", page)], { kind })).seconds;
 		const late = (await gone({ rewritten: true })) - (await gone({ rewritten: true, leadsTo: "https://b.example.org/moved" }));
 		assert.ok(late >= 2.9 && late < 3.6, `waited ${late} s`);
-		const { events } = await restore([site("a", { rewritten: true }), site("b", { loads: 4 })], { kind, copy: false });
-		assert.ok(events.some((entry) => / marks b/.test(entry) && parseFloat(entry) < 4.2) || kind === "chat", "nobody waits for the text of a page that was in front all the time");
+		const { events } = await restore([site("a", { rewritten: true }), site("b", { loads: 2 })], { kind, copy: false });
+		assert.ok(events.some((entry) => / marks b/.test(entry) && parseFloat(entry) < 2.5) || kind === "chat", "nobody waits for the text of a page that was in front all the time");
 	}
 
 	// A page that loaded behind and replaces its text when it is shown: the marks
@@ -16686,6 +16688,7 @@ async function assertRestorePagesOpensPagesAhead() {
 		assert.deepEqual(done.navigations.slice(3), [{ url: "https://b.example.org/b", newTab: true, waitForLoad: true }], `${kind}, ${act} at "${when}"`);
 		assert.deepEqual(done.found, [1, 1, 1]);
 		assert.deepEqual(done.tabs.filter(([name]) => name === "b").map(([, marks]) => marks.length), act === "goes" ? [0, 1] : [1]);
+		assert.ok(done.seconds < 33, `a closed page is not waited for: ${done.seconds} s`);
 	}
 	// The one in front that its reader closes stays closed.
 	for (const kind of ["marks", "chat"]) {
