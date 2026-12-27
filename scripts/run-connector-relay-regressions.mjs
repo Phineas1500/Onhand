@@ -703,7 +703,7 @@ await test("a connection nothing was heard from for a while is asked before it i
 	assert.ok(first.ms >= 4900 && first.ms < 10500, `it had until a minute after its last ping (${first.ms} ms)`);
 	clockOffset += 3600000;
 	const later = await timedCall(world, code, "list_open_tabs");
-	assert.match(later.text, /is not answering right now.*Try again in a few seconds/);
+	assert.match(later.text, /is not answering right now.*Try again in a few seconds\..*no longer through a private link/, "a link that is no longer used is not hidden");
 	assert.ok(later.ms >= 4900 && later.ms < 5500, `${later.ms} ms`);
 	assert.deepEqual(callsOf(browser), ["ping", "ping"], "neither call was sent, so neither can be carried out later");
 	assert.equal(browser.server.closed, null, "the connection is left alone, in case the computer is only asleep");
@@ -796,7 +796,7 @@ await test("one browser went away without a word and the other just closed: the 
 	const desktop = await connectAccountBrowser(world, "account:1", "desktop");
 	await desktop.gone();
 	const unanswered = await call();
-	assert.match(unanswered.text, /is not answering right now/);
+	assert.match(unanswered.text, /is not answering right now.*Try again in a few seconds\..*Account row in Onhand's menu shows them signed in/);
 	assert.equal(unanswered.outcome, "not_connected");
 	assert.ok(unanswered.ms < 10500, `${unanswered.ms} ms`);
 	assert.deepEqual(callsOf(dead), ["ping"], "the call was not sent down the dead connection");
