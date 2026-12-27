@@ -101639,7 +101639,7 @@ function createOnhandBrowserRuntime(host) {
     const saved = [...pages.values()].map((highlights) => {
       const isOpen = findSavedHighlightTab(tabs, highlights[0]);
       const beyondLimit = !isOpen && ++toOpen > SAVED_PAGES_PER_RESTORE;
-      return { highlights, beyondLimit, annotations: [{ matchedText: highlights[0].savedQuote }], url: isOpen || beyondLimit ? "" : savedHighlightAddress(highlights[0]) };
+      return { highlights, beyondLimit, annotations: highlights.map(({ savedQuote }) => ({ matchedText: savedQuote })), url: isOpen || beyondLimit ? "" : savedHighlightAddress(highlights[0]) };
     });
     for await (const { highlights, beyondLimit, openAhead } of restoreInTurn(saved, restored)) {
       const first = highlights[0];
@@ -104622,7 +104622,7 @@ ${notice}` : text;
     const openBefore = flattenTabs(await host.snapshotState());
     const waiting = entries.map((entry, index) => {
       const saved = { page: entry };
-      const alone = entries.length < 2 || artifactHasPdfAnnotations(saved, entry.annotations) || artifactLooksLikePdfViewer(saved) || [...openBefore, ...entries.slice(0, index)].some(({ url }) => restorablePageUrlsMatchRelaxed(url, entry.url));
+      const alone = entries.length < 2 || artifactHasPdfAnnotations(saved, entry.annotations) || artifactLooksLikePdfViewer(saved) || [...openBefore, ...entries.filter((other) => other !== entry)].some(({ url }) => restorablePageUrlsMatchRelaxed(url, entry.url));
       return { index, entry, site: alone ? "" : /^https?:\/\/(?!docs\.google\.com\/)([^/?#]+)/i.exec(entry.url)?.[1] };
     });
     const ahead = [];
@@ -104631,7 +104631,17 @@ ${notice}` : text;
     let opened = 0;
     let someReady = false;
     const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-    const passageOf = (page) => page.entry.annotations.find((annotation) => annotation?.matchedText)?.matchedText;
+    const held = async (tab, page) => {
+      const items = page.entry.annotations.map((annotation, index) => ({ key: String(index), pieces: stillShownPieces(annotation?.matchedText, 3), frame: true }));
+      const answer = await withToolCommandTimeout("check_still_shown", EARLIER_PAGE_CHECK_TIMEOUT_MS, () => host.runCommand("check_still_shown", { tabId: tab?.id, items: items.filter(({ pieces }) => pieces.length) })).catch(() => null);
+      let found = 0;
+      let asked = 0;
+      for (const item of answer?.known === true ? answer.items : []) if (item.unsure !== true) {
+        found += item.found;
+        asked += item.pieces;
+      }
+      return found / asked;
+    };
     const show = async (tab) => (await host.runCommand("activate_tab", { tabId: tab.id, raiseWindow: false }).catch(() => ({ tab }))).tab;
     const load = async (page) => {
       const since = Date.now();
@@ -104641,8 +104651,10 @@ ${notice}` : text;
         await pause(500);
         page.tab = flattenTabs(await host.snapshotState()).find(({ id }) => id === page.tab.id);
       }
+      page.took = page.tab?.status === "loading" ? 0 : Math.min(Date.now() - since, 15e3);
       page.elsewhere = !restorablePageUrlsMatchRelaxed(page.tab?.url, page.entry.url);
-      page.later = page.elsewhere || page.behind && await pageHoldsNoneOf(page.tab, passageOf(page), true);
+      page.has = page.behind && !page.elsewhere ? await held(page.tab, page) : 1;
+      page.later = page.elsewhere || page.has < 1;
       someReady ||= !page.later;
     };
     const openNext = () => {
@@ -104660,17 +104672,17 @@ ${notice}` : text;
       if (page.error) throw page.error;
       const state2 = await host.snapshotState();
       const tab = flattenTabs(state2).find(({ id }) => id === page.tab?.id);
-      if (!tab || tab.url !== page.tab.url && !restorablePageUrlsMatchRelaxed(tab.url, page.tab.url)) return await openRestoredSourceTab(page.entry.url);
+      if (!tab || tab.url !== page.tab.url && !restorablePageUrlsMatchRelaxed(tab.url, page.tab.url) && !(await held(tab, page) > 0)) return await openRestoredSourceTab(page.entry.url);
       if (!isRestorablePageTab(tab)) throw new Error("The page did not answer.");
       const front = pickActiveTab(state2, tab.windowId)?.id;
-      if (front !== restored.at(-1)?.tab?.id && openBefore.some(({ id }) => id === front) && (page.elsewhere || !await pageHoldsNoneOf(tab, passageOf(page), true))) return tab;
+      if (front !== restored.at(-1)?.tab?.id && openBefore.some(({ id }) => id === front) && (page.elsewhere || !(await held(tab, page) < 1))) return tab;
       const shown = await show(tab);
-      for (const until = Date.now() + 3e3; !tab.active && !page.elsewhere && Date.now() < until && await pageHoldsNoneOf(shown, passageOf(page), true); ) await pause(150);
+      for (const until = Date.now() + Math.max(3e3, page.has === 0 ? page.took : 0); !tab.active && !page.elsewhere && Date.now() < until && await held(shown, page) < 1; ) await pause(150);
       return shown;
     };
     while (waiting.length || ahead.length || later.length) {
       openNext();
-      const page = ahead.length ? await Promise.race(ahead.map(({ loading }) => loading)) : waiting.shift() || later.shift();
+      const page = (ahead.length ? await Promise.race([...ahead.map(({ loading }) => loading), ...order.length && later.length ? [pause(3e3)] : []]) : waiting.shift()) || later.shift();
       if (ahead.includes(page)) {
         ahead.splice(ahead.indexOf(page), 1);
         if (page.later) {
