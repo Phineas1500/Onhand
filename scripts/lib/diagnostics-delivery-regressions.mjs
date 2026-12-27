@@ -19,6 +19,19 @@ export async function runDiagnosticsDeliveryRegressions({ installChromeStorageSt
 	const data = storage.data;
 	const originalFetch = globalThis.fetch;
 	const originalNow = Date.now;
+	// A runtime whose event did not arrive tries again later, with the storage
+	// that all of them share here. The cases below end the earlier ones first.
+	const originalSetTimeout = globalThis.setTimeout;
+	const timers = [];
+	globalThis.setTimeout = (...args) => {
+		const timer = originalSetTimeout(...args);
+		timers.push(timer);
+		return timer;
+	};
+	const endEarlierRuntimes = async () => {
+		await settle();
+		for (const timer of timers.splice(0)) clearTimeout(timer);
+	};
 	let now = Date.parse("2026-11-24T12:00:00Z");
 	Date.now = () => now;
 	data.onhandFreeTierBaseUrl = "https://free.test/v1";
@@ -184,10 +197,12 @@ export async function runDiagnosticsDeliveryRegressions({ installChromeStorageSt
 		assert.equal(sent.length, 0);
 		assert.equal(Object.hasOwn(data, QUEUE_KEY), false);
 
-		await assertSharingEndsWhileSending({ storage, newRuntime, share, settle, sent, now, answerWith: (answer) => { answers = [answer]; } });
+		await assertSharingEndsWhileSending({ storage, newRuntime, share, settle, endEarlierRuntimes, sent, now, answerWith: (answer) => { answers = [answer]; } });
 		await assertActiveDay();
 		await assertAnswerFeedback({ data, newRuntime, share, settle });
 	} finally {
+		await endEarlierRuntimes();
+		globalThis.setTimeout = originalSetTimeout;
 		globalThis.fetch = originalFetch;
 		Date.now = originalNow;
 		delete data.onhandFreeTierBaseUrl;
@@ -202,7 +217,7 @@ export async function runDiagnosticsDeliveryRegressions({ installChromeStorageSt
 // back, but no other is sent, and it is not kept to be sent again. In Chrome it
 // is Onhand's own setting, in Firefox the browser's, which is read as the
 // runtime's file loads.
-async function assertSharingEndsWhileSending({ storage, newRuntime, share, settle, sent, now, answerWith }) {
+async function assertSharingEndsWhileSending({ storage, newRuntime, share, settle, endEarlierRuntimes, sent, now, answerWith }) {
 	const { data } = storage;
 	const hadBrowser = Object.getOwnPropertyDescriptor(globalThis, "browser");
 	const originalSet = storage.set;
@@ -223,6 +238,7 @@ async function assertSharingEndsWhileSending({ storage, newRuntime, share, settl
 		const { getAll } = globalThis.browser.permissions;
 		globalThis.browser.permissions.getAll = async () => { await answered; return await getAll(); };
 		const firefox = await import("../../packages/browser-extension/onhand-runtime.bundle.js?diagnostics-firefox");
+		await endEarlierRuntimes();
 		data[QUEUE_KEY] = { events: [{ payload: { event_name: "session_started", event_id: "e1" }, queuedAt: now, tries: 1 }], failures: 0, retryAt: 0 };
 		sent.length = 0;
 		answerWith(accepted);
@@ -241,6 +257,7 @@ async function assertSharingEndsWhileSending({ storage, newRuntime, share, settl
 				["during the last waiting event", 1, 1, false, (runtime) => runtime.sendQueuedDiagnostics(), { sent: 0, waiting: 0 }],
 				["during a new event", 0, 1, false, (runtime) => runtime.trackEvent("session_started", { result: "ok" }), { tracked: true }],
 			]) {
+				await endEarlierRuntimes();
 				share(true);
 				granted = true;
 				const runtime = start();
@@ -270,6 +287,7 @@ async function assertSharingEndsWhileSending({ storage, newRuntime, share, settl
 			}
 		}
 		// It ends while a new event is still being put together: that one stays here too.
+		await endEarlierRuntimes();
 		share(true);
 		const runtime = newRuntime();
 		sent.length = 0;
