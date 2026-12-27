@@ -3171,8 +3171,13 @@ async function assertTextbookSearchStopsWhereThereIsNoSearch() {
 		["little text yet", { html: `<main>${"<p>Opening your book</p>".repeat(20)}</main>` }],
 		["a place kept for the box", { html: `<div class="topSearch"></div>${chapter}` }],
 		["a hidden box that says find", { html: `<input hidden aria-label="Find in book">${chapter}` }],
+		["a hidden box with a label of its own", { html: `<label hidden for="q">Search this book</label><input hidden id="q">${chapter}` }],
+		["a hidden box with its name in another element", { html: `<b hidden id="q-name">Find in this book</b><input hidden aria-labelledby="q-name">${chapter}` }],
+		["a hidden box named for tests only", { html: `<input hidden data-testid="search-book">${chapter}` }],
+		["a hidden link", { html: `<a hidden href="#q">Search inside</a>${chapter}` }],
 	]) {
-		assert.equal((await search(page)).found, true, `${label}: a box that comes late is found`);
+		const { found, waited } = await search(page);
+		assert.ok(found && waited >= (page.boxMs ?? 9000), `${label}: a box that comes late is found (found ${found}, waited ${waited}ms)`);
 	}
 }
 

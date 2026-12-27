@@ -1103,7 +1103,7 @@ globalThis.__onhandPageFunctions = {
 		if (/\bclose|clear|cancel|delete|remove\b/.test(text)) score -= 30;
 		return score;
 	};
-	const findSearchControls = () => {
+	const findSearchControls = ({ hiddenToo = false } = {}) => {
 		const selector = [
 			"input",
 			"textarea",
@@ -1120,7 +1120,7 @@ globalThis.__onhandPageFunctions = {
 			"[id*='search' i]",
 		].join(",");
 		return allElements(selector)
-			.filter(isVisible)
+			.filter((element) => hiddenToo || isVisible(element))
 			.map((element, index) => ({
 				element,
 				index,
@@ -1312,8 +1312,8 @@ globalThis.__onhandPageFunctions = {
 				&& load.name === location.href && history.state == null
 				// Little text: the book is still being fetched, or it is in a frame.
 				&& (document.body?.innerText || "").length >= 600
-				// Named for a search: a hidden box, or a place kept for one.
-				&& !document.querySelector(["type", "role", "id", "class", "name", "title", "aria-label", "placeholder"].map((name) => `[${name}*='search' i], [${name}*='find' i]`).join(","));
+				// A place kept for a box, or one that is hidden.
+				&& !document.querySelector("[id*='search' i], [class*='search' i], [role*='search' i]") && !findSearchControls({ hiddenToo: true }).length;
 		};
 		const deadline = Date.now() + (!input && !controls.length && hasHadItsTime() ? Math.min(1000, readyTimeoutMs) : readyTimeoutMs);
 		while (!input && !controls.length && Date.now() < deadline) {
