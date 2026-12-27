@@ -16891,6 +16891,7 @@ async function searchTextbookReaderInPage(options = {}) {
 		return lastResults;
 	};
 	const waitForSearchShell = async () => {
+		const wholeWait = Date.now() + readyTimeoutMs;
 		let controls = findSearchControls();
 		let input = findSearchInput();
 		// A reader app may draw its search box after the load, so a page without
@@ -16903,10 +16904,10 @@ async function searchTextbookReaderInPage(options = {}) {
 				&& load.name === location.href && history.state == null
 				// Little text: the book is still being fetched, or it is in a frame.
 				&& (document.body?.innerText || "").length >= 600
-				// A place kept for a box, or one that is hidden.
+				// A hidden box, or a place named for one.
 				&& !document.querySelector("[id*='search' i], [class*='search' i], [role*='search' i]") && !findSearchControls({ hiddenToo: true }).length;
 		};
-		const deadline = Date.now() + (!input && !controls.length && hasHadItsTime() ? Math.min(1000, readyTimeoutMs) : readyTimeoutMs);
+		const deadline = !input && !controls.length && hasHadItsTime() ? Math.min(Date.now() + 1000, wholeWait) : wholeWait;
 		while (!input && !controls.length && Date.now() < deadline) {
 			await wait(250);
 			controls = findSearchControls();

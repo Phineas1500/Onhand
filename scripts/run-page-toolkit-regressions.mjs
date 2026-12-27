@@ -1,4 +1,4 @@
-import "./lib/skip-idle-time.mjs"; // first, so everything after it uses the test clock
+import { passTime } from "./lib/skip-idle-time.mjs"; // first, so everything after it uses the test clock
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -3157,6 +3157,20 @@ async function assertTextbookSearchStopsWhereThereIsNoSearch() {
 	assert.ok(!read.found && read.waited <= 1000, `a chapter read for a minute: a second is enough (waited ${read.waited}ms)`);
 	assert.equal((await search({ boxMs: 700 })).found, true, "a box that comes in that second is used");
 	assert.ok((await search({ readyTimeoutMs: 300 })).waited <= 500, "a shorter wait asked for stays short");
+
+	// A huge page takes long to look through. That is part of the wait, or the
+	// search would go past the time its caller gives it.
+	const slowLook = (window) => {
+		const { document } = window;
+		const queryAll = document.querySelectorAll;
+		document.querySelectorAll = (selector) => {
+			document.querySelectorAll = queryAll;
+			passTime(2000);
+			return document.querySelectorAll(selector);
+		};
+	};
+	const huge = await search({ loads: false, before: slowLook, boxMs: 60000 });
+	assert.ok(huge.waited >= 10000 && huge.waited < 10500, `the whole wait is 10 s with the first look (waited ${huge.waited}ms)`);
 
 	// Pages whose box may still come have as long as ever.
 	for (const [label, page] of [
