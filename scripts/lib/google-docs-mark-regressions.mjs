@@ -18,7 +18,7 @@ export async function runGoogleDocsMarkRegressions(source = null) {
 	const between = (from, to) => source.slice(source.indexOf(from), source.indexOf(to, source.indexOf(from)));
 	const highlightCase = between('case "highlight_text": {', 'case "show_note": {');
 	const noteCase = between('case "show_note": {', 'case "reopen_onhand_pdf_viewer": {');
-	const tabClosed = `${between("chrome.tabs.onRemoved.addListener(", "\n});")}\n});`;
+	const tabClosed = `${between("tidyOnTabEvent(chrome.tabs.onRemoved, ", "\n});")}\n});`;
 	const docUrl = (id) => `https://docs.google.com/document/d/${id}/edit`;
 	const viewerUrl = (id) => `chrome-extension://onhand-test/pdf-viewer.html?url=${encodeURIComponent(`https://docs.google.com/document/d/${id}/export?format=pdf`)}`;
 
@@ -32,6 +32,7 @@ export async function runGoogleDocsMarkRegressions(source = null) {
 				get: async (id) => { if (!h.tabs.has(id)) throw new Error(`No tab with id: ${id}.`); return { ...h.tabs.get(id), active: h.front === id }; },
 				onRemoved: { addListener: (run) => { h.tabClosed = run; } },
 			} },
+			tidyOnTabEvent: (event, listener) => event.addListener(listener),
 			pruneNoteFrames: async () => {},
 			fetch: async (url) => {
 				h.textExports += 1;
