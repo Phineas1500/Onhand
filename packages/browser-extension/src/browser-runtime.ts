@@ -21275,8 +21275,8 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 
 	// "Restore pages", page by page. The next ones load behind the one being
 	// marked, at most three at a time and one of a site, and the first that has
-	// loaded is shown and marked next. A page that never loads, or that leads
-	// elsewhere (a sign-in), comes last. These are opened in their turn, without
+	// loaded is shown and marked next. A page that never loads, leads elsewhere (a
+	// sign-in) or lacks its text comes last. These are opened in their turn, without
 	// "openAhead": PDFs, Google Docs, a page that is open already, a second saved
 	// state of a page, and a page on its own. The caller adds one result for each
 	// entry to "restored", which ends in the order of the entries.
@@ -21288,11 +21288,12 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			return { index, entry, site: alone ? "" : /^https?:\/\/(?!docs\.google\.com\/)([^/?#]+)/i.exec(entry.url)?.[1] };
 		});
 		const ahead: any[] = [];
-		const last: any[] = [];
+		const later: any[] = [];
 		const order: number[] = [];
 		let opened = 0;
 		let someReady = false;
 		const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+		const passageOf = (page: any) => page.entry.annotations.find((annotation: any) => annotation?.matchedText)?.matchedText;
 		const show = async (tab: any) => (await host.runCommand("activate_tab", { tabId: tab.id, raiseWindow: false }).catch(() => ({ tab }))).tab;
 		const load = async (page: any) => {
 			const since = Date.now();
@@ -21304,7 +21305,8 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 				page.tab = flattenTabs(await host.snapshotState()).find(({ id }) => id === page.tab.id);
 			}
 			page.elsewhere = !restorablePageUrlsMatchRelaxed(page.tab?.url, page.entry.url);
-			someReady ||= !page.elsewhere;
+			page.later = page.elsewhere || (page.behind && (await pageHoldsNoneOf(page.tab, passageOf(page), true)));
+			someReady ||= !page.later;
 		};
 		const openNext = () => {
 			while (ahead.length < 3) {
@@ -21322,22 +21324,21 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			// Its reader closed it, or reads something else there: opened in its turn after all.
 			if (!tab || (tab.url !== page.tab.url && !restorablePageUrlsMatchRelaxed(tab.url, page.tab.url))) return await openRestoredSourceTab(page.entry.url);
 			if (!isRestorablePageTab(tab)) throw new Error("The page did not answer.");
-			const passage = page.entry.annotations.find((annotation: any) => annotation?.matchedText)?.matchedText;
 			// The reader has gone back to a page of their own: marked behind it, if its text is there.
 			const front = pickActiveTab(state, tab.windowId)?.id;
-			if (front !== restored.at(-1)?.tab?.id && openBefore.some(({ id }) => id === front) && (page.elsewhere || !(await pageHoldsNoneOf(tab, passage, true)))) return tab;
+			if (front !== restored.at(-1)?.tab?.id && openBefore.some(({ id }) => id === front) && (page.elsewhere || !(await pageHoldsNoneOf(tab, passageOf(page), true)))) return tab;
 			const shown = await show(tab);
 			// Some pages draw or fetch their text only when they are shown.
-			for (const until = Date.now() + 3000; !tab.active && !page.elsewhere && Date.now() < until && (await pageHoldsNoneOf(shown, passage, true)); ) await pause(150);
+			for (const until = Date.now() + 3000; !tab.active && !page.elsewhere && Date.now() < until && (await pageHoldsNoneOf(shown, passageOf(page), true)); ) await pause(150);
 			return shown;
 		};
-		while (waiting.length || ahead.length || last.length) {
+		while (waiting.length || ahead.length || later.length) {
 			openNext();
-			const page = ahead.length ? await Promise.race(ahead.map(({ loading }) => loading)) : waiting.shift() || last.shift();
+			const page = ahead.length ? await Promise.race(ahead.map(({ loading }) => loading)) : waiting.shift() || later.shift();
 			if (ahead.includes(page)) {
 				ahead.splice(ahead.indexOf(page), 1);
-				if (page.elsewhere) {
-					last.push(page);
+				if (page.later) {
+					later.push(page);
 					continue;
 				}
 				openNext();

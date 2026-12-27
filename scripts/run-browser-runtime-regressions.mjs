@@ -16628,6 +16628,8 @@ async function assertRestorePagesOpensPagesAhead() {
 	for (const kind of kinds) {
 		const { found } = await restore([site("a", { loads: 3, drawn: 1 }), site("b", { drawn: 2.5 }), site("c", { drawn: 1, leadsTo: "https://www.c.example.org/c" })], { kind });
 		assert.deepEqual(found, [1, 1, 1], kind);
+		const lacks = await restore([site("a", { loads: 2 }), site("b", { loads: 0.5, rewritten: true }), site("c")], { kind });
+		assert.ok(lacks.at("shows b") > lacks.at("marks a") && lacks.at("marks a") > 0, "a page without its text comes after the others");
 		const gone = async (page) => (await restore([site("a"), site("b", page)], { kind })).seconds;
 		const late = (await gone({ rewritten: true })) - (await gone({ rewritten: true, leadsTo: "https://b.example.org/moved" }));
 		assert.ok(late >= 2.9 && late < 3.6, `waited ${late} s`);
@@ -16709,7 +16711,7 @@ async function assertRestorePagesOpensPagesAhead() {
 		const done = await restore([site("a", { loads: 3 }), site("b"), site("c", { drawn }), site("d")], { kind, during: (event, browser) => { if (event === "marks b") browser.show("news"); } });
 		assert.deepEqual(done.found, [1, 1, 1, 1]);
 		assert.equal(done.front, drawn ? "d" : "news", kind);
-		assert.equal(done.events.filter((entry) => / shows /.test(entry)).length, drawn ? 5 : 1);
+		assert.equal(done.events.filter((entry) => / shows /.test(entry)).length, drawn ? 3 : 1);
 	}
 	// So does one who leaves while the last page is marked.
 	{
