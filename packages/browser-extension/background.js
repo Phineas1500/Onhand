@@ -16280,9 +16280,11 @@ async function extractReadableContentInPage(options = {}) {
 			return;
 		}
 		const prefix = /^h[1-6]$/.test(kind) ? `${"#".repeat(Number(kind.slice(1)) || 2)} ` : kind === "li" || kind === "option" ? "- " : kind === "blockquote" ? "> " : "";
+		// Code keeps the indentation of its first line: a block can begin in the
+		// middle of a function.
 		const body =
 			kind === "pre"
-				? `\`\`\`\n${String(text || "").trim()}\n\`\`\``
+				? `\`\`\`\n${String(text || "").replace(/^(?:[^\S\n]*\n)+/, "").trimEnd()}\n\`\`\``
 				: kind === "table"
 					? String(text || "").trim()
 					: `${prefix}${clean}`;
@@ -16537,7 +16539,7 @@ async function extractReadableContentInPage(options = {}) {
 		// even though it is exactly what a sighted reader sees.
 		if (element instanceof Element && element.matches(CODE_VIEWER_ROOT_SELECTOR)) {
 			if (element.parentElement?.closest(CODE_VIEWER_ROOT_SELECTOR)) continue;
-			for (const chunk of codeChunks(codeViewerText(element))) pushBlock("pre", chunk, element);
+			pushCode(codeViewerText(element), element);
 			continue;
 		}
 		if (!(element instanceof Element) || !isVisible(element)) continue;

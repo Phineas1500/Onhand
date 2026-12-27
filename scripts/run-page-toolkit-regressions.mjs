@@ -4509,6 +4509,16 @@ async function assertReadableContentReadsLongTablesAndCodeToTheEnd() {
 	const repeated = (await readAll(open(`<main>${prose("Before.")}<pre>${"the same line again\n".repeat(600)}</pre></main>`))).filter((block) => block.tag === "pre");
 	assert.equal(repeated.map((block) => block.text).join("\n").match(/the same line again/g).length, 600);
 
+	// A block that begins in the middle of a function keeps its indentation.
+	const python = (await readAll(open(`<main>${prose("Before.")}<pre>${`if True:\n${"    print('hello world')\n".repeat(200)}`}</pre></main>`))).filter((block) => block.tag === "pre");
+	assert.ok(python.length > 1);
+	assert.equal(python.map((block) => block.text).join("\n").match(/^ {4}print/gm).length, 200);
+
+	// A code viewer draws its lines as elements; a long line of one character
+	// falls into equal pieces, and all of them are kept.
+	const viewer = (await readAll(open(`<main>${prose("Before.")}<div class="cm-content"><div class="cm-line">${"x".repeat(5000)}</div><div class="cm-line">    indented</div></div></main>`))).filter((block) => block.tag === "pre");
+	assert.equal(viewer.map((block) => block.text).join("").match(/x/g).length, 5000);
+
 	const listing = `<pre>${"let value = 1;\n".repeat(150)}</pre>`;
 	const twice = (await open(`<main>${prose("Before.")}${listing}${listing}</main>`)({ maxChars: 20000 })).blocks.filter((block) => block.tag === "pre");
 	assert.equal(twice.length, 1, "a listing of up to 3,000 characters stays one block, and a copy of it is read once");
