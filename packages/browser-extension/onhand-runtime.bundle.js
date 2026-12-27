@@ -92980,7 +92980,10 @@ function stripLeadingFiller(value) {
   return stripped === value ? value : stripped.replace(/^[a-z]{2,}\b/, (word) => word[0].toUpperCase() + word.slice(1));
 }
 function stripHorizontalRuleSeparators(value) {
-  return String(value || "").replace(/^\s*(?:-{3,}|_{3,}|\*{3,})\s*$/gm, "\n").replace(/[ \t]+(?:-{3,}|_{3,}|\*{3,})[ \t]+/g, "\n\n");
+  return String(value || "").replace(/^\s*(?:-{3,}|_{3,}|\*{3,})\s*$/gm, "\n").split("\n").map((line) => {
+    const tableRow = /^\s*\|/.test(line) || line.includes("|") && /^[\s|:-]+$/.test(line);
+    return tableRow ? line : line.replace(/[ \t]+(?:-{3,}|_{3,}|\*{3,})[ \t]+/g, "\n\n");
+  }).join("\n");
 }
 function normalizeMarkdownBlockBoundaries(value) {
   let text = String(value || "");
