@@ -3190,6 +3190,7 @@ async function assertTextbookSearchStopsWhereThereIsNoSearch() {
 		["a hidden box named for tests only", { html: `<input hidden data-testid="search-book">${chapter}` }],
 		["a hidden link", { html: `<a hidden href="#q">Search inside</a>${chapter}` }],
 		["a reader site that Onhand knows", { knownReader: true }],
+		["another chapter in the second that is left", { before: (window) => setTimeout(() => window.history.pushState(null, "", "/salt"), 500) }],
 	]) {
 		const { found, waited } = await search(page);
 		assert.ok(found && waited >= (page.boxMs ?? 9000), `${label}: a box that comes late is found (found ${found}, waited ${waited}ms)`);
