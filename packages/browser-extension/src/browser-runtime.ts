@@ -21311,10 +21311,10 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 				await pause(500);
 				page.tab = flattenTabs(await host.snapshotState()).find(({ id }) => id === page.tab.id);
 			}
-			page.took = page.tab?.status === "loading" ? 0 : Math.min(Date.now() - since, 15000);
-			page.elsewhere = !restorablePageUrlsMatchRelaxed(page.tab?.url, page.entry.url) && !(page.took && (await held(page.tab, page)) > 0);
-			page.has = page.behind && !page.elsewhere ? await held(page.tab, page) : 1;
-			page.later = page.elsewhere || page.has < 1;
+			page.took = page.tab?.status === "complete" ? Math.min(Date.now() - since, 15000) : 0;
+			// No answer, or a sign-in: nobody waits there for the text.
+			page.elsewhere = !restorablePageUrlsMatchRelaxed(page.tab?.url, page.entry.url) && (!page.took || /[/.](?:log-?in\b|sign-?in\b|sso\b|o?auth(?!ors?\b)|accounts?\b|consent)/i.test(page.tab.url));
+			page.later = page.elsewhere || (page.behind && (await held(page.tab, page)) < 1);
 			someReady ||= !page.later;
 		};
 		const openNext = () => {
@@ -21337,9 +21337,9 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			const front = pickActiveTab(state, tab.windowId)?.id;
 			if (front !== restored.at(-1)?.tab?.id && openBefore.some(({ id }) => id === front) && (page.elsewhere || !((await held(tab, page)) < 1))) return tab;
 			const shown = await show(tab);
-			// Some pages draw or fetch their text only when they are shown. One that holds none of it
-			// has as long as a page opened in front has: until it has loaded.
-			for (const until = Date.now() + Math.max(3000, page.has === 0 ? page.took : 0); !tab.active && !page.elsewhere && Date.now() < until && (await held(shown, page)) < 1; ) await pause(150);
+			// Some pages draw or fetch their text only when they are shown. They have as long as
+			// a page that is opened in front: until it has loaded.
+			for (const until = Date.now() + Math.max(3000, page.behind && page.took); !tab.active && !page.elsewhere && Date.now() < until && (await held(shown, page)) < 1; ) await pause(150);
 			return shown;
 		};
 		while (waiting.length || ahead.length || later.length) {

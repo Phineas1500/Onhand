@@ -16634,12 +16634,12 @@ async function assertRestorePagesOpensPagesAhead() {
 	// for, also when the site adds "www." or the page was opened in front and has
 	// loaded behind another one. A text that is gone costs 3 s.
 	for (const kind of kinds) {
-		const { found } = await restore([site("a", { loads: 3, drawn: 1 }), site("b", { drawn: 2.5 }), site("c", { drawn: 1, leadsTo: "https://www.c.example.org/c" }), site("d")], { kind });
-		assert.deepEqual(found, [1, 1, 1, 1], kind);
+		const { found } = await restore([site("a", { loads: 3, drawn: 1 }), site("b", { drawn: 2.5 }), site("c", { drawn: 1, leadsTo: "https://www.c.example.org/c" }), site("d"), site("e", { drawn: 1, movedTo: "https://e.example.org/authors/e" })], { kind });
+		assert.deepEqual(found, [1, 1, 1, 1, 1], kind);
 		const lacks = await restore([site("a", { loads: 2 }), site("b", { loads: 0.5, rewritten: true }), site("c")], { kind });
 		assert.ok(lacks.at("shows b") > lacks.at("marks a") && lacks.at("marks a") > 0, "a page without its text comes after the others");
 		const gone = async (page) => (await restore([site("a"), site("b", page)], { kind })).seconds;
-		const late = (await gone({ rewritten: true })) - (await gone({ rewritten: true, leadsTo: "https://b.example.org/moved" }));
+		const late = (await gone({ rewritten: true })) - (await gone({ rewritten: true, leadsTo: "https://b.example.org/sign-in?next=b" }));
 		assert.ok(late >= 2.9 && late < 3.6, `waited ${late} s`);
 		const { events } = await restore([site("a", { rewritten: true }), site("b", { loads: 2 })], { kind, copy: false });
 		assert.ok(events.some((entry) => / marks b/.test(entry) && parseFloat(entry) < 2.5) || kind === "chat", "nobody waits for the text of a page that was in front all the time");
@@ -16647,17 +16647,17 @@ async function assertRestorePagesOpensPagesAhead() {
 	const { at } = await restore([site("a", { rewritten: true }), site("b", { loads: 2 })]);
 	assert.ok(at("opens a saved copy") > 0 && at("opens a saved copy") < at("marks b"), "a page that is in front keeps its turn");
 
-	// A page that holds none of its text has as long as it would have had in front:
-	// its own loading time, but at least 3 s. One that never finishes loading, or
-	// that holds the rest of its passages, has 3 s.
+	// It has as long as it would have had in front: its own loading time, but at
+	// least 3 s. One that never finishes loading has 3 s, and so does one that was
+	// in front while it loaded.
 	for (const kind of kinds) {
 		const slow = await restore([site("a"), site("b", { loads: 7, drawn: 6 }), site("c")], { kind });
 		assert.deepEqual(slow.found, [1, 1, 1], kind);
 		const gone = async (page) => (await restore([site("a"), site("b", { ...page, drawn: 99 })], { kind })).seconds;
 		assert.ok((await gone({ loads: 7 })) - (await gone({ loads: 1 })) < 6 + 4.6, "no longer than that");
 		assert.ok((await gone({ loads: undefined, hangs: true })) - (await gone({ loads: 14 })) < 1.5 - 10, "a page that never finishes");
-		const part = async (loads) => (await restore([site("a"), site("b", { loads, marks: [passage("b"), passage("lost")], drawn: { [passage("lost")]: 99 } })], { kind })).seconds;
-		assert.ok((await part(12)) - (await part(1)) < 11.6, "a page that has lost one of its passages");
+		const front = async (loads) => (await restore([site("a", { loads, drawn: 99 }), site("b")], { kind })).seconds;
+		assert.ok((await front(9)) - (await front(3)) < 6 + 1, "the first page of the session");
 	}
 
 	// Each of its passages is waited for, in full: also one that comes after the
