@@ -16642,21 +16642,24 @@ async function assertRestorePagesOpensPagesAhead() {
 	const { at } = await restore([site("a", { rewritten: true }), site("b", { loads: 2 })]);
 	assert.ok(at("opens a saved copy") > 0 && at("opens a saved copy") < at("marks b"), "a page that is in front keeps its turn");
 
-	// It has as long as it would have had in front: its own loading time, but at
-	// least 3 s. One that never finishes loading has 3 s.
+	// A page that holds none of its text has as long as it would have had in front:
+	// its own loading time, but at least 3 s. One that never finishes loading, or
+	// that holds the rest of its passages, has 3 s.
 	for (const kind of kinds) {
 		const slow = await restore([site("a"), site("b", { loads: 7, drawn: 6 }), site("c")], { kind });
 		assert.deepEqual(slow.found, [1, 1, 1], kind);
 		const gone = async (page) => (await restore([site("a"), site("b", { ...page, drawn: 99 })], { kind })).seconds;
 		assert.ok((await gone({ loads: 7 })) - (await gone({ loads: 1 })) < 6 + 4.6, "no longer than that");
 		assert.ok((await gone({ loads: undefined, hangs: true })) - (await gone({ loads: 14 })) < 1.5 - 10, "a page that never finishes");
+		const part = async (loads) => (await restore([site("a"), site("b", { loads, marks: [passage("b"), passage("lost")], drawn: { [passage("lost")]: 99 } })], { kind })).seconds;
+		assert.ok((await part(12)) - (await part(1)) < 11.6, "a page that has lost one of its passages");
 	}
 
 	// Each of its passages is waited for, in full: also one that comes after the
 	// others, or that begins with words that are there already.
 	for (const kind of kinds) {
-		const [first, last] = [passage("b"), "The garden of this house has room for twenty hives, and every one of them is full of bees in summer."];
-		const { tabs } = await restore([site("a"), site("b", { marks: [first, last], drawn: { [last]: 1 } }), site("c", { marks: [last], drawn: 1, also: ["The garden of this house has room for twenty hives, and a pond."] })], { kind });
+		const start = "The garden of this house has room for twenty hives,";
+		const { tabs } = await restore([site("a"), site("b", { marks: [passage("b"), passage("last")], drawn: { [passage("last")]: 1 } }), site("c", { marks: [`${start} and every one of them is full of bees in summer.`], drawn: 1, also: [`${start} and a pond.`] })], { kind });
 		assert.deepEqual(tabs.map(([, marks]) => marks.length), [1, 2, 1], kind);
 	}
 
