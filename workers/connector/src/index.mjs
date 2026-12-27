@@ -69,6 +69,9 @@ const unansweredText = (what, tool) =>
 	tool === "highlight_on_page"
 		? `The browser ${what}, so these highlights may have been made already. Sending exactly the same ones again right away gives their links and does not make them twice.`
 		: `The browser ${what}. Try again.`;
+// A connection is there and nothing is heard on it.
+const SILENT_TEXT =
+	"The browser with Onhand is not answering right now. It may be asleep, or its network may have changed. Try again in a few seconds. If it still does not answer, ask the person to check that the browser is open and online.";
 const ACCOUNT_NOT_CONNECTED_TEXT =
 	"No browser is connected to this Onhand account right now. Ask the person to open the browser where Onhand is installed, open Onhand's menu and check that its Account row shows them signed in, then try again.";
 
@@ -420,7 +423,10 @@ export class ConnectorRelay extends DurableObject {
 			await new Promise((resolve) => setTimeout(resolve, 250));
 			socket = this.readySockets().find((candidate) => !this.isQuiet(candidate));
 		}
-		if (!socket) return { text: account ? ACCOUNT_NOT_CONNECTED_TEXT : NOT_CONNECTED_TEXT, isError: true, outcome: "not_connected" };
+		if (!socket) {
+			const text = this.readySockets().length ? SILENT_TEXT : account ? ACCOUNT_NOT_CONNECTED_TEXT : NOT_CONNECTED_TEXT;
+			return { text, isError: true, outcome: "not_connected" };
+		}
 		return await this.sendCall(socket, tool, args, client, CALL_TIMEOUT_MS);
 	}
 

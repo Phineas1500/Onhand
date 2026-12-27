@@ -270,8 +270,12 @@ function browserEnd(object, client) {
 		ping: () => {
 			server.pingedAt = Date.now();
 		},
-		// The runtime telling the object that this connection has ended.
-		gone: () => object.instance.webSocketClose(server),
+		// The runtime telling the object that this connection has ended. It no
+		// longer lists it then.
+		gone: () => {
+			object.ctx.sockets.splice(object.ctx.sockets.indexOf(server), 1);
+			return object.instance.webSocketClose(server);
+		},
 		takeCalls: () => {
 			client.onmessage = async (raw) => {
 				const message = JSON.parse(raw);
@@ -686,7 +690,7 @@ async function timedCall(world, code, tool = "read_open_page") {
 	return { text, ms: Date.now() - started };
 }
 
-await test("a connection nothing was heard from for a while is asked before it is given a call; with no answer the app is told no browser is connected within seconds, and the call is not sent", async () => {
+await test("a connection nothing was heard from for a while is asked before it is given a call; with no answer the app is told within seconds that the browser is not answering, and the call is not sent", async () => {
 	const world = fakeEnv();
 	const code = await newPairingCode();
 	const browser = await connectBrowser(world, code);
@@ -695,11 +699,11 @@ await test("a connection nothing was heard from for a while is asked before it i
 	browser.ping();
 	clockOffset += 55000;
 	const first = await timedCall(world, code);
-	assert.match(first.text, /extension is not connected/);
+	assert.match(first.text, /is not answering right now.*Try again in a few seconds/);
 	assert.ok(first.ms >= 4900 && first.ms < 10500, `it had until a minute after its last ping (${first.ms} ms)`);
 	clockOffset += 3600000;
 	const later = await timedCall(world, code, "list_open_tabs");
-	assert.match(later.text, /extension is not connected/);
+	assert.match(later.text, /is not answering right now.*Try again in a few seconds/);
 	assert.ok(later.ms >= 4900 && later.ms < 5500, `${later.ms} ms`);
 	assert.deepEqual(callsOf(browser), ["ping", "ping"], "neither call was sent, so neither can be carried out later");
 	assert.equal(browser.server.closed, null, "the connection is left alone, in case the computer is only asleep");
@@ -780,6 +784,27 @@ await test("a browser that comes back while its old connection is being asked ge
 	assert.deepEqual([callsOf(older), callsOf(newer)], [["ping"], ["read_open_page"]]);
 });
 
+await test("one browser went away without a word and the other just closed: the wait for one that reconnects does not end with the dead connection", async () => {
+	const world = fakeEnv({ bare: true });
+	const call = async () => {
+		const started = Date.now();
+		return { ...(await world.env.CONNECTOR_RELAY.get("account:1").callExtension("read_open_page", {}, "Claude", { account: true })), ms: Date.now() - started };
+	};
+	const dead = await connectAccountBrowser(world, "account:1", "laptop");
+	dead.answer = () => null;
+	clockOffset += 600000;
+	const desktop = await connectAccountBrowser(world, "account:1", "desktop");
+	await desktop.gone();
+	const unanswered = await call();
+	assert.match(unanswered.text, /is not answering right now/);
+	assert.equal(unanswered.outcome, "not_connected");
+	assert.ok(unanswered.ms < 10500, `${unanswered.ms} ms`);
+	assert.deepEqual(callsOf(dead), ["ping"], "the call was not sent down the dead connection");
+	// Closed as well, there is no connection left at all.
+	await dead.gone();
+	assert.match((await call()).text, /No browser is connected to this Onhand account right now/);
+});
+
 await test("several browsers on an account: the newest connection still answers when it is there, and one that went away without a word no longer keeps the others from answering", async () => {
 	const world = fakeEnv({ bare: true });
 	const call = async () => {
@@ -838,7 +863,7 @@ await test("an object the runtime put to sleep and made anew knows from its conn
 	clockOffset += 70000;
 	wakeObject();
 	const gone = await timedCall(world, code);
-	assert.match(gone.text, /extension is not connected/);
+	assert.match(gone.text, /is not answering right now.*Try again in a few seconds/);
 	assert.ok(gone.ms < 5500);
 	assert.deepEqual(callsOf(browser), ["read_open_page", "ping", "read_open_page", "ping"]);
 });
