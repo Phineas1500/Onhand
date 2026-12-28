@@ -577,6 +577,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	};
 	const makeToolkit = ({ scripting, fromFile, frames, debuggerFrames, debuggerRoute, tabFrames = [], marksInFrames, leftOut = [], page = { __onhandMarkInFrame: true }, hasDebugger = true, firefox = false, more = {}, moreDeclarations = [] }) => {
 		const calls = [];
+		const limits = [];
 		const settle = async (outcome) => {
 			const value = typeof outcome === "function" ? outcome() : outcome;
 			if (value instanceof Error) throw value;
@@ -596,8 +597,11 @@ async function assertPageStepsRunWithoutTheDebugger() {
 			describeTabForError: () => "the tab",
 			getPageToolkitOptions: async () => ({}),
 			pageToolkitExecutionTimeoutMs: () => 1000,
-			PDF_READER_FRAME_EXECUTION_TIMEOUT_MS: 1000,
-			withOperationTimeout: (promise) => promise,
+			PDF_READER_FRAME_EXECUTION_TIMEOUT_MS: 6000,
+			withOperationTimeout: (promise, timeoutMs) => {
+				limits.push(timeoutMs);
+				return promise;
+			},
 			executePageToolkitMethodViaScripting: async (tabId, methodName, args, options, loadFromFile) => {
 				calls.push(loadFromFile === true ? "scripting, from the file" : "scripting");
 				return await settle(loadFromFile === true ? fromFile : scripting);
@@ -664,13 +668,14 @@ async function assertPageStepsRunWithoutTheDebugger() {
 			...more,
 		};
 		const run = new Function("deps", `with (deps) {\n${gestureMethods}\n${genericMethods}\n${[...toolkitDeclarations, ...moreDeclarations].join("\n")}\nreturn runPageToolkitMethod;\n}`)(deps);
-		return { run, calls };
+		return { run, calls, limits };
 	};
 
 	// Clearing: once the page's frames have answered, the debugger is not attached to go over them again.
 	const cleared = makeToolkit({ scripting: { clearedTotal: 2 }, frames: { clearedTotal: 0, pageToolkitFrameFallback: { frameCount: 1 } }, debuggerFrames: new Error("not wanted") });
 	assert.deepEqual(await cleared.run(7, "clearAnnotations"), { clearedTotal: 2, pageToolkitFrameFallback: { frameCount: 1 } });
 	assert.deepEqual(cleared.calls, ["scripting", "frames"]);
+	assert.deepEqual(cleared.limits, [1000, 6000], "hundreds of frames get more time than the page's own one");
 	const clearedNoFrames = makeToolkit({ scripting: { clearedTotal: 2 }, frames: { clearedTotal: 0, pageToolkitFrameFallback: { frameCount: 0 } }, debuggerFrames: { clearedTotal: 1 } });
 	assert.equal((await clearedNoFrames.run(7, "clearAnnotations")).clearedTotal, 3);
 	assert.deepEqual(clearedNoFrames.calls, ["scripting", "frames", "debugger, frames"], "frames that did not answer are still asked through the debugger");
@@ -695,6 +700,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 		const nested = makeToolkit({ scripting: empty, tabFrames: [pageFrame, bookFrame], marksInFrames: { 0: {}, 4: inFrame }, frames: { annotationCount: 3 }, debuggerFrames: new Error("not wanted") });
 		assert.equal((await nested.run(7, "captureState")).annotationCount, 3);
 		assert.deepEqual(nested.calls, ["scripting", "waits 5000", "marks", "frames"]);
+		assert.deepEqual(nested.limits, [1000, 6000, 6000], "marks were found: the snapshot in the frames gets more time as well");
 		const notNoted = makeToolkit({ scripting: empty, page: {}, tabFrames: [pageFrame, bookFrame], marksInFrames: { 0: {}, 4: inFrame }, frames: { annotationCount: 3 } });
 		assert.equal((await notNoted.run(7, "captureState")).annotationCount, 3, "a mark that a frame reports counts, noted or not");
 	}
@@ -710,6 +716,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 		const asked = makeToolkit({ scripting: empty, frames: empty, debuggerFrames: { annotationCount: 1 }, ...unsure });
 		assert.equal((await asked.run(7, "captureState")).annotationCount, 1, why);
 		assert.deepEqual(asked.calls, ["scripting", "waits 5000", "marks", "frames", "debugger, frames"], why);
+		assert.deepEqual(asked.limits, [1000, 6000, 1000, 6000], `no mark was found, so the snapshot in the frames keeps the short time: ${why}`);
 	}
 	// On a page where no mark was ever placed in a frame, a silent frame holds none: a short wait, and nothing after it.
 	const silentAdvert = { scripting: empty, tabFrames: [pageFrame, bookFrame], marksInFrames: { 0: {} }, leftOut: [4], frames: empty, debuggerFrames: { annotationCount: 1 } };

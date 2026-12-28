@@ -13232,7 +13232,7 @@ async function runPageToolkitMethod(tabId, methodName, ...args) {
 			try {
 				const framePayload = await withOperationTimeout(
 					executePageToolkitMethodViaScriptingFrames(tabId, methodName, args, toolkitOptions),
-					pageToolkitTimeoutMs,
+					pageToolkitFrameTimeoutMs,
 					`Page toolkit frame clear timed out: ${methodName}`,
 				);
 				const frameCount = Number(framePayload?.pageToolkitFrameFallback?.frameCount || 0);
@@ -13321,8 +13321,9 @@ async function runPageToolkitMethod(tabId, methodName, ...args) {
 			// pages with no marks at all. Building the toolkit in every frame,
 			// and then attaching the debugger to do it again, is only worth it
 			// when a frame has marks or could not say.
+			let marks = null;
 			try {
-				const marks = await withOperationTimeout(
+				marks = await withOperationTimeout(
 					lookForMarksInTabFrames(tabId),
 					pageToolkitFrameTimeoutMs,
 					"Looking for marks in the page's frames timed out",
@@ -13332,7 +13333,8 @@ async function runPageToolkitMethod(tabId, methodName, ...args) {
 			try {
 				const framePayload = await withOperationTimeout(
 					executePageToolkitMethodViaScriptingFrames(tabId, methodName, args, toolkitOptions),
-					pageToolkitTimeoutMs,
+					// Several hundred frames need the longer time, once there are marks to count.
+					marks?.found ? pageToolkitFrameTimeoutMs : pageToolkitTimeoutMs,
 					`Page toolkit frame capture timed out: ${methodName}`,
 				);
 				if (Number(framePayload?.annotationCount || 0) > Number(payload?.annotationCount || 0)) return framePayload;
