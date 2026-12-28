@@ -715,9 +715,11 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	const neverMarked = makeToolkit({ ...silentAdvert, page: {} });
 	assert.equal(await neverMarked.run(7, "captureState"), empty);
 	assert.deepEqual(neverMarked.calls, ["scripting", "waits 500", "marks"]);
-	const missedMark = makeToolkit({ ...silentAdvert, leftOut: [], page: {} });
-	assert.equal((await missedMark.run(7, "captureState")).annotationCount, 1, "with no silent frame, a mark that the first look missed is found by the next, noted or not");
-	assert.deepEqual(missedMark.calls, ["scripting", "waits 500", "marks", "frames", "debugger, frames"]);
+	for (const [why, tab] of [["a mark that the first look missed", { tabFrames: [pageFrame, bookFrame] }], ["no web frame in the list", { tabFrames: [] }]]) {
+		const noneSilent = makeToolkit({ ...silentAdvert, leftOut: [], page: {}, ...tab });
+		assert.equal((await noneSilent.run(7, "captureState")).annotationCount, 1, `with no silent frame there is a second look, noted or not: ${why}`);
+		assert.deepEqual(noneSilent.calls, ["scripting", "waits 500", "marks", "frames", "debugger, frames"], why);
+	}
 	const notKnown = makeToolkit({ ...silentAdvert, page: new Error("Cannot access contents of the page.") });
 	assert.equal((await notKnown.run(7, "captureState")).annotationCount, 1, "a page that cannot say is taken for one with a mark");
 	assert.deepEqual(notKnown.calls.slice(0, 2), ["scripting", "waits 5000"]);
