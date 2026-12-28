@@ -8944,7 +8944,10 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 	}
 	assert.deepEqual(await callWith("checkStillShown", [6]), { waitMs: 1500, now: undefined, work: [0, 3], timings: [undefined] }, "looks for text, within 2 s");
 	assert.deepEqual(await callWith("captureState", [6]), { waitMs: 1500, now: true, work: [0, 3], timings: [true] });
-	assert.deepEqual(await callWith("clearAnnotations", [6, 9, "busy 7"]), { waitMs: 1500, now: true, work: [0, 3, 6, 9], timings: [true] }, "a busy frame is left the order to clear, and not waited for");
+	assert.deepEqual(await callWith("clearAnnotations", [6, 9]), { waitMs: 1500, now: true, work: [0, 3, 6, 9], timings: [true] }, "a silent frame is left the order to clear, and not waited for");
+	seenFiles.length = 0;
+	assert.deepEqual((await callWith("clearAnnotations", [6, 9, "busy 7"])).work, [0, 3, 6, 9, "all"], "beside a busy frame that is listed there may be one that is not");
+	assert.deepEqual(seenFiles.sort(), [[0, 3], [6], [9]], "a listed one still gets the file with an order of its own: after an update of Onhand it has none");
 	seenFiles.length = 0;
 	assert.deepEqual((await callWith("clearAnnotations", ["busy 7"])).work, [0, 3, "all"], "one that is not listed gets it with all the others, after the clear that is counted");
 	assert.deepEqual(seenFiles, [[0, 3]], "in one call: the file would come back only when the busy frame is free, and the order then reach the later marks of the others");

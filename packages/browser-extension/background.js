@@ -12952,7 +12952,7 @@ async function executePageToolkitMethodViaScriptingFrames(tabId, methodName, arg
 		);
 	// A busy frame that is not listed has no id to send Clear's order to, so it goes to
 	// all. The others run it now, before a later command can place a mark in them.
-	if (methodName === "clearAnnotations" && !onlyFrameIds && String(framesLeftOut.get(tabId)) === `busy ${tabId}`) executePageToolkitMethodViaScriptingFrames(tabId, methodName, args, toolkitOptions, "all").catch(() => {});
+	if (methodName === "clearAnnotations" && !onlyFrameIds && framesLeftOut.get(tabId)?.includes(`busy ${tabId}`)) executePageToolkitMethodViaScriptingFrames(tabId, methodName, args, toolkitOptions, "all").catch(() => {});
 	if (methodName === "clearAnnotations") return aggregateClearAnnotationFrameValues(payloads.filter((payload) => payload.ok));
 	if (methodName === "checkStillShown") return mergeStillShownFrameValues(payloads.filter((payload) => payload.ok), payloads.filter((payload) => !payload.ok).length);
 	const bestPayload = pickBestPageToolkitFramePayload(payloads, methodName, args);
