@@ -575,7 +575,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 		if (page instanceof Error) throw page;
 		return new Function("window", `return (${func.toString()})();`)(page);
 	};
-	const makeToolkit = ({ scripting, fromFile, frames, debuggerFrames, debuggerRoute, tabFrames = [], marksInFrames, leftOut = [], page = { __onhandMarkInFrame: true }, hasDebugger = true, firefox = false, more = {}, moreDeclarations = [] }) => {
+	const makeToolkit = ({ scripting, fromFile, frames, debuggerFrames, debuggerRoute, tabFrames = [], marksInFrames, leftOut = [], page = { __onhandMarkInFrame: true }, clock = { now: 0 }, hasDebugger = true, firefox = false, more = {}, moreDeclarations = [] }) => {
 		const calls = [];
 		const limits = [];
 		const settle = async (outcome) => {
@@ -596,7 +596,8 @@ async function assertPageStepsRunWithoutTheDebugger() {
 			canRunPageToolkitOnTab: () => true,
 			describeTabForError: () => "the tab",
 			getPageToolkitOptions: async () => ({}),
-			pageToolkitExecutionTimeoutMs: () => 1000,
+			Date: { now: () => clock.now },
+			pageToolkitExecutionTimeoutMs: () => 2500,
 			PDF_READER_FRAME_EXECUTION_TIMEOUT_MS: 6000,
 			withOperationTimeout: (promise, timeoutMs) => {
 				limits.push(timeoutMs);
@@ -675,7 +676,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	const cleared = makeToolkit({ scripting: { clearedTotal: 2 }, frames: { clearedTotal: 0, pageToolkitFrameFallback: { frameCount: 1 } }, debuggerFrames: new Error("not wanted") });
 	assert.deepEqual(await cleared.run(7, "clearAnnotations"), { clearedTotal: 2, pageToolkitFrameFallback: { frameCount: 1 } });
 	assert.deepEqual(cleared.calls, ["scripting", "frames"]);
-	assert.deepEqual(cleared.limits, [1000, 6000], "hundreds of frames get more time than the page's own one");
+	assert.deepEqual(cleared.limits, [2500, 6000], "hundreds of frames get more time than the page's own one");
 	const clearedNoFrames = makeToolkit({ scripting: { clearedTotal: 2 }, frames: { clearedTotal: 0, pageToolkitFrameFallback: { frameCount: 0 } }, debuggerFrames: { clearedTotal: 1 } });
 	assert.equal((await clearedNoFrames.run(7, "clearAnnotations")).clearedTotal, 3);
 	assert.deepEqual(clearedNoFrames.calls, ["scripting", "frames", "debugger, frames"], "frames that did not answer are still asked through the debugger");
@@ -700,9 +701,20 @@ async function assertPageStepsRunWithoutTheDebugger() {
 		const nested = makeToolkit({ scripting: empty, tabFrames: [pageFrame, bookFrame], marksInFrames: { 0: {}, 4: inFrame }, frames: { annotationCount: 3 }, debuggerFrames: new Error("not wanted") });
 		assert.equal((await nested.run(7, "captureState")).annotationCount, 3);
 		assert.deepEqual(nested.calls, ["scripting", "waits 5000", "marks", "frames"]);
-		assert.deepEqual(nested.limits, [1000, 6000, 6000], "marks were found: the snapshot in the frames gets more time as well");
+		assert.deepEqual(nested.limits, [2500, 6000, 6000], "marks were found: the snapshot in the frames gets more time as well");
 		const notNoted = makeToolkit({ scripting: empty, page: {}, tabFrames: [pageFrame, bookFrame], marksInFrames: { 0: {}, 4: inFrame }, frames: { annotationCount: 3 } });
 		assert.equal((await notNoted.run(7, "captureState")).annotationCount, 3, "a mark that a frame reports counts, noted or not");
+	}
+	// The debugger's step gets what is left of the 8.5 seconds that the two steps have together.
+	for (const [took, left, inFrame] of [[6000, 2500, { inPage: 3 }], [5000, 3500, { inPage: 3 }], [1500, 6000, { inPage: 3 }], [2500, 6000, null]]) {
+		const clock = { now: 70000 };
+		const frames = () => {
+			clock.now += took;
+			return empty;
+		};
+		const notCounted = makeToolkit({ scripting: empty, tabFrames: [pageFrame, bookFrame], marksInFrames: { 0: {}, ...(inFrame && { 4: inFrame }) }, clock, frames, debuggerFrames: { annotationCount: 3 } });
+		assert.equal((await notCounted.run(7, "captureState")).annotationCount, 3);
+		assert.deepEqual(notCounted.limits, [2500, 6000, inFrame ? 6000 : 2500, left], `the step in the frames ended after ${took} ms without a mark`);
 	}
 	// "None" is believed only when every web frame said so. A frame that did not
 	// answer, frames that could not be listed and a question that failed all go
@@ -716,7 +728,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 		const asked = makeToolkit({ scripting: empty, frames: empty, debuggerFrames: { annotationCount: 1 }, ...unsure });
 		assert.equal((await asked.run(7, "captureState")).annotationCount, 1, why);
 		assert.deepEqual(asked.calls, ["scripting", "waits 5000", "marks", "frames", "debugger, frames"], why);
-		assert.deepEqual(asked.limits, [1000, 6000, 1000, 6000], `no mark was found, so the snapshot in the frames keeps the short time: ${why}`);
+		assert.deepEqual(asked.limits, [2500, 6000, 2500, 6000], `no mark was found, so the snapshot in the frames keeps the short time: ${why}`);
 	}
 	// On a page where no mark was ever placed in a frame, a silent frame holds none: a short wait, and nothing after it.
 	const silentAdvert = { scripting: empty, tabFrames: [pageFrame, bookFrame], marksInFrames: { 0: {} }, leftOut: [4], frames: empty, debuggerFrames: { annotationCount: 1 } };

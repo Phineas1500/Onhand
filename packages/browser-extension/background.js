@@ -13330,6 +13330,7 @@ async function runPageToolkitMethod(tabId, methodName, ...args) {
 				);
 				if (marks.complete && !marks.found) return payload;
 			} catch {}
+			const framesFrom = Date.now();
 			try {
 				const framePayload = await withOperationTimeout(
 					executePageToolkitMethodViaScriptingFrames(tabId, methodName, args, toolkitOptions),
@@ -13342,7 +13343,8 @@ async function runPageToolkitMethod(tabId, methodName, ...args) {
 			try {
 				const debuggerFramePayload = await withOperationTimeout(
 					executePageToolkitMethodViaGenericWebFrames(tabId, methodName, args, toolkitOptions),
-					pageToolkitFrameTimeoutMs,
+					// What the step before took beyond its short time is taken off this one.
+					Math.min(pageToolkitFrameTimeoutMs, pageToolkitTimeoutMs + pageToolkitFrameTimeoutMs - (Date.now() - framesFrom)),
 					`Page toolkit debugger-frame capture timed out: ${methodName}`,
 				);
 				if (Number(debuggerFramePayload?.annotationCount || 0) > Number(payload?.annotationCount || 0)) return debuggerFramePayload;
