@@ -12136,7 +12136,7 @@ function leftOutNote(tabId) {
 
 async function runInFrames(tabId, frameIds, injection, timing) {
 	timing ??= await injectionTiming(tabId);
-	const run = (ids) => chrome.scripting.executeScript({ ...timing, target: { tabId, frameIds: ids }, ...injection });
+	const run = (ids) => chrome.scripting.executeScript({ ...timing, target: { tabId, ...(ids === "all" ? { allFrames: true } : { frameIds: ids }) }, ...injection });
 	if (!frameIds.length) return [];
 	try {
 		return await run(frameIds);
@@ -12903,7 +12903,7 @@ async function executePageToolkitMethodViaScriptingFrames(tabId, methodName, arg
 			executePageToolkitMethodViaScriptingFrames(tabId, methodName, args, toolkitOptions, [frameId]).catch(() => {});
 		}
 	}
-	await ensurePageToolkitFactoryFileInFrames(tabId, frameIds, timing).catch(() => {});
+	if (frameIds !== "all") await ensurePageToolkitFactoryFileInFrames(tabId, frameIds, timing).catch(() => {});
 	const results = await executeScriptInAllFrames(
 		tabId,
 		async (toolkitSource, targetMethodName, targetArgs, targetToolkitOptions) => {
@@ -12948,6 +12948,9 @@ async function executePageToolkitMethodViaScriptingFrames(tabId, methodName, arg
 			(payload) =>
 				!visibleTextFrameAreas || payload.frameId === 0 || frameAreaIsDominant(visibleTextFrameAreas, payload.frameId),
 		);
+	// A busy frame that is not listed has no id to send Clear's order to, so it goes to
+	// all. The others run it now, before a later command can place a mark in them.
+	if (methodName === "clearAnnotations" && !onlyFrameIds && String(framesLeftOut.get(tabId)) === `busy ${tabId}`) executePageToolkitMethodViaScriptingFrames(tabId, methodName, args, toolkitOptions, "all").catch(() => {});
 	if (methodName === "clearAnnotations") return aggregateClearAnnotationFrameValues(payloads.filter((payload) => payload.ok));
 	if (methodName === "checkStillShown") return mergeStillShownFrameValues(payloads.filter((payload) => payload.ok), payloads.filter((payload) => !payload.ok).length);
 	const bestPayload = pickBestPageToolkitFramePayload(payloads, methodName, args);

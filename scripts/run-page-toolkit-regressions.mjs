@@ -8891,6 +8891,7 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 
 	// How each command asks, and what it leaves with a frame that is still busy.
 	const toolkitCall = await loadBackgroundFunction("executePageToolkitMethodViaScriptingFrames");
+	const seenFiles = [];
 	const callWith = async (methodName, leftOut) => {
 		const seen = { work: [], timings: new Set() };
 		await new Function("deps", `with (deps) { ${constants.join("\n")}\n${toolkitCall}\nreturn executePageToolkitMethodViaScriptingFrames; }`)({
@@ -8899,12 +8900,15 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 			getFrameViewportAreasForTab: async () => new Map(),
 			createPageToolkit: () => ({}),
 			answeringFrameIds: async (tabId, options) => ((seen.asked = options), [0, 3]),
-			ensurePageToolkitFactoryFileInFrames: async (tabId, frameIds, timing) => void seen.timings.add(timing?.injectImmediately),
+			ensurePageToolkitFactoryFileInFrames: async (tabId, frameIds, timing) => {
+				seen.timings.add(timing?.injectImmediately);
+				seenFiles.push(frameIds);
+			},
 			executeScriptInTab: async () => {},
 			executeScriptInAllFrames: async (tabId, func, args, frameIds, timing) => {
 				seen.timings.add(timing?.injectImmediately);
-				seen.work.push(...frameIds);
-				if (leftOut.includes(frameIds[0])) return await new Promise(() => {});
+				seen.work.push(...[frameIds].flat());
+				if (frameIds === "all" || leftOut.includes(frameIds[0])) return await new Promise(() => {});
 				return [{ frameId: 0, result: { ok: true, value: {} } }];
 			},
 			aggregateClearAnnotationFrameValues: () => ({}),
@@ -8914,7 +8918,7 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 			pickBestPageToolkitFramePayload: () => ({ value: {} }),
 			annotatePageToolkitFrameValue: () => ({}),
 		})(7, methodName);
-		return { waitMs: seen.asked.waitMs, now: seen.asked.timing?.injectImmediately, work: seen.work.sort(), timings: [...seen.timings] };
+		return { waitMs: seen.asked.waitMs, now: seen.asked.timing?.injectImmediately, work: seen.work, timings: [...seen.timings] };
 	};
 	for (const methodName of ["highlightText", "getVisibleText", "showNote", "scrollToAnnotation", "removeAnnotations"]) {
 		assert.deepEqual(await callWith(methodName, [6]), { waitMs: 8000, now: undefined, work: [0, 3], timings: [undefined] }, methodName);
@@ -8922,12 +8926,16 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 	assert.deepEqual(await callWith("checkStillShown", [6]), { waitMs: 1500, now: undefined, work: [0, 3], timings: [undefined] }, "looks for text, within 2 s");
 	assert.deepEqual(await callWith("captureState", [6]), { waitMs: 1500, now: true, work: [0, 3], timings: [true] });
 	assert.deepEqual(await callWith("clearAnnotations", [6, 9, "busy 7"]), { waitMs: 1500, now: true, work: [0, 3, 6, 9], timings: [true] }, "a busy frame is left the order to clear, and not waited for");
+	seenFiles.length = 0;
+	assert.deepEqual((await callWith("clearAnnotations", ["busy 7"])).work, [0, 3, "all"], "one that is not listed gets it with all the others, after the clear that is counted");
+	assert.deepEqual(seenFiles, [[0, 3]], "in one call: the file would come back only when the busy frame is free, and the order then reach the later marks of the others");
+	assert.deepEqual((await callWith("captureState", ["busy 7"])).work, [0, 3], "only Clear leaves an order");
 
 	// What the model is told, and that it is of this command.
 	assert.equal(background.split("const found = { ...leftOutNote(tab.id), ").length, 3, "both reads say so");
 	assert.match(await loadBackgroundFunction("withTabCommand"), /framesLeftOut\.delete\(tabId\);\n\t*return refuseStuckPendingTab/);
 	assert.match(background, /if \(message\?\.type === "frame:answers"\) return void noteFrameAnswer\(message, _sender\);/);
-	assert.deepEqual(background.match(/.*allFrames: true.*/g).map((line) => /ask\(|func: \(\) => \{\}/.exec(line)?.[0]).sort(), ["ask(", "func: () => {}"], "all frames at once are only asked who is there");
+	assert.deepEqual(background.match(/.*allFrames: true.*/g).map((line) => /ask\(|func: \(\) => \{\}/.exec(line)?.[0]).sort(), ["ask(", "func: () => {}", undefined], "all frames at once are only asked who is there, or left the order to clear");
 	console.log("One silent frame does not hold the others passed");
 }
 
