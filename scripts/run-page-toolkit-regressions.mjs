@@ -8681,7 +8681,7 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 				getURL: (path) => `chrome-extension://onhand/${path}`,
 				sendMessage: (message) => {
 					const sender = { frameId: inFrame.frameId, tab: { id: 7 } };
-					after(3, () => api.noteFrameAnswer(message, sender));
+					after(tab.messageMs ?? 3, () => api.noteFrameAnswer(message, sender));
 					return Promise.reject(new Error("The message port closed before a response was received."));
 				},
 			},
@@ -8889,6 +8889,26 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 	const noTab = makeTab([]);
 	noTab.failsWith = "No tab with id: 7.";
 	await assert.rejects(noTab.text(), /No tab with id/, "any other refusal is the caller's to hear");
+
+	// Beside a closed frame only its own question reaches a frame: one that was still loading then is asked again.
+	const stillLoading = makeTab([{ frameId: 2, at: 0, url: "chrome-extension://other/index.html" }, { frameId: 3, at: never, nowAt: 0, loading: true }]);
+	within(await stillLoading.state(), [0, 3], 0, 60);
+	Object.assign(stillLoading.frames[2], { at: stillLoading.clock.now, loading: false });
+	within(await stillLoading.text(), [0, 3], 0, 60, "the state was asked while it loaded");
+	// A frame whose first chapter never finished, and whose second one only the state has seen: the third has its whole time.
+	const chapters = makeTab([stalled]);
+	await chapters.text();
+	chapters.frames.splice(1, 1, { frameId: 6, url: FRAME, at: 0 });
+	await chapters.state();
+	chapters.frames.splice(1, 1, { ...stalled, url: FRAME, at: chapters.clock.now + 3000 });
+	within(await chapters.text(), [0, 6], 3000, soonAfter(3000), "a loaded frame that answers at once is no longer a silent one");
+	// The call's own answer counts, also when the frame's message comes after it.
+	const slowMessage = makeTab([{ frameId: 2, at: 0, url: "chrome-extension://other/index.html" }, { frameId: 3, at: 0 }]);
+	slowMessage.messageMs = 40;
+	within(await slowMessage.text(), [0, 3], 0, 60, "a message may be late");
+	// Frames that are not listed and finish one after the other.
+	const inTurn = makeTab([...Array.from({ length: 10 }, (_, index) => ({ frameId: 10 + index, at: 30 * index, nowAt: 0, unlisted: true })), lazy]);
+	assert.equal((await inTurn.text()).ran.length, 11, "each answer is followed by another 50 ms of quiet");
 
 	// A frame goes away, or to a page of another extension, after it has answered. Firefox has its own words for it.
 	for (const change of [
