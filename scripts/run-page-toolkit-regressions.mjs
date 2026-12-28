@@ -570,7 +570,12 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	const toolkitDeclarations = await Promise.all(
 		["shouldTryGenericWebFramePageToolkit", "shouldAggregateGenericWebFramePageToolkit", "frameOrContextLooksLikeGenericWebFrame", "lookForMarksInTabFrames", "isDebuggerUnavailableError", "isRestrictedScriptingError", "pageToolkitMethodLoadsFromFile", "withoutInjectedScriptStack", "runPageToolkitMethod"].map(loadBackgroundFunction),
 	);
-	const makeToolkit = ({ scripting, fromFile, frames, debuggerFrames, debuggerRoute, tabFrames = [], marksInFrames, hasDebugger = true, firefox = false, more = {}, moreDeclarations = [] }) => {
+	// A script run in the page's own frame, which keeps whether a mark was placed in another one.
+	const inOwnFrame = (page) => async (tabId, func) => {
+		if (page instanceof Error) throw page;
+		return new Function("window", `return (${func.toString()})();`)(page);
+	};
+	const makeToolkit = ({ scripting, fromFile, frames, debuggerFrames, debuggerRoute, tabFrames = [], marksInFrames, page = { __onhandMarkInFrame: true }, hasDebugger = true, firefox = false, more = {}, moreDeclarations = [] }) => {
 		const calls = [];
 		const settle = async (outcome) => {
 			const value = typeof outcome === "function" ? outcome() : outcome;
@@ -634,9 +639,11 @@ async function assertPageStepsRunWithoutTheDebugger() {
 			getAllFramesForTab: async () => tabFrames,
 			MARKS_FRAMES: { timing: { injectImmediately: true }, waitMs: 1500 },
 			answeringFrameIds: async (tabId, options) => {
-				assert.deepEqual(options, { timing: { injectImmediately: true }, waitMs: 5000 }, "what is saved of a page waits longest for a busy frame, and never for one that loads");
+				calls.push(`waits ${options.waitMs}`);
+				assert.deepEqual(options.timing, { injectImmediately: true }, "a frame that loads can say so");
 				return Object.keys(marksInFrames || {}).map(Number);
 			},
+			executeScriptInTab: inOwnFrame(page),
 			// The one-line question put to every frame, run on a stand-in for each
 			// frame's own document. A frame with no stand-in does not answer.
 			executeScriptInAllFrames: async (tabId, func) => {
@@ -675,7 +682,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	const empty = { annotationCount: 0, title: "Week 1" };
 	const unmarked = makeToolkit({ scripting: empty, tabFrames: [pageFrame, bookFrame, blankFrame], marksInFrames: { 0: {}, 4: {} }, frames: new Error("not wanted"), debuggerFrames: new Error("not wanted") });
 	assert.equal(await unmarked.run(7, "captureState"), empty);
-	assert.deepEqual(unmarked.calls, ["scripting", "marks"], "a page whose frames all say they hold no marks is not gone over again");
+	assert.deepEqual(unmarked.calls, ["scripting", "waits 5000", "marks"], "a page whose frames all say they hold no marks is not gone over again");
 	// Marks in the page itself: nothing to ask.
 	const marked = makeToolkit({ scripting: { annotationCount: 2 }, tabFrames: [pageFrame, bookFrame], marksInFrames: new Error("not wanted") });
 	assert.equal((await marked.run(7, "captureState")).annotationCount, 2);
@@ -685,7 +692,9 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	for (const inFrame of [{ inPage: 3 }, { registered: 3 }]) {
 		const nested = makeToolkit({ scripting: empty, tabFrames: [pageFrame, bookFrame], marksInFrames: { 0: {}, 4: inFrame }, frames: { annotationCount: 3 }, debuggerFrames: new Error("not wanted") });
 		assert.equal((await nested.run(7, "captureState")).annotationCount, 3);
-		assert.deepEqual(nested.calls, ["scripting", "marks", "frames"]);
+		assert.deepEqual(nested.calls, ["scripting", "waits 5000", "marks", "frames"]);
+		const notNoted = makeToolkit({ scripting: empty, page: {}, tabFrames: [pageFrame, bookFrame], marksInFrames: { 4: inFrame }, frames: { annotationCount: 3 } });
+		assert.equal((await notNoted.run(7, "captureState")).annotationCount, 3, "a mark that a frame reports counts, noted or not");
 	}
 	// "None" is believed only when every web frame said so. A frame that did not
 	// answer, frames that could not be listed and a question that failed all go
@@ -697,8 +706,16 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	})) {
 		const asked = makeToolkit({ scripting: empty, frames: empty, debuggerFrames: { annotationCount: 1 }, ...unsure });
 		assert.equal((await asked.run(7, "captureState")).annotationCount, 1, why);
-		assert.deepEqual(asked.calls, ["scripting", "marks", "frames", "debugger, frames"], why);
+		assert.deepEqual(asked.calls, ["scripting", "waits 5000", "marks", "frames", "debugger, frames"], why);
 	}
+	// On a page where no mark was ever placed in a frame, a silent frame holds none: a short wait, and nothing after it.
+	const silentAdvert = { scripting: empty, tabFrames: [pageFrame, bookFrame], marksInFrames: { 0: {} }, frames: empty, debuggerFrames: { annotationCount: 1 } };
+	const neverMarked = makeToolkit({ ...silentAdvert, page: {} });
+	assert.equal(await neverMarked.run(7, "captureState"), empty);
+	assert.deepEqual(neverMarked.calls, ["scripting", "waits 500", "marks"]);
+	const notKnown = makeToolkit({ ...silentAdvert, page: new Error("Cannot access contents of the page.") });
+	assert.equal((await notKnown.run(7, "captureState")).annotationCount, 1, "a page that cannot say is taken for one with a mark");
+	assert.deepEqual(notKnown.calls.slice(0, 2), ["scripting", "waits 5000"]);
 
 	// A step that ran and failed, where the debugger is refused: its own error is the one reported.
 	const missed = () => new Error("No visible element matched text: Next");
@@ -729,7 +746,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 		["executePageToolkitMethodViaScripting", "executePageToolkitMethodViaScriptingFrames", "isHighlightMiss", "everyFrameMissed", "pickBestPageToolkitFramePayload", "annotatePageToolkitFrameValue"].map(loadBackgroundFunction),
 	);
 	const commandDeclarations = await Promise.all(["handleCommandInner", "runPdfViewerToolkitMethod", "leftOutNote"].map(loadBackgroundFunction));
-	const lookFor = async ({ frames, tabFrames = frames, method = "highlightText", searchOnce = true, leftOut = [], debuggerRoute = { matchedText: "found by the debugger" } }) => {
+	const lookFor = async ({ frames, tabFrames = frames, method = "highlightText", searchOnce = true, leftOut = [], page = {}, debuggerFrames = new Error("not found by the debugger"), debuggerRoute = { matchedText: "found by the debugger" } }) => {
 		const inFrame = async (frame, func, args) => {
 			toolkit.calls.push(`frame ${frame.frameId}`);
 			const answer = async (text) => {
@@ -746,7 +763,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 		};
 		const toolkit = makeToolkit({
 			tabFrames,
-			debuggerFrames: new Error("not found by the debugger"),
+			debuggerFrames,
 			debuggerRoute,
 			moreDeclarations: missDeclarations,
 			more: {
@@ -771,6 +788,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 			waitForRestOfPage: async () => false,
 			simplifyTab: (tab) => tab,
 			runPageToolkitMethod: toolkit.run,
+			executeScriptInTab: inOwnFrame(page),
 			framesLeftOut: new Map([[7, leftOut]]),
 		});
 		const asked = method === "highlightText" ? command("highlight_text", { text: QUOTE, searchOnce }).then(({ annotation }) => annotation) : toolkit.run(7, method, QUOTE, { searchOnce });
@@ -789,6 +807,19 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	assert.equal((await lookFor({ frames: [top, ad], leftOut: [6] })).result, `${MISS}\nA part of this page did not answer in time, so the text may be in it.`);
 	assert.equal((await lookFor({ frames: [{ ...alone, says: "Something else went wrong" }], leftOut: [6], debuggerRoute: new Error("Something else went wrong") })).result, "Something else went wrong");
 	assert.equal((await lookFor({ frames: [top, { ...ad, holds: true }], leftOut: [6] })).result, QUOTE);
+	// A mark in a frame, by a script or by the debugger, is noted in the page for the state. No other mark is, nor a miss.
+	const inAFrame = { matchedText: QUOTE, pageToolkitFrameFallback: { method: "debugger-frame" } };
+	for (const [tab, noted] of [
+		[{ frames: [top, { ...ad, holds: true }] }, { __onhandMarkInFrame: true }],
+		[{ frames: [top, { ...ad, silent: true }], debuggerFrames: inAFrame }, { __onhandMarkInFrame: true }],
+		[{ frames: [{ ...top, holds: true }, ad] }, {}],
+		[{ frames: [top, ad] }, {}],
+	]) {
+		const page = {};
+		await lookFor({ ...tab, page });
+		assert.deepEqual(page, noted);
+	}
+	assert.equal((await lookFor({ frames: [top, { ...ad, holds: true }], page: new Error("The tab was closed.") })).result, QUOTE, "the mark stands when it cannot be noted");
 	// Whatever is not a clear "no" from every frame of the tab goes on to the debugger, as before.
 	for (const [why, tab] of Object.entries({
 		"a frame that gave no answer": { frames: [top, { ...ad, silent: true }] },

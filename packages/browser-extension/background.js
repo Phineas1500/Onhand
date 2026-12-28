@@ -12982,15 +12982,18 @@ async function executePageToolkitMethodViaGenericWebFrame(tabId, methodName, arg
 // mean none, since a frame that could not be asked may still hold marks.
 async function lookForMarksInTabFrames(tabId) {
 	const webFrames = (await getAllFramesForTab(tabId)).filter((frame) => frameOrContextLooksLikeGenericWebFrame(frame, null));
+	// A silent frame need not be waited for on a page that has had no mark in a
+	// frame (see highlight_text): most silent frames are adverts.
+	const none = await executeScriptInTab(tabId, () => !window.__onhandMarkInFrame).catch(() => false);
 	const results = await executeScriptInAllFrames(tabId, () => ({
 		marks: document.querySelectorAll("[data-onhand-highlight-kind]").length + Number(window.__onhandPdfAnnotationRegistry?.size || 0),
-	}), [], await answeringFrameIds(tabId, { ...MARKS_FRAMES, waitMs: 5000 }), MARKS_FRAMES.timing);
+	}), [], await answeringFrameIds(tabId, { ...MARKS_FRAMES, waitMs: none ? 500 : 5000 }), MARKS_FRAMES.timing);
 	const marksByFrame = new Map(
 		results.filter((entry) => typeof entry?.result?.marks === "number").map((entry) => [entry.frameId, entry.result.marks]),
 	);
 	return {
 		found: [...marksByFrame.values()].some((marks) => marks > 0),
-		complete: webFrames.length > 0 && webFrames.every((frame) => marksByFrame.has(frame.frameId)),
+		complete: none || (webFrames.length > 0 && webFrames.every((frame) => marksByFrame.has(frame.frameId))),
 	};
 }
 
@@ -17989,6 +17992,8 @@ async function handleCommandInner(name, args = {}) {
 					if (error instanceof Error && leftOutNote(tab.id).unfinished && /^No visible text matched/.test(error.message)) error.message += "\nA part of this page did not answer in time, so the text may be in it.";
 					throw error;
 				});
+				// Kept in the page, so it is still known when the browser has stopped the background.
+				if (annotation?.pageToolkitFrameFallback) await executeScriptInTab(tab.id, () => void (window.__onhandMarkInFrame = true)).catch(() => {});
 				return {
 					tab: simplifyTab(tab),
 					annotation,
