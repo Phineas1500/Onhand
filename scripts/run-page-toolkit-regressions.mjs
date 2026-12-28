@@ -8757,6 +8757,18 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 	advert.frames[2].at = advert.clock.now + 7000;
 	within(await advert.text(), [0, 3, 6], 7000, 7100);
 
+	// With many frames the work takes seconds as well, so the wait is shorter; that of Clear and the state is short anyway.
+	const many = (count) => makeTab([...Array.from({ length: count }, (_, index) => ({ frameId: 100 + index, at: 0 })), { frameId: 6, at: never }]);
+	for (const [count, from] of [[100, 6900], [300, 4900], [700, 3950]]) {
+		const { ran, ms } = await many(count).text();
+		assert.equal(ran.length, count + 1);
+		assert.ok(ms >= from && ms <= from * 1.05 + 150, `${count} frames: ${ms} ms`);
+	}
+	for (const [command, from] of [["clear", 1450], ["state", 4950]]) {
+		const { ms } = await many(400)[command]();
+		assert.ok(ms >= from && ms <= from * 1.05 + 150, `${command}: ${ms} ms`);
+	}
+
 	// What was found out late is not worked on late.
 	const late = makeTab([{ frameId: 3, at: 9000 }]);
 	within(await late.text(), [0], 7900, 8400);

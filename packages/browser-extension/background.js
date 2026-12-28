@@ -12118,7 +12118,9 @@ async function answeringFrameIds(tabId, { timing, waitMs = FRAME_WAIT_MS } = {})
 					settled.add(frameId);
 				});
 			}
-			if (silent.every((frameId) => Date.now() - (silentFrames.get(frameId) ?? startedAt) >= waitMs)) {
+			// The work in many frames takes seconds too, and a command has 15 of them.
+			const enoughMs = waitMs === FRAME_WAIT_MS ? Math.max(waitMs / 2, waitMs - 10 * listed.length) : waitMs;
+			if (silent.every((frameId) => Date.now() - (silentFrames.get(frameId) ?? startedAt) >= enoughMs)) {
 				framesLeftOut.set(tabId, silent.filter((frameId) => frameId !== -tabId));
 				return [...answered];
 			}
