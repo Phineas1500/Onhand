@@ -12079,7 +12079,7 @@ async function answeringFrameIds(tabId, { timing, waitMs = FRAME_WAIT_MS } = {})
 	try {
 		while (true) {
 			try {
-				const frameIds = await Promise.race([refused ? null : all, delay(Date.now() - startedAt < 500 ? FRAME_QUIET_MS / 2 : 100)].filter(Boolean));
+				const frameIds = await Promise.race([refused ? null : all, delay(Math.max(FRAME_QUIET_MS / 2, (Date.now() - startedAt) / 20))].filter(Boolean));
 				if (frameIds) {
 					framesLeftOut.delete(tabId);
 					return frameIds;
@@ -13014,7 +13014,7 @@ async function lookForMarksInTabFrames(tabId) {
 	);
 	return {
 		found: [...marksByFrame.values()].some((marks) => marks > 0),
-		complete: none || (webFrames.length > 0 && webFrames.every((frame) => marksByFrame.has(frame.frameId)) && !framesLeftOut.get(tabId)?.length),
+		complete: framesLeftOut.get(tabId)?.length ? none : webFrames.length > 0 && webFrames.every((frame) => marksByFrame.has(frame.frameId)),
 	};
 }
 
