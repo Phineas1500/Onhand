@@ -575,7 +575,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 		if (page instanceof Error) throw page;
 		return new Function("window", `return (${func.toString()})();`)(page);
 	};
-	const makeToolkit = ({ scripting, fromFile, frames, debuggerFrames, debuggerRoute, tabFrames = [], marksInFrames, page = { __onhandMarkInFrame: true }, hasDebugger = true, firefox = false, more = {}, moreDeclarations = [] }) => {
+	const makeToolkit = ({ scripting, fromFile, frames, debuggerFrames, debuggerRoute, tabFrames = [], marksInFrames, leftOut = [], page = { __onhandMarkInFrame: true }, hasDebugger = true, firefox = false, more = {}, moreDeclarations = [] }) => {
 		const calls = [];
 		const settle = async (outcome) => {
 			const value = typeof outcome === "function" ? outcome() : outcome;
@@ -644,6 +644,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 				return Object.keys(marksInFrames || {}).map(Number);
 			},
 			executeScriptInTab: inOwnFrame(page),
+			framesLeftOut: new Map([[7, leftOut]]),
 			// The one-line question put to every frame, run on a stand-in for each
 			// frame's own document. A frame with no stand-in does not answer.
 			executeScriptInAllFrames: async (tabId, func) => {
@@ -701,6 +702,7 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	// on to the routes that can reach further.
 	for (const [why, unsure] of Object.entries({
 		"a silent frame": { tabFrames: [pageFrame, bookFrame], marksInFrames: { 0: {} } },
+		"a silent frame that the browser does not list": { tabFrames: [pageFrame], marksInFrames: { 0: {} }, leftOut: ["busy 7"] },
 		"no list of frames": { tabFrames: [], marksInFrames: { 0: {} } },
 		"a question that failed": { tabFrames: [pageFrame], marksInFrames: new Error("The tab was closed.") },
 	})) {
@@ -774,7 +776,12 @@ async function assertPageStepsRunWithoutTheDebugger() {
 				FRAME_WAIT_MS: 8000,
 				MARKS_FRAME_WAIT_MS: 1500,
 				pageToolkitFramePayloadLooksLikeReaderSearchUi: () => false,
-				executeScriptInTab: async (tabId, func, args) => await inFrame(frames[0], func, args),
+				executeScriptInTab: async (tabId, func, args) => {
+					if (!func.toString().includes("__onhandMarkInFrame")) return await inFrame(frames[0], func, args);
+					await new Promise((resolve) => setImmediate(resolve));
+					toolkit.calls.push("noted");
+					return await inOwnFrame(page)(tabId, func);
+				},
 				executeScriptInAllFrames: async (tabId, func, args) =>
 					await Promise.all(frames.filter((frame) => !frame.silent).map(async (frame) => ({ frameId: frame.frameId, documentId: frame.documentId, result: await inFrame(frame, func, args) }))),
 			},
@@ -788,7 +795,6 @@ async function assertPageStepsRunWithoutTheDebugger() {
 			waitForRestOfPage: async () => false,
 			simplifyTab: (tab) => tab,
 			runPageToolkitMethod: toolkit.run,
-			executeScriptInTab: inOwnFrame(page),
 			framesLeftOut: new Map([[7, leftOut]]),
 		});
 		const asked = method === "highlightText" ? command("highlight_text", { text: QUOTE, searchOnce }).then(({ annotation }) => annotation) : toolkit.run(7, method, QUOTE, { searchOnce });
@@ -800,24 +806,25 @@ async function assertPageStepsRunWithoutTheDebugger() {
 	const ad = { frameId: 5, documentId: "B" };
 	const MISS = `No visible text matched: ${QUOTE}`;
 	assert.deepEqual(await lookFor({ frames: [alone] }), { result: MISS, calls: ["frame 0"] }, "a page with no other frame is searched once");
-	assert.deepEqual(await lookFor({ frames: [top, ad] }), { result: MISS, calls: ["frame 0", "frame 0", "frame 5"] }, "and with frames, once more with them");
-	assert.deepEqual(await lookFor({ frames: [top, { ...ad, holds: true }] }), { result: QUOTE, calls: ["frame 0", "frame 0", "frame 5"] }, "a quote in a frame is found there");
-	assert.deepEqual(await lookFor({ frames: [top, { ...ad, holds: true }], tabFrames: [top] }), { result: QUOTE, calls: ["frame 0", "frame 0", "frame 5"] }, "and in a frame the browser does not list");
+	assert.deepEqual(await lookFor({ frames: [top, ad] }), { result: MISS, calls: ["frame 0", "noted", "frame 0", "frame 5"] }, "and with frames, once more with them");
+	assert.deepEqual(await lookFor({ frames: [top, { ...ad, holds: true }] }), { result: QUOTE, calls: ["frame 0", "noted", "frame 0", "frame 5"] }, "a quote in a frame is found there");
+	assert.deepEqual(await lookFor({ frames: [top, { ...ad, holds: true }], tabFrames: [top] }), { result: QUOTE, calls: ["frame 0", "noted", "frame 0", "frame 5"] }, "and in a frame the browser does not list");
 	// A miss says so when a frame that may hold the quote did not answer. Other errors, and marks, stay as they are.
 	assert.equal((await lookFor({ frames: [top, ad], leftOut: [6] })).result, `${MISS}\nA part of this page did not answer in time, so the text may be in it.`);
 	assert.equal((await lookFor({ frames: [{ ...alone, says: "Something else went wrong" }], leftOut: [6], debuggerRoute: new Error("Something else went wrong") })).result, "Something else went wrong");
 	assert.equal((await lookFor({ frames: [top, { ...ad, holds: true }], leftOut: [6] })).result, QUOTE);
-	// A mark in a frame, by a script or by the debugger, is noted in the page for the state. No other mark is, nor a miss.
+	// Before a frame can get a mark, by a script or by the debugger, the page notes it for the state.
 	const inAFrame = { matchedText: QUOTE, pageToolkitFrameFallback: { method: "debugger-frame" } };
-	for (const [tab, noted] of [
-		[{ frames: [top, { ...ad, holds: true }] }, { __onhandMarkInFrame: true }],
-		[{ frames: [top, { ...ad, silent: true }], debuggerFrames: inAFrame }, { __onhandMarkInFrame: true }],
-		[{ frames: [{ ...top, holds: true }, ad] }, {}],
-		[{ frames: [top, ad] }, {}],
+	for (const [why, tab, noted, calls] of [
+		["a mark in a frame", { frames: [top, { ...ad, holds: true }] }, true, ["frame 0", "noted", "frame 0", "frame 5"]],
+		["by the debugger", { frames: [top, { ...ad, silent: true }], debuggerFrames: inAFrame }, true, ["frame 0", "noted", "frame 0", "debugger, a frame"]],
+		["a miss in the frames: a frame may still have got it", { frames: [top, ad] }, true, ["frame 0", "noted", "frame 0", "frame 5"]],
+		["a mark in the page itself", { frames: [{ ...top, holds: true }, ad] }, undefined, ["frame 0"]],
+		["another command", { frames: [top, ad], method: "showNote" }, undefined, ["frame 0", "frame 0", "frame 5", "debugger, a frame", "debugger"]],
 	]) {
 		const page = {};
-		await lookFor({ ...tab, page });
-		assert.deepEqual(page, noted);
+		const found = await lookFor({ ...tab, page });
+		assert.deepEqual([page.__onhandMarkInFrame, found.calls], [noted, calls], why);
 	}
 	assert.equal((await lookFor({ frames: [top, { ...ad, holds: true }], page: new Error("The tab was closed.") })).result, QUOTE, "the mark stands when it cannot be noted");
 	// Whatever is not a clear "no" from every frame of the tab goes on to the debugger, as before.
@@ -8579,10 +8586,10 @@ async function assertPagesStillArrivingCanBeRead() {
 	assert.match(background, /if \(await pageArrival\(tab\.id\)\) return unknown;[^;]*const top = await runPageToolkitMethod\(tab\.id, "checkStillShown"/);
 
 	// Every script for a page is timed this way. The rest: the question to the
-	// page itself, the wait for it, the check that a page answers at all, and a
-	// notice that can wait.
+	// page itself, the wait for it, the look for frames that are busy, the check
+	// that a page answers at all, and a notice that can wait.
 	const untimed = background.split("chrome.scripting.executeScript(").slice(1).map((rest) => rest.slice(0, 160)).filter((rest) => !/^\{\s*\.\.\.(?:\(await injectionTiming\(tabId\)\)|timing),/.test(rest));
-	assert.deepEqual(untimed.map((rest) => /func: (\w+|\(\) => true)/.exec(rest)?.[1]), ["readArrivalInPage", "() => true", "() => true", "showOnhandPageNotice"]);
+	assert.deepEqual(untimed.map((rest) => /func: (\w+|\(\) => (?:true|\{\}))/.exec(rest)?.[1]), ["readArrivalInPage", "() => true", "() => {}", "() => true", "showOnhandPageNotice"]);
 	assert.match(background, /if \(changeInfo\?\.status === "loading"\) arrivedTabs\.delete\(tabId\);/, "the next page in the tab is asked again");
 }
 
@@ -8643,7 +8650,7 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 			if (outcome.error) throw outcome.error;
 			return { value: outcome.value, ms: clock.now - startedAt };
 		};
-		const tab = { frames: [{ frameId: 0, url: FRAME, at: 0 }, ...frames.map((frame) => ({ url: FRAME, ...frame }))], ran: [], questions: 0, clock, status };
+		const tab = { frames: [{ frameId: 0, url: FRAME, at: 0 }, ...frames.map((frame) => ({ url: FRAME, ...frame }))], ran: [], questions: 0, looks: 0, lists: 0, clock, status };
 		const refusal = (frame) => (frame.gone ? tab.goneWords?.(frame.frameId) || `No frame with id ${frame.frameId} in tab with id 7.` : frame.url.startsWith("chrome-extension://other") ? "Cannot access a chrome-extension:// URL of different extension" : frame.url.startsWith("chrome:") ? "Cannot access a chrome:// URL" : "");
 		const runIn = (frame, { func, files, args = [], injectImmediately }) => new Promise((resolve) => {
 			const tryAgain = () => {
@@ -8656,7 +8663,8 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 					inFrame = frame;
 					func(...args);
 					inFrame = null;
-				} else tab.ran.push(files ? `file in ${frame.frameId}` : frame.frameId);
+				} else if (func?.toString() === "() => {}") tab.looks += 1;
+				else tab.ran.push(files ? `file in ${frame.frameId}` : frame.frameId);
 				after(1, () => resolve({ frameId: frame.frameId, result: files ? null : "done" }));
 			};
 			tryAgain();
@@ -8672,15 +8680,17 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 				},
 			},
 			tabs: { get: async () => ({ id: 7, status: tab.status }) },
-			webNavigation: { getAllFrames: (query, done) => after(tab.listingMs || 0, () => done(tab.frames.filter((frame) => !frame.unlisted && clock.now >= (frame.listedAt || 0)).map(({ frameId, url }) => ({ frameId, url })))) },
+			webNavigation: { getAllFrames: (query, done) => (tab.lists += 1) && after(tab.listingMs || 0, () => done(tab.frames.filter((frame) => !frame.unlisted && clock.now >= (frame.listedAt || 0)).map(({ frameId, url }) => ({ frameId, url })))) },
 			scripting: {
 				executeScript: async (injection) => {
 					const { target } = injection;
 					assert.ok(!(target.allFrames && target.frameIds));
 					const asked = target.allFrames ? [...tab.frames] : (target.frameIds || [0]).map((frameId) => tab.frames.find((frame) => frame.frameId === frameId) || { frameId, gone: true });
 					if (target.frameIds?.includes(2)) tab.askedOther = true;
+					if (target.frameIds?.some((frameId) => !(frameId >= 0))) tab.askedNobody = true;
 					for (const frame of asked) if (refusal(frame)) throw new Error(refusal(frame));
 					if (tab.failsWith) throw new Error(tab.failsWith);
+					if (tab.lostLooks && injection.func?.toString() === "() => {}") return await new Promise(() => (tab.lostLooks -= 1));
 					return await Promise.all(asked.filter((frame) => !frame.errorPage).map((frame) => runIn(frame, injection)));
 				},
 			},
@@ -8699,7 +8709,7 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 			const { value, ms } = await pass(api.answeringFrameIds(7, options).then((frameIds) => api.executeScriptInFramesWithFallback(7, "ISOLATED", () => "done", [], frameIds, options?.timing)));
 			assert.deepEqual(value.map((entry) => entry.frameId).sort(), [...tab.ran].sort(), "every answer comes from a frame the work ran in");
 			assert.equal(new Set(tab.ran).size, tab.ran.length, "and the work runs once in each");
-			assert.equal(api.frameQuestions.size, 0);
+			assert.deepEqual([api.frameQuestions.size, tab.askedNobody], [0, undefined]);
 			return { ran: [...tab.ran].sort((a, b) => a - b), ms };
 		};
 		const wait = (ms) => pass(new Promise((resolve) => after(ms, resolve)));
@@ -8716,7 +8726,7 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 	// Every frame answers, one of them at an address the browser does not list.
 	const ordinary = makeTab([{ frameId: 3, at: 0 }, blob]);
 	within(await ordinary.text(), [0, 3, 4], 0, 5);
-	assert.deepEqual([ordinary.questions, ordinary.framesLeftOut.size, ordinary.leftOutNote(7)], [3, 0, {}], "each frame is asked once");
+	assert.deepEqual([ordinary.questions, ordinary.looks, ordinary.framesLeftOut.size, ordinary.leftOutNote(7)], [3, 0, 0, {}], "each frame is asked once");
 
 	// A frame with no page in it yet: the others get their work, listed or not.
 	const besideLazy = makeTab([{ frameId: 3, at: 0 }, blob, lazy]);
@@ -8727,6 +8737,7 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 	// One that starts and never finishes. Text may be in it: it is waited for, once.
 	const advert = makeTab([{ frameId: 3, at: 0 }, stalled]);
 	within(await advert.text(), [0, 3], 7900, 8100, "text");
+	assert.ok(advert.lists < 110, `a long wait asks the browser less often (${advert.lists} times)`);
 	assert.deepEqual(advert.leftOutNote(7), { unfinished: true }, "the model is told that text may be missing");
 	within(await advert.text(), [0, 3], 50, 110, "and not again");
 	within(await advert.state(), [0, 3, 6], 0, 5);
@@ -8750,7 +8761,7 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 
 	// A loaded frame that is only busy may hold all of the page's text, and marks.
 	for (const busyMs of [700, 1500, 3000, 5000, 7500]) within(await makeTab([{ frameId: 3, at: busyMs }]).text(), [0, 3], busyMs, busyMs + 60, "a busy frame is waited for");
-	for (let busyMs = 1000; busyMs < 1040; busyMs += 1) {
+	for (let busyMs = 300; busyMs < 340; busyMs += 1) {
 		const busy = makeTab([{ frameId: 3, at: busyMs }]);
 		busy.listingMs = 9;
 		within(await busy.text(), [0, 3], busyMs, busyMs + 60);
@@ -8760,10 +8771,42 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 	within(await makeTab([{ frameId: 3, at: 1300 }]).clear(), [0, 3], 1300, 1360);
 	const heldLong = makeTab([{ frameId: 3, at: 4000 }]);
 	within(await heldLong.clear(), [0], 1450, 1650, "the work is out before Clear's own limit of 2.5 s");
-	assert.deepEqual(heldLong.framesLeftOut.get(7), [3]);
+	assert.deepEqual(heldLong.framesLeftOut.get(7), [3, "busy 7"]);
 	within(await heldLong.text(), [0, 3], 2300, 2600, "its time counts from the first command that found it silent");
 	within(await makeTab([{ frameId: 3, at: 4500 }]).state(), [0, 3], 4500, 4560, "the state is saved: it waits longest");
 	within(await makeTab([{ frameId: 3, at: never }]).state(), [0], 4950, 5150, "within the limit of 6 s");
+	// Also a busy one that the browser does not list: at a blob: address, or any frame of a page that Back brought back.
+	const kept = { frameId: 3, url: FRAME, unlisted: true };
+	for (const beside of [[], [lazy]]) {
+		for (const busyMs of [60, 150, 700, 3000, 7500]) within(await makeTab([{ ...kept, at: busyMs }, ...beside]).text(), [0, 3], busyMs, busyMs + 110, "it is waited for too");
+	}
+	for (let busyMs = 300; busyMs < 340; busyMs += 1) within(await makeTab([{ ...kept, at: busyMs }, lazy]).text(), [0, 3], busyMs, busyMs + 110, "its answer may come a moment after it is free");
+	within(await makeTab([{ ...kept, at: 1300 }]).clear(), [0, 3], 1300, 1360);
+	within(await makeTab([{ ...kept, at: 4500 }]).state(), [0, 3], 4500, 4560);
+	const again = makeTab([{ ...kept, at: 5000 }, lazy]);
+	within(await again.text(), [0, 3], 5000, 5110);
+	await again.wait(6000);
+	again.frames[1].at = again.clock.now + 5000;
+	within(await again.text(), [0, 3], 5000, 5110, "and has its whole time the next time");
+	const tooLong = makeTab([{ ...kept, at: 9000 }]);
+	within(await tooLong.text(), [0], 7900, 8100);
+	assert.deepEqual(tooLong.leftOutNote(7), { unfinished: true }, "the model is told of it");
+	within(await tooLong.text(), [0], 50, 110, "it has had its time");
+	await tooLong.wait(1500);
+	assert.equal(tooLong.silentFrames.size, 0, "until it is free");
+	within(await tooLong.text(), [0, 3], 0, 5);
+	// One that runs nothing at all, ever: a frame that stops after its headers.
+	const headers = makeTab([{ frameId: 3, at: 0 }, { frameId: 6, at: never }]);
+	within(await headers.text(), [0, 3], 7900, 8100);
+	for (const command of ["text", "clear", "state"]) within(await headers[command](), [0, 3], 50, 110, "waited for once");
+	const moved = makeTab([{ frameId: 3, at: 0 }, lazy]);
+	moved.lostLooks = 1;
+	within(await moved.text(), [0, 3], 500, 750, "a question that a page took with it is asked again");
+	for (const url of ["about:srcdoc", "data:text/html,words"]) {
+		const own = makeTab([{ frameId: 3, at: 4000, url }]);
+		within(await own.clear(), [0], 1450, 1650);
+		assert.ok(own.framesLeftOut.get(7).includes(3), "the order to clear can be left with it");
+	}
 	const besideKnown = makeTab([stalled]);
 	await besideKnown.text();
 	besideKnown.frames.push({ frameId: 3, url: FRAME, at: besideKnown.clock.now + 4000 });
@@ -8800,7 +8843,7 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 	within(await neverDone.text(), [0], 7900, 8100);
 	within(await neverDone.text(), [0], 50, 110, "and not again");
 	assert.deepEqual([neverDone.silentFrames.has(-7), neverDone.leftOutNote(7)], [true, {}]);
-	assert.match(background, /tidyOnTabEvent\(chrome\.tabs\.onUpdated, \(tabId, changeInfo\) => \{\n.*\n\tif \(changeInfo\?\.status === "loading"\) silentFrames\.delete\(-tabId\);\n\}/, "until the tab starts to load again");
+	assert.match(background, /tidyOnTabEvent\(chrome\.tabs\.onUpdated, \(tabId, changeInfo\) => \{\n.*\n\tif \(changeInfo\?\.status === "loading"\) \[-tabId, `busy \$\{tabId\}`\]\.forEach\(\(key\) => silentFrames\.delete\(key\)\);\n\}/, "until the tab starts to load again");
 
 	// A page that keeps changing its silent frame: the waits of one command do not add up.
 	const changing = makeTab([stalled], "loading");
@@ -8816,7 +8859,10 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 	for (let command = 0; command < 2; command += 1) within(await pdf.text(), [0, 3], 0, 60);
 	assert.equal(pdf.askedOther, undefined, "the other extension's frame is not asked");
 	pdf.frames.push({ frameId: 9, url: FRAME, at: pdf.clock.now + 3000 });
-	within(await pdf.text(), [0, 3, 9], 3000, 3060);
+	within(await pdf.text(), [0, 3, 9], 3000, 3110);
+	const noList = makeTab([{ frameId: 2, at: 0, url: "chrome-extension://other/index.html" }]);
+	for (const frame of noList.frames) frame.unlisted = true;
+	within(await noList.text(), [0], 0, 60, "without a list the page itself is asked");
 	const closed = makeTab([]);
 	closed.frames[0].url = "chrome://settings";
 	within(await closed.text(), [], 0, 60, "a page Onhand may not run in gives no answers, and no error");
@@ -8854,6 +8900,7 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 			createPageToolkit: () => ({}),
 			answeringFrameIds: async (tabId, options) => ((seen.asked = options), [0, 3]),
 			ensurePageToolkitFactoryFileInFrames: async (tabId, frameIds, timing) => void seen.timings.add(timing?.injectImmediately),
+			executeScriptInTab: async () => {},
 			executeScriptInAllFrames: async (tabId, func, args, frameIds, timing) => {
 				seen.timings.add(timing?.injectImmediately);
 				seen.work.push(...frameIds);
@@ -8874,13 +8921,13 @@ async function assertASilentFrameDoesNotHoldTheOthers() {
 	}
 	assert.deepEqual(await callWith("checkStillShown", [6]), { waitMs: 1500, now: undefined, work: [0, 3], timings: [undefined] }, "looks for text, within 2 s");
 	assert.deepEqual(await callWith("captureState", [6]), { waitMs: 1500, now: true, work: [0, 3], timings: [true] });
-	assert.deepEqual(await callWith("clearAnnotations", [6, 9]), { waitMs: 1500, now: true, work: [0, 3, 6, 9], timings: [true] }, "a busy frame is left the order to clear, and not waited for");
+	assert.deepEqual(await callWith("clearAnnotations", [6, 9, "busy 7"]), { waitMs: 1500, now: true, work: [0, 3, 6, 9], timings: [true] }, "a busy frame is left the order to clear, and not waited for");
 
 	// What the model is told, and that it is of this command.
 	assert.equal(background.split("const found = { ...leftOutNote(tab.id), ").length, 3, "both reads say so");
 	assert.match(await loadBackgroundFunction("withTabCommand"), /framesLeftOut\.delete\(tabId\);\n\t*return refuseStuckPendingTab/);
 	assert.match(background, /if \(message\?\.type === "frame:answers"\) return void noteFrameAnswer\(message, _sender\);/);
-	assert.equal(background.split("allFrames: true").length, 2, "all frames are named in one call only, and that one asks a question");
+	assert.deepEqual(background.match(/.*allFrames: true.*/g).map((line) => /ask\(|func: \(\) => \{\}/.exec(line)?.[0]).sort(), ["ask(", "func: () => {}"], "all frames at once are only asked who is there");
 	console.log("One silent frame does not hold the others passed");
 }
 

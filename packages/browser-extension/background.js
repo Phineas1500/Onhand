@@ -4587,7 +4587,7 @@ const injectionTimings = new Map();
 
 tidyOnTabEvent(chrome.tabs.onUpdated, (tabId, changeInfo) => {
 	if (changeInfo?.status === "loading") arrivedTabs.delete(tabId);
-	if (changeInfo?.status === "loading") silentFrames.delete(-tabId);
+	if (changeInfo?.status === "loading") [-tabId, `busy ${tabId}`].forEach((key) => silentFrames.delete(key));
 }, { properties: ["status"] });
 
 // Runs in the page. Null once DOMContentLoaded has fired. document.readyState
@@ -12009,7 +12009,7 @@ async function executeScriptInFrame(tabId, frameId, func, args = []) {
 function isInjectableFrameUrl(value) {
 	try {
 		const parsed = new URL(String(value || ""));
-		if (parsed.protocol === "http:" || parsed.protocol === "https:" || parsed.protocol === "file:") return true;
+		if (["http:", "https:", "file:", "data:"].includes(parsed.protocol) || parsed.href === "about:srcdoc") return true;
 		// Own-extension frames (the Onhand PDF viewer) are injectable; other
 		// extensions' frames — notably the browser's native PDF viewer — are
 		// not, and trying to inject into them aborts the whole allFrames call.
@@ -12029,16 +12029,17 @@ async function getInjectableFrameIds(tabId) {
 // for text, and by those about marks, whose own limits are short.
 const FRAME_WAIT_MS = 8000;
 const MARKS_FRAME_WAIT_MS = 1500;
-// Frames the browser does not list are all in when none has answered for this long.
+// When no frame is busy, all have answered that will once none has for this long.
 const FRAME_QUIET_MS = 50;
 // No mark is in a frame that has not loaded: such a frame need not load to say so.
 const MARKS_FRAMES = { timing: { injectImmediately: true }, waitMs: MARKS_FRAME_WAIT_MS };
 // The questions that are out, by token: what to do when a frame answers.
 const frameQuestions = new Map();
 // By frame id (never used twice): since when a frame has not answered. By the tab
-// id below zero: since when a frame that is not listed yet is waited for.
+// id below zero: since when a frame that is not listed yet is waited for. By
+// "busy" and the tab id: since when some frame, listed or not, runs nothing at all.
 const silentFrames = new Map();
-// By tab: the listed frames that the last question was not answered by.
+// By tab: who the last question was not answered by.
 const framesLeftOut = new Map();
 
 function noteFrameAnswer(message, sender) {
@@ -12060,8 +12061,11 @@ async function answeringFrameIds(tabId, { timing, waitMs = FRAME_WAIT_MS } = {})
 	const answered = new Set();
 	const asked = new Set();
 	const settled = new Set();
+	const busyKey = `busy ${tabId}`;
 	let answeredAt = startedAt;
 	let refused = false;
+	let busy = true;
+	let lookAt = 0;
 	const answer = (frameId) => {
 		answered.add(frameId);
 		answeredAt = Date.now();
@@ -12075,7 +12079,7 @@ async function answeringFrameIds(tabId, { timing, waitMs = FRAME_WAIT_MS } = {})
 	try {
 		while (true) {
 			try {
-				const frameIds = await Promise.race([refused ? null : all, delay(FRAME_QUIET_MS / 2)].filter(Boolean));
+				const frameIds = await Promise.race([refused ? null : all, delay(Date.now() - startedAt < 500 ? FRAME_QUIET_MS / 2 : 100)].filter(Boolean));
 				if (frameIds) {
 					framesLeftOut.delete(tabId);
 					return frameIds;
@@ -12086,15 +12090,26 @@ async function answeringFrameIds(tabId, { timing, waitMs = FRAME_WAIT_MS } = {})
 				if (!isRestrictedScriptingError(error)) throw error;
 				refused = true;
 			}
+			if (busy && Date.now() >= lookAt) {
+				// A frame with no page in it answers this at once, and a busy one when it is
+				// free. Asked again, because a page that goes away meanwhile never answers.
+				lookAt = Date.now() + 500;
+				chrome.scripting.executeScript({ target: { tabId, allFrames: true }, injectImmediately: true, func: () => {} }).catch(() => {}).then(() => {
+					busy = false;
+					answeredAt = Date.now();
+					silentFrames.delete(busyKey);
+				});
+			}
 			const listed = await getInjectableFrameIds(tabId);
 			const loading = waitMs === FRAME_WAIT_MS && (await chrome.tabs.get(tabId)).status === "loading";
 			if (!refused && Date.now() - answeredAt < FRAME_QUIET_MS) continue;
 			const silent = (listed.length ? listed : [0]).filter((frameId) => !answered.has(frameId) && !settled.has(frameId));
 			if (!refused && loading) silent.push(-tabId);
+			if (busy) silent.push(busyKey);
 			for (const frameId of silent) {
 				const isNew = !silentFrames.has(frameId);
 				if (isNew && frameId) silentFrames.set(frameId, startedAt);
-				if (frameId < 0 || asked.has(frameId) || !(isNew || refused)) continue;
+				if (!(frameId >= 0) || asked.has(frameId) || !(isNew || refused)) continue;
 				asked.add(frameId);
 				// A frame that shows an error page is listed, and never answers.
 				ask({ frameIds: [frameId] }).catch(() => []).then((frameIds) => {
@@ -12104,7 +12119,7 @@ async function answeringFrameIds(tabId, { timing, waitMs = FRAME_WAIT_MS } = {})
 				});
 			}
 			if (silent.every((frameId) => Date.now() - (silentFrames.get(frameId) ?? startedAt) >= waitMs)) {
-				framesLeftOut.set(tabId, silent.filter((frameId) => frameId >= 0));
+				framesLeftOut.set(tabId, silent.filter((frameId) => frameId !== -tabId));
 				return [...answered];
 			}
 		}
@@ -12871,6 +12886,9 @@ async function ensurePageToolkitFactoryFileInFrames(tabId, frameIds, timing) {
 }
 
 async function executePageToolkitMethodViaScriptingFrames(tabId, methodName, args = [], toolkitOptions = {}, onlyFrameIds = null) {
+	// From here on a frame may hold a mark, placed here or by the debugger after
+	// this. The page keeps that for the state: the browser may stop the background.
+	if (methodName === "highlightText") await executeScriptInTab(tabId, () => void (window.__onhandMarkInFrame = true)).catch(() => {});
 	const frameInfos = await getAllFramesForTab(tabId).catch(() => []);
 	const frameUrlById = new Map(frameInfos.map((frame) => [frame.frameId, frame.url || ""]));
 	// Dominance must be part of frame SELECTION for visible text: filtering
@@ -12881,7 +12899,7 @@ async function executePageToolkitMethodViaScriptingFrames(tabId, methodName, arg
 	const frameIds = onlyFrameIds || (await answeringFrameIds(tabId, { timing, waitMs: timing || methodName === "checkStillShown" ? MARKS_FRAME_WAIT_MS : FRAME_WAIT_MS }));
 	if (methodName === "clearAnnotations" && !onlyFrameIds) {
 		// A frame that is still busy loses its marks as soon as it is free.
-		for (const frameId of framesLeftOut.get(tabId) || []) {
+		for (const frameId of (framesLeftOut.get(tabId) || []).filter((frameId) => frameId >= 0)) {
 			executePageToolkitMethodViaScriptingFrames(tabId, methodName, args, toolkitOptions, [frameId]).catch(() => {});
 		}
 	}
@@ -12982,8 +13000,8 @@ async function executePageToolkitMethodViaGenericWebFrame(tabId, methodName, arg
 // mean none, since a frame that could not be asked may still hold marks.
 async function lookForMarksInTabFrames(tabId) {
 	const webFrames = (await getAllFramesForTab(tabId)).filter((frame) => frameOrContextLooksLikeGenericWebFrame(frame, null));
-	// A silent frame need not be waited for on a page that has had no mark in a
-	// frame (see highlight_text): most silent frames are adverts.
+	// A silent frame need not be waited for on a page where Onhand has not tried to
+	// mark a passage in a frame: most silent frames are adverts.
 	const none = await executeScriptInTab(tabId, () => !window.__onhandMarkInFrame).catch(() => false);
 	const results = await executeScriptInAllFrames(tabId, () => ({
 		marks: document.querySelectorAll("[data-onhand-highlight-kind]").length + Number(window.__onhandPdfAnnotationRegistry?.size || 0),
@@ -12993,7 +13011,7 @@ async function lookForMarksInTabFrames(tabId) {
 	);
 	return {
 		found: [...marksByFrame.values()].some((marks) => marks > 0),
-		complete: none || (webFrames.length > 0 && webFrames.every((frame) => marksByFrame.has(frame.frameId))),
+		complete: none || (webFrames.length > 0 && webFrames.every((frame) => marksByFrame.has(frame.frameId)) && !framesLeftOut.get(tabId)?.length),
 	};
 }
 
@@ -17992,8 +18010,6 @@ async function handleCommandInner(name, args = {}) {
 					if (error instanceof Error && leftOutNote(tab.id).unfinished && /^No visible text matched/.test(error.message)) error.message += "\nA part of this page did not answer in time, so the text may be in it.";
 					throw error;
 				});
-				// Kept in the page, so it is still known when the browser has stopped the background.
-				if (annotation?.pageToolkitFrameFallback) await executeScriptInTab(tab.id, () => void (window.__onhandMarkInFrame = true)).catch(() => {});
 				return {
 					tab: simplifyTab(tab),
 					annotation,
