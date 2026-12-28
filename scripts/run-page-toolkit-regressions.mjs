@@ -647,8 +647,9 @@ async function assertPageStepsRunWithoutTheDebugger() {
 			framesLeftOut: new Map([[7, leftOut]]),
 			// The one-line question put to every frame, run on a stand-in for each
 			// frame's own document. A frame with no stand-in does not answer.
-			executeScriptInAllFrames: async (tabId, func) => {
+			executeScriptInAllFrames: async (tabId, func, args, frameIds, timing) => {
 				calls.push("marks");
+				assert.deepEqual(timing, { injectImmediately: true }, "nor does the look itself wait for a frame to load");
 				if (marksInFrames instanceof Error) throw marksInFrames;
 				return Object.entries(marksInFrames || {}).map(([frameId, { inPage = 0, registered = 0 }]) => {
 					const ask = new Function("document", "window", `return (${func.toString()})();`);
