@@ -4477,6 +4477,7 @@ async function withTabCommand(tabId, fn, timeoutMs = TAB_COMMAND_TIMEOUT_MS, opt
 				if (queueWaitMs > 500) log("slow queue wait", `tab ${tabId}`, `${queueWaitMs}ms`);
 				// Checked here, after the queue, so commands that were already
 				// waiting behind the one that found the tab stuck are refused too.
+				framesLeftOut.delete(tabId);
 				return refuseStuckPendingTab(tabId, options).then(() => wakeFrozenTab(tabId)).then(() => fn());
 			}),
 		timeoutMs,
@@ -4586,6 +4587,7 @@ const injectionTimings = new Map();
 
 tidyOnTabEvent(chrome.tabs.onUpdated, (tabId, changeInfo) => {
 	if (changeInfo?.status === "loading") arrivedTabs.delete(tabId);
+	if (changeInfo?.status === "loading") [-tabId, `busy ${tabId}`].forEach((key) => silentFrames.delete(key));
 }, { properties: ["status"] });
 
 // Runs in the page. Null once DOMContentLoaded has fired. document.readyState
@@ -12007,7 +12009,7 @@ async function executeScriptInFrame(tabId, frameId, func, args = []) {
 function isInjectableFrameUrl(value) {
 	try {
 		const parsed = new URL(String(value || ""));
-		if (parsed.protocol === "http:" || parsed.protocol === "https:" || parsed.protocol === "file:") return true;
+		if (["http:", "https:", "file:", "data:"].includes(parsed.protocol) || parsed.href === "about:srcdoc") return true;
 		// Own-extension frames (the Onhand PDF viewer) are injectable; other
 		// extensions' frames — notably the browser's native PDF viewer — are
 		// not, and trying to inject into them aborts the whole allFrames call.
@@ -12023,35 +12025,137 @@ async function getInjectableFrameIds(tabId) {
 	return frames.filter((frame) => typeof frame?.frameId === "number" && isInjectableFrameUrl(frame.url)).map((frame) => frame.frameId);
 }
 
-// chrome.scripting.executeScript with allFrames:true throws "Cannot access a
-// chrome-extension:// URL of different extension" if any frame belongs to
-// another extension (the native PDF viewer on every PDF tab), aborting the
-// whole injection. Fall back to injecting per accessible frame so one foreign
-// frame cannot starve the rest.
-async function executeScriptInFramesWithFallback(tabId, world, func, args) {
-	const timing = await injectionTiming(tabId);
+// How long a frame that does not answer is waited for: by a command that looks
+// for text, and by those about marks, whose own limits are short.
+const FRAME_WAIT_MS = 8000;
+const MARKS_FRAME_WAIT_MS = 1500;
+// When no frame is busy, all have answered that will once none has for this long.
+const FRAME_QUIET_MS = 50;
+// No mark is in a frame that has not loaded: such a frame need not load to say so.
+const MARKS_FRAMES = { timing: { injectImmediately: true }, waitMs: MARKS_FRAME_WAIT_MS };
+// The questions that are out, by token: what to do when a frame answers.
+const frameQuestions = new Map();
+// By frame id (never used twice): since when a frame has not answered. By the tab
+// id below zero: since when a frame that is not listed yet is waited for. By
+// "busy" and the tab id: since when some frame, listed or not, runs nothing at all.
+const silentFrames = new Map();
+// By tab: who the last question was not answered by.
+const framesLeftOut = new Map();
+
+function noteFrameAnswer(message, sender) {
+	if (message.loaded) silentFrames.delete(sender.frameId);
+	frameQuestions.get(message.token)?.(sender.frameId);
+}
+
+// The frames of a tab that can run a script now. The browser gives no answer for
+// any of them while one has none: a frame that loads once it is scrolled to, an
+// advert whose server never answers or never finishes, one that is busy. So each
+// frame says by message that it is there, and the work then goes to those: work
+// that had run in some of the frames could not be sent again. A listed frame that
+// is silent may only be busy, and hold the text. It gets its time once, until it
+// has answered. Every wait counts from the start of the command.
+async function answeringFrameIds(tabId, { timing, waitMs = FRAME_WAIT_MS } = {}) {
+	timing ??= await injectionTiming(tabId);
+	const startedAt = Date.now();
+	const token = crypto.randomUUID();
+	const answered = new Set();
+	const asked = new Set();
+	const settled = new Set();
+	const busyKey = `busy ${tabId}`;
+	let answeredAt = startedAt;
+	let refused = false;
+	let busy = true;
+	let lookAt = 0;
+	const answer = (frameId) => {
+		answered.add(frameId);
+		answeredAt = Date.now();
+	};
+	const ask = async (target) => {
+		const func = (token, early) => void chrome.runtime.sendMessage({ type: "frame:answers", token, loaded: !early || document.readyState !== "loading" })?.catch?.(() => {});
+		return (await chrome.scripting.executeScript({ ...timing, target: { tabId, ...target }, args: [token, timing.injectImmediately === true], func })).map((entry) => entry.frameId);
+	};
+	const all = ask({ allFrames: true });
+	frameQuestions.set(token, answer);
 	try {
-		const results = await chrome.scripting.executeScript({ ...timing, target: { tabId, allFrames: true }, world, func, args });
-		return Array.isArray(results) ? results : [];
-	} catch (error) {
-		if (!isRestrictedScriptingError(error)) throw error;
-		const frameIds = await getInjectableFrameIds(tabId);
-		const targets = frameIds.length ? frameIds : [0];
-		const results = [];
-		for (const frameId of targets) {
+		while (true) {
 			try {
-				const frameResults = await chrome.scripting.executeScript({ ...timing, target: { tabId, frameIds: [frameId] }, world, func, args });
-				if (Array.isArray(frameResults)) results.push(...frameResults);
-			} catch (frameError) {
-				if (!isRestrictedScriptingError(frameError)) throw frameError;
+				const frameIds = await Promise.race([refused ? null : all, delay(Math.max(FRAME_QUIET_MS / 2, (Date.now() - startedAt) / 20))].filter(Boolean));
+				if (frameIds) {
+					framesLeftOut.delete(tabId);
+					return frameIds;
+				}
+			} catch (error) {
+				// A frame of another extension (the browser's PDF viewer on every PDF
+				// tab) makes Chrome refuse the call for all of them.
+				if (!isRestrictedScriptingError(error)) throw error;
+				refused = true;
+			}
+			if (busy && Date.now() >= lookAt) {
+				// A frame with no page in it answers this at once, and a busy one when it is
+				// free. Asked again, because a page that goes away meanwhile never answers.
+				lookAt = Date.now() + 500;
+				chrome.scripting.executeScript({ target: { tabId, allFrames: true }, injectImmediately: true, func: () => {} }).catch(() => {}).then(() => {
+					busy = false;
+					answeredAt = Date.now();
+					silentFrames.delete(busyKey);
+				});
+			}
+			const listed = await getInjectableFrameIds(tabId);
+			const loading = waitMs === FRAME_WAIT_MS && (await chrome.tabs.get(tabId)).status === "loading";
+			if (!refused && Date.now() - answeredAt < FRAME_QUIET_MS) continue;
+			const silent = (listed.length ? listed : [0]).filter((frameId) => !answered.has(frameId) && !settled.has(frameId));
+			if (!refused && loading) silent.push(-tabId);
+			if (busy) silent.push(busyKey);
+			for (const frameId of silent) {
+				const isNew = !silentFrames.has(frameId);
+				if (isNew && frameId) silentFrames.set(frameId, startedAt);
+				if (!(frameId >= 0) || asked.has(frameId) || !(isNew || refused)) continue;
+				asked.add(frameId);
+				// A frame that shows an error page is listed, and never answers.
+				ask({ frameIds: [frameId] }).catch(() => []).then((frameIds) => {
+					frameIds.forEach(answer);
+					if (!frameIds.length) silentFrames.delete(frameId);
+					settled.add(frameId);
+				});
+			}
+			// The work in many frames takes seconds too, and a command has 15 of them.
+			const enoughMs = waitMs === FRAME_WAIT_MS ? Math.max(waitMs / 2, waitMs - 10 * listed.length) : waitMs;
+			if (silent.every((frameId) => Date.now() - (silentFrames.get(frameId) ?? startedAt) >= enoughMs)) {
+				framesLeftOut.set(tabId, silent.filter((frameId) => frameId !== -tabId));
+				return [...answered];
 			}
 		}
-		return results;
+	} finally {
+		frameQuestions.delete(token);
+		all.catch(() => {});
 	}
 }
 
-async function executeScriptInAllFrames(tabId, func, args = []) {
-	return await executeScriptInFramesWithFallback(tabId, "ISOLATED", func, args);
+// For a read that a frame was left out of: the model is told that text may be missing.
+function leftOutNote(tabId) {
+	return framesLeftOut.get(tabId)?.length ? { unfinished: true } : {};
+}
+
+async function runInFrames(tabId, frameIds, injection, timing) {
+	timing ??= await injectionTiming(tabId);
+	const run = (ids) => chrome.scripting.executeScript({ ...timing, target: { tabId, ...(ids === "all" ? { allFrames: true } : { frameIds: ids }) }, ...injection });
+	if (!frameIds.length) return [];
+	try {
+		return await run(frameIds);
+	} catch (error) {
+		// One of them has gone, or moved to where Onhand may not run, since it
+		// answered: then none has run it.
+		if (frameIds.length === 1 || !(isRestrictedScriptingError(error) || /No frame with id|Invalid frame ID/i.test(error?.message || ""))) throw error;
+		return (await Promise.all(frameIds.map((frameId) => run([frameId]).catch(() => [])))).flat();
+	}
+}
+
+async function executeScriptInFramesWithFallback(tabId, world, func, args, frameIds, timing) {
+	return await runInFrames(tabId, frameIds || (await answeringFrameIds(tabId)), { world, func, args }, timing);
+}
+
+async function executeScriptInAllFrames(tabId, func, args = [], frameIds, timing) {
+	return await executeScriptInFramesWithFallback(tabId, "ISOLATED", func, args, frameIds, timing);
 }
 
 async function executeScriptInAllFramesMainWorld(tabId, func, args = []) {
@@ -12728,7 +12832,7 @@ async function checkStillShownInFrames(tabId, items, toolkitOptions) {
 	const answered = Number(merged?.frameCount) || 0;
 	return {
 		items: Array.isArray(merged?.items) ? merged.items : [],
-		complete: webFrames > 0 && answered >= webFrames && !(Number(merged?.failedFrames) > 0),
+		complete: webFrames > 0 && answered >= webFrames && !(Number(merged?.failedFrames) > 0) && !framesLeftOut.has(tabId),
 	};
 }
 
@@ -12779,31 +12883,29 @@ function pickBestPageToolkitFramePayload(payloads, methodName, args = []) {
 // frame's isolated world. Frames whose CSP bans unsafe-eval (Claude artifact
 // frames, sandboxed embeds) reject the string-eval injection path, but
 // chrome.scripting `files` injection is not subject to page CSP.
-async function ensurePageToolkitFactoryFileInFrames(tabId) {
-	const timing = await injectionTiming(tabId);
-	try {
-		await chrome.scripting.executeScript({ ...timing, target: { tabId, allFrames: true }, files: ["page-toolkit-content.js"] });
-	} catch (error) {
-		if (!isRestrictedScriptingError(error)) throw error;
-		const frameIds = await getInjectableFrameIds(tabId);
-		for (const frameId of frameIds.length ? frameIds : [0]) {
-			try {
-				await chrome.scripting.executeScript({ ...timing, target: { tabId, frameIds: [frameId] }, files: ["page-toolkit-content.js"] });
-			} catch (frameError) {
-				if (!isRestrictedScriptingError(frameError)) throw frameError;
-			}
-		}
-	}
+async function ensurePageToolkitFactoryFileInFrames(tabId, frameIds, timing) {
+	await runInFrames(tabId, frameIds, { files: ["page-toolkit-content.js"] }, timing);
 }
 
-async function executePageToolkitMethodViaScriptingFrames(tabId, methodName, args = [], toolkitOptions = {}) {
+async function executePageToolkitMethodViaScriptingFrames(tabId, methodName, args = [], toolkitOptions = {}, onlyFrameIds = null) {
+	// From here on a frame may hold a mark, placed here or by the debugger after
+	// this. The page keeps that for the state: the browser may stop the background.
+	if (methodName === "highlightText") await executeScriptInTab(tabId, () => void (window.__onhandMarkInFrame = true)).catch(() => {});
 	const frameInfos = await getAllFramesForTab(tabId).catch(() => []);
 	const frameUrlById = new Map(frameInfos.map((frame) => [frame.frameId, frame.url || ""]));
 	// Dominance must be part of frame SELECTION for visible text: filtering
 	// only the picked payload afterwards would discard a dominant body frame
 	// whenever a non-dominant embed happens to have longer text.
 	const visibleTextFrameAreas = methodName === "getVisibleText" ? await getFrameViewportAreasForTab(tabId) : null;
-	await ensurePageToolkitFactoryFileInFrames(tabId).catch(() => {});
+	const { timing } = ["captureState", "clearAnnotations"].includes(methodName) ? MARKS_FRAMES : {};
+	const frameIds = onlyFrameIds || (await answeringFrameIds(tabId, { timing, waitMs: timing || methodName === "checkStillShown" ? MARKS_FRAME_WAIT_MS : FRAME_WAIT_MS }));
+	if (methodName === "clearAnnotations" && !onlyFrameIds) {
+		// A frame that is still busy loses its marks as soon as it is free.
+		for (const frameId of (framesLeftOut.get(tabId) || []).filter((frameId) => frameId >= 0)) {
+			executePageToolkitMethodViaScriptingFrames(tabId, methodName, args, toolkitOptions, [frameId]).catch(() => {});
+		}
+	}
+	if (frameIds !== "all") await ensurePageToolkitFactoryFileInFrames(tabId, frameIds, timing).catch(() => {});
 	const results = await executeScriptInAllFrames(
 		tabId,
 		async (toolkitSource, targetMethodName, targetArgs, targetToolkitOptions) => {
@@ -12829,6 +12931,8 @@ async function executePageToolkitMethodViaScriptingFrames(tabId, methodName, arg
 			}
 		},
 		[createPageToolkit.toString(), methodName, args, toolkitOptions],
+		frameIds,
+		timing,
 	);
 	const payloads = (Array.isArray(results) ? results : [])
 		.map((entry) => {
@@ -12846,6 +12950,9 @@ async function executePageToolkitMethodViaScriptingFrames(tabId, methodName, arg
 			(payload) =>
 				!visibleTextFrameAreas || payload.frameId === 0 || frameAreaIsDominant(visibleTextFrameAreas, payload.frameId),
 		);
+	// A busy frame that is not listed has no id to send Clear's order to, so it goes to
+	// all. The others run it now, before a later command can place a mark in them.
+	if (methodName === "clearAnnotations" && !onlyFrameIds && framesLeftOut.get(tabId)?.includes(`busy ${tabId}`)) executePageToolkitMethodViaScriptingFrames(tabId, methodName, args, toolkitOptions, "all").catch(() => {});
 	if (methodName === "clearAnnotations") return aggregateClearAnnotationFrameValues(payloads.filter((payload) => payload.ok));
 	if (methodName === "checkStillShown") return mergeStillShownFrameValues(payloads.filter((payload) => payload.ok), payloads.filter((payload) => !payload.ok).length);
 	const bestPayload = pickBestPageToolkitFramePayload(payloads, methodName, args);
@@ -12898,15 +13005,18 @@ async function executePageToolkitMethodViaGenericWebFrame(tabId, methodName, arg
 // mean none, since a frame that could not be asked may still hold marks.
 async function lookForMarksInTabFrames(tabId) {
 	const webFrames = (await getAllFramesForTab(tabId)).filter((frame) => frameOrContextLooksLikeGenericWebFrame(frame, null));
+	// A silent frame need not be waited for on a page where Onhand has not tried to
+	// mark a passage in a frame: most silent frames are adverts.
+	const none = await executeScriptInTab(tabId, () => !window.__onhandMarkInFrame).catch(() => false);
 	const results = await executeScriptInAllFrames(tabId, () => ({
 		marks: document.querySelectorAll("[data-onhand-highlight-kind]").length + Number(window.__onhandPdfAnnotationRegistry?.size || 0),
-	}));
+	}), [], await answeringFrameIds(tabId, { ...MARKS_FRAMES, waitMs: none ? 500 : 5000 }), MARKS_FRAMES.timing);
 	const marksByFrame = new Map(
 		results.filter((entry) => typeof entry?.result?.marks === "number").map((entry) => [entry.frameId, entry.result.marks]),
 	);
 	return {
 		found: [...marksByFrame.values()].some((marks) => marks > 0),
-		complete: webFrames.length > 0 && webFrames.every((frame) => marksByFrame.has(frame.frameId)),
+		complete: framesLeftOut.get(tabId)?.length ? none : webFrames.length > 0 && webFrames.every((frame) => marksByFrame.has(frame.frameId)),
 	};
 }
 
@@ -13122,7 +13232,7 @@ async function runPageToolkitMethod(tabId, methodName, ...args) {
 			try {
 				const framePayload = await withOperationTimeout(
 					executePageToolkitMethodViaScriptingFrames(tabId, methodName, args, toolkitOptions),
-					pageToolkitTimeoutMs,
+					pageToolkitFrameTimeoutMs,
 					`Page toolkit frame clear timed out: ${methodName}`,
 				);
 				const frameCount = Number(framePayload?.pageToolkitFrameFallback?.frameCount || 0);
@@ -13211,18 +13321,21 @@ async function runPageToolkitMethod(tabId, methodName, ...args) {
 			// pages with no marks at all. Building the toolkit in every frame,
 			// and then attaching the debugger to do it again, is only worth it
 			// when a frame has marks or could not say.
+			let marks = null;
 			try {
-				const marks = await withOperationTimeout(
+				marks = await withOperationTimeout(
 					lookForMarksInTabFrames(tabId),
 					pageToolkitFrameTimeoutMs,
 					"Looking for marks in the page's frames timed out",
 				);
 				if (marks.complete && !marks.found) return payload;
 			} catch {}
+			const framesFrom = Date.now();
 			try {
 				const framePayload = await withOperationTimeout(
 					executePageToolkitMethodViaScriptingFrames(tabId, methodName, args, toolkitOptions),
-					pageToolkitTimeoutMs,
+					// Several hundred frames need the longer time, once there are marks to count.
+					marks?.found ? pageToolkitFrameTimeoutMs : pageToolkitTimeoutMs,
 					`Page toolkit frame capture timed out: ${methodName}`,
 				);
 				if (Number(framePayload?.annotationCount || 0) > Number(payload?.annotationCount || 0)) return framePayload;
@@ -13230,7 +13343,8 @@ async function runPageToolkitMethod(tabId, methodName, ...args) {
 			try {
 				const debuggerFramePayload = await withOperationTimeout(
 					executePageToolkitMethodViaGenericWebFrames(tabId, methodName, args, toolkitOptions),
-					pageToolkitFrameTimeoutMs,
+					// What the step before took beyond its short time is taken off this one.
+					Math.min(pageToolkitFrameTimeoutMs, pageToolkitTimeoutMs + pageToolkitFrameTimeoutMs - (Date.now() - framesFrom)),
 					`Page toolkit debugger-frame capture timed out: ${methodName}`,
 				);
 				if (Number(debuggerFramePayload?.annotationCount || 0) > Number(payload?.annotationCount || 0)) return debuggerFramePayload;
@@ -17830,7 +17944,7 @@ async function handleCommandInner(name, args = {}) {
 				}
 				const searchResults = await searchResultLinksForTab(tab);
 				const collapsedLinks = args.startBlock ? null : await collapsedSectionLinksForTab(tab);
-				const found = { ...(searchResults ? { searchResults } : {}), ...(collapsedLinks ? { collapsedLinks } : {}) };
+				const found = { ...leftOutNote(tab.id), ...(searchResults ? { searchResults } : {}), ...(collapsedLinks ? { collapsedLinks } : {}) };
 				return {
 					tab: simplifyTab(tab),
 					content: content && typeof content === "object" ? { ...content, ...found } : content,
@@ -17901,6 +18015,9 @@ async function handleCommandInner(name, args = {}) {
 				const annotation = await place().catch(async (error) => {
 					if (!/No visible text matched/i.test(String(error?.message || error)) || !(await waitForRestOfPage(tab.id, args.exactOnly))) throw error;
 					return await place();
+				}).catch((error) => {
+					if (error instanceof Error && leftOutNote(tab.id).unfinished && /^No visible text matched/.test(error.message)) error.message += "\nA part of this page did not answer in time, so the text may be in it.";
+					throw error;
 				});
 				return {
 					tab: simplifyTab(tab),
@@ -18036,7 +18153,7 @@ async function handleCommandInner(name, args = {}) {
 				});
 				const searchResults = await searchResultLinksForTab(tab);
 				const collapsedLinks = await collapsedSectionLinksForTab(tab);
-				const found = { ...(searchResults ? { searchResults } : {}), ...(collapsedLinks ? { collapsedLinks } : {}) };
+				const found = { ...leftOutNote(tab.id), ...(searchResults ? { searchResults } : {}), ...(collapsedLinks ? { collapsedLinks } : {}) };
 				return {
 					tab: simplifyTab(tab),
 					visible: visible && typeof visible === "object" ? { ...visible, ...found } : visible,
@@ -18800,6 +18917,7 @@ const reportedMessageErrors = new WeakSet();
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 	if (message?.target === "offscreen" || message?.target === "sidebar") return false;
+	if (message?.type === "frame:answers") return void noteFrameAnswer(message, _sender);
 	(async () => {
 		// Uncaught errors from Onhand's own pages (page-error-reporter.js). The
 		// runtime sends them to Sentry only when diagnostics are on.
