@@ -1297,8 +1297,8 @@ async function assertGenericScrollSettlesWithPausedFrames() {
 	const runtimeSource = await readFile(new URL("../packages/browser-extension/src/browser-runtime.ts", import.meta.url), "utf8");
 	const { code: runtimeCode } = await transform(runtimeSource, { loader: "ts", target: "es2022" });
 	const roots = 'const collectRestoreScrollRoots = () => [{ type: "window", maxX: 100, maxY: 2000, scrollHeight: 2600, clientHeight: 600 }];';
-	const expression = new Function("replayScrollRootsScript", `${declaration("replayScrollPositionExpression", runtimeCode)}\nreturn replayScrollPositionExpression;`)(() => roots)(25, 1200);
-	const window = { scrollX: 0, scrollY: 0, innerHeight: 600, scrollTo(x, y) { this.scrollX = x; this.scrollY = y; } };
+	const expression = new Function("replayScrollRootsScript", `${declaration("replayScrollToScript", runtimeCode)}\n${declaration("replayScrollPositionExpression", runtimeCode)}\nreturn replayScrollPositionExpression;`)(() => roots)(25, 1200);
+	const window = { scrollX: 0, scrollY: 0, innerHeight: 600, scrollTo({ left, top, behavior }) { if (behavior === "instant") Object.assign(this, { scrollX: left, scrollY: top }); } };
 	let timeout;
 	try {
 		const result = await Promise.race([

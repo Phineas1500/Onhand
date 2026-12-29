@@ -91434,7 +91434,12 @@ function coalesceRestoredPagesByTab(pages) {
     existing.restoredAnnotations = Number(existing.restoredAnnotations || 0) + Number(page.restoredAnnotations || 0);
     existing.recoveredAnnotations = Number(existing.recoveredAnnotations || 0) + Number(page.recoveredAnnotations || 0);
     existing.restoredNotes = Number(existing.restoredNotes || 0) + Number(page.restoredNotes || 0);
-    existing.failures = [...existing.failures || [], ...page.failures || []];
+    const known = [...existing.failures];
+    for (const failure of page.failures || []) {
+      const at = known.indexOf(failure);
+      if (at === -1) existing.failures.push(failure);
+      else known.splice(at, 1);
+    }
     existing.failedCount = existing.failures.length;
     if (!existing.artifactId && page.artifactId) existing.artifactId = page.artifactId;
     if (!existing.title && page.title) existing.title = page.title;
@@ -103892,25 +103897,29 @@ ${notice}` : text;
 			};
 		`;
   }
-  function replayScrollPositionExpression(scrollX, scrollY, scrollContainer) {
-    const x = Number.isFinite(Number(scrollContainer?.scrollLeft)) ? Math.max(0, Math.floor(Number(scrollContainer.scrollLeft))) : Number.isFinite(Number(scrollX)) ? Math.max(0, Math.floor(Number(scrollX))) : 0;
-    const y = Number.isFinite(Number(scrollContainer?.scrollTop)) ? Math.max(0, Math.floor(Number(scrollContainer.scrollTop))) : Number.isFinite(Number(scrollY)) ? Math.max(0, Math.floor(Number(scrollY))) : 0;
-    return `(() => new Promise((resolve) => {
+  function replayScrollToScript(x, y) {
+    return `
 			const targetX = ${x};
 			const targetY = ${y};
 			${replayScrollRootsScript()}
 			const roots = collectRestoreScrollRoots();
-			window.scrollTo(targetX, targetY);
+			// At once, also on a page whose style makes scrolling smooth: it would
+			// still be on its way when it is looked at.
+			const put = (target, left, top) => {
+				try { target.scrollTo({ left, top, behavior: "instant" }); } catch { target.scrollLeft = left; target.scrollTop = top; }
+			};
+			put(window, targetX, targetY);
 			for (const root of roots) {
-				try {
-					if (root.type === "window") {
-						window.scrollTo(Math.min(root.maxX || targetX, targetX), Math.min(root.maxY || targetY, targetY));
-					} else if (root.element) {
-						root.element.scrollLeft = Math.min(root.maxX || targetX, targetX);
-						root.element.scrollTop = Math.min(root.maxY || targetY, targetY);
-					}
-				} catch {}
+				const target = root.type === "window" ? window : root.element;
+				if (target) put(target, Math.min(root.maxX || targetX, targetX), Math.min(root.maxY || targetY, targetY));
 			}
+		`;
+  }
+  function replayScrollPositionExpression(scrollX, scrollY, scrollContainer) {
+    const x = Number.isFinite(Number(scrollContainer?.scrollLeft)) ? Math.max(0, Math.floor(Number(scrollContainer.scrollLeft))) : Number.isFinite(Number(scrollX)) ? Math.max(0, Math.floor(Number(scrollX))) : 0;
+    const y = Number.isFinite(Number(scrollContainer?.scrollTop)) ? Math.max(0, Math.floor(Number(scrollContainer.scrollTop))) : Number.isFinite(Number(scrollY)) ? Math.max(0, Math.floor(Number(scrollY))) : 0;
+    return `(() => new Promise((resolve) => {
+			${replayScrollToScript(x, y)}
 			let settled = false;
 			let fallbackTimer;
 			const finish = () => {
@@ -103987,6 +103996,51 @@ ${notice}` : text;
       windowHeight: Number(result.windowHeight || result.innerHeight || 0),
       maxY: Number(result.maxY || 0)
     };
+  }
+  async function readPageText(tabId, { at = null, waitMs = 0, onceDrawn = false } = {}) {
+    try {
+      const response = await host.runCommand("run_js", {
+        tabId,
+        expression: `(() => new Promise((resolve) => {
+					const restoreProbe = "page-text";
+					const read = () => {
+						const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+						let hash = 0;
+						let letters = 0;
+						while (walker.nextNode()) {
+							const { data, parentElement } = walker.currentNode;
+							if (!data.trim() || !parentElement || parentElement.closest("script, style, noscript, template, [data-onhand-note-kind], [data-onhand-note-part]")) continue;
+							const text = data.length < 20 ? data.replace(/\\d+/g, "") : data;
+							for (let index = 0; index < text.length; index += 1) {
+								const code = text.charCodeAt(index);
+								if (code <= 32 || code === 160) continue;
+								hash = (Math.imul(hash, 31) + code) | 0;
+								letters += 1;
+							}
+						}
+						const frames = (performance.getEntriesByType?.("resource") || []).filter((entry) => entry.initiatorType === "iframe").length;
+						return { print: [letters, hash, frames].join(":"), letters, framed: Boolean(document.querySelector("iframe, frame")) };
+					};
+					${at ? replayScrollToScript(Math.max(0, Math.floor(at.x)), Math.max(0, Math.floor(at.y))) : ""}
+					const startedAt = performance.now();
+					let last = null;
+					let drawnMs = 0;
+					const look = () => {
+						const now = read();
+						const passed = performance.now() - startedAt;
+						if (last && now.print !== last.print) drawnMs = passed;
+						last = now;
+						if (passed >= ${waitMs}${onceDrawn ? " || (drawnMs && passed - drawnMs >= 100)" : ""}) resolve({ ...now, asleep: document.hidden, ageMs: performance.now(), drawnMs });
+						else setTimeout(look, Math.min(60, ${waitMs} - passed));
+					};
+					look();
+				}))()`
+      });
+      const result = response?.result;
+      return typeof result?.print === "string" ? { print: result.print, letters: Number(result.letters) || 0, framed: result.framed === true, asleep: result.asleep === true, ageMs: Number(result.ageMs) || 0, drawnMs: Number(result.drawnMs) || 0 } : null;
+    } catch {
+      return null;
+    }
   }
   async function readScrollPlaces(tabId) {
     try {
@@ -104068,10 +104122,24 @@ ${notice}` : text;
     }
     return unique;
   }
+  const newSessionRestore = (oneSource = false) => ({ readerSince: Date.now(), pages: /* @__PURE__ */ new Map(), oneSource });
+  function restoredPageOf(restore, tabId) {
+    const page = restore.pages.get(tabId) || { since: restore.oneSource ? Infinity : Date.now(), scrolledFor: /* @__PURE__ */ new Map(), missedIn: /* @__PURE__ */ new Map() };
+    restore.pages.set(tabId, page);
+    return page;
+  }
   const RESTORE_PAGE_TEXT_CHARS = 2e3;
+  const RESTORE_BARE_PAGE_CHARS = 200;
+  const RESTORE_PAGE_AGE_MS = 3e3;
+  const RESTORE_PAGE_STANDS_MS = 500;
+  const RESTORE_PAGE_OLD_MS = 5e3;
+  const RESTORE_PLACE_MS = 80;
+  const RESTORE_PAGE_END_MS = 1e3;
+  const RESTORE_PLACE_DRAW_MS = 1500;
   const RESTORE_EVERY_ROUTE_MS = 6e3;
   async function tryReplayHighlightCandidates(tabId, candidates, options = {}) {
     let lastError = null;
+    const hidden = [];
     for (const candidate of candidates) {
       if (replayScanDeadlinePassed(options)) break;
       try {
@@ -104091,11 +104159,12 @@ ${notice}` : text;
         return { result, lastError: null };
       } catch (error2) {
         lastError = error2;
+        if (/on the page but hidden/.test(String(error2?.message || error2))) hidden.push(candidate);
       }
     }
-    return { result: null, lastError };
+    return { result: null, lastError, hidden };
   }
-  function visibleReplayTextCandidatesExpression(text) {
+  function visibleReplayTextCandidatesExpression(text, wholePage = false) {
     const query = JSON.stringify(compactActionText(text));
     return `(() => {
 			const restoreProbe = "visible-replay-text-candidates";
@@ -104140,7 +104209,7 @@ ${notice}` : text;
 				if (!(element instanceof Element)) return false;
 				if (element.closest(excludedSelector)) return false;
 				const rect = element.getBoundingClientRect();
-				if (rect.width <= 0 || rect.height <= 0 || rect.bottom <= 0 || rect.top >= window.innerHeight) return false;
+				if (rect.width <= 0 || rect.height <= 0${wholePage ? "" : " || rect.bottom <= 0 || rect.top >= window.innerHeight"}) return false;
 				const style = getComputedStyle(element);
 				if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) return false;
 				return true;
@@ -104167,7 +104236,7 @@ ${notice}` : text;
 			};
 			const candidates = [];
 			const seen = new Set();
-			const addCandidate = (value, source) => {
+			const addCandidate = (value, source${wholePage ? ", near" : ""}) => {
 				let normalized = normalize(value);
 				if (normalized.length < 12) return;
 				const score = scoreText(normalized);
@@ -104188,17 +104257,18 @@ ${notice}` : text;
 				const key = normalized.toLowerCase();
 				if (seen.has(key)) return;
 				seen.add(key);
-				candidates.push({ text: normalized, score, source });
+				candidates.push({ text: normalized, score, source${wholePage ? ", near" : ""} });
 			};
+			${wholePage ? "const inWindow = (element) => { const rect = element.getBoundingClientRect(); return rect.bottom > 0 && rect.top < window.innerHeight; };" : ""}
 			const stack = [document.body];
 			let visited = 0;
-			while (stack.length && visited < 16000) {
+			while (stack.length && visited < ${wholePage ? 12e4 : 16e3}) {
 				const node = stack.pop();
 				visited += 1;
 				if (!node) continue;
 				if (node.nodeType === 3) {
 					const parent = node.parentElement;
-					if (isVisible(parent)) addCandidate(node.nodeValue, "text-node");
+					if (${wholePage ? "scoreText(node.nodeValue) > 0 && " : ""}isVisible(parent)) addCandidate(node.nodeValue, "text-node"${wholePage ? ", inWindow(parent)" : ""});
 					continue;
 				}
 				if (node.nodeType !== 1) continue;
@@ -104206,12 +104276,13 @@ ${notice}` : text;
 				const children = node.childNodes ? Array.from(node.childNodes) : [];
 				for (let index = children.length - 1; index >= 0; index -= 1) stack.push(children[index]);
 			}
-			for (const element of Array.from(document.querySelectorAll("p, li, blockquote, pre, code, figcaption, td, th, span")).slice(0, 3000)) {
+			for (const element of Array.from(document.querySelectorAll("p, li, blockquote, pre, code, figcaption, td, th, span"))${wholePage ? "" : ".slice(0, 3000)"}) {
+				${wholePage ? "if (element.textContent.length > 20000 || scoreText(element.textContent) <= 0) continue;" : ""}
 				if (!isVisible(element)) continue;
-				addCandidate(element.innerText || element.textContent || "", "element");
+				addCandidate(element.innerText || element.textContent || "", "element"${wholePage ? ", inWindow(element)" : ""});
 			}
-			candidates.sort((left, right) => right.score - left.score || left.text.length - right.text.length);
-			return { candidates: candidates.slice(0, 8).map((candidate) => candidate.text) };
+			candidates.sort((left, right) => right.score - left.score || ${wholePage ? "right.near - left.near || " : ""}left.text.length - right.text.length);
+			return { candidates: candidates.slice(0, ${wholePage ? 24 : 8}).map((candidate) => candidate.text) };
 		})()`;
   }
   async function tryVisibleReplayTextCandidates(tabId, text, options = {}) {
@@ -104220,7 +104291,7 @@ ${notice}` : text;
     try {
       response = await host.runCommand("run_js", {
         tabId,
-        expression: visibleReplayTextCandidatesExpression(text)
+        expression: visibleReplayTextCandidatesExpression(text, options.wholePage === true)
       });
     } catch (error2) {
       return { result: null, lastError: error2 };
@@ -104232,7 +104303,7 @@ ${notice}` : text;
     }
     const usable = candidates.filter((candidate) => options.anyLikeness || readsLikeSavedPassage(text, candidate) && (options.pdfAnchor || keepsNumbersOf(text, candidate)));
     if (!usable.length) return { result: null, lastError: null };
-    return await tryReplayHighlightCandidates(tabId, usable, options);
+    return await tryReplayHighlightCandidates(tabId, usable.slice(0, 8), options);
   }
   function replaySourcePresenceExpression(text) {
     const query = JSON.stringify(stripReplayCitationMarkers(compactActionText(text)));
@@ -104346,6 +104417,136 @@ ${notice}` : text;
     if (places && !(options.readerSince && await readerUsedPage(tabId, options.readerSince))) await restoreScrollPlaces(tabId, places);
     return { result: null, lastError };
   }
+  async function wordingsOnPage(tabId, wordings, doubtful) {
+    if (!wordings.length) return [];
+    try {
+      const answer = await withToolCommandTimeout(
+        "check_still_shown",
+        EARLIER_PAGE_CHECK_TIMEOUT_MS,
+        () => host.runCommand("check_still_shown", { tabId, items: wordings.map((wording, index) => ({ key: String(index), pieces: [wording], frame: true })) })
+      );
+      if (answer?.known !== true || !Array.isArray(answer.items) || answer.items.length < wordings.length) return null;
+      return wordings.filter((_wording, index) => {
+        const item = answer.items.find((entry) => entry?.key === String(index));
+        return !item || !Number(item.pieces) || Number(item.found) > 0 || item.unsure === true && doubtful;
+      });
+    } catch {
+      return null;
+    }
+  }
+  async function findOnPageThatTells(tabId, text, candidates, options) {
+    const page = options.page;
+    const first = await readPageText(tabId);
+    if (!first) return null;
+    const missed = page.missedIn.get(text);
+    if (missed?.print === first.print) return { result: null, lastError: missed.error };
+    let now = first;
+    let lastError = null;
+    let hidden = "";
+    const attempt = async (tries) => {
+      const tried = await tries;
+      lastError = tried.lastError || lastError;
+      hidden = tried.hidden?.[0] || hidden;
+      return tried.result;
+    };
+    const readsLikeIt = () => attempt(tryVisibleReplayTextCandidates(tabId, text, { ...options, wholePage: true }));
+    const search = async () => await attempt(tryReplayHighlightCandidates(tabId, await wordingsOnPage(tabId, candidates, false) || [], options)) || await readsLikeIt();
+    const whole = [];
+    addReplayExactCandidate(whole, compactActionText(text));
+    let result = await attempt(tryReplayHighlightCandidates(tabId, whole, options));
+    if (result) return { result, lastError: null };
+    const parts = candidates.filter((candidate) => !whole.includes(candidate));
+    const held = await wordingsOnPage(tabId, parts, true);
+    if (!held) return null;
+    result = await attempt(tryReplayHighlightCandidates(tabId, parts.filter((part) => held.includes(part) || FORMULA_NOISE_PATTERN.test(part)), options));
+    if (result) return { result, lastError: null };
+    await options.beforeLook?.();
+    result = await readsLikeIt();
+    let places = null;
+    let scrollHeight = 0;
+    let asleep = first.asleep;
+    let readerHere = false;
+    let start = null;
+    const lookAt = async (x, y, waitMs, drawMs, known = false) => {
+      readerHere ||= Boolean(options.readerSince) && await readerUsedPage(tabId, options.readerSince);
+      if (!readerHere) page.scrolled = true;
+      const next = await readPageText(tabId, { at: readerHere ? null : { x, y }, waitMs });
+      asleep = next?.asleep === true;
+      if (hidden) result = (await tryReplayHighlightCandidates(tabId, [hidden], options)).result;
+      if (result || !next || next.print === now.print) return null;
+      now = next;
+      if (!known || drawMs <= waitMs) result = await search();
+      if (result || drawMs <= waitMs) return next.drawnMs;
+      const later = await readPageText(tabId, { waitMs: drawMs - waitMs, onceDrawn: known });
+      if (!later || later.print === now.print && !known) return next.drawnMs;
+      now = later;
+      result = await search();
+      return waitMs + later.drawnMs;
+    };
+    const goThrough = async () => {
+      if (asleep) return;
+      let metrics;
+      try {
+        metrics = await readReplayScrollMetrics(tabId);
+      } catch (error2) {
+        lastError = error2;
+        return;
+      }
+      const heightThen = page.scrolledFor.get(text);
+      if (heightThen !== void 0 && Math.abs(metrics.scrollHeight - heightThen) < metrics.windowHeight) return;
+      const [here, ...positions] = replayScrollScanPositions(metrics);
+      if (!positions.length || page.stillText === now.print && !hidden) return;
+      if (options.keepPlace) places ||= await readScrollPlaces(tabId);
+      start = { x: metrics.scrollX, y: here, print: now.print };
+      let drawnMs = null;
+      for (const y of positions) {
+        drawnMs = await lookAt(metrics.scrollX, y, y >= metrics.maxY ? RESTORE_PAGE_END_MS : RESTORE_PLACE_MS, RESTORE_PLACE_DRAW_MS);
+        if (result || asleep) return;
+        if (drawnMs !== null) break;
+      }
+      if (drawnMs === null) {
+        if (!readerHere) page.stillText = now.print;
+      } else {
+        for (const y of [here, ...positions]) {
+          await lookAt(metrics.scrollX, y, RESTORE_PLACE_MS, Math.min(RESTORE_PLACE_DRAW_MS, drawnMs * 1.5), true);
+          if (result || asleep) return;
+        }
+      }
+      scrollHeight = metrics.scrollHeight;
+    };
+    const textComes = async () => {
+      const before = start?.print || now.print;
+      if (first.ageMs >= RESTORE_PAGE_OLD_MS || page.settledText === before) return false;
+      let at = readerHere ? null : start;
+      let stoodSince = Date.now();
+      while (!result) {
+        const next = await readPageText(tabId, { at, waitMs: 200 });
+        if (!next) break;
+        at = null;
+        if (next.print !== now.print) stoodSince = Date.now();
+        if (next.print !== now.print || next.framed) {
+          now = next;
+          result = await search();
+        }
+        if (result) break;
+        if (next.ageMs >= RESTORE_PAGE_AGE_MS && Date.now() - stoodSince >= RESTORE_PAGE_STANDS_MS) break;
+        if (next.ageMs >= RESTORE_PAGE_OLD_MS) return false;
+      }
+      if (!result) page.settledText = now.print;
+      return !result && now.print !== before;
+    };
+    if (!result && now.letters < RESTORE_BARE_PAGE_CHARS) await textComes();
+    if (!result) await goThrough();
+    if (!result && await textComes()) await goThrough();
+    if (!result && now.framed) result = await search();
+    if (!result) {
+      if (scrollHeight) page.scrolledFor.set(text, scrollHeight);
+      page.missedIn.set(text, { print: first.print, error: lastError });
+    }
+    const putBack = result ? !options.stayWhereFound && result.annotation?.pageMoved === false : !(options.readerSince && await readerUsedPage(tabId, options.readerSince));
+    if (places && putBack) await restoreScrollPlaces(tabId, places);
+    return { result, lastError };
+  }
   async function highlightTextWithReplayCandidates(tabId, text, options = {}) {
     let lastError = null;
     if (options.pdfAnchor) {
@@ -104371,6 +104572,9 @@ ${notice}` : text;
       if (options.keepNumbers && !keepsNumbersOf(text, candidate)) continue;
       if (!candidates.includes(candidate)) candidates.push(candidate);
     }
+    const told = options.scanPage && options.page ? await findOnPageThatTells(tabId, text, candidates, options) : null;
+    if (told?.result) return told.result;
+    if (told) throw await replayMissingSourceError(tabId, text) || told.lastError || new Error(`No visible text matched: ${text}`);
     if (!options.skipInitialAttempt) {
       const initialAttempt = await tryReplayHighlightCandidates(tabId, candidates, options);
       if (initialAttempt.result) return initialAttempt.result;
@@ -104392,8 +104596,7 @@ ${notice}` : text;
     throw lastError || new Error(`No visible text matched: ${text}`);
   }
   function savedPassageMarker(tabId, annotations, restore, keepPlace = false) {
-    const page = restore && (restore.pages.get(tabId) || { since: Date.now(), scrolledFor: /* @__PURE__ */ new Map() });
-    if (page) restore.pages.set(tabId, page);
+    const page = restore && restoredPageOf(restore, tabId);
     const early = /* @__PURE__ */ new Map();
     const used = /* @__PURE__ */ new Set();
     let looked = false;
@@ -105676,7 +105879,7 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
         const replayableAnnotations = buildReplayAnnotationsFromPageActions(pageActions);
         const restored = [];
         const artifactIdsToRestore = await latestArtifactIdsByTarget(artifactIds);
-        const restore = { readerSince: Date.now(), pages: /* @__PURE__ */ new Map() };
+        const restore = newSessionRestore();
         for (const artifactId of artifactIdsToRestore) {
           try {
             const result = await restoreArtifact({ artifactId, openIfNeeded: true, clearExisting: true, restore });
@@ -106256,7 +106459,7 @@ Mark and answer from this text. Call browser_extract_content again only to conti
         }
       }
       if (action.artifactId && !liveAnnotationFound) {
-        await restoreArtifact({ artifactId: action.artifactId, tabId, openIfNeeded: true, clearExisting: false });
+        await restoreArtifact({ artifactId: action.artifactId, tabId, openIfNeeded: true, clearExisting: false, restore: newSessionRestore(true) });
       }
       if (actionPdfAnchor && typeof tabId === "number" && !liveAnnotationFound) {
         const matchedText = activationSourceText(action, allActions) || actionPdfAnchor.matchedText || actionPdfAnchor.textQuote?.exact || "";
@@ -106437,12 +106640,15 @@ Mark and answer from this text. Call browser_extract_content again only to conti
           note("existing", error2);
         }
       }
+      const restore = typeof tabId === "number" && !recoveredPdfAnchor && !isOnhandPdfViewerUrl(tab?.url) ? newSessionRestore(true) : void 0;
+      const places = restore ? await readScrollPlaces(tabId) : null;
       if (matchedText && typeof tabId === "number") {
         try {
           const highlighted = await highlightTextWithReplayCandidates(tabId, matchedText, {
             scrollIntoView: true,
             scanPage: true,
-            ...recoveredPdfAnchor ? { pdfAnchor: recoveredPdfAnchor } : {}
+            ...recoveredPdfAnchor ? { pdfAnchor: recoveredPdfAnchor } : {},
+            ...restore ? { page: restoredPageOf(restore, tabId), readerSince: restore.readerSince, stayWhereFound: true } : {}
           });
           if (highlighted?.annotation) return { ok: true, mode: "text", annotation: highlighted.annotation };
         } catch (error2) {
@@ -106451,7 +106657,7 @@ Mark and answer from this text. Call browser_extract_content again only to conti
       }
       if (artifactId) {
         try {
-          const restored = await restoreArtifact({ artifactId, openIfNeeded: true, clearExisting: false });
+          const restored = await restoreArtifact({ artifactId, openIfNeeded: true, clearExisting: false, restore });
           const restoredTabId = typeof restored?.tab?.id === "number" ? restored.tab.id : tabId;
           const targetMatch = (restored?.restoredTargets || []).find(
             (entry) => annotationId && compactActionText(entry?.annotationId) === annotationId || matchedText && stripReplayCitationMarkers(compactActionText(entry?.matchedText)) === matchedText
@@ -106495,6 +106701,7 @@ Mark and answer from this text. Call browser_extract_content again only to conti
           note("page", error2);
         }
       }
+      if (restore && places && !await readerUsedPage(tabId, restore.readerSince)) await restoreScrollPlaces(tabId, places);
       host.log?.("jumpToLearnerSource exhausted all recovery paths", failures.join(" | ") || "no recovery data");
       throw new Error("Source not found on this page.");
     }

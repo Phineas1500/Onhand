@@ -19,15 +19,26 @@ const filler = (index) => `Paragraph ${index} tells of quiet afternoons, painted
 
 const toolkit = readFile(new URL("../../packages/browser-extension/page-toolkit-content.js", import.meta.url), "utf8");
 
-// "near": the page draws only the rows this close to its window, as long lists do.
-async function openPage(rows, near) {
+// "near": the page draws only the rows this close to its window, as long lists do,
+// and "drawMs" after it was scrolled there. "opened": how long ago it was opened,
+// and "textMs" when after that its rows come. Time passes fast on these pages.
+const FAST = 10;
+async function openPage({ rows, near, drawMs = 0, opened = 60000, textMs = 0 }) {
 	const { window } = new JSDOM("<!doctype html><title>Harbour notes</title><main></main>", { url: "https://example.test/harbour", pretendToBeVisual: true, runScripts: "outside-only" });
 	windows.push(window);
 	const main = window.document.querySelector("main");
 	const height = rows.length * ROW;
+	const { performance, setTimeout: later } = window;
+	const openedAt = performance.now();
+	const now = performance.now.bind(performance);
+	Object.defineProperty(performance, "now", { value: () => opened + (now() - openedAt) * FAST });
+	window.setTimeout = (run, ms = 0, ...rest) => later(run, ms / FAST, ...rest);
 	let top = 0;
+	let moves = 0;
+	let readyAt = opened + textMs;
 	const draw = () => {
-		const drawn = (index) => near === undefined || (index * ROW > top - near && index * ROW < top + WINDOW + near);
+		const ready = performance.now() >= readyAt;
+		const drawn = (index) => ready && (near === undefined || (index * ROW > top - near && index * ROW < top + WINDOW + near));
 		const standing = new Map([...main.children].map((row) => [Number(row.dataset.row), row]));
 		rows.forEach((text, index) => {
 			if (!drawn(index)) return standing.get(index)?.remove();
@@ -39,8 +50,13 @@ async function openPage(rows, near) {
 		});
 	};
 	const scrollTo = (x, y) => {
-		top = Math.max(0, Math.min(height - WINDOW, Number(typeof x === "object" ? x.top : y) || 0));
-		if (near !== undefined) draw();
+		const to = Math.max(0, Math.min(height - WINDOW, Number(typeof x === "object" ? x.top : y) || 0));
+		if (to !== top) moves += 1;
+		top = to;
+		if (near === undefined) return;
+		if (drawMs) readyAt = performance.now() + drawMs;
+		draw();
+		if (drawMs) window.setTimeout(draw, drawMs + FAST);
 	};
 	const box = (y, high) => ({ x: 0, y, left: 0, top: y, right: 800, bottom: y + high, width: 800, height: high, toJSON() { return this; } });
 	const elements = window.HTMLElement.prototype;
@@ -60,8 +76,9 @@ async function openPage(rows, near) {
 	const styleOf = window.getComputedStyle.bind(window);
 	window.getComputedStyle = (...args) => { const style = styleOf(...args); style.opacity ||= "1"; return style; };
 	draw();
+	if (textMs) window.setTimeout(draw, textMs + FAST);
 	window.eval(await toolkit);
-	return { window, tools: window.eval("globalThis.__onhandPageToolkitFactory()"), scrollTo, place: () => top };
+	return { window, tools: window.eval("globalThis.__onhandPageToolkitFactory()"), scrollTo, place: () => top, moves: () => moves };
 }
 
 const windows = [];
@@ -71,15 +88,20 @@ export async function runWeakMatchRegressions({ installChromeStorageStub, getSto
 	const tab = { id: 36, windowId: 3, active: true, title: "Harbour notes", url: "https://example.test/harbour" };
 
 	// "copy": the session has a saved copy of the page, left at "savedAt" px.
-	const start = async ({ rows, near, quotes, copy, savedAt = 0 }) => {
+	// "reader" says whether somebody has used the page since the look began.
+	const start = async ({ quotes, copy, savedAt = 0, reader = () => false, ...drawnAs }) => {
 		installChromeStorageStub();
-		const page = await openPage(rows, near);
+		const { rows } = drawnAs;
+		const page = await openPage(drawnAs);
 		const opened = [];
+		const tries = [];
 		const host = {
 			async snapshotState() { return { windows: [{ id: 3, focused: true, tabs: [tab] }] }; },
 			async runCommand(name, args = {}) {
 				const { tools } = page;
 				if (name === "run_js") return { tab, result: JSON.parse(JSON.stringify((await page.window.eval(args.expression)) ?? null)) };
+				if (name === "highlight_text") tries.push(args.text);
+				if (name === "check_still_shown" && args.items[0]?.key === "reader") return { tab, known: false, items: [], pageMove: reader(page) ? { pageMoved: false, pageHeld: "reader" } : { pageMoved: true } };
 				if (name === "highlight_text") return { tab, annotation: await tools.highlightText(args.text, args) };
 				if (name === "show_note") return { tab, note: await tools.showNote(args.annotationId, args.note, args) };
 				if (name === "scroll_to_annotation") return { tab, annotation: await tools.scrollToAnnotation(args.annotationId, args) };
@@ -104,7 +126,7 @@ export async function runWeakMatchRegressions({ installChromeStorageStub, getSto
 		});
 		const marks = () => [...page.window.document.querySelectorAll("[data-onhand-highlight-kind]")].map((mark) => rows[Number(mark.closest("[data-row]").dataset.row)]);
 		const notes = () => [...page.window.document.querySelectorAll("[data-onhand-note-kind]")].map((note) => note.querySelector('[data-onhand-note-part="body"]')?.textContent);
-		return { runtime, page, marks, notes, opened };
+		return { runtime, page, marks, notes, opened, tries };
 	};
 	const restore = async (setup) => {
 		const started = await start(setup);
@@ -168,11 +190,54 @@ export async function runWeakMatchRegressions({ installChromeStorageStub, getSto
 	const reworded = LEDGER.replace("written", "printed");
 	const found = await jump({ quotes: [], rows: rowsWith(24, { 3: NEAR, 15: reworded }) }, LEDGER);
 	assert.deepEqual([found.result.ok, found.marks()], [true, [reworded]]);
+	// Two passages in the same words are two, and each is reported once.
+	const twice = await restore({ copy: true, quotes: [HERONS, LEDGER, OTTERS, LEDGER], rows: rowsWith(24, { 1: HERONS, 3: NEAR }) });
+	assert.equal(twice.failures.length, 3, twice.failures.join("\n"));
 	// The page's other marks come back from its saved copy: that is not the source.
 	const others = await jump({ copy: true, quotes: [HERONS, LEDGER], rows: rowsWith(24, { 1: HERONS, 3: NEAR }) }, LEDGER, "harbour-copy");
 	assert.match(String(others.result.message), /Source not found on this page/);
 	assert.deepEqual(others.marks(), [HERONS]);
 
+	// A look for a passage that is gone went through the page with every wording at
+	// every place. It is scrolled through once now, whatever number is gone, and a
+	// jump that fails leaves it where its reader had it.
+	const long = (texts = {}) => rowsWith(200, { 1: HERONS, 3: NEAR, ...texts });
+	const several = await restore({ quotes: [HERONS, LEDGER, OTTERS, SCORES], rows: long() });
+	assert.deepEqual([several.marks(), several.failures.length], [[HERONS], 3]);
+	assert.ok(several.page.moves() > 15 && several.page.moves() < 25, `three lost passages, one look through the page: ${several.page.moves()} moves`);
+	assert.ok(several.tries.length < 20, `and few tries: ${several.tries.length}`);
+	assert.equal(several.page.place(), 0, "and the page goes back to its place");
+	const away = await start({ quotes: [], rows: long() });
+	away.page.scrollTo(0, 4000);
+	const jumpTo = (started, artifactId = "") => started.runtime.jumpToLearnerSource({ annotationId: "older-id", matchedText: LEDGER, artifactId, url: tab.url, title: tab.title }).catch((error) => error);
+	assert.match(String((await jumpTo(away)).message), /Source not found/);
+	assert.deepEqual([away.page.place(), away.tries.length < 5], [4000, true], `the page is back at its place after ${away.tries.length} tries`);
+	const copied = await start({ copy: true, savedAt: 800, quotes: [HERONS, LEDGER], rows: long() });
+	copied.page.scrollTo(0, 4000);
+	assert.match(String((await jumpTo(copied, "harbour-copy")).message), /Source not found/);
+	assert.deepEqual([copied.page.place(), copied.marks()], [4000, [HERONS]], "also after a look into the saved copy");
+	assert.equal(copied.tries.filter((text) => text === LEDGER).length, 1, "the lost passage is tried once by both looks together");
+	assert.ok(copied.page.moves() < 30, `which does not look through it again: ${copied.page.moves()} moves`);
+	const used = await start({ quotes: [], rows: long(), reader: (page) => page.moves() > 5 });
+	used.page.scrollTo(0, 4000);
+	await jumpTo(used);
+	assert.deepEqual([used.page.moves(), used.page.place() === 4000], [6, false], "a page that its reader uses meanwhile is left to them");
+
+	// An edited passage far down is found from where the page stands.
+	const far = LEDGER.replace("written", "printed");
+	const edited = await restore({ quotes: [LEDGER], rows: long({ 150: far }) });
+	assert.deepEqual([edited.marks(), edited.page.moves()], [[far], 0]);
+
+	// Rows that a list draws late, and text that a page brings after it has opened.
+	for (const drawMs of [300, 1000]) {
+		const slow = await restore({ near: 200, drawMs, quotes: [LEDGER], rows: rowsWith(60, { 3: NEAR, 41: LEDGER }) });
+		assert.equal(slow.count, 1, `rows that come ${drawMs} ms after the scroll are waited for`);
+	}
+	for (const [textMs, count] of [[1500, 2], [2500, 2], [20000, 0]]) {
+		const opened = await restore({ opened: 200, textMs, quotes: [HERONS, LEDGER], rows: rowsWith(24, { 1: HERONS, 15: LEDGER }) });
+		assert.equal(opened.count, count, `text that comes ${textMs} ms after the page`);
+	}
+
 	for (const window of windows) window.close();
-	console.log("A saved passage the page no longer has stays unmarked: restores, lists, edits and jumps passed");
+	console.log("A saved passage the page no longer has stays unmarked: restores, lists, edits and jumps passed. It is looked for once a page, which then goes back to its place");
 }

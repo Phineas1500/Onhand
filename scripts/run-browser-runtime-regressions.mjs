@@ -9752,7 +9752,7 @@ async function assertRestoreMarksWhatIsOnThePageFirst() {
 		assert.deepEqual(early(usual.page).map((attempt) => attempt.text), [SWALLOWS], "the passage that is on the page is marked before the other is looked for");
 		assert.deepEqual([standing(usual.page), usual.page.made], [[SWALLOWS], 1], "once: its turn finds the mark");
 		assert.equal(usual.restoredPages.at(-1).restoredAnnotations, 1);
-		assert.equal(usual.restoredPages.at(-1).failedCount, copy ? 2 : 1);
+		assert.equal(usual.restoredPages.at(-1).failedCount, 1, "the lost passage is reported once, also when both steps of the restore missed it");
 		if (copy) assert.deepEqual([...usual.page.notes], [["made-1", "Note 1"]]);
 		assert.ok(usual.page.places > 6 && usual.page.looseSearches > 8, "the other is then looked for on the whole page, as before");
 
@@ -9877,7 +9877,7 @@ async function assertRestoreLooksThroughAPageOnce() {
 	const restore = (options) => restoreOntoPage({ quotes: [LOST], holds: () => false, ...options });
 	// Its text changes all the time, and its height a little: a running clock.
 	const clock = await restore({ height: (page) => 5600 + (page.tries.length % 40) });
-	assert.equal(clock.restoredPages.at(-1).failedCount, 2, "both steps of the restore report it");
+	assert.equal(clock.restoredPages.at(-1).failedCount, 1);
 	assert.equal(looks(clock.page), 1, `the page is scrolled through once: ${clock.page.went[36]}`);
 	assert.deepEqual(clock.page.went[36].at(-1), 600, "and ends at its place");
 	const afterCopy = (page) => page.went[36].filter((place) => place === 600).length > 2;
