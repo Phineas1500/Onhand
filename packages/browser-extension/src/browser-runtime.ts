@@ -13168,6 +13168,17 @@ function orderedSignificantWordOverlap(proposed: unknown, candidate: unknown) {
 	return previous[right.length] / left.length;
 }
 
+// Whether text on the page is a saved passage in other wording: it holds most
+// of the passage's own words, in their order. Two words in common were once
+// enough, and a passage that was gone got its mark and its note on a sentence
+// about something else (ONH-105).
+const SAVED_PASSAGE_WORD_SHARE = 0.6;
+function readsLikeSavedPassage(passage: unknown, wording: unknown) {
+	const words = entityWords(passage).length;
+	const share = orderedSignificantWordOverlap(passage, wording);
+	return share >= SAVED_PASSAGE_WORD_SHARE && Math.round(share * words) >= Math.min(3, words);
+}
+
 // Whether other wording still has a passage's numbers, in their order. Rows
 // of a table, log entries and dated items often differ in little else, so
 // wording without them can belong to another row. A list's own number and a
@@ -20192,6 +20203,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					title: artifact.page?.title || artifact.tab?.title || tab?.title || "",
 					url: artifact.page?.url || artifact.tab?.url || tab?.url || "",
 					pdfAnchor: annotation?.pdfAnchor || highlighted?.annotation?.pdfAnchor || null,
+					anchor: annotation?.anchor || null,
+					noteLabel: annotation?.note?.label || "",
 					restoredAnnotation: highlighted?.annotation || null,
 				});
 				if (noteText && annotationId) {
@@ -20222,6 +20235,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					failures.push(error?.message || String(error));
 				});
 			}
+			if (params.restore?.pages.get(tabId)?.scrolled) await remakeDroppedMarks(tabId, restoredTargets, params.restore.pages.get(tabId));
 			// The page loaded but none of the saved annotations could be placed —
 			// the content is gone (redirect target, paywall, rewritten page).
 			// Show the saved snapshot so the user still gets their marks back.
@@ -20597,9 +20611,9 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 
 	// A session being put back, and what is known of its pages: since when their
 	// marks are looked for, how high a page was when it was scrolled through for a
-	// passage, and whether its text has come: it holds a passage, or more than a
-	// frame of menus and placeholders does.
-	type SessionRestore = { readerSince: number; pages: Map<number, { since: number; scrolledFor: Map<string, number>; hasText?: boolean }> };
+	// passage, whether its text has come (it holds a passage, or more than a frame
+	// of menus and placeholders does), and whether a search has scrolled it.
+	type SessionRestore = { readerSince: number; pages: Map<number, { since: number; scrolledFor: Map<string, number>; hasText?: boolean; scrolled?: boolean }> };
 	const RESTORE_PAGE_TEXT_CHARS = 2000;
 	// A page may still bring its text, and searching on every route gives it time
 	// to. After this long, one search a wording is enough on a page that has text.
@@ -20767,7 +20781,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		for (const candidate of rawCandidates) {
 			addReplayExactCandidate(candidates, compactActionText(candidate));
 		}
-		const usable = options.keepNumbers ? candidates.filter((candidate) => keepsNumbersOf(text, candidate)) : candidates;
+		const usable = candidates.filter((candidate) => options.anyLikeness || (readsLikeSavedPassage(text, candidate) && (options.pdfAnchor || keepsNumbersOf(text, candidate))));
 		if (!usable.length) return { result: null, lastError: null };
 		return await tryReplayHighlightCandidates(tabId, usable, options);
 	}
@@ -20887,6 +20901,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		for (const y of positions) {
 			if (replayScanDeadlinePassed(options)) break;
 			readerHere ||= Boolean(options.readerSince) && (await readerUsedPage(tabId, options.readerSince));
+			if (options.page && !readerHere) options.page.scrolled = true;
 			try {
 				if (!readerHere) await host.runCommand("run_js", {
 					tabId,
@@ -21016,6 +21031,34 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				if (made && made !== id && !used.has(made)) await removeMark(made);
 			}
 		};
+	}
+
+	// A list that draws only the rows near the window takes a mark away with its
+	// row, and the row comes back without it. A search for a passage that is gone
+	// scrolls such a list to its end. So when the page is back at its saved place,
+	// the marks whose rows are drawn there again are made again, with their notes:
+	// each only where its whole passage is, and without moving the page.
+	async function remakeDroppedMarks(tabId: number, targets: any[], page: any) {
+		const placed = targets.filter((target) => target.restoredAnnotation?.annotationId && !target.pdfAnchor);
+		if (!placed.length) return;
+		try {
+			const answer: any = await withToolCommandTimeout("check_still_shown", EARLIER_PAGE_CHECK_TIMEOUT_MS, () =>
+				host.runCommand("check_still_shown", { tabId, items: placed.map((target, index) => ({ key: String(index), annotationId: target.restoredAnnotation.annotationId, frame: true })) }),
+			);
+			if (answer?.known !== true || !Array.isArray(answer.items)) return;
+			for (const item of answer.items) {
+				const target = item?.marked === false && item.unsure !== true ? placed[Number(item.key)] : null;
+				if (!target) continue;
+				const made = await highlightTextWithReplayCandidates(tabId, target.matchedText, { scrollIntoView: false, anchor: target.anchor, wholeOnly: true, page }).catch(() => null);
+				if (!made?.annotation?.annotationId || made.annotation.reusedExisting) continue;
+				// The list may have left the lost mark's note behind.
+				await host.runCommand("remove_annotations", { tabId, annotationIds: [target.restoredAnnotation.annotationId] }).catch(() => {});
+				target.restoredAnnotation = made.annotation;
+				if (target.noteText) await host.runCommand("show_note", { tabId, annotationId: made.annotation.annotationId, note: target.noteText, label: target.noteLabel || "Onhand", scrollIntoView: false });
+			}
+		} catch (error) {
+			host.log?.("marks that a list dropped were not made again", error);
+		}
 	}
 
 	async function highlightExactReplaySource(tabId: number, text: string, options: any = {}) {
@@ -21503,6 +21546,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			...(effectiveParams || {}),
 			scanPage: true,
 			skipInitialAttempt: true,
+			anyLikeness: true,
 			scrollIntoView: effectiveParams?.scrollIntoView !== false,
 			pdfAnchor: effectiveParams?.pdfAnchor,
 		};
@@ -23383,7 +23427,15 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 							const scrolled = await host.runCommand("scroll_to_annotation", { tabId: restoredTabId, annotationId: restoredAnnotationId, target });
 							return { ok: true, mode: "artifact", annotation: scrolled?.annotation || scrolled };
 						}
-						if (typeof restoredTabId === "number" && (restored?.restoredAnnotations || 0) > 0) {
+						// The page's other marks are back and this one is not: that is
+						// no jump, and the reader is told so.
+						const targetLost = (restored?.annotationResults || []).some(
+							(entry: any) =>
+								entry?.status === "failed" &&
+								((annotationId && compactActionText(entry.annotationId) === annotationId) ||
+									(matchedText && stripReplayCitationMarkers(compactActionText(entry.matchedText)) === truncate(matchedText, 200))),
+						);
+						if (!targetLost && typeof restoredTabId === "number" && (restored?.restoredAnnotations || 0) > 0) {
 							return { ok: true, mode: "artifact" };
 						}
 					} catch (error) {

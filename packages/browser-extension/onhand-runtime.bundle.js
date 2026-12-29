@@ -97765,6 +97765,12 @@ function orderedSignificantWordOverlap(proposed, candidate) {
   }
   return previous[right.length] / left.length;
 }
+var SAVED_PASSAGE_WORD_SHARE = 0.6;
+function readsLikeSavedPassage(passage, wording) {
+  const words = entityWords(passage).length;
+  const share = orderedSignificantWordOverlap(passage, wording);
+  return share >= SAVED_PASSAGE_WORD_SHARE && Math.round(share * words) >= Math.min(3, words);
+}
 function keepsNumbersOf(passage, wording) {
   const numbersIn = (value) => normalizeEntityText(normalizeHighlightRetryCandidate(value).replace(/\[\d{1,3}\]/g, " ")).split(" ").filter((word) => new RegExp("\\p{N}", "u").test(word));
   const wanted = numbersIn(passage);
@@ -103665,6 +103671,8 @@ ${notice}` : text;
           title: artifact.page?.title || artifact.tab?.title || tab?.title || "",
           url: artifact.page?.url || artifact.tab?.url || tab?.url || "",
           pdfAnchor: annotation?.pdfAnchor || highlighted?.annotation?.pdfAnchor || null,
+          anchor: annotation?.anchor || null,
+          noteLabel: annotation?.note?.label || "",
           restoredAnnotation: highlighted?.annotation || null
         });
         if (noteText && annotationId) {
@@ -103695,6 +103703,7 @@ ${notice}` : text;
         failures.push(error2?.message || String(error2));
       });
     }
+    if (params.restore?.pages.get(tabId)?.scrolled) await remakeDroppedMarks(tabId, restoredTargets, params.restore.pages.get(tabId));
     if (annotationResults.length > 0 && restoredAnnotations === 0) {
       const snapshot = await openArtifactSnapshotFallback(artifact, "content-missing", { failures, annotationResults });
       if (snapshot) return snapshot;
@@ -104197,7 +104206,7 @@ ${notice}` : text;
     for (const candidate of rawCandidates) {
       addReplayExactCandidate(candidates, compactActionText(candidate));
     }
-    const usable = options.keepNumbers ? candidates.filter((candidate) => keepsNumbersOf(text, candidate)) : candidates;
+    const usable = candidates.filter((candidate) => options.anyLikeness || readsLikeSavedPassage(text, candidate) && (options.pdfAnchor || keepsNumbersOf(text, candidate)));
     if (!usable.length) return { result: null, lastError: null };
     return await tryReplayHighlightCandidates(tabId, usable, options);
   }
@@ -104289,6 +104298,7 @@ ${notice}` : text;
     for (const y of positions) {
       if (replayScanDeadlinePassed(options)) break;
       readerHere ||= Boolean(options.readerSince) && await readerUsedPage(tabId, options.readerSince);
+      if (options.page && !readerHere) options.page.scrolled = true;
       try {
         if (!readerHere) await host.runCommand("run_js", {
           tabId,
@@ -104403,6 +104413,30 @@ ${notice}` : text;
         if (made && made !== id && !used.has(made)) await removeMark(made);
       }
     };
+  }
+  async function remakeDroppedMarks(tabId, targets, page) {
+    const placed = targets.filter((target) => target.restoredAnnotation?.annotationId && !target.pdfAnchor);
+    if (!placed.length) return;
+    try {
+      const answer = await withToolCommandTimeout(
+        "check_still_shown",
+        EARLIER_PAGE_CHECK_TIMEOUT_MS,
+        () => host.runCommand("check_still_shown", { tabId, items: placed.map((target, index) => ({ key: String(index), annotationId: target.restoredAnnotation.annotationId, frame: true })) })
+      );
+      if (answer?.known !== true || !Array.isArray(answer.items)) return;
+      for (const item of answer.items) {
+        const target = item?.marked === false && item.unsure !== true ? placed[Number(item.key)] : null;
+        if (!target) continue;
+        const made = await highlightTextWithReplayCandidates(tabId, target.matchedText, { scrollIntoView: false, anchor: target.anchor, wholeOnly: true, page }).catch(() => null);
+        if (!made?.annotation?.annotationId || made.annotation.reusedExisting) continue;
+        await host.runCommand("remove_annotations", { tabId, annotationIds: [target.restoredAnnotation.annotationId] }).catch(() => {
+        });
+        target.restoredAnnotation = made.annotation;
+        if (target.noteText) await host.runCommand("show_note", { tabId, annotationId: made.annotation.annotationId, note: target.noteText, label: target.noteLabel || "Onhand", scrollIntoView: false });
+      }
+    } catch (error2) {
+      host.log?.("marks that a list dropped were not made again", error2);
+    }
   }
   async function highlightExactReplaySource(tabId, text, options = {}) {
     const sourceText = stripReplayCitationMarkers(compactActionText(text));
@@ -104785,6 +104819,7 @@ ${requestHeldText(request2, tab)}`);
       ...effectiveParams || {},
       scanPage: true,
       skipInitialAttempt: true,
+      anyLikeness: true,
       scrollIntoView: effectiveParams?.scrollIntoView !== false,
       pdfAnchor: effectiveParams?.pdfAnchor
     };
@@ -106401,7 +106436,10 @@ Mark and answer from this text. Call browser_extract_content again only to conti
             const scrolled = await host.runCommand("scroll_to_annotation", { tabId: restoredTabId, annotationId: restoredAnnotationId, target });
             return { ok: true, mode: "artifact", annotation: scrolled?.annotation || scrolled };
           }
-          if (typeof restoredTabId === "number" && (restored?.restoredAnnotations || 0) > 0) {
+          const targetLost = (restored?.annotationResults || []).some(
+            (entry) => entry?.status === "failed" && (annotationId && compactActionText(entry.annotationId) === annotationId || matchedText && stripReplayCitationMarkers(compactActionText(entry.matchedText)) === truncate2(matchedText, 200))
+          );
+          if (!targetLost && typeof restoredTabId === "number" && (restored?.restoredAnnotations || 0) > 0) {
             return { ok: true, mode: "artifact" };
           }
         } catch (error2) {

@@ -29,6 +29,7 @@ import { runFreeUploadRegressions } from "./lib/free-upload-regressions.mjs";
 import { runStaleHighlightRegressions } from "./lib/stale-highlight-regressions.mjs";
 import { runChangedPageRegressions } from "./lib/changed-page-regressions.mjs";
 import { runMissedQuoteRegressions } from "./lib/missed-quote-regressions.mjs";
+import { runWeakMatchRegressions } from "./lib/weak-match-regressions.mjs";
 import { runMissingMarkRegressions } from "./lib/missing-mark-regressions.mjs";
 import { runLinkedPdfRegressions } from "./lib/linked-pdf-regressions.mjs";
 import { runRepeatedTextWorkRegressions } from "./lib/repeated-text-work-regressions.mjs";
@@ -9858,7 +9859,9 @@ async function assertArtifactRestoreUsesVisibleFallbackForSplitChatText() {
 	installChromeStorageStub();
 	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
 	const targetUrl = "https://chatgpt.com/c/restore-visible-fallback-smoke";
-	const fallbackText = "I’d focus your next study plan around the question:";
+	// Text that shares two words with the passage is other text (ONH-105).
+	const leadIn = "I’d focus your next study plan around the question:";
+	const fallbackText = "When does a representation that predicts reasoning success become a causal handle?";
 	const host = createReplayHost({
 		tabs: [
 			replaySmokeTab({
@@ -9869,11 +9872,11 @@ async function assertArtifactRestoreUsesVisibleFallbackForSplitChatText() {
 		],
 		runJsResult: (args) => {
 			const expression = String(args.expression || "");
-			if (/visible-replay-text-candidates/.test(expression)) return { candidates: [fallbackText] };
+			if (/visible-replay-text-candidates/.test(expression)) return { candidates: [leadIn, fallbackText] };
 			if (/maxY/.test(expression)) return { scrollX: 0, scrollY: 0, innerHeight: 800, scrollHeight: 3000, maxY: 2200 };
 			return true;
 		},
-		rejectHighlightText: (text) => text !== fallbackText,
+		rejectHighlightText: (text) => text !== fallbackText && text !== leadIn,
 	});
 	const runtime = createOnhandBrowserRuntime(host);
 	await runtime.updateSettings({
@@ -9916,6 +9919,7 @@ async function assertArtifactRestoreUsesVisibleFallbackForSplitChatText() {
 	assert.equal(restored.restoredPages.length, 1);
 	assert.equal(restored.restoredPages[0].restoredAnnotations, 1);
 	assert.equal(restoreCalls.some((call) => call.name === "highlight_text" && call.args.text === fallbackText), true);
+	assert.equal(restoreCalls.some((call) => call.name === "highlight_text" && call.args.text === leadIn), false);
 }
 
 async function assertArtifactRestoreReportsAbsentLiveSourceText() {
@@ -16611,6 +16615,7 @@ async function main() {
 	await assertAutomaticPdfHandoffRunsForDirectPdfBeforeAgentContext();
 	await assertFixtureResponses();
 	sessionSaves.finish();
+	await runWeakMatchRegressions({ installChromeStorageStub, getStoredStore, storedStoreEntries });
 	console.log("Browser runtime regressions: PASS");
 }
 
