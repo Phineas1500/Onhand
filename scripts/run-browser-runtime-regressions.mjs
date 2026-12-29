@@ -1168,13 +1168,15 @@ async function assertConcurrentFreeTierRegistrationsShareOneDevice() {
 	console.log("Concurrent Onhand Free registrations share one device passed");
 }
 
-async function assertExpiredChatGPTSignInAsksToSignInAgain() {
+async function assertExpiredChatGPTSignInAsksToSignInAgain({ intentCheck = false } = {}) {
 	installChromeStorageStub();
 	globalThis.chrome.storage.local.data.onhandBrowserRuntime.settings = {
 		...globalThis.chrome.storage.local.data.onhandBrowserRuntime.settings,
 		authMode: "oauth",
 		aiProvider: "openai-codex",
 		aiModel: "gpt-6-luna",
+		experimentalModelLaneClassifier: intentCheck,
+		modelLaneClassifierDefaultMigrated: true,
 		oauthCredentials: { "openai-codex": { refresh: "rt-test", access: "at-test", expires: 1, accountId: "acct-test" } },
 	};
 	const originalFetch = globalThis.fetch;
@@ -1207,6 +1209,9 @@ async function assertExpiredChatGPTSignInAsksToSignInAgain() {
 	} finally {
 		globalThis.fetch = originalFetch;
 	}
+	// With the intent check on, that is what finds the sign-in dead and drops it,
+	// and the answer was told "No API key for provider: openai-codex".
+	if (!intentCheck) return await assertExpiredChatGPTSignInAsksToSignInAgain({ intentCheck: true });
 	console.log("An expired ChatGPT sign-in asks to sign in again passed");
 }
 
@@ -1312,6 +1317,143 @@ async function assertOverlappingQuestionsRenewTheSignInOnce() {
 		globalThis.WebSocket = originalWebSocket;
 	}
 	console.log("Overlapping questions renew the ChatGPT sign-in once passed");
+}
+
+// ChatGPT can refuse a sign-in's access before the time it was given for. The
+// question failed with ChatGPT's own words, and so did the next ones until that
+// time had passed (ONH-126).
+async function assertARefusedChatGPTSignInIsRenewed() {
+	const access = (name, account = "acct-test") => `${name}.${Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: account } })).toString("base64url")}.s`;
+	const refusedKey = access("first");
+	const renewedKey = access("second", "acct-renewed");
+	const originalFetch = globalThis.fetch;
+	const originalWebSocket = globalThis.WebSocket;
+	const answer = () => {
+		const item = { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: "The page is about tides.", annotations: [] }] };
+		return new Response([
+			{ type: "response.created", response: { id: "resp_1" } },
+			{ type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress", content: [] } },
+			{ type: "response.content_part.added", output_index: 0, content_index: 0, item_id: "msg_1", part: { type: "output_text", text: "", annotations: [] } },
+			{ type: "response.output_text.delta", output_index: 0, content_index: 0, item_id: "msg_1", delta: "The page is about tides." },
+			{ type: "response.output_item.done", output_index: 0, item },
+			{ type: "response.completed", response: { id: "resp_1", status: "completed", usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } } },
+		].map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+	};
+	const refusal = (status = 401) => Response.json({ error: { message: "Your authentication token has expired. Please try refreshing it.", code: "token_expired" }, status }, { status });
+	const renewal = () => Response.json({ access_token: renewedKey, refresh_token: "rt-second", expires_in: 3600 });
+	let tokenRequests;
+	let modelRequests;
+	let onRenewal;
+	let onModelCall;
+	globalThis.WebSocket = class {
+		constructor() {
+			throw new Error("no network in this test");
+		}
+	};
+	globalThis.fetch = async (url, init = {}) => {
+		if (String(url).startsWith("https://auth.openai.com/oauth/token")) {
+			tokenRequests.push(new URLSearchParams(String(init.body)).get("refresh_token"));
+			return await onRenewal();
+		}
+		if (!String(url).startsWith("https://chatgpt.com/backend-api/")) throw new Error("no network in this test");
+		const headers = new Headers(init.headers);
+		const request = { key: headers.get("authorization").replace("Bearer ", ""), account: headers.get("chatgpt-account-id"), body: Buffer.from(init.body).toString("base64") };
+		modelRequests.push(request);
+		return await onModelCall(request);
+	};
+	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
+	const start = ({ intentCheck = false } = {}) => {
+		tokenRequests = [];
+		modelRequests = [];
+		onRenewal = renewal;
+		onModelCall = ({ key }) => (key === refusedKey ? refusal() : answer());
+		installChromeStorageStub();
+		// Good for another hour by Onhand's own clock.
+		Object.assign(globalThis.chrome.storage.local.data.onhandBrowserRuntime.settings, { authMode: "oauth", aiProvider: "openai-codex", aiModel: "gpt-6-luna", experimentalModelLaneClassifier: intentCheck, modelLaneClassifierDefaultMigrated: true, oauthCredentials: { "openai-codex": { refresh: "rt-first", access: refusedKey, expires: Date.now() + 3_600_000, accountId: "acct-test" } } });
+		return createOnhandBrowserRuntime(createReplayHost());
+	};
+	const ask = async (runtime) => {
+		await runtime.submitPrompt({ prompt: "Summarize this page.", displayPrompt: "Summarize this page.", attachments: [] });
+		const state = await waitForRuntimeCompletion(runtime);
+		return { turn: state.turns.at(-1), signedIn: state.preferences.hasOAuthCredentials };
+	};
+	const savedSignIn = () => globalThis.chrome.storage.local.data.onhandBrowserRuntime.settings.oauthCredentials["openai-codex"];
+	const refusedRequests = () => modelRequests.filter(({ key }) => key === refusedKey);
+	try {
+		// The refused request goes out again, the same, on the renewed sign-in.
+		const runtime = start();
+		const answered = await ask(runtime);
+		assert.match(answered.turn.reply, /The page is about tides\./);
+		assert.notEqual(answered.turn.error, true);
+		assert.deepEqual(tokenRequests, ["rt-first"], "the refused sign-in is renewed once");
+		assert.equal(refusedRequests().length, 1, "the rest of the turn uses the renewed sign-in");
+		assert.equal(modelRequests[1].key, renewedKey);
+		assert.equal(modelRequests[1].account, "acct-renewed", "the account sent is the renewed sign-in's");
+		assert.equal(modelRequests[1].body, modelRequests[0].body);
+		assert.equal(savedSignIn().access, renewedKey, "the renewed sign-in is saved");
+		assert.equal(savedSignIn().refresh, "rt-second");
+		await ask(runtime);
+		assert.equal(tokenRequests.length, 1, "the next question does not renew it again");
+
+		// Two calls sent on the refused sign-in, the first one's refusal arriving
+		// after the second has renewed it: there is nothing left to renew.
+		const late = start({ intentCheck: true });
+		let refuseLate;
+		onModelCall = ({ key }) => {
+			if (key !== refusedKey) return answer();
+			return modelRequests.length > 1 ? refusal() : new Promise((resolve) => { refuseLate = () => resolve(refusal()); });
+		};
+		assert.match((await ask(late)).turn.reply, /The page is about tides\./);
+		assert.equal(refusedRequests().length, 2, "fixture: the intent check and the answer both went out on it");
+		refuseLate();
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		assert.deepEqual(tokenRequests, ["rt-first"], "a sign-in renewed meanwhile is not renewed again");
+		assert.equal(savedSignIn().refresh, "rt-second");
+
+		// ChatGPT will not renew it either: the reader is asked to sign in again.
+		for (const intentCheck of [false, true]) {
+			const ended = start({ intentCheck });
+			onRenewal = () => Response.json({ error: { code: "refresh_token_expired", message: "Your session has expired. Please log in again." } }, { status: 401 });
+			const over = await ask(ended);
+			assert.match(over.turn.reply, /^Error: Your ChatGPT sign-in expired\. Sign in again/);
+			assert.equal(over.signedIn, false);
+			assert.equal(modelRequests.length, 1, "nothing is sent again without a sign-in");
+		}
+
+		// Refused on the renewed sign-in as well: once more is enough, and
+		// ChatGPT's reason is the answer.
+		const closed = start();
+		onModelCall = () => refusal();
+		const refusedTwice = await ask(closed);
+		assert.match(refusedTwice.turn.reply, /^Error: Your authentication token has expired/);
+		assert.equal(modelRequests.length, 2);
+		assert.equal(tokenRequests.length, 1);
+		assert.equal(refusedTwice.signedIn, true);
+
+		// Any other refusal is not about the sign-in.
+		const limited = start();
+		onModelCall = () => refusal(403);
+		await ask(limited);
+		assert.equal(tokenRequests.length, 0);
+
+		// Stop ends the turn at once; the renewal goes on and is saved, since
+		// its refresh token is spent.
+		const stopped = start();
+		let renew;
+		onRenewal = () => new Promise((resolve) => { renew = () => resolve(renewal()); });
+		const asked = stopped.submitPrompt({ prompt: "Summarize this page.", displayPrompt: "Summarize this page.", attachments: [] }).catch((error) => error);
+		await waitForCondition(() => tokenRequests.length === 1, "the refused question renews the sign-in");
+		await stopped.stop();
+		await asked;
+		await waitForRuntimeCompletion(stopped);
+		renew();
+		await waitForCondition(() => savedSignIn()?.refresh === "rt-second", "the renewed sign-in is saved after Stop");
+		assert.equal(modelRequests.length, 1, "a stopped question is not sent again");
+	} finally {
+		globalThis.fetch = originalFetch;
+		globalThis.WebSocket = originalWebSocket;
+	}
+	console.log("A ChatGPT sign-in refused early is renewed and the question answered passed");
 }
 
 // Spoken page commands Live hands off ("next page", "show me the next
@@ -16487,6 +16629,7 @@ async function main() {
 	await assertVoiceCommandsRunDirectly();
 	await assertExpiredChatGPTSignInAsksToSignInAgain();
 	await assertOverlappingQuestionsRenewTheSignInOnce();
+	await assertARefusedChatGPTSignInIsRenewed();
 	await assertAssistantStreamingTextBlocksStaySeparated();
 	await assertDestinationNavigationDefaultsToNewTab();
 	await assertFreeTierVisualContextBudgeting();

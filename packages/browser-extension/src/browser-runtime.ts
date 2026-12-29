@@ -14408,8 +14408,26 @@ function streamOnhandFast(model: any, context: any, options: any = {}) {
 	return withModelStreamIdleTimeout(model, options, (streamOptions) => streamOnhandProvider(model, transcriptContext, streamOptions));
 }
 
+// ChatGPT can refuse a sign-in's access before the time it was given for. The
+// question then failed with "Your authentication token has expired", and so did
+// the next ones until that time had passed (ONH-126). A refusal (401) comes
+// before any of the answer, so the sign-in is renewed and the same request is
+// sent once more. If that is refused too, ChatGPT's own words are the answer.
+async function fetchRenewingSignIn(input: RequestInfo | URL, init: RequestInit = {}, renewSignIn: () => Promise<BrowserOAuthCredentials | null>) {
+	const response = await fetch(input, init);
+	if (response.status !== 401) return response;
+	// Stop ends the wait, not the renewal: its refresh token is already spent.
+	const signIn = await withAbortSignal(init.signal || undefined, renewSignIn);
+	if (!signIn) return response;
+	void response.body?.cancel().catch(() => {});
+	const headers = new Headers(init.headers);
+	headers.set("Authorization", `Bearer ${signIn.access}`);
+	if (signIn.accountId) headers.set("chatgpt-account-id", signIn.accountId);
+	return await fetch(input, { ...init, headers });
+}
+
 function streamOnhandProvider(model: any, context: any, options: any = {}) {
-	const { onhandReasoningProfile, onhandTelemetry, onhandCodexSpeed, onhandModelCall: _onhandModelCall, ...streamOptions } = options || {};
+	const { onhandReasoningProfile, onhandTelemetry, onhandCodexSpeed, onhandRenewSignIn, onhandModelCall: _onhandModelCall, ...streamOptions } = options || {};
 	const effectiveModel =
 		model?.provider === ONHAND_FREE_PROVIDER && contextContainsImage(context)
 			? {
@@ -14438,6 +14456,7 @@ function streamOnhandProvider(model: any, context: any, options: any = {}) {
 		const serviceTier = codexServiceTier(String(effectiveModel.id || ""), onhandCodexSpeed);
 		return streamOpenAICodexResponses(effectiveModel, context, {
 			...baseOptions,
+			...(onhandRenewSignIn ? { fetch: (input: RequestInfo | URL, init?: RequestInit) => fetchRenewingSignIn(input, init, () => onhandRenewSignIn(streamOptions.apiKey)) } : {}),
 			reasoningEffort: reasoningEffortForModel(effectiveModel, reasoningProfile?.reasoningEffort || "none"),
 			reasoningSummary: "auto",
 			textVerbosity: reasoningProfile?.textVerbosity || "low",
@@ -18177,6 +18196,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					...streamOptions,
 					onhandTelemetry: telemetry,
 					onhandModelCall: (call: ModelCallRecord) => recordModelCall(request, call),
+					onhandRenewSignIn: renewRefusedSignIn,
 					onhandReasoningProfile: {
 						mode: "grounded",
 						reason: "Internal structured planning call.",
@@ -19593,7 +19613,9 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		if (provider !== settings.aiProvider) return undefined;
 		if (settings.authMode !== "oauth") return undefined;
 		const credentials = settings.oauthCredentials?.[provider];
-		if (!credentials) return undefined;
+		// A question starts signed in (getConfiguredModel), so an earlier call of
+		// this one, such as the intent check, found the sign-in dead and dropped it.
+		if (!credentials) throw new BrowserOAuthSignInExpiredError(provider);
 		// A refresh token works once. A question asked while the last one's
 		// renewal is still on its way (Stop, then ask again) waits for that
 		// renewal: a second one would be refused as already used, which reads
@@ -19604,6 +19626,20 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			signInRenewals.set(credentials.refresh, renewal);
 		}
 		return await renewal;
+	}
+
+	// The sign-in to send a request again with after ChatGPT refused
+	// `refusedKey` (fetchRenewingSignIn), or null when there is no other.
+	async function renewRefusedSignIn(refusedKey: string) {
+		const store = await loadStore();
+		const savedSignIn = () => (store.settings as RuntimeSettings).oauthCredentials?.[OPENAI_CODEX_PROVIDER] || null;
+		const signIn = savedSignIn();
+		// Refused, it has run out whatever its saved time says, and is renewed
+		// like any other. If another call has renewed it since, that one serves.
+		if (signIn?.access === refusedKey) signIn.expires = 0;
+		await resolveApiKey(OPENAI_CODEX_PROVIDER);
+		const renewed = savedSignIn();
+		return renewed?.access === refusedKey ? null : renewed;
 	}
 
 	async function keyFromSignIn(store: any, provider: string, credentials: any) {
@@ -19650,6 +19686,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			const stream = streamOnhandFast(model, buildModelIntentClassifierContext(prompt, page), {
 				apiKey,
 				signal,
+				onhandRenewSignIn: renewRefusedSignIn,
 				onhandCodexSpeed: (store.settings as RuntimeSettings).codexSpeed,
 				onhandReasoningProfile: {
 					maxTokens: MODEL_INTENT_CLASSIFIER_MAX_TOKENS,
@@ -23010,6 +23047,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 									sessionId: session.id,
 								},
 								onhandModelCall: (call: ModelCallRecord) => recordModelCall(callRequest, call),
+								onhandRenewSignIn: renewRefusedSignIn,
 								onhandReasoningProfile: reasoningProfile,
 								onhandCodexSpeed: requestSettings.codexSpeed,
 							});

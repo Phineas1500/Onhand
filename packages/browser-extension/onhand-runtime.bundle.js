@@ -98790,8 +98790,20 @@ function streamOnhandFast(model2, context, options = {}) {
   const transcriptContext = normalizeContext(context);
   return withModelStreamIdleTimeout(model2, options, (streamOptions) => streamOnhandProvider(model2, transcriptContext, streamOptions));
 }
+async function fetchRenewingSignIn(input, init2 = {}, renewSignIn) {
+  const response = await fetch(input, init2);
+  if (response.status !== 401) return response;
+  const signIn = await withAbortSignal(init2.signal || void 0, renewSignIn);
+  if (!signIn) return response;
+  void response.body?.cancel().catch(() => {
+  });
+  const headers = new Headers(init2.headers);
+  headers.set("Authorization", `Bearer ${signIn.access}`);
+  if (signIn.accountId) headers.set("chatgpt-account-id", signIn.accountId);
+  return await fetch(input, { ...init2, headers });
+}
 function streamOnhandProvider(model2, context, options = {}) {
-  const { onhandReasoningProfile, onhandTelemetry, onhandCodexSpeed, onhandModelCall: _onhandModelCall, ...streamOptions } = options || {};
+  const { onhandReasoningProfile, onhandTelemetry, onhandCodexSpeed, onhandRenewSignIn, onhandModelCall: _onhandModelCall, ...streamOptions } = options || {};
   const effectiveModel = model2?.provider === ONHAND_FREE_PROVIDER && contextContainsImage(context) ? {
     ...model2,
     input: Array.from(/* @__PURE__ */ new Set([...Array.isArray(model2.input) ? model2.input : ["text"], "image"])),
@@ -98813,6 +98825,7 @@ function streamOnhandProvider(model2, context, options = {}) {
     const serviceTier = codexServiceTier(String(effectiveModel.id || ""), onhandCodexSpeed);
     return streamOpenAICodexResponses(effectiveModel, context, {
       ...baseOptions,
+      ...onhandRenewSignIn ? { fetch: (input, init2) => fetchRenewingSignIn(input, init2, () => onhandRenewSignIn(streamOptions.apiKey)) } : {},
       reasoningEffort: reasoningEffortForModel(effectiveModel, reasoningProfile?.reasoningEffort || "none"),
       reasoningSummary: "auto",
       textVerbosity: reasoningProfile?.textVerbosity || "low",
@@ -101966,6 +101979,7 @@ function createOnhandBrowserRuntime(host) {
         ...streamOptions,
         onhandTelemetry: telemetry,
         onhandModelCall: (call) => recordModelCall(request2, call),
+        onhandRenewSignIn: renewRefusedSignIn,
         onhandReasoningProfile: {
           mode: "grounded",
           reason: "Internal structured planning call.",
@@ -103157,13 +103171,22 @@ ${notice}` : text;
     if (provider2 !== settings2.aiProvider) return void 0;
     if (settings2.authMode !== "oauth") return void 0;
     const credentials = settings2.oauthCredentials?.[provider2];
-    if (!credentials) return void 0;
+    if (!credentials) throw new BrowserOAuthSignInExpiredError(provider2);
     let renewal = signInRenewals.get(credentials.refresh);
     if (!renewal) {
       renewal = keyFromSignIn(store2, provider2, credentials).finally(() => signInRenewals.delete(credentials.refresh));
       signInRenewals.set(credentials.refresh, renewal);
     }
     return await renewal;
+  }
+  async function renewRefusedSignIn(refusedKey) {
+    const store2 = await loadStore();
+    const savedSignIn = () => store2.settings.oauthCredentials?.[OPENAI_CODEX_PROVIDER] || null;
+    const signIn = savedSignIn();
+    if (signIn?.access === refusedKey) signIn.expires = 0;
+    await resolveApiKey3(OPENAI_CODEX_PROVIDER);
+    const renewed = savedSignIn();
+    return renewed?.access === refusedKey ? null : renewed;
   }
   async function keyFromSignIn(store2, provider2, credentials) {
     const replaceSignIn = async (next) => {
@@ -103201,6 +103224,7 @@ ${notice}` : text;
       const stream11 = streamOnhandFast(model2, buildModelIntentClassifierContext(prompt, page), {
         apiKey,
         signal,
+        onhandRenewSignIn: renewRefusedSignIn,
         onhandCodexSpeed: store2.settings.codexSpeed,
         onhandReasoningProfile: {
           maxTokens: MODEL_INTENT_CLASSIFIER_MAX_TOKENS,
@@ -106071,6 +106095,7 @@ Mark and answer from this text. Call browser_extract_content again only to conti
                   sessionId: session.id
                 },
                 onhandModelCall: (call) => recordModelCall(callRequest, call),
+                onhandRenewSignIn: renewRefusedSignIn,
                 onhandReasoningProfile: reasoningProfile,
                 onhandCodexSpeed: requestSettings.codexSpeed
               });
