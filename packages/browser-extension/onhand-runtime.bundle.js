@@ -104007,37 +104007,46 @@ ${notice}` : text;
 						const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
 						let hash = 0;
 						let letters = 0;
+						let numbers = 0;
+						const texts = new Map();
 						while (walker.nextNode()) {
 							const { data, parentElement } = walker.currentNode;
 							if (!data.trim() || !parentElement || parentElement.closest("script, style, noscript, template, [data-onhand-note-kind], [data-onhand-note-part]")) continue;
-							const text = data.length < 20 ? data.replace(/\\d+/g, "") : data;
+							const text = data.length < 20 ? data.replace(/\\d+/g, (number) => {
+								numbers = (Math.imul(numbers, 31) + Number(number) + 1) | 0;
+								return "0";
+							}) : data;
+							let own = 0;
 							for (let index = 0; index < text.length; index += 1) {
 								const code = text.charCodeAt(index);
 								if (code <= 32 || code === 160) continue;
 								hash = (Math.imul(hash, 31) + code) | 0;
+								own = (Math.imul(own, 31) + code) | 0;
 								letters += 1;
 							}
+							texts.set(own, (texts.get(own) || 0) + 1);
 						}
 						const frames = (performance.getEntriesByType?.("resource") || []).filter((entry) => entry.initiatorType === "iframe").length;
-						return { print: [letters, hash, frames].join(":"), letters, framed: Boolean(document.querySelector("iframe, frame")) };
+						return { print: [letters, hash, frames].join(":"), letters, numbers, texts, framed: Boolean(document.querySelector("iframe, frame")) };
 					};
+					let last = read();
+					const began = last.print;
 					${at ? replayScrollToScript(Math.max(0, Math.floor(at.x)), Math.max(0, Math.floor(at.y))) : ""}
 					const startedAt = performance.now();
-					let last = null;
 					let drawnMs = 0;
 					const look = () => {
 						const now = read();
 						const passed = performance.now() - startedAt;
-						if (last && now.print !== last.print) drawnMs = passed;
+						if (now.print !== last.print && [...now.texts].some(([own, count]) => count > (last.texts.get(own) || 0))) drawnMs = Math.max(1, passed);
 						last = now;
-						if (passed >= ${waitMs}${onceDrawn ? " || (drawnMs && passed - drawnMs >= 100)" : ""}) resolve({ ...now, asleep: document.hidden, ageMs: performance.now(), drawnMs });
+						if (passed >= ${waitMs}${onceDrawn ? " || (drawnMs && passed - drawnMs >= 100)" : ""}) resolve({ ...now, texts: null, asleep: document.hidden, ageMs: performance.now(), began, startedAt, drawnMs });
 						else setTimeout(look, Math.min(60, ${waitMs} - passed));
 					};
 					look();
 				}))()`
       });
       const result = response?.result;
-      return typeof result?.print === "string" ? { print: result.print, letters: Number(result.letters) || 0, framed: result.framed === true, asleep: result.asleep === true, ageMs: Number(result.ageMs) || 0, drawnMs: Number(result.drawnMs) || 0 } : null;
+      return typeof result?.print === "string" ? { print: result.print, letters: Number(result.letters) || 0, numbers: Number(result.numbers) || 0, framed: result.framed === true, asleep: result.asleep === true, ageMs: Number(result.ageMs) || 0, began: String(result.began || ""), startedAt: Number(result.startedAt) || 0, drawnMs: Number(result.drawnMs) || 0 } : null;
     } catch {
       return null;
     }
@@ -104450,7 +104459,16 @@ ${notice}` : text;
       return tried.result;
     };
     const readsLikeIt = () => attempt(tryVisibleReplayTextCandidates(tabId, text, { ...options, wholePage: true }));
-    const search = async () => await attempt(tryReplayHighlightCandidates(tabId, await wordingsOnPage(tabId, candidates, false) || [], options)) || await readsLikeIt();
+    const tryHeld = async (wordings) => await attempt(tryReplayHighlightCandidates(tabId, await wordingsOnPage(tabId, wordings, false) || [], options));
+    const search = async () => await tryHeld(candidates) || await readsLikeIt();
+    const numbered = candidates.filter((candidate) => /\d/.test(candidate));
+    let numbersStill = true;
+    const numbersChange = async (next) => {
+      if (next.print !== now.print || next.numbers === now.numbers) return;
+      now = next;
+      numbersStill = false;
+      if (numbered.length) result = await tryHeld(numbered);
+    };
     const whole = [];
     addReplayExactCandidate(whole, compactActionText(text));
     let result = await attempt(tryReplayHighlightCandidates(tabId, whole, options));
@@ -104473,15 +104491,17 @@ ${notice}` : text;
       const next = await readPageText(tabId, { at: readerHere ? null : { x, y }, waitMs });
       asleep = next?.asleep === true;
       if (hidden) result = (await tryReplayHighlightCandidates(tabId, [hidden], options)).result;
+      if (!result && next) await numbersChange(next);
       if (result || !next || next.print === now.print) return null;
       now = next;
       if (!known || drawMs <= waitMs) result = await search();
-      if (result || drawMs <= waitMs) return next.drawnMs;
+      if (result || drawMs <= waitMs) return next.drawnMs || null;
       const later = await readPageText(tabId, { waitMs: drawMs - waitMs, onceDrawn: known });
-      if (!later || later.print === now.print && !known) return next.drawnMs;
+      if (!later || later.print === now.print && !known) return next.drawnMs || null;
       now = later;
       result = await search();
-      return waitMs + later.drawnMs;
+      if (!later.drawnMs && later.began === next.print) return next.drawnMs || null;
+      return later.startedAt + later.drawnMs - next.startedAt;
     };
     const goThrough = async () => {
       if (asleep) return;
@@ -104495,17 +104515,18 @@ ${notice}` : text;
       const heightThen = page.scrolledFor.get(text);
       if (heightThen !== void 0 && Math.abs(metrics.scrollHeight - heightThen) < metrics.windowHeight) return;
       const [here, ...positions] = replayScrollScanPositions(metrics);
-      if (!positions.length || page.stillText === now.print && !hidden) return;
+      if (!positions.length || page.stillText === now.print && !hidden && (page.stillNumbers || !numbered.length)) return;
       if (options.keepPlace) places ||= await readScrollPlaces(tabId);
       start = { x: metrics.scrollX, y: here, print: now.print };
       let drawnMs = null;
+      numbersStill = true;
       for (const y of positions) {
         drawnMs = await lookAt(metrics.scrollX, y, y >= metrics.maxY ? RESTORE_PAGE_END_MS : RESTORE_PLACE_MS, RESTORE_PLACE_DRAW_MS);
         if (result || asleep) return;
         if (drawnMs !== null) break;
       }
       if (drawnMs === null) {
-        if (!readerHere) page.stillText = now.print;
+        if (!readerHere) Object.assign(page, { stillText: now.print, stillNumbers: numbersStill });
       } else {
         for (const y of [here, ...positions]) {
           await lookAt(metrics.scrollX, y, RESTORE_PLACE_MS, Math.min(RESTORE_PLACE_DRAW_MS, drawnMs * 1.5), true);
@@ -104524,6 +104545,8 @@ ${notice}` : text;
         if (!next) break;
         at = null;
         if (next.print !== now.print) stoodSince = Date.now();
+        await numbersChange(next);
+        if (result) break;
         if (next.print !== now.print || next.framed) {
           now = next;
           result = await search();

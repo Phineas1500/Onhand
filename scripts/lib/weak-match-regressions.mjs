@@ -20,10 +20,11 @@ const filler = (index) => `Paragraph ${index} tells of quiet afternoons, painted
 const toolkit = readFile(new URL("../../packages/browser-extension/page-toolkit-content.js", import.meta.url), "utf8");
 
 // "near": the page draws only the rows this close to its window, as long lists do,
-// and "drawMs" after it was scrolled there. "opened": how long ago it was opened,
-// and "textMs" when after that its rows come. Time passes fast on these pages.
+// and "drawMs" after it was scrolled there; with "pool" always as many rows. "opened": how long ago it was opened,
+// and "textMs" when after that its rows come, in place of those "before". "clock":
+// it shows the time. Time passes fast on these pages.
 const FAST = 10;
-async function openPage({ rows, near, drawMs = 0, opened = 60000, textMs = 0 }) {
+async function openPage({ rows, near, pool = 0, drawMs = 0, opened = 60000, textMs = 0, before = [], clock = false }) {
 	const { window } = new JSDOM("<!doctype html><title>Harbour notes</title><main></main>", { url: "https://example.test/harbour", pretendToBeVisual: true, runScripts: "outside-only" });
 	windows.push(window);
 	const main = window.document.querySelector("main");
@@ -38,14 +39,19 @@ async function openPage({ rows, near, drawMs = 0, opened = 60000, textMs = 0 }) 
 	let readyAt = opened + textMs;
 	const draw = () => {
 		const ready = performance.now() >= readyAt;
-		const drawn = (index) => ready && (near === undefined || (index * ROW > top - near && index * ROW < top + WINDOW + near));
+		const first = Math.min(rows.length - pool, Math.floor(top / ROW));
+		const within = (index) => (pool ? index >= first && index < first + pool : near === undefined || (index * ROW > top - near && index * ROW < top + WINDOW + near));
 		const standing = new Map([...main.children].map((row) => [Number(row.dataset.row), row]));
+		// Rows that are still near stay while the others are on their way.
+		const drawn = (index) => within(index) && (ready || before[index] || standing.has(index));
 		rows.forEach((text, index) => {
 			if (!drawn(index)) return standing.get(index)?.remove();
-			if (standing.has(index)) return main.append(standing.get(index));
+			const shown = ready ? text : before[index] || text;
+			if (standing.get(index)?.textContent === shown) return main.append(standing.get(index));
+			standing.get(index)?.remove();
 			const row = window.document.createElement("p");
 			row.dataset.row = index;
-			row.textContent = text;
+			row.textContent = shown;
 			main.append(row);
 		});
 	};
@@ -77,8 +83,14 @@ async function openPage({ rows, near, drawMs = 0, opened = 60000, textMs = 0 }) 
 	window.getComputedStyle = (...args) => { const style = styleOf(...args); style.opacity ||= "1"; return style; };
 	draw();
 	if (textMs) window.setTimeout(draw, textMs + FAST);
+	if (clock) {
+		const time = window.document.createElement("time");
+		main.before(time);
+		const tick = () => { time.textContent = `12:00:${Math.floor(performance.now() / 250)}`; window.setTimeout(tick, 250); };
+		tick();
+	}
 	window.eval(await toolkit);
-	return { window, tools: window.eval("globalThis.__onhandPageToolkitFactory()"), scrollTo, place: () => top, moves: () => moves };
+	return { window, tools: window.eval("globalThis.__onhandPageToolkitFactory()"), scrollTo, place: () => top, moves: () => moves, age: () => Math.round(performance.now()) };
 }
 
 const windows = [];
@@ -89,7 +101,8 @@ export async function runWeakMatchRegressions({ installChromeStorageStub, getSto
 
 	// "copy": the session has a saved copy of the page, left at "savedAt" px.
 	// "reader" says whether somebody has used the page since the look began.
-	const start = async ({ quotes, copy, savedAt = 0, reader = () => false, ...drawnAs }) => {
+	// "asks": how long the page takes to say what it holds, the first times.
+	const start = async ({ quotes, copy, savedAt = 0, asks = [], reader = () => false, ...drawnAs }) => {
 		installChromeStorageStub();
 		const { rows } = drawnAs;
 		const page = await openPage(drawnAs);
@@ -107,6 +120,7 @@ export async function runWeakMatchRegressions({ installChromeStorageStub, getSto
 				if (name === "scroll_to_annotation") return { tab, annotation: await tools.scrollToAnnotation(args.annotationId, args) };
 				if (name === "remove_annotations") return { tab, ...(await tools.removeAnnotations(args.annotationIds)) };
 				if (name === "clear_annotations") return { tab, ...(await tools.clearAnnotations()) };
+				if (name === "check_still_shown" && asks.length) await new Promise((done) => page.window.setTimeout(done, asks.shift()));
 				if (name === "check_still_shown") return { tab, known: true, ...tools.checkStillShown(args.items, { pageMove: args.pageMove }) };
 				if (name === "navigate") opened.push(args.url);
 				if (name === "pdf_search") throw new Error("Not a PDF.");
@@ -233,10 +247,34 @@ export async function runWeakMatchRegressions({ installChromeStorageStub, getSto
 		const slow = await restore({ near: 200, drawMs, quotes: [LEDGER], rows: rowsWith(60, { 3: NEAR, 41: LEDGER }) });
 		assert.equal(slow.count, 1, `rows that come ${drawMs} ms after the scroll are waited for`);
 	}
+	// How long rows take is measured where some come: a reader's first place may only
+	// lose rows, at once. And they may come while the page is asked what it holds.
+	for (const [from, asks] of [[700, []], [5000, [0, 400]]]) {
+		const down = await start({ near: 800, drawMs: 300, asks, quotes: [], rows: rowsWith(120, { 48: LEDGER }) });
+		down.page.scrollTo(0, from);
+		await new Promise((done) => down.page.window.setTimeout(done, 1000));
+		assert.deepEqual([(await jumpTo(down)).ok, down.marks()], [true, [LEDGER]], `rows that come late are waited for, with the reader at ${from}`);
+	}
 	for (const [textMs, count] of [[1500, 2], [2500, 2], [20000, 0]]) {
 		const opened = await restore({ opened: 200, textMs, quotes: [HERONS, LEDGER], rows: rowsWith(24, { 1: HERONS, 15: LEDGER }) });
 		assert.equal(opened.count, count, `text that comes ${textMs} ms after the page`);
 	}
+
+	// Rows that differ in a number alone are told by it, wherever they are drawn,
+	// and a page with a clock is not searched longer for it.
+	const totals = (count, words = "Revenue total ") => Array.from({ length: count }, (_, index) => `${words}${100 + index}`);
+	for (const [quotes, pool] of [[["Revenue total 148"]], [["148"]], [[LEDGER, "148"]], [[LEDGER, "148"], 12]]) {
+		const row = await restore({ near: 200, pool, quotes, rows: totals(120) });
+		assert.deepEqual([row.marks(), row.count], [["Revenue total 148"], 1], `a row told by its number: ${quotes}, ${pool || "other"} rows drawn`);
+	}
+	const late = await restore({ near: 200, drawMs: 300, quotes: ["148"], rows: totals(120, "") });
+	assert.deepEqual([late.marks(), late.count], [["148"], 1], "also rows of numbers alone that come after the scroll");
+	const zeros = await restore({ opened: 200, textMs: 2500, before: totals(3).map(() => "Revenue total 0"), quotes: ["Revenue total 101"], rows: totals(3) });
+	assert.deepEqual([zeros.marks(), zeros.count], [["Revenue total 101"], 1], "and numbers that take the place of a 0");
+	assert.ok(zeros.page.age() < 4500, `as soon as they do: ${zeros.page.age()} ms`);
+	const ticking = await restore({ clock: true, quotes: [SCORES], rows: long() });
+	assert.deepEqual([ticking.marks(), ticking.count], [[], 0]);
+	assert.ok(ticking.page.age() < 64000, `a clock is no reason to look through a page again: ${ticking.page.age() - 60000} ms`);
 
 	for (const window of windows) window.close();
 	console.log("A saved passage the page no longer has stays unmarked: restores, lists, edits and jumps passed. It is looked for once a page, which then goes back to its place");
