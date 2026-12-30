@@ -1149,7 +1149,7 @@ function evaluateTurn(result, testCase, variant, elapsedMs) {
 		hasInlineHighlightLabel: /[—–-]\s*\*?Highlighted\s+on\s+(?:the\s+)?page\*?|\(\s*\*?highlighted\s+on\s+(?:the\s+)?page\*?\s*\)/i.test(reply),
 		hasHighlightStatusNarration: /\bI(?:(?:'|’)ve| have)\s+(?:marked|highlighted)\b|\bEach\s+(?:section|item|source|passage|point)[^.]{0,160}\bhighlighted\b|\b(?:the\s+)?highlights?(?:\s+and\s+notes?)?\s+on\s+(?:the\s+)?page\s+(?:cover|show|mark|identify)\b|\b(?:a|an|another|separate|additional|the)?\s*(?:source\s+)?(?:highlight|marker)[^.!?\n]{0,120}\b(?:could(?:\s+not|n't)|cannot|can't|failed\s+to|was\s+not|wasn't)\b|\b(?:the\s+)?(?:one|two|three|four|five|six|\d+)\s+central\s+concepts?\s+are\s+highlighted\s+on\s+(?:the\s+)?page\b|\((?:the\s+)?(?:first|second|third|fourth|fifth|sixth|\d+(?:st|nd|rd|th))\s+(?:source\s+)?highlight|\(\s*\*?(?:not\s+)?highlight(?:ed)?[^)]{0,100}\*?\s*\)/i.test(reply),
 		hasFragmentedMath: regex(FRAGMENTED_MATH_PATTERN, "im").test(reply) || regex(MALFORMED_DISPLAY_MATH_PATTERN, "im").test(reply),
-		// The composer's ghost-text follow-up suggestion, written after the answer.
+		// The follow-up suggestion shown under the answer, written after it.
 		suggestedFollowUp: typeof turn.suggestedFollowUp === "string" ? turn.suggestedFollowUp : "",
 	};
 	const failures = [];
@@ -1336,7 +1336,7 @@ async function selectTextInTarget(args, targetId, text) {
 	}
 }
 
-// The composer's follow-up suggestion comes from a separate call after the
+// The follow-up suggestion comes from a separate call after the
 // answer lands, so give it a few seconds before the turn is scored.
 async function attachFollowUpSuggestion(raw, args) {
 	const turn = raw?.turn;

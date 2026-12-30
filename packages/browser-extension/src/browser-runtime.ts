@@ -5713,8 +5713,8 @@ function stripCitationProvenanceMarkers(text: unknown) {
 }
 
 // After an answer is shown, one short model call writes the question the
-// reader would most likely ask next; the sidebar offers it as composer ghost
-// text (Tab fills it in). It runs apart from the answer so the answer's prompt
+// reader would most likely ask next; the sidebar offers it as a button under
+// the answer (Tab puts it in the composer instead). It runs apart from the answer so the answer's prompt
 // stays untouched: asked for inline, as a hidden last line of the answer, the
 // model sometimes held content back for the suggestion and offered one on only
 // a fifth of answers.

@@ -5,6 +5,7 @@ import { runSidebarLearningSourcesRegressions } from "./lib/sidebar-learning-sou
 import { runSidebarScrollRegressions } from "./lib/sidebar-scroll-regressions.mjs";
 import { runSidebarHistoryRegressions } from "./lib/sidebar-history-regressions.mjs";
 import { runSidebarAnswerFeedbackRegressions } from "./lib/sidebar-answer-feedback-regressions.mjs";
+import { runSidebarFollowUpRegressions } from "./lib/sidebar-follow-up-regressions.mjs";
 import { runSidebarWebSearchRegressions } from "./lib/sidebar-web-search-regressions.mjs";
 import { runSidebarReviewRegressions } from "./lib/onhand-review-regressions.mjs";
 import { runLiveSidebarRegressions } from "./lib/sidebar-live-regressions.mjs";
@@ -3068,6 +3069,7 @@ await runSidebarLearningSourcesRegressions({ renderSidebar, createLearningState 
 await runSidebarScrollRegressions({ renderSidebar, createState });
 await runSidebarHistoryRegressions({ renderSidebar, createState });
 await runSidebarAnswerFeedbackRegressions({ renderSidebar, createState });
+await runSidebarFollowUpRegressions({ renderSidebar, createState });
 await runSidebarWebSearchRegressions({ renderSidebar, createState });
 await runSidebarStateChangeRegressions({ renderSidebar, createState });
 await runLostConnectionPanelRegressions({ renderSidebar, createState });
@@ -3183,8 +3185,9 @@ function ratingSetup(installType, id = "ogjmncmkpgdkkcibdiacmagaehjohljb") {
 	};
 }
 
-// The latest answer's suggested follow-up is ghost text in the empty
-// composer: Tab fills it in, Enter then sends it like anything typed.
+// The latest answer's suggested follow-up is a button under it (its tap is
+// checked in lib/sidebar-follow-up-regressions.mjs). Tab in the empty composer
+// fills it in there, and Enter then sends it like anything typed.
 async function assertFollowUpSuggestionFillsComposerOnTab() {
 	const state = createState();
 	const latest = state.turns.at(-1);
@@ -3195,12 +3198,15 @@ async function assertFollowUpSuggestionFillsComposerOnTab() {
 	await waitForSidebarTick(dom);
 	const input = shadow.getElementById("input");
 	const helper = shadow.getElementById("helper");
+	const followUp = shadow.getElementById("followUp");
 	const pressTab = (options = {}) => {
 		const event = new dom.window.KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true, ...options });
 		input.dispatchEvent(event);
 		return event.defaultPrevented;
 	};
-	assert.equal(input.placeholder, "Why do proposals get rejected so often?", "the suggestion shows as ghost text");
+	assert.equal(followUp.hidden, false);
+	assert.equal(followUp.textContent, "Why do proposals get rejected so often?", "the suggestion shows under the answer");
+	assert.equal(input.placeholder, "Ask about this page or your selection...", "and not a second time as grey text in the composer");
 	assert.match(helper.textContent, /^tab use suggestion/);
 	assert.equal(pressTab({ shiftKey: true }), false, "Shift+Tab still moves focus");
 	assert.equal(input.value, "");
@@ -3224,7 +3230,7 @@ async function assertFollowUpSuggestionFillsComposerOnTab() {
 		Object.assign(state, next);
 		await dom.window.__onhandSidebarTestHooks.requestState();
 		await waitForSidebarTick(dom);
-		assert.equal(input.placeholder, "Ask about this page or your selection...", `no ghost text ${label}`);
+		assert.equal(followUp.hidden, true, `no suggestion ${label}`);
 		assert.equal(pressTab(), false, `Tab does nothing special ${label}`);
 		Object.keys(state).forEach((key) => delete state[key]);
 		Object.assign(state, createState(), { turns: createState().turns.map((turn, index, turns) =>
@@ -4160,8 +4166,9 @@ async function assertLocalFileNoticeOffersPickAndAllow() {
 	allowed.window.close();
 }
 
-// The first answered question on an install brings one tip about what else
-// Onhand does; later answers and later panels don't.
+// The first answered question on an install brings one tip, about what else
+// Onhand does; later answers and later panels don't. The tip on the welcome
+// page is another one (lib/sidebar-follow-up-regressions.mjs).
 async function assertFirstAnswerTipShowsOnce() {
 	const state = createState();
 	const dom = await renderSidebar(state, [], { storage: { onhandAnsweredQuestions: 0 }, setupWindow: fileAccessSetup(false) });

@@ -208,7 +208,7 @@ than to refuse them, and the calls are cheap (about $0.0004 each).
 - `DAILY_REQUEST_CAP` (default 300 model calls ≈ 65 ordinary questions or
   ~30-40 Learning research turns/day; raised from 80 on 2026-10-08 and from
   150 on 2026-11-01). Each
-  answer adds one short call for the composer's follow-up suggestion, tagged
+  answer adds one short call for the follow-up suggestion under it, tagged
   with that answer's turn id.
 - `ACCOUNT_DAILY_REQUEST_CAP` (default 1,000 model calls a day for a browser
   signed in to an Onhand account; see "The account limit" below)
