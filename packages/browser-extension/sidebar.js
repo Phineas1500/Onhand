@@ -5223,14 +5223,17 @@
 
 	// The latest finished answer can carry the question the reader would likely
 	// ask next. It shows as a button under that answer, which asks it; Tab in
-	// the empty composer fills it in there instead, to change it first. The
-	// button is not part of the answer's own nodes: the suggestion arrives after
-	// the answer, and redrawing that would drop words the reader has selected.
+	// the empty composer fills it in there instead, to change it first. It is
+	// about that answer's page, and a question asks about the page in front: on
+	// any other page it goes, and it is back when the reader is. The button is
+	// not part of the answer's own nodes: the suggestion arrives after the
+	// answer, and redrawing that would drop words the reader has selected.
 	function renderFollowUpSuggestion(state, turns) {
 		const latest = turns[turns.length - 1];
 		const idle = !state?.activeRequestId && !sending && !liveVoice && !realtimeConnected && !replayState.open;
 		const enabled = state?.preferences?.followUpSuggestionsEnabled !== false;
-		followUpSuggestion = enabled && idle && latest && !latest.pending && !latest.error && typeof latest.suggestedFollowUp === "string"
+		const fitsPage = state?.followUpFitsPage !== false;
+		followUpSuggestion = enabled && idle && fitsPage && latest && !latest.pending && !latest.error && typeof latest.suggestedFollowUp === "string"
 			? latest.suggestedFollowUp.trim()
 			: "";
 		// State polls re-render often; rebuilding the button mid-click would drop the click.

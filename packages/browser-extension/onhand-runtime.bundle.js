@@ -95449,6 +95449,17 @@ function restorablePageUrlsMatchRelaxed(left, right) {
   const rightKey = relaxedRestorableUrlMatchKey(right);
   return Boolean(leftKey && rightKey && leftKey === rightKey);
 }
+function turnIsAboutPage(turn, askedOnUrl, url) {
+  const used = [
+    askedOnUrl,
+    ...(turn.pageActions || []).map((action) => action.url),
+    ...(turn.toolTraces || []).map((trace) => {
+      const details = trace?.state === "complete" ? trace.resultDetails : null;
+      return details?.tab?.url || details?.content?.url;
+    })
+  ];
+  return used.some((usedUrl) => restorablePageUrlsMatchRelaxed(usedUrl, url));
+}
 function tabMatchesSavedTarget(tab, url, title) {
   if (!isRestorablePageTab(tab)) return false;
   const tabTitle = String(tab.title || "").trim().toLowerCase();
@@ -100164,6 +100175,7 @@ function createOnhandBrowserRuntime(host) {
   let persistedStateRevision = 0;
   let assistantDraftRevision = 0;
   let sidebarToldOfChange = false;
+  let latestAskedOn = { turnId: "", url: "" };
   let dueReviewRevision = 0;
   const DUE_REVIEW_CACHE_TTL_MS = 6e4;
   let dueReviewCache = null;
@@ -103054,6 +103066,7 @@ ${notice}` : text;
     captureDebugTurnTrace(session, finalError, toolReliability);
     const followUpSettings = activeRequest.settings;
     const suggestFollowUp = !persistenceError && shouldSuggestFollowUp(reply, activeRequest, finalError);
+    latestAskedOn = { turnId: turn.id, url: activeRequest.initialActiveUrl };
     activeRequest = null;
     clearInterval(stayAwakeTimer);
     if (suggestFollowUp) void suggestFollowUpForTurn(session.id, turn, followUpSettings);
@@ -105356,7 +105369,10 @@ ${requestHeldText(request2, tab)}`);
     async getSidebarState(params = {}) {
       sidebarToldOfChange = false;
       await notePanelSeen(typeof params.now === "number" ? params.now : Date.now());
-      const state2 = await getPublicState(params);
+      const publicState = await getPublicState(params);
+      const latest = publicState.turns?.at(-1);
+      const followUpFitsPage = Boolean(latest?.suggestedFollowUp) && turnIsAboutPage(latest, latestAskedOn.turnId === latest.id ? latestAskedOn.url : "", params.activeUrl);
+      const state2 = { ...publicState, followUpFitsPage };
       const inputs = [state2.currentSession?.sessionId, state2.turns, state2.messages, persistedStateRevision];
       if (!sidebarHistoryInputs || inputs.some((value, index) => value !== sidebarHistoryInputs[index])) {
         sidebarHistoryInputs = inputs;

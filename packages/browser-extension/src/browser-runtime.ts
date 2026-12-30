@@ -164,7 +164,7 @@ interface RuntimeSettings {
 	// the plan's limits faster. Ignored by other providers.
 	codexSpeed: CodexSpeed;
 	// After each answer, one short model call suggests the reader's likely next
-	// question as composer ghost text. On by default; a stored false opts out.
+	// question under the answer. On by default; a stored false opts out.
 	followUpSuggestionsEnabled: boolean;
 }
 
@@ -223,8 +223,8 @@ interface UiTurn {
 	modelCalls?: number;
 	durationMs?: number;
 	provisionalAnswerExposed?: boolean;
-	// The question the model expects the reader to ask next, offered as ghost
-	// text in the composer. Never part of reply.
+	// The question the model expects the reader to ask next, offered under the
+	// answer. Never part of reply.
 	suggestedFollowUp?: string;
 	errorReport?: RuntimeErrorReportSnapshot | null;
 	// What answered this turn and on what kind of page. Kept so a "this answer
@@ -10212,6 +10212,20 @@ function restorablePageUrlsMatchRelaxed(left: unknown, right: unknown) {
 	return Boolean(leftKey && rightKey && leftKey === rightKey);
 }
 
+// The pages an answer was about: the one it was asked on, where that is known,
+// and every page it read or marked (an answer can draw on several open tabs).
+function turnIsAboutPage(turn: UiTurn, askedOnUrl: string, url: unknown) {
+	const used = [
+		askedOnUrl,
+		...(turn.pageActions || []).map((action) => action.url),
+		...(turn.toolTraces || []).map((trace) => {
+			const details: any = trace?.state === "complete" ? trace.resultDetails : null;
+			return details?.tab?.url || details?.content?.url;
+		}),
+	];
+	return used.some((usedUrl) => restorablePageUrlsMatchRelaxed(usedUrl, url));
+}
+
 function tabMatchesSavedTarget(tab: any, url: string, title: string) {
 	if (!isRestorablePageTab(tab)) return false;
 	const tabTitle = String(tab.title || "").trim().toLowerCase();
@@ -16050,6 +16064,9 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	// words that arrive faster than a panel draws them, and an answer that no panel
 	// is open for, do not send a message each.
 	let sidebarToldOfChange = false;
+	// The page the latest answer was asked on. Kept only while the background
+	// runs, not saved: after that, the pages the answer read or marked say it.
+	let latestAskedOn = { turnId: "", url: "" };
 	let dueReviewRevision = 0;
 	const DUE_REVIEW_CACHE_TTL_MS = 60_000;
 	let dueReviewCache: { key: string; expiresAt: number; promise: Promise<DueReview[]> } | null = null;
@@ -19491,6 +19508,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		captureDebugTurnTrace(session, finalError, toolReliability);
 		const followUpSettings = activeRequest.settings as RuntimeSettings;
 		const suggestFollowUp = !persistenceError && shouldSuggestFollowUp(reply, activeRequest, finalError);
+		latestAskedOn = { turnId: turn.id, url: activeRequest.initialActiveUrl };
 		activeRequest = null;
 		clearInterval(stayAwakeTimer);
 		if (suggestFollowUp) void suggestFollowUpForTurn(session.id, turn, followUpSettings);
@@ -22245,7 +22263,13 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		async getSidebarState(params: { knownHistoryRevision?: string; activeUrl?: string; now?: number } = {}) {
 			sidebarToldOfChange = false;
 			await notePanelSeen(typeof params.now === "number" ? params.now : Date.now());
-			const state = await getPublicState(params);
+			const publicState = await getPublicState(params);
+			// A question suggested after an answer is asked about the page in front,
+			// so the panel offers it only on a page that answer was about.
+			const latest = publicState.turns?.at(-1) as UiTurn | undefined;
+			const followUpFitsPage = Boolean(latest?.suggestedFollowUp) &&
+				turnIsAboutPage(latest!, latestAskedOn.turnId === latest!.id ? latestAskedOn.url : "", params.activeUrl);
+			const state = { ...publicState, followUpFitsPage };
 			const inputs = [state.currentSession?.sessionId, state.turns, state.messages, persistedStateRevision];
 			if (!sidebarHistoryInputs || inputs.some((value, index) => value !== sidebarHistoryInputs![index])) {
 				sidebarHistoryInputs = inputs;

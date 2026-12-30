@@ -73,6 +73,42 @@ async function assertATapAsksTheSuggestion({ renderSidebar, createState }) {
 	}
 }
 
+// The runtime says whether the page in front is one the answer was about
+// (lib/follow-up-page-regressions.mjs).
+async function assertTheSuggestionStaysWithItsPage({ renderSidebar, createState }) {
+	const state = createState();
+	state.turns = [turn("latest", { suggestedFollowUp: SUGGESTION })];
+	state.followUpFitsPage = true;
+	const h = await harness(renderSidebar, state);
+	const helper = h.shadow.getElementById("helper");
+	const pressTab = () => {
+		const event = new h.dom.window.KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+		h.input.dispatchEvent(event);
+		return event.defaultPrevented;
+	};
+	try {
+		assert.equal(h.followUp.hidden, false);
+		state.followUpFitsPage = false;
+		await h.refresh();
+		assert.equal(h.followUp.hidden, true, "not offered on another page");
+		assert.doesNotMatch(helper.textContent, /suggestion/, "nor by the hint under the composer");
+		assert.equal(pressTab(), false, "and Tab moves focus as usual");
+		assert.equal(h.input.value, "");
+		h.button.click();
+		await tick();
+		assert.equal(h.submitted().length, 0);
+		state.followUpFitsPage = true;
+		await h.refresh();
+		assert.equal(h.followUp.hidden, false, "it is back with its page");
+		assert.equal(h.button.textContent, SUGGESTION);
+		assert.match(helper.textContent, /^tab use suggestion/);
+		assert.equal(pressTab(), true);
+		assert.equal(h.input.value, SUGGESTION);
+	} finally {
+		h.dom.window.close();
+	}
+}
+
 async function assertTheTipOnTheWelcomePageLeadsToTheReadersOwn({ renderSidebar, createState }) {
 	const open = async (url) => {
 		const state = createState();
@@ -124,6 +160,7 @@ async function assertTheTipOnTheWelcomePageLeadsToTheReadersOwn({ renderSidebar,
 
 export async function runSidebarFollowUpRegressions(helpers) {
 	await assertATapAsksTheSuggestion(helpers);
+	await assertTheSuggestionStaysWithItsPage(helpers);
 	await assertTheTipOnTheWelcomePageLeadsToTheReadersOwn(helpers);
 	console.log("Side panel: the suggested follow-up button and the tip on the welcome page passed");
 }
