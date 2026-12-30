@@ -4945,7 +4945,14 @@ function coalesceRestoredPagesByTab(pages: any[]) {
 		existing.restoredAnnotations = Number(existing.restoredAnnotations || 0) + Number(page.restoredAnnotations || 0);
 		existing.recoveredAnnotations = Number(existing.recoveredAnnotations || 0) + Number(page.recoveredAnnotations || 0);
 		existing.restoredNotes = Number(existing.restoredNotes || 0) + Number(page.restoredNotes || 0);
-		existing.failures = [...(existing.failures || []), ...(page.failures || [])];
+		// Both report a passage that the page no longer has, in the same words. Two
+		// passages that one of them reports in the same words stay two.
+		const known = [...existing.failures];
+		for (const failure of page.failures || []) {
+			const at = known.indexOf(failure);
+			if (at === -1) existing.failures.push(failure);
+			else known.splice(at, 1);
+		}
 		existing.failedCount = existing.failures.length;
 		if (!existing.artifactId && page.artifactId) existing.artifactId = page.artifactId;
 		if (!existing.title && page.title) existing.title = page.title;
@@ -13168,6 +13175,17 @@ function orderedSignificantWordOverlap(proposed: unknown, candidate: unknown) {
 	return previous[right.length] / left.length;
 }
 
+// Whether text on the page is a saved passage in other wording: it holds most
+// of the passage's own words, in their order. Two words in common were once
+// enough, and a passage that was gone got its mark and its note on a sentence
+// about something else (ONH-105).
+const SAVED_PASSAGE_WORD_SHARE = 0.6;
+function readsLikeSavedPassage(passage: unknown, wording: unknown) {
+	const words = entityWords(passage).length;
+	const share = orderedSignificantWordOverlap(passage, wording);
+	return share >= SAVED_PASSAGE_WORD_SHARE && Math.round(share * words) >= Math.min(3, words);
+}
+
 // Whether other wording still has a passage's numbers, in their order. Rows
 // of a table, log entries and dated items often differ in little else, so
 // wording without them can belong to another row. A list's own number and a
@@ -20229,6 +20247,8 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					title: artifact.page?.title || artifact.tab?.title || tab?.title || "",
 					url: artifact.page?.url || artifact.tab?.url || tab?.url || "",
 					pdfAnchor: annotation?.pdfAnchor || highlighted?.annotation?.pdfAnchor || null,
+					anchor: annotation?.anchor || null,
+					noteLabel: annotation?.note?.label || "",
 					restoredAnnotation: highlighted?.annotation || null,
 				});
 				if (noteText && annotationId) {
@@ -20259,6 +20279,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 					failures.push(error?.message || String(error));
 				});
 			}
+			if (params.restore?.pages.get(tabId)?.scrolled) await remakeDroppedMarks(tabId, restoredTargets, params.restore.pages.get(tabId));
 			// The page loaded but none of the saved annotations could be placed —
 			// the content is gone (redirect target, paywall, rewritten page).
 			// Show the saved snapshot so the user still gets their marks back.
@@ -20441,27 +20462,32 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		`;
 	}
 
+	function replayScrollToScript(x: number, y: number) {
+		return `
+			const targetX = ${x};
+			const targetY = ${y};
+			${replayScrollRootsScript()}
+			const roots = collectRestoreScrollRoots();
+			// At once, also on a page whose style makes scrolling smooth: it would
+			// still be on its way when it is looked at.
+			const put = (target, left, top) => {
+				try { target.scrollTo({ left, top, behavior: "instant" }); } catch { target.scrollLeft = left; target.scrollTop = top; }
+			};
+			put(window, targetX, targetY);
+			for (const root of roots) {
+				const target = root.type === "window" ? window : root.element;
+				if (target) put(target, Math.min(root.maxX || targetX, targetX), Math.min(root.maxY || targetY, targetY));
+			}
+		`;
+	}
+
 	function replayScrollPositionExpression(scrollX: unknown, scrollY: unknown, scrollContainer?: any) {
 		const x = Number.isFinite(Number(scrollContainer?.scrollLeft)) ? Math.max(0, Math.floor(Number(scrollContainer.scrollLeft))) :
 			Number.isFinite(Number(scrollX)) ? Math.max(0, Math.floor(Number(scrollX))) : 0;
 		const y = Number.isFinite(Number(scrollContainer?.scrollTop)) ? Math.max(0, Math.floor(Number(scrollContainer.scrollTop))) :
 			Number.isFinite(Number(scrollY)) ? Math.max(0, Math.floor(Number(scrollY))) : 0;
 		return `(() => new Promise((resolve) => {
-			const targetX = ${x};
-			const targetY = ${y};
-			${replayScrollRootsScript()}
-			const roots = collectRestoreScrollRoots();
-			window.scrollTo(targetX, targetY);
-			for (const root of roots) {
-				try {
-					if (root.type === "window") {
-						window.scrollTo(Math.min(root.maxX || targetX, targetX), Math.min(root.maxY || targetY, targetY));
-					} else if (root.element) {
-						root.element.scrollLeft = Math.min(root.maxX || targetX, targetX);
-						root.element.scrollTop = Math.min(root.maxY || targetY, targetY);
-					}
-				} catch {}
-			}
+			${replayScrollToScript(x, y)}
 			let settled = false;
 			let fallbackTimer;
 			const finish = () => {
@@ -20542,6 +20568,72 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			windowHeight: Number(result.windowHeight || result.innerHeight || 0),
 			maxY: Number(result.maxY || 0),
 		};
+	}
+
+	// What a page's text is now, as a short print of it: letters only, so a mark
+	// that cuts a text in two does not change it, without Onhand's notes and with
+	// any number in a short text read as the same, for a clock or a counter. Those
+	// have a print of their own ("numbers"). A frame that has loaded since
+	// counts as well, but not what it holds ("framed": the page has frames).
+	// "asleep": its tab is not shown, and scrolling it draws nothing. The page is
+	// scrolled to "at" first, if given, and has "waitMs"
+	// to draw: "drawnMs" is when text last came in that time, 0 when none did (rows
+	// that a list takes away are no sign of how long it takes to draw others).
+	// "began" is its print at the start of it. "onceDrawn": not the whole time when
+	// text has come and stood for a moment. Null for a page that does not say.
+	async function readPageText(tabId: number, { at = null, waitMs = 0, onceDrawn = false }: { at?: { x: number; y: number } | null; waitMs?: number; onceDrawn?: boolean } = {}) {
+		try {
+			const response = await host.runCommand("run_js", {
+				tabId,
+				expression: `(() => new Promise((resolve) => {
+					const restoreProbe = "page-text";
+					const read = () => {
+						const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+						let hash = 0;
+						let letters = 0;
+						let numbers = 0;
+						const texts = new Map();
+						while (walker.nextNode()) {
+							const { data, parentElement } = walker.currentNode;
+							if (!data.trim() || !parentElement || parentElement.closest("script, style, noscript, template, [data-onhand-note-kind], [data-onhand-note-part]")) continue;
+							const text = data.length < 20 ? data.replace(/\\d+/g, (number) => {
+								numbers = (Math.imul(numbers, 31) + Number(number) + 1) | 0;
+								return "0";
+							}) : data;
+							let own = 0;
+							for (let index = 0; index < text.length; index += 1) {
+								const code = text.charCodeAt(index);
+								if (code <= 32 || code === 160) continue;
+								hash = (Math.imul(hash, 31) + code) | 0;
+								own = (Math.imul(own, 31) + code) | 0;
+								letters += 1;
+							}
+							texts.set(own, (texts.get(own) || 0) + 1);
+						}
+						const frames = (performance.getEntriesByType?.("resource") || []).filter((entry) => entry.initiatorType === "iframe").length;
+						return { print: [letters, hash, frames].join(":"), letters, numbers, texts, framed: Boolean(document.querySelector("iframe, frame")) };
+					};
+					let last = read();
+					const began = last.print;
+					${at ? replayScrollToScript(Math.max(0, Math.floor(at.x)), Math.max(0, Math.floor(at.y))) : ""}
+					const startedAt = performance.now();
+					let drawnMs = 0;
+					const look = () => {
+						const now = read();
+						const passed = performance.now() - startedAt;
+						if (now.print !== last.print && [...now.texts].some(([own, count]) => count > (last.texts.get(own) || 0))) drawnMs = Math.max(1, passed);
+						last = now;
+						if (passed >= ${waitMs}${onceDrawn ? " || (drawnMs && passed - drawnMs >= 100)" : ""}) resolve({ ...now, texts: null, asleep: document.hidden, ageMs: performance.now(), began, startedAt, drawnMs });
+						else setTimeout(look, Math.min(60, ${waitMs} - passed));
+					};
+					look();
+				}))()`,
+			});
+			const result = response?.result;
+			return typeof result?.print === "string" ? { print: result.print as string, letters: Number(result.letters) || 0, numbers: Number(result.numbers) || 0, framed: result.framed === true, asleep: result.asleep === true, ageMs: Number(result.ageMs) || 0, began: String(result.began || ""), startedAt: Number(result.startedAt) || 0, drawnMs: Number(result.drawnMs) || 0 } : null;
+		} catch {
+			return null;
+		}
 	}
 
 	// Where the window and each scrolling part of a page stand, so a search
@@ -20634,16 +20726,42 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 
 	// A session being put back, and what is known of its pages: since when their
 	// marks are looked for, how high a page was when it was scrolled through for a
-	// passage, and whether its text has come: it holds a passage, or more than a
-	// frame of menus and placeholders does.
-	type SessionRestore = { readerSince: number; pages: Map<number, { since: number; scrolledFor: Map<string, number>; hasText?: boolean }> };
+	// passage, whether its text has come (it holds a passage, or more than a frame
+	// of menus and placeholders does), whether a search has scrolled it, the text
+	// (its print) that a passage was not found in and what was said then, the text
+	// that stayed the same wherever the page was scrolled (and whether its numbers
+	// did), and the text that it had when it was no longer waited for.
+	type RestoredPage = { since: number; scrolledFor: Map<string, number>; missedIn: Map<string, { print: string; error: any }>; hasText?: boolean; scrolled?: boolean; stillText?: string; stillNumbers?: boolean; settledText?: string };
+	// A click on one source ("oneSource") has such a record too, and takes every
+	// route however long it lasts (see RESTORE_EVERY_ROUTE_MS).
+	type SessionRestore = { readerSince: number; pages: Map<number, RestoredPage>; oneSource: boolean };
+	const newSessionRestore = (oneSource = false): SessionRestore => ({ readerSince: Date.now(), pages: new Map(), oneSource });
+	function restoredPageOf(restore: SessionRestore, tabId: number) {
+		const page = restore.pages.get(tabId) || { since: restore.oneSource ? Infinity : Date.now(), scrolledFor: new Map(), missedIn: new Map() };
+		restore.pages.set(tabId, page);
+		return page;
+	}
 	const RESTORE_PAGE_TEXT_CHARS = 2000;
+	// A page with less text than this has nothing to scroll through yet. How old a
+	// page is before what it lacks is taken for gone (an app shows its menus first
+	// and its text a second or two later), how long its text must have stood by
+	// then, and when that no longer counts.
+	const RESTORE_BARE_PAGE_CHARS = 200;
+	const RESTORE_PAGE_AGE_MS = 3000;
+	const RESTORE_PAGE_STANDS_MS = 500;
+	const RESTORE_PAGE_OLD_MS = 5000;
+	// A page that draws text where it is scrolled changes at once, though the text
+	// itself may take longer. At its end more may have to be fetched first.
+	const RESTORE_PLACE_MS = 80;
+	const RESTORE_PAGE_END_MS = 1000;
+	const RESTORE_PLACE_DRAW_MS = 1500;
 	// A page may still bring its text, and searching on every route gives it time
 	// to. After this long, one search a wording is enough on a page that has text.
 	const RESTORE_EVERY_ROUTE_MS = 6000;
 
-	async function tryReplayHighlightCandidates(tabId: number, candidates: string[], options: any = {}) {
+	async function tryReplayHighlightCandidates(tabId: number, candidates: string[], options: any = {}): Promise<{ result: any; lastError: any; hidden?: string[] }> {
 		let lastError: any = null;
+		const hidden: string[] = [];
 		for (const candidate of candidates) {
 			if (replayScanDeadlinePassed(options)) break;
 			try {
@@ -20661,14 +20779,17 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				});
 				if (options.page) options.page.hasText = true;
 				return { result, lastError: null };
-			} catch (error) {
+			} catch (error: any) {
 				lastError = error;
+				if (/on the page but hidden/.test(String(error?.message || error))) hidden.push(candidate);
 			}
 		}
-		return { result: null, lastError };
+		return { result: null, lastError, hidden };
 	}
 
-	function visibleReplayTextCandidatesExpression(text: string) {
+	// "wholePage": what the document shows anywhere, not only in the window. Of
+	// texts that read as much like it, those in the window go first.
+	function visibleReplayTextCandidatesExpression(text: string, wholePage = false) {
 		const query = JSON.stringify(compactActionText(text));
 		return `(() => {
 			const restoreProbe = "visible-replay-text-candidates";
@@ -20713,7 +20834,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				if (!(element instanceof Element)) return false;
 				if (element.closest(excludedSelector)) return false;
 				const rect = element.getBoundingClientRect();
-				if (rect.width <= 0 || rect.height <= 0 || rect.bottom <= 0 || rect.top >= window.innerHeight) return false;
+				if (rect.width <= 0 || rect.height <= 0${wholePage ? "" : " || rect.bottom <= 0 || rect.top >= window.innerHeight"}) return false;
 				const style = getComputedStyle(element);
 				if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) return false;
 				return true;
@@ -20740,7 +20861,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			};
 			const candidates = [];
 			const seen = new Set();
-			const addCandidate = (value, source) => {
+			const addCandidate = (value, source${wholePage ? ", near" : ""}) => {
 				let normalized = normalize(value);
 				if (normalized.length < 12) return;
 				const score = scoreText(normalized);
@@ -20761,17 +20882,18 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				const key = normalized.toLowerCase();
 				if (seen.has(key)) return;
 				seen.add(key);
-				candidates.push({ text: normalized, score, source });
+				candidates.push({ text: normalized, score, source${wholePage ? ", near" : ""} });
 			};
+			${wholePage ? "const inWindow = (element) => { const rect = element.getBoundingClientRect(); return rect.bottom > 0 && rect.top < window.innerHeight; };" : ""}
 			const stack = [document.body];
 			let visited = 0;
-			while (stack.length && visited < 16000) {
+			while (stack.length && visited < ${wholePage ? 120000 : 16000}) {
 				const node = stack.pop();
 				visited += 1;
 				if (!node) continue;
 				if (node.nodeType === 3) {
 					const parent = node.parentElement;
-					if (isVisible(parent)) addCandidate(node.nodeValue, "text-node");
+					if (${wholePage ? "scoreText(node.nodeValue) > 0 && " : ""}isVisible(parent)) addCandidate(node.nodeValue, "text-node"${wholePage ? ", inWindow(parent)" : ""});
 					continue;
 				}
 				if (node.nodeType !== 1) continue;
@@ -20779,12 +20901,13 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				const children = node.childNodes ? Array.from(node.childNodes) : [];
 				for (let index = children.length - 1; index >= 0; index -= 1) stack.push(children[index]);
 			}
-			for (const element of Array.from(document.querySelectorAll("p, li, blockquote, pre, code, figcaption, td, th, span")).slice(0, 3000)) {
+			for (const element of Array.from(document.querySelectorAll("p, li, blockquote, pre, code, figcaption, td, th, span"))${wholePage ? "" : ".slice(0, 3000)"}) {
+				${wholePage ? 'if (element.textContent.length > 20000 || scoreText(element.textContent) <= 0) continue;' : ""}
 				if (!isVisible(element)) continue;
-				addCandidate(element.innerText || element.textContent || "", "element");
+				addCandidate(element.innerText || element.textContent || "", "element"${wholePage ? ", inWindow(element)" : ""});
 			}
-			candidates.sort((left, right) => right.score - left.score || left.text.length - right.text.length);
-			return { candidates: candidates.slice(0, 8).map((candidate) => candidate.text) };
+			candidates.sort((left, right) => right.score - left.score || ${wholePage ? "right.near - left.near || " : ""}left.text.length - right.text.length);
+			return { candidates: candidates.slice(0, ${wholePage ? 24 : 8}).map((candidate) => candidate.text) };
 		})()`;
 	}
 
@@ -20794,7 +20917,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		try {
 			response = await host.runCommand("run_js", {
 				tabId,
-				expression: visibleReplayTextCandidatesExpression(text),
+				expression: visibleReplayTextCandidatesExpression(text, options.wholePage === true),
 			});
 		} catch (error) {
 			return { result: null, lastError: error };
@@ -20804,9 +20927,9 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		for (const candidate of rawCandidates) {
 			addReplayExactCandidate(candidates, compactActionText(candidate));
 		}
-		const usable = options.keepNumbers ? candidates.filter((candidate) => keepsNumbersOf(text, candidate)) : candidates;
+		const usable = candidates.filter((candidate) => options.anyLikeness || (readsLikeSavedPassage(text, candidate) && (options.pdfAnchor || keepsNumbersOf(text, candidate))));
 		if (!usable.length) return { result: null, lastError: null };
-		return await tryReplayHighlightCandidates(tabId, usable, options);
+		return await tryReplayHighlightCandidates(tabId, usable.slice(0, 8), options);
 	}
 
 	function replaySourcePresenceExpression(text: string) {
@@ -20924,6 +21047,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		for (const y of positions) {
 			if (replayScanDeadlinePassed(options)) break;
 			readerHere ||= Boolean(options.readerSince) && (await readerUsedPage(tabId, options.readerSince));
+			if (options.page && !readerHere) options.page.scrolled = true;
 			try {
 				if (!readerHere) await host.runCommand("run_js", {
 					tabId,
@@ -20946,6 +21070,186 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		scrolledFor?.set(options.fallbackText, metrics.scrollHeight);
 		if (places && !(options.readerSince && (await readerUsedPage(tabId, options.readerSince)))) await restoreScrollPlaces(tabId, places);
 		return { result: null, lastError };
+	}
+
+	// Which of a passage's wordings a page's text holds, in its frames too (letters
+	// and digits are compared, see checkStillShown). "doubtful": also those that a
+	// frame which gave no answer may hold. Null when the page cannot be asked.
+	async function wordingsOnPage(tabId: number, wordings: string[], doubtful: boolean) {
+		if (!wordings.length) return [];
+		try {
+			const answer: any = await withToolCommandTimeout("check_still_shown", EARLIER_PAGE_CHECK_TIMEOUT_MS, () =>
+				host.runCommand("check_still_shown", { tabId, items: wordings.map((wording, index) => ({ key: String(index), pieces: [wording], frame: true })) }),
+			);
+			if (answer?.known !== true || !Array.isArray(answer.items) || answer.items.length < wordings.length) return null;
+			return wordings.filter((_wording, index) => {
+				const item = answer.items.find((entry: any) => entry?.key === String(index));
+				return !item || !Number(item.pieces) || Number(item.found) > 0 || (item.unsure === true && doubtful);
+			});
+		} catch {
+			return null;
+		}
+	}
+
+	// Looks for a saved passage on a page that says what its text is. Null when it
+	// does not, and it is looked through as before (scanPageForReplayHighlight).
+	//
+	// Every wording used to be tried on the page and again at each of up to 20
+	// places of a scroll through it. Since text that only shares some words with a
+	// passage no longer counts as it, that went on to the end for each passage that
+	// is gone: 15 s on a long article, 30 s for a jump to it, with the page running
+	// up and down (ONH-105). But the matcher and the search for an edited passage
+	// read the whole document. A place can only add what the page draws, or stops
+	// hiding, when it is scrolled there. So:
+	//   only wordings that the page's text holds are tried;
+	//   it is scrolled through once, quickly, and when its text stays the same the
+	//     passage is gone, and so is every other that it does not hold;
+	//   only a page whose text changes is searched place by place, with the time
+	//     it takes to draw;
+	//   a page that has just opened gets the time to bring its text.
+	// "page", "readerSince", "keepPlace" and "stayWhereFound" are those of
+	// scanPageForReplayHighlight.
+	async function findOnPageThatTells(tabId: number, text: string, candidates: string[], options: any): Promise<{ result: any; lastError: any } | null> {
+		const page: RestoredPage = options.page;
+		const first = await readPageText(tabId);
+		if (!first) return null;
+		const missed = page.missedIn.get(text);
+		if (missed?.print === first.print) return { result: null, lastError: missed.error };
+		let now = first;
+		let lastError: any = null;
+		let hidden = "";
+		const attempt = async (tries: Promise<{ result: any; lastError: any; hidden?: string[] }>) => {
+			const tried = await tries;
+			lastError = tried.lastError || lastError;
+			hidden = tried.hidden?.[0] || hidden;
+			return tried.result;
+		};
+		const readsLikeIt = () => attempt(tryVisibleReplayTextCandidates(tabId, text, { ...options, wholePage: true }));
+		const tryHeld = async (wordings: string[]) => await attempt(tryReplayHighlightCandidates(tabId, (await wordingsOnPage(tabId, wordings, false)) || [], options));
+		const search = async () => (await tryHeld(candidates)) || (await readsLikeIt());
+		// Rows that differ in their numbers alone ("Total 149", "Total 150") have one
+		// print, and so has a page with a clock. Whether the passage's own numbers
+		// have come is a question to the page, and no reason to wait for more.
+		const numbered = candidates.filter((candidate) => /\d/.test(candidate));
+		let numbersStill = true;
+		const numbersChange = async (next: typeof first) => {
+			if (next.print !== now.print || next.numbers === now.numbers) return;
+			now = next;
+			numbersStill = false;
+			if (numbered.length) result = await tryHeld(numbered);
+		};
+
+		// The passage as it was saved goes first, and so do parts with a formula: the
+		// matcher knows how pages draw those, and their plain text does not tell.
+		const whole: string[] = [];
+		addReplayExactCandidate(whole, compactActionText(text));
+		let result = await attempt(tryReplayHighlightCandidates(tabId, whole, options));
+		if (result) return { result, lastError: null };
+		const parts = candidates.filter((candidate) => !whole.includes(candidate));
+		const held = await wordingsOnPage(tabId, parts, true);
+		if (!held) return null;
+		result = await attempt(tryReplayHighlightCandidates(tabId, parts.filter((part) => held.includes(part) || FORMULA_NOISE_PATTERN.test(part)), options));
+		if (result) return { result, lastError: null };
+		await options.beforeLook?.();
+		result = await readsLikeIt();
+
+		let places: Awaited<ReturnType<typeof readScrollPlaces>> = null;
+		let scrollHeight = 0;
+		let asleep = first.asleep;
+		let readerHere = false;
+		let start: { x: number; y: number; print: string } | null = null;
+		// How long new text took at a place, or null when none came.
+		// The page has "waitMs" to begin with it, and "drawMs" in all: a guess at
+		// first, then what it took before ("known").
+		const lookAt = async (x: number, y: number, waitMs: number, drawMs: number, known = false) => {
+			readerHere ||= Boolean(options.readerSince) && (await readerUsedPage(tabId, options.readerSince));
+			if (!readerHere) page.scrolled = true;
+			const next = await readPageText(tabId, { at: readerHere ? null : { x, y }, waitMs });
+			asleep = next?.asleep === true;
+			// Text that was hidden may show here: many pages fade theirs in.
+			if (hidden) result = (await tryReplayHighlightCandidates(tabId, [hidden], options)).result;
+			if (!result && next) await numbersChange(next);
+			if (result || !next || next.print === now.print) return null;
+			now = next;
+			if (!known || drawMs <= waitMs) result = await search();
+			if (result || drawMs <= waitMs) return next.drawnMs || null;
+			const later = await readPageText(tabId, { waitMs: drawMs - waitMs, onceDrawn: known });
+			if (!later || (later.print === now.print && !known)) return next.drawnMs || null;
+			now = later;
+			result = await search();
+			// It may also have come during the search before.
+			if (!later.drawnMs && later.began === next.print) return next.drawnMs || null;
+			return later.startedAt + later.drawnMs - next.startedAt;
+		};
+		const goThrough = async () => {
+			if (asleep) return;
+			let metrics: Awaited<ReturnType<typeof readReplayScrollMetrics>>;
+			try {
+				metrics = await readReplayScrollMetrics(tabId);
+			} catch (error) {
+				lastError = error;
+				return;
+			}
+			const heightThen = page.scrolledFor.get(text);
+			if (heightThen !== undefined && Math.abs(metrics.scrollHeight - heightThen) < metrics.windowHeight) return;
+			const [here, ...positions] = replayScrollScanPositions(metrics);
+			if (!positions.length || (page.stillText === now.print && !hidden && (page.stillNumbers || !numbered.length))) return;
+			if (options.keepPlace) places ||= await readScrollPlaces(tabId);
+			start = { x: metrics.scrollX, y: here, print: now.print };
+			let drawnMs: number | null = null;
+			numbersStill = true;
+			for (const y of positions) {
+				drawnMs = await lookAt(metrics.scrollX, y, y >= metrics.maxY ? RESTORE_PAGE_END_MS : RESTORE_PLACE_MS, RESTORE_PLACE_DRAW_MS);
+				if (result || asleep) return;
+				if (drawnMs !== null) break;
+			}
+			if (drawnMs === null) {
+				if (!readerHere) Object.assign(page, { stillText: now.print, stillNumbers: numbersStill });
+			} else {
+				for (const y of [here, ...positions]) {
+					await lookAt(metrics.scrollX, y, RESTORE_PLACE_MS, Math.min(RESTORE_PLACE_DRAW_MS, drawnMs * 1.5), true);
+					if (result || asleep) return;
+				}
+			}
+			scrollHeight = metrics.scrollHeight;
+		};
+		// Waits, where the page stood, for the text of a page that has just opened.
+		// Says whether other text came and the passage is not in it.
+		const textComes = async () => {
+			const before = start?.print || now.print;
+			if (first.ageMs >= RESTORE_PAGE_OLD_MS || page.settledText === before) return false;
+			let at = readerHere ? null : start;
+			let stoodSince = Date.now();
+			while (!result) {
+				const next = await readPageText(tabId, { at, waitMs: 200 });
+				if (!next) break;
+				at = null;
+				if (next.print !== now.print) stoodSince = Date.now();
+				await numbersChange(next);
+				if (result) break;
+				if (next.print !== now.print || next.framed) {
+					now = next;
+					result = await search();
+				}
+				if (result) break;
+				if (next.ageMs >= RESTORE_PAGE_AGE_MS && Date.now() - stoodSince >= RESTORE_PAGE_STANDS_MS) break;
+				if (next.ageMs >= RESTORE_PAGE_OLD_MS) return false;
+			}
+			if (!result) page.settledText = now.print;
+			return !result && now.print !== before;
+		};
+		if (!result && now.letters < RESTORE_BARE_PAGE_CHARS) await textComes();
+		if (!result) await goThrough();
+		if (!result && (await textComes())) await goThrough();
+		// A frame that came on the way may have brought its text since.
+		if (!result && now.framed) result = await search();
+		if (!result) {
+			if (scrollHeight) page.scrolledFor.set(text, scrollHeight);
+			page.missedIn.set(text, { print: first.print, error: lastError });
+		}
+		const putBack = result ? !options.stayWhereFound && result.annotation?.pageMoved === false : !(options.readerSince && (await readerUsedPage(tabId, options.readerSince)));
+		if (places && putBack) await restoreScrollPlaces(tabId, places);
+		return { result, lastError };
 	}
 
 	// "wholeOnly": the passage as saved, no part of it. "keepNumbers": no part
@@ -20975,6 +21279,9 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 			if (options.keepNumbers && !keepsNumbersOf(text, candidate)) continue;
 			if (!candidates.includes(candidate)) candidates.push(candidate);
 		}
+		const told = options.scanPage && options.page ? await findOnPageThatTells(tabId, text, candidates, options) : null;
+		if (told?.result) return told.result;
+		if (told) throw (await replayMissingSourceError(tabId, text)) || told.lastError || new Error(`No visible text matched: ${text}`);
 		if (!options.skipInitialAttempt) {
 			const initialAttempt = await tryReplayHighlightCandidates(tabId, candidates, options);
 			if (initialAttempt.result) return initialAttempt.result;
@@ -21008,8 +21315,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	// wait for their turn, and so does one whose mark is a whole row, list item
 	// or formula.
 	function savedPassageMarker(tabId: number, annotations: any[], restore?: SessionRestore, keepPlace = false) {
-		const page = restore && (restore.pages.get(tabId) || { since: Date.now(), scrolledFor: new Map() });
-		if (page) restore.pages.set(tabId, page);
+		const page = restore && restoredPageOf(restore, tabId);
 		const early = new Map<any, string>();
 		const used = new Set<string>();
 		let looked = false;
@@ -21053,6 +21359,34 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 				if (made && made !== id && !used.has(made)) await removeMark(made);
 			}
 		};
+	}
+
+	// A list that draws only the rows near the window takes a mark away with its
+	// row, and the row comes back without it. A search for a passage that is gone
+	// scrolls such a list to its end. So when the page is back at its saved place,
+	// the marks whose rows are drawn there again are made again, with their notes:
+	// each only where its whole passage is, and without moving the page.
+	async function remakeDroppedMarks(tabId: number, targets: any[], page: any) {
+		const placed = targets.filter((target) => target.restoredAnnotation?.annotationId && !target.pdfAnchor);
+		if (!placed.length) return;
+		try {
+			const answer: any = await withToolCommandTimeout("check_still_shown", EARLIER_PAGE_CHECK_TIMEOUT_MS, () =>
+				host.runCommand("check_still_shown", { tabId, items: placed.map((target, index) => ({ key: String(index), annotationId: target.restoredAnnotation.annotationId, frame: true })) }),
+			);
+			if (answer?.known !== true || !Array.isArray(answer.items)) return;
+			for (const item of answer.items) {
+				const target = item?.marked === false && item.unsure !== true ? placed[Number(item.key)] : null;
+				if (!target) continue;
+				const made = await highlightTextWithReplayCandidates(tabId, target.matchedText, { scrollIntoView: false, anchor: target.anchor, wholeOnly: true, page }).catch(() => null);
+				if (!made?.annotation?.annotationId || made.annotation.reusedExisting) continue;
+				// The list may have left the lost mark's note behind.
+				await host.runCommand("remove_annotations", { tabId, annotationIds: [target.restoredAnnotation.annotationId] }).catch(() => {});
+				target.restoredAnnotation = made.annotation;
+				if (target.noteText) await host.runCommand("show_note", { tabId, annotationId: made.annotation.annotationId, note: target.noteText, label: target.noteLabel || "Onhand", scrollIntoView: false });
+			}
+		} catch (error) {
+			host.log?.("marks that a list dropped were not made again", error);
+		}
 	}
 
 	async function highlightExactReplaySource(tabId: number, text: string, options: any = {}) {
@@ -21540,6 +21874,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 			...(effectiveParams || {}),
 			scanPage: true,
 			skipInitialAttempt: true,
+			anyLikeness: true,
 			scrollIntoView: effectiveParams?.scrollIntoView !== false,
 			pdfAnchor: effectiveParams?.pdfAnchor,
 		};
@@ -22493,7 +22828,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 				const replayableAnnotations = buildReplayAnnotationsFromPageActions(pageActions);
 				const restored: any[] = [];
 				const artifactIdsToRestore = await latestArtifactIdsByTarget(artifactIds);
-				const restore: SessionRestore = { readerSince: Date.now(), pages: new Map() };
+				const restore = newSessionRestore();
 				for (const artifactId of artifactIdsToRestore) {
 					try {
 						const result = await restoreArtifact({ artifactId, openIfNeeded: true, clearExisting: true, restore });
@@ -23182,7 +23517,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 				}
 			}
 			if (action.artifactId && !liveAnnotationFound) {
-				await restoreArtifact({ artifactId: action.artifactId, tabId, openIfNeeded: true, clearExisting: false });
+				await restoreArtifact({ artifactId: action.artifactId, tabId, openIfNeeded: true, clearExisting: false, restore: newSessionRestore(true) });
 			}
 			if (actionPdfAnchor && typeof tabId === "number" && !liveAnnotationFound) {
 				const matchedText = activationSourceText(action, allActions) || actionPdfAnchor.matchedText || actionPdfAnchor.textQuote?.exact || "";
@@ -23389,6 +23724,12 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 					}
 				}
 
+				// Both looks below share what they learn of a web page. A jump that
+				// fails leaves it where its reader had it. A PDF's text comes page
+				// by page as it is scrolled, and is looked through as before.
+				const restore = typeof tabId === "number" && !recoveredPdfAnchor && !isOnhandPdfViewerUrl(tab?.url) ? newSessionRestore(true) : undefined;
+				const places = restore ? await readScrollPlaces(tabId as number) : null;
+
 				// 2) Re-find the passage by its verbatim text. The replay
 				// highlighter scans the whole PDF and renders the page the text
 				// is on (so this works even when that page was never rendered),
@@ -23399,6 +23740,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 							scrollIntoView: true,
 							scanPage: true,
 							...(recoveredPdfAnchor ? { pdfAnchor: recoveredPdfAnchor } : {}),
+							...(restore ? { page: restoredPageOf(restore, tabId), readerSince: restore.readerSince, stayWhereFound: true } : {}),
 						});
 						if (highlighted?.annotation) return { ok: true, mode: "text", annotation: highlighted.annotation };
 					} catch (error) {
@@ -23409,7 +23751,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 				// 3) Rebuild the highlight from the saved page artifact.
 				if (artifactId) {
 					try {
-						const restored = await restoreArtifact({ artifactId, openIfNeeded: true, clearExisting: false });
+						const restored = await restoreArtifact({ artifactId, openIfNeeded: true, clearExisting: false, restore });
 						const restoredTabId = typeof restored?.tab?.id === "number" ? restored.tab.id : tabId;
 						const targetMatch = (restored?.restoredTargets || []).find(
 							(entry: any) =>
@@ -23421,7 +23763,15 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 							const scrolled = await host.runCommand("scroll_to_annotation", { tabId: restoredTabId, annotationId: restoredAnnotationId, target });
 							return { ok: true, mode: "artifact", annotation: scrolled?.annotation || scrolled };
 						}
-						if (typeof restoredTabId === "number" && (restored?.restoredAnnotations || 0) > 0) {
+						// The page's other marks are back and this one is not: that is
+						// no jump, and the reader is told so.
+						const targetLost = (restored?.annotationResults || []).some(
+							(entry: any) =>
+								entry?.status === "failed" &&
+								((annotationId && compactActionText(entry.annotationId) === annotationId) ||
+									(matchedText && stripReplayCitationMarkers(compactActionText(entry.matchedText)) === truncate(matchedText, 200))),
+						);
+						if (!targetLost && typeof restoredTabId === "number" && (restored?.restoredAnnotations || 0) > 0) {
 							return { ok: true, mode: "artifact" };
 						}
 					} catch (error) {
@@ -23461,6 +23811,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 					}
 				}
 
+				if (restore && places && !(await readerUsedPage(tabId as number, restore.readerSince))) await restoreScrollPlaces(tabId as number, places);
 				host.log?.("jumpToLearnerSource exhausted all recovery paths", failures.join(" | ") || "no recovery data");
 				throw new Error("Source not found on this page.");
 			},

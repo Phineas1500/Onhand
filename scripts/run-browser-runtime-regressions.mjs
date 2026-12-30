@@ -29,6 +29,7 @@ import { runFreeUploadRegressions } from "./lib/free-upload-regressions.mjs";
 import { runStaleHighlightRegressions } from "./lib/stale-highlight-regressions.mjs";
 import { runChangedPageRegressions } from "./lib/changed-page-regressions.mjs";
 import { runMissedQuoteRegressions } from "./lib/missed-quote-regressions.mjs";
+import { runWeakMatchRegressions } from "./lib/weak-match-regressions.mjs";
 import { runMissingMarkRegressions } from "./lib/missing-mark-regressions.mjs";
 import { runLinkedPdfRegressions } from "./lib/linked-pdf-regressions.mjs";
 import { runRepeatedTextWorkRegressions } from "./lib/repeated-text-work-regressions.mjs";
@@ -9751,7 +9752,7 @@ async function assertRestoreMarksWhatIsOnThePageFirst() {
 		assert.deepEqual(early(usual.page).map((attempt) => attempt.text), [SWALLOWS], "the passage that is on the page is marked before the other is looked for");
 		assert.deepEqual([standing(usual.page), usual.page.made], [[SWALLOWS], 1], "once: its turn finds the mark");
 		assert.equal(usual.restoredPages.at(-1).restoredAnnotations, 1);
-		assert.equal(usual.restoredPages.at(-1).failedCount, copy ? 2 : 1);
+		assert.equal(usual.restoredPages.at(-1).failedCount, 1, "the lost passage is reported once, also when both steps of the restore missed it");
 		if (copy) assert.deepEqual([...usual.page.notes], [["made-1", "Note 1"]]);
 		assert.ok(usual.page.places > 6 && usual.page.looseSearches > 8, "the other is then looked for on the whole page, as before");
 
@@ -9876,7 +9877,7 @@ async function assertRestoreLooksThroughAPageOnce() {
 	const restore = (options) => restoreOntoPage({ quotes: [LOST], holds: () => false, ...options });
 	// Its text changes all the time, and its height a little: a running clock.
 	const clock = await restore({ height: (page) => 5600 + (page.tries.length % 40) });
-	assert.equal(clock.restoredPages.at(-1).failedCount, 2, "both steps of the restore report it");
+	assert.equal(clock.restoredPages.at(-1).failedCount, 1);
 	assert.equal(looks(clock.page), 1, `the page is scrolled through once: ${clock.page.went[36]}`);
 	assert.deepEqual(clock.page.went[36].at(-1), 600, "and ends at its place");
 	const afterCopy = (page) => page.went[36].filter((place) => place === 600).length > 2;
@@ -10000,7 +10001,9 @@ async function assertArtifactRestoreUsesVisibleFallbackForSplitChatText() {
 	installChromeStorageStub();
 	const { createOnhandBrowserRuntime } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
 	const targetUrl = "https://chatgpt.com/c/restore-visible-fallback-smoke";
-	const fallbackText = "I’d focus your next study plan around the question:";
+	// Text that shares two words with the passage is other text (ONH-105).
+	const leadIn = "I’d focus your next study plan around the question:";
+	const fallbackText = "When does a representation that predicts reasoning success become a causal handle?";
 	const host = createReplayHost({
 		tabs: [
 			replaySmokeTab({
@@ -10011,11 +10014,11 @@ async function assertArtifactRestoreUsesVisibleFallbackForSplitChatText() {
 		],
 		runJsResult: (args) => {
 			const expression = String(args.expression || "");
-			if (/visible-replay-text-candidates/.test(expression)) return { candidates: [fallbackText] };
+			if (/visible-replay-text-candidates/.test(expression)) return { candidates: [leadIn, fallbackText] };
 			if (/maxY/.test(expression)) return { scrollX: 0, scrollY: 0, innerHeight: 800, scrollHeight: 3000, maxY: 2200 };
 			return true;
 		},
-		rejectHighlightText: (text) => text !== fallbackText,
+		rejectHighlightText: (text) => text !== fallbackText && text !== leadIn,
 	});
 	const runtime = createOnhandBrowserRuntime(host);
 	await runtime.updateSettings({
@@ -10058,6 +10061,7 @@ async function assertArtifactRestoreUsesVisibleFallbackForSplitChatText() {
 	assert.equal(restored.restoredPages.length, 1);
 	assert.equal(restored.restoredPages[0].restoredAnnotations, 1);
 	assert.equal(restoreCalls.some((call) => call.name === "highlight_text" && call.args.text === fallbackText), true);
+	assert.equal(restoreCalls.some((call) => call.name === "highlight_text" && call.args.text === leadIn), false);
 }
 
 async function assertArtifactRestoreReportsAbsentLiveSourceText() {
@@ -16754,6 +16758,7 @@ async function main() {
 	await assertAutomaticPdfHandoffRunsForDirectPdfBeforeAgentContext();
 	await assertFixtureResponses();
 	sessionSaves.finish();
+	await runWeakMatchRegressions({ installChromeStorageStub, getStoredStore, storedStoreEntries });
 	console.log("Browser runtime regressions: PASS");
 }
 
