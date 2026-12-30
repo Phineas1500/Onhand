@@ -663,27 +663,24 @@ await test("no private link: the extension builds no address that carries the pa
 	const source = (name) => readFileSync(new URL(`../packages/browser-extension/${name}`, import.meta.url), "utf8");
 	// No helper makes a link, and no address the extension dials holds a secret.
 	assert.equal(connector.connectorLink, undefined);
-	assert.equal(connector.accountEndpoint(""), "https://connect.useonhand.com/mcp");
 	// The service worker dials the relay only as a signed-in browser.
 	const background = source("background.js");
 	assert.match(background, /account && switches\.web \? \[\{ kind: "account"/);
 	// The settings page: Sign in, and nothing to copy or replace but the
 	// developers' pairing code.
 	const page = source("options.html");
-	for (const kept of ['id="connectorAccountSignIn"', 'id="copyConnectorAccountAddress"', 'id="connectorLinkRetiredNote"', 'id="copyConnectorToken"', 'id="newConnectorCode"']) assert.ok(page.includes(kept), kept);
+	for (const kept of ['id="connectorAccountSignIn"', 'id="connectorLinkRetiredNote"', 'id="copyConnectorToken"', 'id="newConnectorCode"']) assert.ok(page.includes(kept), kept);
 	const script = source("options.js");
-	// The shared address is shown as text with a small Copy beside it. A button that copied
-	// something unseen read like the private link it replaced.
-	assert.match(page, /<code id="connectorAccountAddress">https:\/\/connect\.useonhand\.com\/mcp<\/code>\s*<button id="copyConnectorAccountAddress" type="button" class="small" aria-label="Copy the address">Copy<\/button>/);
-	// ChatGPT is added from Onhand's page in its plugin directory and by no other route: its line is a link there,
-	// the same address the side panel's notice opens, and the pasted address is Claude's alone.
+	// ChatGPT and Claude are each added from Onhand's page in that app's directory and by no other route: each line is
+	// a link there (ChatGPT's is the one the side panel's notice opens), and there is no address to paste.
 	assert.ok(page.includes(`<a id="connectorChatgptPlugin" class="button" href="${connector.CHATGPT_PLUGIN_URL}" target="_blank" rel="noopener">Open it in ChatGPT</a>`));
 	assert.match(script, /document\.getElementById\("connectorChatgptPlugin"\)\.href = connector\.CHATGPT_PLUGIN_URL;/);
+	assert.equal(connector.CLAUDE_LISTING_URL, "https://claude.ai/directory/page-highlights");
+	assert.ok(page.includes(`<a id="connectorClaudeListing" class="button" href="${connector.CLAUDE_LISTING_URL}" target="_blank" rel="noopener">Open it in Claude</a>`));
+	assert.match(script, /document\.getElementById\("connectorClaudeListing"\)\.href = connector\.CLAUDE_LISTING_URL;/);
 	const signedIn = page.slice(page.indexOf('id="connectorAccountSignedIn"'), page.indexOf('id="connectorAccountSignOut"'));
-	assert.ok(signedIn.indexOf("<strong>ChatGPT:</strong> install Onhand's plugin") < signedIn.indexOf("<strong>Claude:</strong> add a custom connector with this address"));
-	for (const gone of ["Address for ChatGPT", "ChatGPT or Claude asks for a custom connector"]) assert.equal(page.includes(gone), false, gone);
-	assert.equal(/ChatGPT[^<]{0,80}custom connector/.test(page), false, "nothing sends a ChatGPT user to the custom connector route");
-	assert.match(script, /connectorAccountAddressEl\.textContent = connector\.accountEndpoint\(settings\.relayUrl\);/);
+	assert.ok(signedIn.indexOf("<strong>ChatGPT:</strong> install Onhand's plugin") < signedIn.indexOf("<strong>Claude:</strong> add Onhand's connector, Page Highlights by Onhand"));
+	for (const gone of ["custom connector", "connect.useonhand.com/mcp"]) assert.equal(page.includes(gone), false, gone);
 	// The pairing code is made for the local program's switch alone.
 	assert.match(script, /if \(connectorLocalEnabledInput\.checked && !connector\.PAIRING_CODE_PATTERN\.test\(settings\.token\)\)/);
 });
@@ -1338,10 +1335,10 @@ await test("forwarding: a call needs a fresh nonce from the owner and a proof ma
 
 // --- An Onhand account -------------------------------------------------------------
 
-await test("account: one address for everyone, a stored account only of the right shape, and a browser's name for the account page", () => {
+await test("account: the relay's web address, a stored account only of the right shape, and a browser's name for the account page", () => {
 	assert.equal(connector.relayWebBase("ws://127.0.0.1:8898/"), "http://127.0.0.1:8898");
 	assert.equal(connector.relayWebBase("not an address"), "https://connect.useonhand.com");
-	assert.equal(connector.accountEndpoint(connector.relayUrlInUse("")), "https://connect.useonhand.com/mcp");
+	assert.equal(connector.relayWebBase(connector.relayUrlInUse("")), "https://connect.useonhand.com");
 
 	const browserId = "ab".repeat(16);
 	const browserKey = connector.generatePairingCode();
