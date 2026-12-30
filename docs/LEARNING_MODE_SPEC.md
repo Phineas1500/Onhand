@@ -111,6 +111,7 @@ For homework/problem requests where the active page supplies only the question, 
 
 - Capture the prompt, selection, active-page context, attachments, and open-tab workspace before planning. Meaningful selected text is the authoritative referent for deictic sidebar requests such as “could you help me solve this?”
 - Use a compact model-led research plan to resolve the target problem, derive concept-specific search queries, split multi-part questions into evidence slots, rank plausible sources, and set a broad cost-safety ceiling. Users do not need to name the homework, mention another tab, or use a magic phrase.
+- Skip the research plan when there is nothing for it to choose from: no other tab is open and the page does not link at least two PDFs. The answer then starts about 3 seconds sooner. Opening a new source when the page falls short does not depend on the plan.
 - Complete the research phase before exposing answer prose. Show tool progress such as “Checking relevant notes…” rather than a provisional answer followed by “Revising.”
 - Judge completion by model-assessed evidence-slot coverage. For a linked PDF collection, run one corpus pass across the collection instead of walking its DOM, schedule, chapter, or lecture-number order. Candidate ordering, filenames, lecture numbers, and lexical scores are never final relevance decisions. Reading one distinct source is not success by itself.
 - A second tab or viewer showing the same canonical PDF is not distinct evidence.

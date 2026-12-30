@@ -32,6 +32,7 @@ import { runMissedQuoteRegressions } from "./lib/missed-quote-regressions.mjs";
 import { runWeakMatchRegressions } from "./lib/weak-match-regressions.mjs";
 import { runMissingMarkRegressions } from "./lib/missing-mark-regressions.mjs";
 import { runLinkedPdfRegressions } from "./lib/linked-pdf-regressions.mjs";
+import { runLearningPlanRegressions } from "./lib/learning-plan-regressions.mjs";
 import { runRepeatedTextWorkRegressions } from "./lib/repeated-text-work-regressions.mjs";
 import { runGoogleDocsReadRegressions } from "./lib/google-docs-read-regressions.mjs";
 import assert from "node:assert/strict";
@@ -16606,6 +16607,7 @@ async function main() {
 	await runChangedPageRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion, getStoredStore });
 	await runMissedQuoteRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
 	await runMissingMarkRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
+	await runLearningPlanRegressions({ installChromeStorageStub, createReplayHost, replaySmokeTab, waitForRuntimeCompletion });
 	await runRepeatedTextWorkRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
 	await runGoogleDocsReadRegressions({ installChromeStorageStub });
 	await assertPreparationCanBeStoppedWithoutLateContinuation();

@@ -8323,6 +8323,8 @@ interface ModelIntentClassification {
 }
 
 const LEARNING_CORPUS_PREFLIGHT_DEADLINE_MS = 12000;
+// A page linking fewer PDFs than this is not a collection to search.
+const LEARNING_CORPUS_MIN_LINKED_PDFS = 2;
 
 function parseLearningJsonObject(text: unknown) {
 	const match = String(text || "").match(/\{[\s\S]*\}/);
@@ -8371,6 +8373,26 @@ function shouldPlanLearningResearch(prompt: unknown, classification: ModelIntent
 	const selectionText = getSelectionText(browserContextDetails?.selection);
 	if (!selectionText) return false;
 	return textHasAny(ownWordsPromptText(prompt), /\b(?:help me|help with|solve|work through|reason through|figure out|how (?:do|should|can) i)\b/);
+}
+
+// The planner picks which open tabs could help and what to search for in the
+// PDFs they link to. With only the reader's own page open and no PDFs linked
+// from it, there is nothing to pick from, and the call only delays the answer
+// (about 3 s). Opening new sources is the answering model's own step and does
+// not need the plan.
+async function learningResearchHasSources(browserContextDetails: any, host: RuntimeHost) {
+	const activeTabId = Number(browserContextDetails?.activeTab?.id || 0);
+	const shownTabs = Array.isArray(browserContextDetails?.openTabSummary?.shownTabs) ? browserContextDetails.openTabSummary.shownTabs : [];
+	// The page context could not be read, so what is open is not known.
+	if (!activeTabId || !shownTabs.length) return true;
+	if (shownTabs.some((tab: any) => Number(tab?.id || 0) !== activeTabId)) return true;
+	try {
+		const result = await runBrowserContextCommand(host, "search_linked_pdf_corpus", { tabId: activeTabId, linksOnly: true });
+		return Number(result?.linkedPdfCount || 0) >= LEARNING_CORPUS_MIN_LINKED_PDFS;
+	} catch {
+		// The search reads the page's links the same way, so it would fail here too.
+		return false;
+	}
 }
 
 function parseLearningResearchPlan(text: unknown, browserContextDetails: any): LearningResearchPlan | null {
@@ -8557,7 +8579,7 @@ async function hydrateLearningResearchPlanWithCorpus(
 				linkedPdfCount: Number(result?.linkedPdfCount || 0),
 				corpus,
 			};
-			if (corpusResult.linkedPdfCount >= 2) corpusResults.push(corpusResult);
+			if (corpusResult.linkedPdfCount >= LEARNING_CORPUS_MIN_LINKED_PDFS) corpusResults.push(corpusResult);
 			if (corpus.deadlineExceeded === true) break;
 		} catch (error) {
 			host.log?.("Learning linked-PDF corpus preflight candidate failed", error);
@@ -23181,7 +23203,7 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 						activeRequest.modelIntentClassification = modelIntentClassification;
 						if (modelIntentClassifierError) activeRequest.modelIntentClassifierError = modelIntentClassifierError;
 					}
-					if (learningMode && shouldPlanLearningResearch(displayPrompt, modelIntentClassification, browserContextDetails)) {
+					if (learningMode && shouldPlanLearningResearch(displayPrompt, modelIntentClassification, browserContextDetails) && await prepare(() => learningResearchHasSources(browserContextDetails, preparationHost))) {
 						await publishState({ status: "Planning from your selection and open workspace..." });
 						learningResearchPlan = await planLearningResearch(displayPrompt, browserContextDetails, requestSettings, preparationHost);
 						requestContext.abortController.signal.throwIfAborted();
