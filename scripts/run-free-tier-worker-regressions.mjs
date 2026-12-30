@@ -2,6 +2,7 @@
 import "./lib/skip-idle-time.mjs"; // first, so everything after it uses the test clock
 import assert from "node:assert/strict";
 import { brotliCompressSync, gzipSync } from "node:zlib";
+import { streamOpenAICompletions } from "@earendil-works/pi-ai/compat";
 import { currentFixedTexts, fixedTextId, fixedTextsNotDeployed } from "./lib/free-tier-fixed-texts.mjs";
 import worker, { __freeTierTest } from "../workers/free-tier/src/index.mjs";
 import { FIXED_TEXTS, FIXED_TEXT_RELEASES } from "../workers/free-tier/src/fixed-texts.mjs";
@@ -740,6 +741,18 @@ try {
 
 		const preflight = await worker.fetch(new Request("https://worker.test/v1/decisions", { method: "OPTIONS" }), f.env, f.ctx);
 		assert.match(preflight.headers.get("Access-Control-Allow-Headers"), /\bContent-Encoding\b/);
+		// Without access to sites the browser asks first, so every header the
+		// extension's client library sends has to be allowed (ONH-94).
+		const allowed = preflight.headers.get("Access-Control-Allow-Headers").toLowerCase().split(/,\s*/);
+		const headersSent = [];
+		await streamOpenAICompletions(
+			{ id: FREE_TIER_MODEL, api: "openai-completions", provider: "onhand-free", baseUrl: "https://worker.test/v1", input: ["text"], maxTokens: 100, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
+			{ messages: [{ role: "user", content: "Hi", timestamp: 0 }] },
+			{ apiKey: "oft_test", maxRetries: 0, fetch: async (_url, init) => { headersSent.push(...new Headers(init.headers).keys()); return new Response("{}", { status: 400 }); } },
+		).result();
+		assert.ok(headersSent.includes("x-stainless-lang"), "the client library's request was seen");
+		// Accept needs no permission, and the library sends User-Agent only outside a browser.
+		assert.deepEqual(headersSent.filter((name) => !["accept", "user-agent", ...allowed].includes(name)), [], "headers a browser would refuse to send");
 		// Packaging asks a Worker, with no token, whether it has the version's texts.
 		const askWorker = async (answer) => {
 			const realFetch = globalThis.fetch;
