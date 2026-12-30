@@ -236,17 +236,9 @@
         cursor: not-allowed;
       }
 
-      button.small {
-        padding: 4px 8px;
-        font-size: 10.5px;
-      }
-
-      /* How each chat app is added. ChatGPT has Onhand's plugin in its
-         directory, so its line is a button that opens it. Claude is given an
-         address: shown as text, since it is the same for everyone, with a
-         small Copy beside it. */
-      .connector-app,
-      .connector-address {
+      /* How each chat app is added. Onhand is listed in both apps' directories,
+         so each line is a button that opens its page there. */
+      .connector-app {
         display: flex;
         flex-wrap: wrap;
         align-items: center;
@@ -257,15 +249,7 @@
         line-height: 1.45;
       }
 
-      .connector-address code {
-        color: var(--rm-text);
-        font-size: 12px;
-        overflow-wrap: anywhere;
-        user-select: all;
-      }
-
-      .connector-app strong,
-      .connector-address strong {
+      .connector-app strong {
         color: var(--rm-text);
       }
 
@@ -655,7 +639,7 @@
               <p class="help" role="status">On, but no app can reach this browser until you sign in.</p>
               <button id="connectorAccountSignIn" type="button">Sign in</button>
               <p class="help">A chat website finds this browser through an Onhand account, so sign in here first. Then install Onhand's plugin in ChatGPT, or add Onhand to Claude, and sign in to the same account there. <a href="https://useonhand.com/use-onhand-with-chatgpt-and-claude.html" target="_blank" rel="noopener">Setup steps</a>. The account holds your email address and which browsers and apps you connected, never your pages. The rest of Onhand needs no account.</p>
-              <p id="connectorLinkRetiredNote" class="help" hidden>Private connector links have been replaced by signing in. If you pasted a link into a chat app, remove that connector there and sign in here. Then install Onhand's plugin in ChatGPT, or add Onhand to Claude again with the address you get after signing in.</p>
+              <p id="connectorLinkRetiredNote" class="help" hidden>Private connector links have been replaced by signing in. If you pasted a link into a chat app, remove that connector there and sign in here. Then install Onhand's plugin in ChatGPT, or add Onhand to Claude again, with the buttons you get after signing in.</p>
             </div>
             <div id="connectorAccountSignedIn" hidden>
               <p id="connectorAccountStatus" class="help" role="status"></p>
@@ -663,12 +647,11 @@
                 <span><strong>ChatGPT:</strong> install Onhand's plugin, Onhand Page Highlights, and sign in to Onhand when ChatGPT asks.</span>
                 <a id="connectorChatgptPlugin" class="button" href="https://chatgpt.com/plugins/plugin_asdk_app_6b14622338c08191ad9574e856367e9b" target="_blank" rel="noopener">Open it in ChatGPT</a>
               </p>
-              <p class="connector-address">
-                <span><strong>Claude:</strong> add a custom connector with this address, and sign in to Onhand when Claude asks.</span>
-                <code id="connectorAccountAddress">https://connect.useonhand.com/mcp</code>
-                <button id="copyConnectorAccountAddress" type="button" class="small" aria-label="Copy the address">Copy</button>
+              <p class="connector-app">
+                <span><strong>Claude:</strong> add Onhand's connector, Page Highlights by Onhand, and sign in to Onhand when Claude asks.</span>
+                <a id="connectorClaudeListing" class="button" href="https://claude.ai/directory/page-highlights" target="_blank" rel="noopener">Open it in Claude</a>
               </p>
-              <p class="help"><a href="https://useonhand.com/use-onhand-with-chatgpt-and-claude.html" target="_blank" rel="noopener">Setup steps</a>. The address is the same for everyone and is no secret: signing in is what makes it yours. <a id="connectorAccountManage" href="https://connect.useonhand.com/account" target="_blank" rel="noopener">See the browsers and apps on your account</a>.</p>
+              <p class="help"><a href="https://useonhand.com/use-onhand-with-chatgpt-and-claude.html" target="_blank" rel="noopener">Setup steps</a>. <a id="connectorAccountManage" href="https://connect.useonhand.com/account" target="_blank" rel="noopener">See the browsers and apps on your account</a>.</p>
               <button id="connectorAccountSignOut" type="button">Sign out</button>
             </div>
           </div>

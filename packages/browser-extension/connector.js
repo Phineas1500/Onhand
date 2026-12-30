@@ -39,6 +39,9 @@
 	// Onhand's page in ChatGPT's plugin directory ("Onhand Page Highlights"),
 	// where a reader adds Onhand to ChatGPT.
 	const CHATGPT_PLUGIN_URL = "https://chatgpt.com/plugins/plugin_asdk_app_6b14622338c08191ad9574e856367e9b";
+	// Onhand's page in Claude's directory ("Page Highlights by Onhand"), where a
+	// reader adds Onhand to Claude.
+	const CLAUDE_LISTING_URL = "https://claude.ai/directory/page-highlights";
 	const EXTENSION_PROOF_PREFIX = "onhand-extension:";
 	const HOST_PROOF_PREFIX = "onhand-host:";
 	const PAIRING_CODE_PATTERN = /^[A-Za-z0-9_-]{43}$/;
@@ -156,8 +159,7 @@
 
 	// --- Account ---------------------------------------------------------------
 
-	// The relay's web address: its sign-in pages, and the one address every
-	// signed-in person gives a chat app.
+	// The relay's web address: its sign-in and account pages.
 	function relayWebBase(relayUrl) {
 		try {
 			const url = new URL(String(relayUrl || "").replace(/^ws/i, "http"));
@@ -165,8 +167,6 @@
 		} catch {}
 		return DEFAULT_RELAY_WEB_BASE;
 	}
-
-	const accountEndpoint = (relayUrl) => `${relayWebBase(relayUrl)}/mcp`;
 
 	// What is stored for the account, checked: null unless it holds a browser
 	// id and key of the right shape.
@@ -1040,6 +1040,7 @@
 		DEFAULT_LOCAL_URL,
 		DEFAULT_RELAY_URL,
 		CHATGPT_PLUGIN_URL,
+		CLAUDE_LISTING_URL,
 		ENABLED_STORAGE_KEY,
 		LOCAL_ENABLED_STORAGE_KEY,
 		TOKEN_STORAGE_KEY,
@@ -1051,7 +1052,6 @@
 		MARK_LINK_DEFAULT_BASE,
 		relayUrlInUse,
 		relayWebBase,
-		accountEndpoint,
 		accountFromStored,
 		browserName,
 		s256,

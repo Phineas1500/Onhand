@@ -8,7 +8,7 @@ url: https://useonhand.com/use-onhand-with-chatgpt-and-claude.html
 
 Ask your chat to search the web and highlight its sources with Onhand. Follow a link in the answer to see the passage on the original page. You can start with a free Onhand account and no extension.
 
-[Add to ChatGPT](https://chatgpt.com/plugins/plugin_asdk_app_6b14622338c08191ad9574e856367e9b) [Set up Claude](https://useonhand.com/use-onhand-with-chatgpt-and-claude.html#claude)
+[Add to ChatGPT](https://chatgpt.com/plugins/plugin_asdk_app_6b14622338c08191ad9574e856367e9b) [Add to Claude](https://claude.ai/directory/page-highlights)
 
 Want to use your own tabs and PDFs? We recommend the [Onhand extension for Chrome and Edge](https://useonhand.com/use-onhand-with-chatgpt-and-claude.html#extension).
 
@@ -23,9 +23,10 @@ Sign in to Onhand with Google or a code sent by email. Your first sign-in create
 
 ### Claude
 
-1.  Open **Customize** and select **Connectors**. Choose **Add**, then **Custom** and **Web**. In versions with a Plugins menu, choose **Add custom connector**.
-2.  Name it Onhand and enter `https://connect.useonhand.com/mcp`. Keep the default authentication settings and choose **Add**.
-3.  Choose **Connect**, sign in to Onhand and choose **Allow**.
+1.  Open [Page Highlights by Onhand](https://claude.ai/directory/page-highlights) in Claude's directory. The connector named just “Onhand” is a different product.
+2.  Choose **Add**, then **Connect**. Sign in to Onhand and choose **Allow**.
+
+If you already added Onhand to Claude as a custom connector, you can keep using it.
 
 On a managed plan, an owner may need to add the connector first. [Claude's instructions](https://support.claude.com/en/articles/11176164-use-connectors-to-extend-claude-s-capabilities)
 

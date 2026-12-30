@@ -53,6 +53,8 @@ A program on the same computer that has the code can read the pages open in that
 
 A chat website finds a reader's browser through an Onhand account, and no other way. Every reader gives a chat app the same address, `https://connect.useonhand.com/mcp`, and the app sends them to Onhand to sign in (OAuth 2.1 with PKCE). That is also what the Claude, ChatGPT and Gemini directories ask for: one address for a listing, and a sign-in. The rest of Onhand needs no account.
 
+Readers add ChatGPT and Claude from Onhand's page in each app's directory, which already holds the address: [Onhand Page Highlights](https://chatgpt.com/plugins/plugin_asdk_app_6b14622338c08191ad9574e856367e9b) in ChatGPT and [Page Highlights by Onhand](https://claude.ai/directory/page-highlights) in Claude. The options page and the guide name only those two.
+
 | | |
 |---|---|
 | Address the app is given | `https://connect.useonhand.com/mcp` |
