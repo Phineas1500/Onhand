@@ -14962,7 +14962,12 @@ async function openGoogleDocsViewer(sourceTab, pdfUrl, answer, args) {
 		active: answer.broughtViewerToFront ? false : args.active,
 	}).then((handoff) => {
 		if (typeof handoff?.tab?.id !== "number") throw new Error("Could not open the Google Doc in Onhand's PDF viewer.");
-		return { tabId: handoff.tab.id, ready: handoff.viewerReady?.ok === true, textDigest };
+		return {
+			tabId: handoff.tab.id,
+			ready: handoff.viewerReady?.ok === true,
+			arriving: /has not finished downloading/.test(String(handoff.viewerReady?.error || "")),
+			textDigest,
+		};
 	});
 	answer.broughtViewerToFront = true;
 	// Kept while it opens, so that a mark that stopped waiting for a slow export
@@ -14986,12 +14991,24 @@ async function openedGoogleDocsViewer(pdfUrl, answer) {
 	return (await safeWaitForOnhandPdfViewerReady(viewer.tabId, 15000, pdfUrl)).ok ? viewer : null;
 }
 
+// browser-runtime.ts knows it by its first words (GOOGLE_DOC_EXPORT_PATTERN).
+const GOOGLE_DOC_EXPORT_NOT_READY_MESSAGE =
+	"Timed out waiting for Google to export this document as a PDF, which is what Onhand marks for a Google Doc. It has not failed: it is still loading in Onhand's viewer. Do not highlight in this document again this turn. Answer from its text, and tell the user that the document was still loading when you tried to mark it and that they can ask again once the viewer shows it.";
+
 async function highlightGoogleDocsViaPdfViewer(sourceTab, args = {}) {
 	const pdfUrl = buildGoogleDocsPdfExportUrl(sourceTab?.url);
 	if (!pdfUrl) throw new Error("Could not build a Google Docs PDF export URL for this document.");
 	const answer = googleDocsAnswerFor(args);
-	const opened = answer.viewers.has(pdfUrl) && (await openedGoogleDocsViewer(pdfUrl, answer));
-	let viewer = opened || (await openGoogleDocsViewer(sourceTab, pdfUrl, answer, args));
+	// Google takes seconds to export a large document. An answer gives a mark
+	// about as long, for the sake of pages that stall, so it does not count these.
+	const forGoogle = (work) => args.pdfWait?.leaveOut?.(work) ?? work;
+	const openViewer = async () => {
+		const viewer = await forGoogle(openGoogleDocsViewer(sourceTab, pdfUrl, answer, args));
+		if (viewer.arriving) throw new Error(GOOGLE_DOC_EXPORT_NOT_READY_MESSAGE);
+		return viewer;
+	};
+	const opened = answer.viewers.has(pdfUrl) && (await forGoogle(openedGoogleDocsViewer(pdfUrl, answer)));
+	let viewer = opened || (await openViewer());
 	const place = (options = {}) =>
 		runPageToolkitMethod(viewer.tabId, "highlightText", args.text, {
 			occurrence: args.occurrence,
@@ -15011,7 +15028,8 @@ async function highlightGoogleDocsViaPdfViewer(sourceTab, args = {}) {
 		// looked up before a near match is taken or a miss is reported.
 		annotation = await place({ exactOnly: true }).catch(async (error) => {
 			if (!/No (?:visible|readable) text matched/i.test(String(error?.message || error))) throw error;
-			if (await googleDocsTextChangedSince(sourceTab, opened)) viewer = await openGoogleDocsViewer(sourceTab, pdfUrl, answer, args);
+			const changed = withOperationTimeout(googleDocsTextChangedSince(sourceTab, opened), TAB_COMMAND_TIMEOUT_MS, "Timed out reading the document again.");
+			if (await forGoogle(changed.catch(() => false))) viewer = await openViewer();
 			return await place();
 		});
 	} else {
@@ -18101,7 +18119,7 @@ async function handleCommandInner(name, args = {}) {
 					tab: simplifyTab(tab),
 					annotation,
 				};
-			});
+			}, args.pdfWait && isGoogleDocsDocumentUrl(tab.url) ? ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS + TAB_COMMAND_TIMEOUT_MS : undefined);
 		}
 		case "show_note": {
 			if (typeof args.annotationId !== "string" || !args.annotationId.trim()) {

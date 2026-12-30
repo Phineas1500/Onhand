@@ -1,29 +1,31 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 
-// A mark in a Google Doc is made in Onhand's PDF viewer, on an export of the
-// document. Every mark used to export it again and open one more tab: an
-// answer with five marks, five exports and five tabs. Runs the two commands
-// themselves with made-up tabs, and counts exports and tabs.
-export async function runGoogleDocsMarkRegressions(source = null) {
+const docUrl = (id) => `https://docs.google.com/document/d/${id}/edit`;
+const viewerUrl = (id) => `chrome-extension://onhand-test/pdf-viewer.html?url=${encodeURIComponent(`https://docs.google.com/document/d/${id}/export?format=pdf`)}`;
+
+// The background's own two mark commands for a Google Doc, with made-up tabs.
+export async function createGoogleDocsBrowser(source = null) {
 	source ||= await readFile(new URL("../../packages/browser-extension/background.js", import.meta.url), "utf8");
-	// Every Google Docs function of the background, and the three others they use.
+	// Every Google Docs function of the background, and the four others they use.
 	const names = new Set([...source.matchAll(/^(?:async )?function (\w*GoogleDocs\w*|googleDocs\w*)\(/gm)].map((match) => match[1]));
-	const functions = [...names, "pageMoveForTab", "pdfTabMatchesSource", "stripUrlHash"].map((name) => {
+	const functions = [...names, "pageMoveForTab", "pdfTabMatchesSource", "stripUrlHash", "withOperationTimeout"].map((name) => {
 		const start = source.search(new RegExp(`^(?:async )?function ${name}\\(`, "m"));
 		assert.ok(start >= 0, `Missing production function ${name}`);
 		return source.slice(start, source.indexOf("\n}", start) + 2);
 	}).join("\n");
-	const state = source.match(/^(?:const|let) googleDocs\w+ = .*;$/gm);
+	const state = [
+		...source.match(/^(?:const|let) googleDocs\w+ = .*;$/gm),
+		...source.match(/^const (?:TAB_COMMAND_TIMEOUT_MS|ONHAND_PDF_VIEWER_SLOW_SITE_READY_TIMEOUT_MS) = \d+;$/gm),
+		...(source.match(/^const GOOGLE_DOC_\w+ =\s+".*";$/gm) || []),
+	];
 	const between = (from, to) => source.slice(source.indexOf(from), source.indexOf(to, source.indexOf(from)));
 	const highlightCase = between('case "highlight_text": {', 'case "show_note": {');
 	const noteCase = between('case "show_note": {', 'case "reopen_onhand_pdf_viewer": {');
 	const tabClosed = `${between("tidyOnTabEvent(chrome.tabs.onRemoved, ", "\n});")}\n});`;
-	const docUrl = (id) => `https://docs.google.com/document/d/${id}/edit`;
-	const viewerUrl = (id) => `chrome-extension://onhand-test/pdf-viewer.html?url=${encodeURIComponent(`https://docs.google.com/document/d/${id}/export?format=pdf`)}`;
 
-	function browser(documents) {
-		const h = { documents: { ...documents }, tabs: new Map(), front: 0, pdfExports: [], textExports: 0, viewers: new Map(), marks: [], notes: [], moves: [], asleep: new Set(), failOpen: "", slowOpen: null, waits: 0 };
+	return function browser(documents) {
+		const h = { documents: { ...documents }, tabs: new Map(), front: 0, pdfExports: [], openedWith: [], textExports: 0, viewers: new Map(), marks: [], notes: [], moves: [], asleep: new Set(), failOpen: "", slowOpen: null, slowText: null, waits: 0 };
 		let nextTab = 100;
 		h.addTab = (id, url) => h.tabs.set(id, { id, windowId: 1, url, status: "complete" });
 		h.closeTab = (id) => { h.tabs.delete(id); h.viewers.delete(id); h.tabClosed(id); };
@@ -36,11 +38,16 @@ export async function runGoogleDocsMarkRegressions(source = null) {
 			pruneNoteFrames: async () => {},
 			fetch: async (url) => {
 				h.textExports += 1;
+				await h.slowText;
 				const text = h.documents[/\/d\/([^/]+)/.exec(url)[1]];
 				return { ok: text !== undefined, status: text === undefined ? 403 : 200, headers: { get: () => "text/plain" }, text: async () => text };
 			},
 			resolveTargetTab: async (args) => await dependencies.chrome.tabs.get(args.tabId ?? h.front),
-			withTabCommand: async (_id, run) => await run(),
+			withTabCommand: async (id, run, timeoutMs = 15000) => {
+				let limit;
+				const tooLong = new Promise((_resolve, reject) => (limit = setTimeout(() => reject(new Error(`Timed out waiting for page command on tab ${id}`)), timeoutMs)));
+				return await Promise.race([run(), tooLong]).finally(() => clearTimeout(limit));
+			},
 			wakeTabForPageCommand: async (tab) => { h.asleep.delete(tab.id); return tab; },
 			simplifyTab: (tab) => ({ id: tab.id, url: tab.url }),
 			isOnhandPdfViewerLikeUrl: (url) => String(url).startsWith("chrome-extension://onhand-test/pdf-viewer.html"),
@@ -49,19 +56,23 @@ export async function runGoogleDocsMarkRegressions(source = null) {
 			openPdfInOnhandViewer: async (args) => {
 				const id = /\/d\/([^/]+)/.exec(args.pdfUrl)[1];
 				h.pdfExports.push(id);
+				h.openedWith.push(args);
 				const tabId = nextTab++;
 				h.addTab(tabId, viewerUrl(id));
 				if (args.active !== false) h.front = tabId;
 				const text = h.documents[id];
 				await h.slowOpen;
 				const error = h.tabs.has(tabId) ? h.failOpen : `No tab with id: ${tabId}.`;
-				h.viewers.set(tabId, { text, ok: !error });
+				h.viewers.set(tabId, { text, ok: !error, error });
 				return { tab: { id: tabId }, viewerUrl: viewerUrl(id), opened: true, alreadyOpen: false, viewerReady: error ? { ok: false, error } : { ok: true } };
 			},
 			safeWaitForOnhandPdfViewerReady: async (tabId) => {
 				h.waits += 1;
 				return { ok: h.viewers.get(tabId)?.ok === true && !h.asleep.has(tabId) };
 			},
+			runPdfViewerToolkitMethod: async (tab, ...rest) => await dependencies.runPageToolkitMethod(tab.id, ...rest),
+			waitForRestOfPage: async () => false,
+			leftOutNote: () => ({}),
 			runPageToolkitMethod: async (tabId, method, first, ...rest) => {
 				const viewer = h.viewers.get(tabId);
 				if (method === "showNote") {
@@ -71,7 +82,7 @@ export async function runGoogleDocsMarkRegressions(source = null) {
 				}
 				const options = rest[0];
 				if (options.clearExisting) h.marks = h.marks.filter((mark) => mark.tabId !== tabId);
-				if (!viewer?.ok) throw new Error("the viewer holds no PDF");
+				if (!viewer?.ok) throw new Error(`the viewer holds no PDF${viewer?.error ? `: ${viewer.error}` : ""}`);
 				// "near:" stands for a quote the viewer matches to its closest words only.
 				const near = first.startsWith("near:");
 				if (near ? options.exactOnly === true || options.allowApproximate === false : !viewer.text.includes(first)) throw new Error(`No visible text matched: ${first}`);
@@ -87,7 +98,15 @@ export async function runGoogleDocsMarkRegressions(source = null) {
 		h.mark = (args, turn = "answer-1") => h.run("highlight_text", { reuseExisting: true, scrollIntoView: true, ...(turn ? { pageMove: { turn, since: 5 } } : {}), ...args });
 		h.note = (args, turn = "answer-1") => h.run("show_note", { note: "Why it matters.", ...(turn ? { pageMove: { turn, since: 5 } } : {}), ...args });
 		return h;
-	}
+	};
+}
+
+// A mark in a Google Doc is made in Onhand's PDF viewer, on an export of the
+// document. Every mark used to export it again and open one more tab: an
+// answer with five marks, five exports and five tabs. Runs the two commands
+// themselves with made-up tabs, and counts exports and tabs.
+export async function runGoogleDocsMarkRegressions(source = null) {
+	const browser = await createGoogleDocsBrowser(source);
 	const passages = ["The pool was warm.", "The snails hid.", "Rain fell at noon.", "The crab moved on.", "The tide came back."];
 	const text = passages.join("\n\n");
 
