@@ -17745,6 +17745,7 @@ async function handleCommandInner(name, args = {}) {
 				return await evaluateInTab(tab.id, collect.expression, collect.options);
 			});
 			const links = await withOperationTimeout(linkScrape, Math.max(100, remainingOverallMs()), "PDF corpus search deadline exceeded");
+			if (args.linksOnly === true) return { tab: simplifyTab(tab), linkedPdfCount: Array.isArray(links) ? links.length : 0 };
 			// Only DOM access belongs under the serialized 15-second tab-command
 			// budget. Corpus fetch, parse, and ranking can legitimately take longer
 			// and do not hold page or debugger state after the link scrape finishes.
