@@ -89278,12 +89278,13 @@ function createPdfWait(signal) {
 async function withToolCommandTimeout(label, timeoutMs, run, leftOutMs = () => 0) {
   return await new Promise((resolve, reject) => {
     let settled = false;
-    const deadline = Date.now() + timeoutMs - leftOutMs();
+    let allowedMs = leftOutMs();
     const onTimeout = () => {
       if (settled) return;
-      const restMs = deadline + leftOutMs() - Date.now();
-      if (restMs > 0) {
-        timeoutId = setTimeout(onTimeout, restMs);
+      const givenBackMs = leftOutMs() - allowedMs;
+      if (givenBackMs > 0) {
+        allowedMs += givenBackMs;
+        timeoutId = setTimeout(onTimeout, givenBackMs);
         return;
       }
       settled = true;

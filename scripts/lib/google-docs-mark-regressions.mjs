@@ -44,9 +44,9 @@ export async function createGoogleDocsBrowser(source = null) {
 			},
 			resolveTargetTab: async (args) => await dependencies.chrome.tabs.get(args.tabId ?? h.front),
 			withTabCommand: async (id, run, timeoutMs = 15000) => {
-				const { promise, reject } = Promise.withResolvers();
-				const limit = setTimeout(() => reject(new Error(`Timed out waiting for page command on tab ${id}`)), timeoutMs);
-				return await Promise.race([run(), promise]).finally(() => clearTimeout(limit));
+				let limit;
+				const tooLong = new Promise((_resolve, reject) => (limit = setTimeout(() => reject(new Error(`Timed out waiting for page command on tab ${id}`)), timeoutMs)));
+				return await Promise.race([run(), tooLong]).finally(() => clearTimeout(limit));
 			},
 			wakeTabForPageCommand: async (tab) => { h.asleep.delete(tab.id); return tab; },
 			simplifyTab: (tab) => ({ id: tab.id, url: tab.url }),
