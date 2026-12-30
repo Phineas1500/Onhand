@@ -57,6 +57,8 @@ type BrowserCommandRunner = (name: string, args?: Record<string, unknown>) => Pr
 
 interface RuntimeHost {
 	runCommand: BrowserCommandRunner;
+	// What the answer's commands have waited for (see hostCountingPdfWaits).
+	pdfWait?: ReturnType<typeof createPdfWait>;
 	snapshotState: (args?: Record<string, unknown>) => Promise<any>;
 	log?: (...args: unknown[]) => void;
 	notifyAuthProgress?: (event: BrowserOAuthProgressEvent) => void;
@@ -2152,6 +2154,13 @@ const PDF_SCAN_NEXT_STEP =
 	"Tell the user it is a scan, ground the answer visually with browser_pdf_capture_page_image, and if a durable mark is warranted place a region mark: browser_highlight_text with a short descriptive label as text and pdfAnchor { pageNumber, regionRect: { left, top, width, height } } in 0-1 page fractions measured from the captured image.";
 const PDF_SCAN_HIGHLIGHT_MISS_MESSAGE = `No visible text matched: no quote can match here. ${PDF_SCAN_SENTENCE} ${PDF_SCAN_NEXT_STEP} Do not retry with other wordings.`;
 const isPdfScanMiss = (error: unknown) => PDF_SCAN_PATTERN.test(String((error as any)?.message || error || ""));
+// background.js: Google had not exported the document a mark goes on.
+const GOOGLE_DOC_EXPORT_PATTERN = /Timed out waiting for Google to export this document/;
+// The PDF is not in the viewer: no wording of a quote can match there.
+const isMissingPdf = (error: unknown) => {
+	const message = String((error as any)?.message || error || "");
+	return GOOGLE_DOC_EXPORT_PATTERN.test(message) || PDF_STILL_DOWNLOADING_PATTERN.test(message) || /viewer failed to load the pdf/i.test(message);
+};
 
 // What a page read with no text means, from what the viewer found in the rest
 // of the PDF: a scan, pages of pictures in a PDF that has text elsewhere, or
@@ -2269,14 +2278,47 @@ function annotationCommandTimeoutMs(commandName: string) {
 	return 0;
 }
 
-async function withToolCommandTimeout(label: string, timeoutMs: number, run: () => Promise<any>) {
+// What one answer waits for that says nothing about the page a command is on.
+// background.js adds to it. spentMs: PDFs that don't arrive, until it is enough
+// or the answer is stopped. leaveOut: work the limits of a highlight leave out.
+// Google takes as long to export a large document as a highlight is given, and
+// one that ran out of time counts as a page that blocks highlights.
+function createPdfWait(signal?: AbortSignal) {
+	let running = 0;
+	let since = 0;
+	let leftOutMs = 0;
+	return {
+		spentMs: 0,
+		signal,
+		leaveOut<T>(work: Promise<T>) {
+			if (!running) since = Date.now();
+			running += 1;
+			const done = () => {
+				running -= 1;
+				if (!running) leftOutMs += Date.now() - since;
+			};
+			work.then(done, done);
+			return work;
+		},
+		leftOutMs: () => leftOutMs + (running ? Date.now() - since : 0),
+	};
+}
+
+async function withToolCommandTimeout(label: string, timeoutMs: number, run: () => Promise<any>, leftOutMs: () => number = () => 0) {
 	return await new Promise((resolve, reject) => {
 		let settled = false;
-		const timeoutId = setTimeout(() => {
+		const deadline = Date.now() + timeoutMs - leftOutMs();
+		const onTimeout = () => {
 			if (settled) return;
+			const restMs = deadline + leftOutMs() - Date.now();
+			if (restMs > 0) {
+				timeoutId = setTimeout(onTimeout, restMs);
+				return;
+			}
 			settled = true;
 			reject(new Error(`${label} timed out after ${timeoutMs}ms`));
-		}, timeoutMs);
+		};
+		let timeoutId = setTimeout(onTimeout, timeoutMs);
 		Promise.resolve()
 			.then(run)
 			.then((result) => {
@@ -13360,7 +13402,7 @@ function buildHighlightTimeoutTabGuardResult(toolName: string, commandName: stri
 	const targetTabId = Number((effectiveParams as any)?.tabId || 0) || Number(request?.initialActiveTab?.id || 0);
 	if (!targetTabId) return null;
 	const traces = Array.isArray(request?.toolTraces) ? request.toolTraces : [];
-	const timedOutOnTab = traces.some(
+	const timedOutOnTab = traces.find(
 		(trace: any) =>
 			trace?.state === "error" &&
 			trace?.toolName === "browser_highlight_text" &&
@@ -13373,7 +13415,10 @@ function buildHighlightTimeoutTabGuardResult(toolName: string, commandName: stri
 			kind: "highlight_timeout_tab",
 			blockedTool: toolName,
 			blockedCommand: commandName,
-			message: [
+			message: GOOGLE_DOC_EXPORT_PATTERN.test(String(timedOutOnTab.error || timedOutOnTab.resultSummary || "")) ? [
+				"Google had not finished exporting this document as a PDF, which is what Onhand marks for a Google Doc, so nothing in it can be highlighted this turn.",
+				"Do not retry. Answer from the document's text, and tell the user that it was still loading and that they can ask again once Onhand's viewer shows it.",
+			].join(" ") : [
 				"Highlighting on this page already timed out — the site appears to block or stall content scripts, so on-page marks cannot be placed there this turn.",
 				"Do not retry highlighting on this tab: mark the supporting passage on a different source instead, or cite this page in chat without an on-page mark and say why.",
 			].join(" "),
@@ -14793,16 +14838,18 @@ function createTools(
 				delete (params as any).noteTitle;
 				delete (params as any).alsoHighlight;
 			}
+			const leftOutMs = () => host.pdfWait?.leftOutMs() || 0;
 			const executeCommand = async () => {
 				let result: any;
-				const scanDeadline = Date.now() + HIGHLIGHT_SCAN_DEADLINE_MS;
+				const scanDeadlineFrom = Date.now() + HIGHLIGHT_SCAN_DEADLINE_MS - leftOutMs();
+				const scanDeadline = () => scanDeadlineFrom + leftOutMs();
 				const runCommandWithParams = async (requestedParams: any) => {
 					const effectiveParams = prepareCommandParams(requestedParams, commandName) as Record<string, unknown>;
 					recordEffectiveCommandParams(name, String(_toolCallId || name), requestedParams, effectiveParams, commandName);
 					const runEffectiveCommand = async () => guardCommand(name, commandName, effectiveParams) || (await host.runCommand(commandName, effectiveParams));
 					const timeoutMs = annotationCommandTimeoutMs(commandName);
 					return timeoutMs
-						? await withToolCommandTimeout(name, timeoutMs, runEffectiveCommand)
+						? await withToolCommandTimeout(name, timeoutMs, runEffectiveCommand, leftOutMs)
 						: await runEffectiveCommand();
 				};
 				// G17/§6.2: an attempt that only lands as an approximate match
@@ -14869,12 +14916,13 @@ function createTools(
 					if (scanFallbackTried) return null;
 					scanFallbackTried = true;
 					recordEffectiveCommandParams(name, String(_toolCallId || name), requestedParams, effectiveParams, commandName);
-					return await runHighlightScanFallback({ ...effectiveParams, scanDeadline }, lastError);
+					return await runHighlightScanFallback({ ...effectiveParams, scanDeadline: scanDeadline() }, lastError);
 				};
 				let attemptedCandidateCount = 0;
 				// True once this call has a miss to report and no time for another try.
-				// On a scan no wording can match, so the first miss is the answer.
-				const retryBudgetSpent = (lastError: unknown) => Boolean(lastError) && (isPdfScanMiss(lastError) || highlightRetryBudgetSpent(scanDeadline));
+				// On a scan, or with no PDF there, no wording can match, so the first
+				// miss is the answer.
+				const retryBudgetSpent = (lastError: unknown) => Boolean(lastError) && (isPdfScanMiss(lastError) || isMissingPdf(lastError) || highlightRetryBudgetSpent(scanDeadline()));
 				try {
 					if (commandName === "highlight_text" && shouldTryHighlightScanFallbackBeforeOriginal((params as any)?.text)) {
 						try {
@@ -14997,12 +15045,13 @@ function createTools(
 			let highlighted: any = null;
 			let missed: any = null;
 			try {
-				highlighted = await withToolCommandTimeout(`${name} tool call`, HIGHLIGHT_TOOL_CALL_TIMEOUT_MS, executeCommand);
+				highlighted = await withToolCommandTimeout(`${name} tool call`, HIGHLIGHT_TOOL_CALL_TIMEOUT_MS, executeCommand, leftOutMs);
 			} catch (error) {
 				// A call that carries other passages still places them when its own
 				// passage is not found; the miss is reported with their results.
-				// Not on a scan, where the passages it carries cannot land either.
-				if (!alsoHighlight.length || isPdfScanMiss(error)) throw error;
+				// Not on a scan or with no PDF there, where the passages it carries
+				// cannot land either.
+				if (!alsoHighlight.length || isPdfScanMiss(error) || isMissingPdf(error)) throw error;
 				missed = error;
 			}
 			const guardrail = (highlighted as any)?.details?.guardrail || null;
@@ -16104,10 +16153,11 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 	// background.js adds up in pdfWait what one answer waits for PDFs that don't
 	// arrive, and stops waiting when it is enough or the answer is stopped.
 	function hostCountingPdfWaits(request: any): RuntimeHost {
-		const pdfWait = (request.pdfWait ||= { spentMs: 0, signal: request.abortController?.signal });
+		const pdfWait = (request.pdfWait ||= createPdfWait(request.abortController?.signal));
 		return {
 			...host,
-			runCommand: (name, args) => host.runCommand(name, name === "navigate" || name === "open_pdf_in_onhand_viewer" ? { ...args, pdfWait } : args),
+			pdfWait,
+			runCommand: (name, args) => host.runCommand(name, ["navigate", "open_pdf_in_onhand_viewer", "highlight_text"].includes(name) ? { ...args, pdfWait } : args),
 		};
 	}
 
@@ -16118,7 +16168,7 @@ export function createOnhandBrowserRuntime(host: RuntimeHost) {
 		};
 		const answerHost = hostCountingPdfWaits(request);
 		return {
-			...host,
+			...answerHost,
 			runCommand: (name, args) => run(() => answerHost.runCommand(name, args)),
 			snapshotState: (args) => run(() => host.snapshotState(args)),
 		};

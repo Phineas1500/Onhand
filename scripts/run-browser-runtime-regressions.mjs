@@ -35,6 +35,7 @@ import { runLinkedPdfRegressions } from "./lib/linked-pdf-regressions.mjs";
 import { runLearningPlanRegressions } from "./lib/learning-plan-regressions.mjs";
 import { runRepeatedTextWorkRegressions } from "./lib/repeated-text-work-regressions.mjs";
 import { runGoogleDocsReadRegressions } from "./lib/google-docs-read-regressions.mjs";
+import { runGoogleDocsSlowExportRegressions } from "./lib/google-docs-slow-export-regressions.mjs";
 import assert from "node:assert/strict";
 import { getModels } from "@earendil-works/pi-ai/compat";
 import { startFixtureServer } from "./serve-browser-runtime-fixture.mjs";
@@ -16610,6 +16611,7 @@ async function main() {
 	await runLearningPlanRegressions({ installChromeStorageStub, createReplayHost, replaySmokeTab, waitForRuntimeCompletion });
 	await runRepeatedTextWorkRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
 	await runGoogleDocsReadRegressions({ installChromeStorageStub });
+	await withoutTimersLeft(() => runGoogleDocsSlowExportRegressions({ installChromeStorageStub, createReplayHost, replaySmokeTab, waitForRuntimeCompletion }));
 	await assertPreparationCanBeStoppedWithoutLateContinuation();
 	await assertColdSubmissionAndSessionTransitionsAreExclusive();
 	await assertStorageFailuresDoNotWedgeRequests();
