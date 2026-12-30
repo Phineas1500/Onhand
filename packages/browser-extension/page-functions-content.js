@@ -467,8 +467,9 @@ globalThis.__onhandPageFunctions = {
 	};
 	// textContent includes structurally hidden descendants (tooltips, templates,
 	// closed dialogs) that the page never renders inside the block, so copied
-	// text containing them could never be highlighted.
-	const hiddenBlockDescendantSelector = '[hidden], [aria-hidden="true"], [role="tooltip"], tool-tip, template, dialog';
+	// text containing them could never be highlighted. The same goes for the
+	// words of a note Onhand put inside the block.
+	const hiddenBlockDescendantSelector = '[hidden], [aria-hidden="true"], [role="tooltip"], tool-tip, template, dialog, [data-onhand-note-kind]';
 	// A drop-down list holds every choice as text, so a sentence with one in it
 	// (a gap to fill in) read "We sometimes readreads books." A list of a few
 	// choices reads as those choices, "(read / reads)"; a longer one reads as

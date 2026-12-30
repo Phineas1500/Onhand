@@ -5243,6 +5243,8 @@ const createPageToolkit = (options = {}) => {
 		"annotation",
 		"annotation-xml",
 		"semantics",
+		// A note can stand inside a marked passage: its words are not the page's.
+		"[data-onhand-note-kind]",
 	].join(", ");
 
 	const getElementText = (element) => {
@@ -8236,6 +8238,77 @@ const createPageToolkit = (options = {}) => {
 		return widenNarrowNotePlacement({ target: container, position: "afterend" });
 	};
 
+	// Text left in the container below the note before the end of the container
+	// counts as far away: about a dozen lines of an essay.
+	const NOTE_FAR_TEXT_LENGTH = 1000;
+	// How far past its own line a note may go to reach the end of a paragraph.
+	const NOTE_PARAGRAPH_TEXT_LENGTH = 600;
+
+	// A page can keep a long text in one block: an essay in a single table cell,
+	// its paragraphs only line breaks or plain divs. The end of that block can be
+	// many screens below the highlight, so the note goes after the highlight's own
+	// paragraph, or after its line when no paragraph ends nearby. Returns null when
+	// the end of the container is near, or has no such place before it.
+	const findNotePlacementWithinLongContainer = (container, annotationElement) => {
+		if (annotationElement === container || !container.contains(annotationElement)) return null;
+		if (container.matches("pre, code")) return null;
+		const displayOf = (element) => getComputedStyle(element).display || "inline";
+		const isBlock = (element) => !/^(inline|contents)$/.test(displayOf(element));
+		const canHoldNote = (element) => /^(block|flow-root|list-item|table-cell|inline|inline-block)$/.test(displayOf(element));
+		let textLength = 0;
+		let lineEnd = null;
+		let paragraphEnd = null;
+		let previousBreak = null;
+		const paragraphEndsAt = (target, position) => {
+			if (!paragraphEnd && canHoldNote(target.parentElement)) paragraphEnd = { target, position, textLength };
+		};
+		// The text after these lengths cannot change the choice.
+		const isDecided = () => textLength > (paragraphEnd || lineEnd || { textLength: Infinity }).textLength + NOTE_PARAGRAPH_TEXT_LENGTH + NOTE_FAR_TEXT_LENGTH;
+		const visit = (node) => {
+			if (node.nodeType === Node.TEXT_NODE) {
+				const length = normalizeText(node.data).length;
+				if (length) previousBreak = null;
+				textLength += length;
+				return;
+			}
+			if (!(node instanceof Element)) return;
+			if (node.tagName === "BR") {
+				if (node.parentElement.closest("a, button, label")) return;
+				if (previousBreak) paragraphEndsAt(previousBreak, "afterend");
+				previousBreak = node;
+				if (!lineEnd && canHoldNote(node.parentElement)) lineEnd = { target: node, position: "afterend", textLength };
+				return;
+			}
+			const style = getComputedStyle(node);
+			// Not in the flow of the text, or not shown: no place for a note.
+			if (style.display === "none" || /^(absolute|fixed)$/.test(style.position) || /^(left|right)$/.test(style.cssFloat)) return;
+			if (node.matches("[data-onhand-note-kind]")) return;
+			if (node.matches(MATH_CONTAINER_SELECTOR) || /^inline-/.test(style.display)) {
+				previousBreak = null;
+				textLength += getElementText(node).length;
+				return;
+			}
+			if (isBlock(node)) paragraphEndsAt(node, "beforebegin");
+			for (let child = node.firstChild; child && !isDecided(); child = child.nextSibling) visit(child);
+		};
+		for (let current = annotationElement; current !== container && !isDecided(); current = current.parentElement) {
+			for (let next = current.nextSibling; next && !isDecided(); next = next.nextSibling) visit(next);
+			const parent = current.parentElement;
+			if (parent !== container && isBlock(parent)) paragraphEndsAt(parent, "afterend");
+		}
+		const nearest = paragraphEnd && (!lineEnd || paragraphEnd.textLength - lineEnd.textLength <= NOTE_PARAGRAPH_TEXT_LENGTH) ? paragraphEnd : lineEnd;
+		if (!nearest || textLength - nearest.textLength <= NOTE_FAR_TEXT_LENGTH) return null;
+		return { target: nearest.target, position: nearest.position };
+	};
+
+	const findNotePlacementForAnnotation = (container, annotationElement) => {
+		const placement = findNoteInsertionPlacement(container);
+		// A note moved out of a narrow column, or off a code block or a caption,
+		// already has the place it needs.
+		if (placement.target !== container) return placement;
+		return findNotePlacementWithinLongContainer(container, annotationElement) || placement;
+	};
+
 	// A note never goes inside text a reader can edit (a caption the page's
 	// editor left editable can be marked: see isStrayEditableRoot). It follows
 	// the outermost editable element instead, or the table for an editable cell.
@@ -8258,7 +8331,7 @@ const createPageToolkit = (options = {}) => {
 			target.append(note);
 			return;
 		}
-		target.insertAdjacentElement("afterend", note);
+		target.insertAdjacentElement(placement.position, note);
 	};
 
 	const isFootnoteReferenceMarker = (element) => {
@@ -11212,7 +11285,10 @@ const createPageToolkit = (options = {}) => {
 			const page = annotationElement.closest?.(PDF_PAGE_CLOSEST_SELECTOR);
 			if (page instanceof HTMLElement) positionPdfNoteElement(note, annotationElement, page);
 		}
-		const target = preferredTarget === "note" && note ? note : container;
+		// The middle or the top of a container taller than the window can be
+		// screens away from the highlight in it.
+		const annotationTarget = container.getBoundingClientRect().height > window.innerHeight ? annotationElement : container;
+		const target = preferredTarget === "note" && note ? note : annotationTarget;
 		if (pageMove.move) {
 			target.scrollIntoView({ behavior: "auto", block, inline: "nearest" });
 			await ensureElementInViewport(target, block);
@@ -11329,7 +11405,7 @@ const createPageToolkit = (options = {}) => {
 			return await showPdfNote(annotationElement, rawAnnotationId, rawNoteText, { ...options, frame });
 		}
 		const container = findAnnotationContainer(annotationElement);
-		const insertionPlacement = keepNoteOutOfEditableText(findNoteInsertionPlacement(container));
+		const insertionPlacement = keepNoteOutOfEditableText(findNotePlacementForAnnotation(container, annotationElement));
 		const replacedCount = removeNotesForAnnotation(rawAnnotationId);
 		const noteId = nextAnnotationId();
 		const note = document.createElement("div");
@@ -16245,8 +16321,9 @@ async function extractReadableContentInPage(options = {}) {
 	};
 	// textContent includes structurally hidden descendants (tooltips, templates,
 	// closed dialogs) that the page never renders inside the block, so copied
-	// text containing them could never be highlighted.
-	const hiddenBlockDescendantSelector = '[hidden], [aria-hidden="true"], [role="tooltip"], tool-tip, template, dialog';
+	// text containing them could never be highlighted. The same goes for the
+	// words of a note Onhand put inside the block.
+	const hiddenBlockDescendantSelector = '[hidden], [aria-hidden="true"], [role="tooltip"], tool-tip, template, dialog, [data-onhand-note-kind]';
 	// A drop-down list holds every choice as text, so a sentence with one in it
 	// (a gap to fill in) read "We sometimes readreads books." A list of a few
 	// choices reads as those choices, "(read / reads)"; a longer one reads as
