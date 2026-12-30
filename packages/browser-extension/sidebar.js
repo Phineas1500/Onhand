@@ -502,8 +502,10 @@
 
 		let html = escapeHtml(working);
 		html = html.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_match, label, href) => {
-			const safeHref = escapeAttribute(href);
-			return `<a href="${safeHref}" target="_blank" rel="noopener noreferrer">${escapeHtml(label)}</a>`;
+			// Both come from text that is escaped already. Escaping them again
+			// turns "&t=30" into "&amp;t=30" in the address that opens.
+			const safeHref = href.replace(/`/g, "&#96;");
+			return `<a href="${safeHref}" target="_blank" rel="noopener noreferrer">${label}</a>`;
 		});
 		html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
 		html = html.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
