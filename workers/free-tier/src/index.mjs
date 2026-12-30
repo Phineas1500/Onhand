@@ -128,10 +128,22 @@ const TELEMETRY_FEATURE_NAME_PATTERN = /^[a-z][a-z0-9_]{1,39}$/;
 const ERROR_REPORT_TYPES = new Set(["prompt_error", "runtime_error", "voice_error", "options_error"]);
 
 const FIXED_TEXTS_HEADER = "X-Onhand-Fixed-Texts";
+// The extension's client library adds these to every model request. A browser
+// that withholds the extension's access to sites asks before sending them, and
+// sends nothing when one is missing here (ONH-94).
+const CLIENT_LIBRARY_HEADERS = [
+	"X-Stainless-Lang",
+	"X-Stainless-Package-Version",
+	"X-Stainless-OS",
+	"X-Stainless-Arch",
+	"X-Stainless-Runtime",
+	"X-Stainless-Runtime-Version",
+	"X-Stainless-Retry-Count",
+];
 const CORS_HEADERS = {
 	"Access-Control-Allow-Origin": "*",
 	"Access-Control-Allow-Methods": "POST, OPTIONS",
-	"Access-Control-Allow-Headers": `Authorization, Content-Type, Content-Encoding, X-Onhand-Turn-Id, X-Onhand-Session-Id, ${ACCOUNT_HEADER}, ${QUOTA_BYPASS_HEADER}`,
+	"Access-Control-Allow-Headers": `Authorization, Content-Type, Content-Encoding, X-Onhand-Turn-Id, X-Onhand-Session-Id, ${ACCOUNT_HEADER}, ${QUOTA_BYPASS_HEADER}, ${CLIENT_LIBRARY_HEADERS.join(", ")}`,
 	"Access-Control-Expose-Headers": FIXED_TEXTS_HEADER,
 	"Access-Control-Max-Age": "86400",
 };
