@@ -2,6 +2,7 @@ import { inRealTime } from "./lib/skip-idle-time.mjs"; // first, so everything a
 import { runRuntimeReviewRegressions } from "./lib/onhand-review-regressions.mjs";
 import { runSidebarPollRegressions } from "./lib/onhand-sidebar-poll-regressions.mjs";
 import { runSidebarToldOfChangesRegressions } from "./lib/sidebar-told-of-changes-regressions.mjs";
+import { runFollowUpPageRegressions } from "./lib/follow-up-page-regressions.mjs";
 import { runStayAwakeRegressions } from "./lib/stay-awake-regressions.mjs";
 import { runFirefoxSleepRegressions } from "./lib/firefox-sleep-regressions.mjs";
 import { runVoiceTranscriptRegressions } from "./lib/voice-transcript-regressions.mjs";
@@ -770,8 +771,8 @@ async function assertDecisionsIntentClassifier() {
 }
 
 // After an answer, one short separate call writes the question the reader
-// would likely ask next (composer ghost text). The answer's own prompt is
-// untouched; the call is skipped when the reply is waiting on the reader.
+// would likely ask next. The answer's own prompt is untouched; the call is
+// skipped when the reply is waiting on the reader.
 async function assertFollowUpSuggestionRules() {
 	const { __browserRuntimeTest: test } = await import("../packages/browser-extension/onhand-runtime.bundle.js");
 	const { shouldSuggestFollowUpForTest: should, buildFollowUpSuggestionPromptForTest: prompt, parseFollowUpSuggestionForTest: parse } = test;
@@ -16564,6 +16565,7 @@ async function main() {
 		buildRecentConversationContext: voiceRuntime.__browserRuntimeTest.buildRecentConversationContextForTest });
 	await runSidebarPollRegressions({ createOnhandBrowserRuntime: (await import("../packages/browser-extension/onhand-runtime.bundle.js")).createOnhandBrowserRuntime });
 	await runSidebarToldOfChangesRegressions({ installChromeStorageStub, configureSmokeRuntime, createReplayHost, waitForRuntimeCompletion });
+	await runFollowUpPageRegressions({ installChromeStorageStub, createReplayHost, replaySmokeTab, waitForRuntimeCompletion });
 	await runStayAwakeRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
 	await runFirefoxSleepRegressions();
 	await assertPdfScrollRestoreUsesViewerCoordinates();

@@ -58,9 +58,17 @@
 	const CHATGPT_NOTICE_AGAIN_AFTER_MS = 3 * 24 * 60 * 60 * 1000;
 	// The pages chat apps have read through Onhand (connector.js keeps them).
 	const CONNECTOR_READS_STORAGE_KEY = "onhandConnectorReads";
-	// The first answered question on this install brings one tip about what
-	// else Onhand does. The stored value keeps it from showing again.
+	// The first answered question on this install brings one tip: on Onhand's
+	// welcome page, to ask about something of the reader's own next; anywhere
+	// else, what else Onhand does. The stored value keeps it from showing again.
 	const FIRST_ANSWER_TIP_STORAGE_KEY = "onhandFirstAnswerTip";
+	const FIRST_ANSWER_TIPS = {
+		"own-reading": "Now try it on your own reading. Open an article or PDF in this window and ask about it here.",
+		features:
+			"Onhand can also quiz you on a page (ask “Quiz me on this”), explain a passage you select (right-click it and pick “Explain with Onhand”), and highlight PDFs in its own viewer.",
+	};
+	// The page a store install opens (ONHAND_WELCOME_URL in background.js).
+	const WELCOME_PAGE_PATTERN = /^https:\/\/(?:www\.)?useonhand\.com\/welcome(?:\.html)?(?:[?#]|$)/i;
 	// An empty conversation offers a few questions that fit the page. One click asks.
 	const STARTER_QUESTIONS = {
 		pdf: ["Summarize this and highlight the key points", "Explain the hardest part simply", "Quiz me on this"],
@@ -221,7 +229,8 @@
 	// the rating prompt) this opening of the panel has made: "" for neither.
 	// The other one waits for another opening.
 	let betweenQuestionsPrompt = "";
-	let firstAnswerTipVisible = false;
+	// Which of FIRST_ANSWER_TIPS is up, "" for none.
+	let firstAnswerTip = "";
 	// Whether the browser lets Onhand read file:// pages (null until known).
 	// Changing it restarts Onhand and this panel, so it is read once.
 	let localFileAccess = null;
@@ -3435,6 +3444,9 @@
 				opacity: 0.55;
 				cursor: default;
 			}
+			.onhand-follow-up {
+				padding: 12px 18px 16px;
+			}
 		</style>
 		<div class="onhand-sidebar panel" data-onhand-sidebar>
 			<header class="onhand-head">
@@ -3496,6 +3508,7 @@
 					<section id="authPanel" class="onhand-auth-panel" hidden></section>
 					<section id="pageIndex" class="onhand-index" hidden></section>
 					<div id="messages" class="message-list"></div>
+					<div id="followUp" class="onhand-follow-up" role="group" aria-label="Suggested next question" hidden><button id="followUpButton" class="onhand-starter" type="button"></button></div>
 				<div id="activity" hidden></div>
 				<div id="actions" hidden></div>
 				<section id="replySection" hidden>
@@ -3611,6 +3624,8 @@
 	const freeLimitNoticeEl = shadow.getElementById("freeLimitNotice");
 	const localFileNoticeEl = shadow.getElementById("localFileNotice");
 	const firstAnswerTipEl = shadow.getElementById("firstAnswerTip");
+	const followUpEl = shadow.getElementById("followUp");
+	const followUpButton = shadow.getElementById("followUpButton");
 	const whatsNewEl = shadow.getElementById("whatsNew");
 	const dismissedReviewKeys = new Set();
 	const composer = shadow.getElementById("composer");
@@ -3639,7 +3654,6 @@
 	const realtimeMicSelect = shadow.getElementById("realtimeMicSelect");
 	const attachmentList = shadow.getElementById("attachmentList");
 	const input = shadow.getElementById("input");
-	const defaultInputPlaceholder = input.placeholder;
 	const helper = shadow.getElementById("helper");
 	const sendButton = shadow.getElementById("sendButton");
 	themeSelect.value = sidebarTheme;
@@ -5208,17 +5222,30 @@
 	}
 
 	// The latest finished answer can carry the question the reader would likely
-	// ask next. It shows as ghost text in the empty composer; Tab fills it in
-	// and Enter sends it like anything typed.
+	// ask next. It shows as a button under that answer, which asks it; Tab in
+	// the empty composer fills it in there instead, to change it first. It is
+	// about that answer's page, and a question asks about the page in front: on
+	// any other page it goes, and it is back when the reader is. The button is
+	// not part of the answer's own nodes: the suggestion arrives after the
+	// answer, and redrawing that would drop words the reader has selected.
 	function renderFollowUpSuggestion(state, turns) {
 		const latest = turns[turns.length - 1];
 		const idle = !state?.activeRequestId && !sending && !liveVoice && !realtimeConnected && !replayState.open;
 		const enabled = state?.preferences?.followUpSuggestionsEnabled !== false;
-		followUpSuggestion = enabled && idle && latest && !latest.pending && !latest.error && typeof latest.suggestedFollowUp === "string"
+		const fitsPage = state?.followUpFitsPage !== false;
+		followUpSuggestion = enabled && idle && fitsPage && latest && !latest.pending && !latest.error && typeof latest.suggestedFollowUp === "string"
 			? latest.suggestedFollowUp.trim()
 			: "";
-		input.placeholder = followUpSuggestion || defaultInputPlaceholder;
+		// State polls re-render often; rebuilding the button mid-click would drop the click.
+		if (followUpButton.textContent !== followUpSuggestion) followUpButton.textContent = followUpSuggestion;
+		followUpEl.hidden = !followUpSuggestion;
 	}
+
+	followUpButton.addEventListener("click", () => {
+		void submitPrompt(followUpSuggestion, { entry: "followup" }).catch((error) => {
+			renderState({ ...(currentState || {}), status: error?.message || String(error) });
+		});
+	});
 
 	function composerIdleHint() {
 		if (refusedReason) return refusedReason;
@@ -5663,18 +5690,24 @@
 
 	// Shows once, when the first question on this install has been answered.
 	async function maybeShowFirstAnswerTip(answered) {
-		if (firstAnswerTipVisible || Number(answered) !== 1) return;
+		if (firstAnswerTip || Number(answered) !== 1) return;
 		const stored = await chrome.storage.local.get({ [FIRST_ANSWER_TIP_STORAGE_KEY]: "" });
-		if (stored[FIRST_ANSWER_TIP_STORAGE_KEY] || firstAnswerTipVisible) return;
-		firstAnswerTipVisible = true;
+		if (stored[FIRST_ANSWER_TIP_STORAGE_KEY] || firstAnswerTip) return;
+		firstAnswerTip = isWelcomePage(currentState) ? "own-reading" : "features";
 		await chrome.storage.local.set({ [FIRST_ANSWER_TIP_STORAGE_KEY]: "shown" });
 		renderFirstAnswerTip(currentState || {});
+	}
+
+	function isWelcomePage(state) {
+		return WELCOME_PAGE_PATTERN.test(String(state?.tab?.url || ""));
 	}
 
 	function renderFirstAnswerTip(state) {
 		if (!(firstAnswerTipEl instanceof HTMLElement)) return;
 		const busy = Boolean(state?.activeRequestId) || sending;
-		if (!firstAnswerTipVisible || busy || replayState.open) {
+		// The reader is asking about a page of their own: the tip has done its work.
+		if (firstAnswerTip === "own-reading" && busy && state?.tab?.url && !isWelcomePage(state)) firstAnswerTip = "";
+		if (!firstAnswerTip || busy || replayState.open) {
 			firstAnswerTipEl.hidden = true;
 			firstAnswerTipEl.replaceChildren();
 			return;
@@ -5682,14 +5715,13 @@
 		if (!firstAnswerTipEl.hidden && firstAnswerTipEl.childElementCount) return;
 		const text = document.createElement("span");
 		text.className = "onhand-rating-text";
-		text.textContent =
-			"Onhand can also quiz you on a page (ask “Quiz me on this”), explain a passage you select (right-click it and pick “Explain with Onhand”), and highlight PDFs in its own viewer.";
+		text.textContent = FIRST_ANSWER_TIPS[firstAnswerTip];
 		const dismiss = document.createElement("button");
 		dismiss.type = "button";
 		dismiss.textContent = "Got it";
 		dismiss.setAttribute("data-first-answer-tip-dismiss", "");
 		dismiss.addEventListener("click", () => {
-			firstAnswerTipVisible = false;
+			firstAnswerTip = "";
 			renderFirstAnswerTip(currentState || {});
 		});
 		const actions = document.createElement("span");
@@ -7472,7 +7504,7 @@
 			"#headerNewSessionButton", "#newSessionButton", "#deleteSessionButton", "#restoreSessionButton",
 			"#openPdfViewerButton", "#learningModeToggle", "#realtimeVoiceButton", "[data-action-key]",
 			"[data-annotation-id]", "[data-learner-annotation-id]", "[data-error-report-turn-id]",
-			"[data-feedback-turn-id]", "[data-feedback-send]", "[data-web-search-turn-id]",
+			"[data-feedback-turn-id]", "[data-feedback-send]", "[data-web-search-turn-id]", "#followUpButton",
 			"[data-review-start]", "[data-review-snooze]", "[data-replay-restore]",
 		].join(","))) {
 			if (!("disabled" in control)) continue;
@@ -7665,8 +7697,9 @@
 	}
 
 	// options.entry: the question comes from a button under an answer (Search
-	// the web), not from the composer. What the reader was typing or attaching
-	// there is not sent with it and stays for their next question.
+	// the web, the suggested follow-up), not from the composer. What the reader
+	// was typing or attaching there is not sent with it and stays for their
+	// next question.
 	async function submitPrompt(prompt, options = {}) {
 		if (sidebarConnectionError) return;
 		if (sending || creatingSession || sessionSwitching || deletingSession || restoringSession || (currentState?.activeRequestId && !liveVoice)) return;
