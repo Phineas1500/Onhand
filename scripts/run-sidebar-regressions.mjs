@@ -841,6 +841,37 @@ async function assertReplyTokenPrefixCannotInjectHtml() {
 	dom.window.close();
 }
 
+// GOOD TEST: fails when the address or the label is escaped twice (ONH-112), or not at all.
+async function assertReplyLinksKeepTheirAddressAndLabel() {
+	const links = [
+		["video", "https://example.test/watch?v=1&t=30"],
+		["Q&A <img src=x> \"it's\"", "https://example.test/?a=1&q=<b>\"onfocus=\"x\"'"],
+		["a ` tick", "https://example.test/?a=1&b=2"],
+		["tick", "https://example.test/?a=1&b=`"],
+	];
+	const state = createState();
+	state.turns = [
+		{
+			...state.turns[0],
+			id: "turn-links",
+			reply: links.map(([label, address]) => `See [${label}](${address}) here.`).join("\n\n"),
+			pageActions: [],
+		},
+	];
+	const dom = await renderSidebar(state, []);
+	const shadow = dom.window.document.querySelector("#onhand-extension-sidebar-host").shadowRoot;
+	const response = shadow.querySelector(".onhand-response");
+
+	assert.deepEqual(
+		[...response.querySelectorAll('a[target="_blank"]')].map((link) => [link.textContent, link.getAttribute("href")]),
+		links,
+		"a link should show the label and open the address the reply gave",
+	);
+	assert.equal(response.querySelector("img, b, [onfocus]"), null, "a link must not create other elements or attributes");
+
+	dom.window.close();
+}
+
 async function assertMarkdownTablesRenderAsTables() {
 	const runtimeMessages = [];
 	const state = createState();
@@ -3047,6 +3078,7 @@ await assertSessionWideCitationNumbers();
 await assertCitationLinksSurviveAnnotationRecovery();
 await assertCitationTokenFoldingBridgesInflection();
 await assertReplyTokenPrefixCannotInjectHtml();
+await assertReplyLinksKeepTheirAddressAndLabel();
 await assertMarkdownTablesRenderAsTables();
 await assertLooseOrderedMarkdownListDoesNotRestartNumbering();
 await assertSpacedReviewPromptFramesPersistedMetadataAsUntrusted();
