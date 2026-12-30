@@ -4291,6 +4291,84 @@ async function assertLooseTextOutsideProseContainersHighlights() {
 	console.log("Loose text outside prose containers highlights; hidden text says so passed");
 }
 
+// GOOD TEST: fails on the toolkit from before the fix, 2026-12 (ONH-120).
+// An essay can sit in one block, its paragraphs only line breaks or plain divs
+// (paulgraham.com keeps it in one table cell). The note went to the end of the
+// block, 20,000 px below its highlight, and the page was scrolled to it there.
+async function assertNotesInLongBlocksStayByTheirHighlight() {
+	const quote = "Paragraph 3 opens with the sentence the reader asked about.";
+	const paragraph = (index) => `Paragraph ${index} opens with the sentence the reader asked about. ${"It goes on for a while, as essays do. ".repeat(6).trim()}`;
+	const all = Array.from({ length: 20 }, (_, index) => paragraph(index));
+	const broken = all.join("<br><br>");
+	const inCell = (inner) => `<table><tr><td>${inner}</td></tr></table>`;
+	// Marks the quote, adds a note, and gives the page's text up to the note.
+	const place = async (html, text = quote) => {
+		const { dom, toolkit } = await createToolkit(`<!doctype html><html><body>${html}</body></html>`);
+		const { document } = dom.window;
+		const read = dom.window.eval(`(${await loadBackgroundFunction("extractReadableContentInPage")})`);
+		const textBefore = (await read({ maxChars: 50000 })).markdown;
+		const mark = await toolkit.highlightText(text, { scrollIntoView: false });
+		await toolkit.showNote(mark.annotationId, "A note about it.", { label: "Its title", scrollIntoView: false });
+		const note = document.querySelector("[data-onhand-note-kind]");
+		const range = document.createRange();
+		range.setStart(document.body, 0);
+		range.setEndBefore(note);
+		return { dom, document, toolkit, note, mark, before: range.toString().trim(), textBefore, readAgain: async () => (await read({ maxChars: 50000 })).markdown };
+	};
+
+	for (const [why, html] of [
+		["a table cell", inCell(`<font>July 2023<br><br>${broken}</font>`)],
+		["a list item", `<ul><li>${broken}</li></ul>`],
+		["a div", `<div>${broken}</div>`],
+		["a paragraph", `<p>${broken}</p>`],
+		["divs in a cell", inCell(all.map((text) => `<div>${text}</div>`).join(""))],
+		["single line breaks", `<div>${all.join("<br>")}</div>`],
+		["hard-wrapped lines", inCell(all.map((text) => text.replaceAll(". ", ".<br>")).join("<br><br>"))],
+	]) {
+		const page = await place(html);
+		assert.ok(page.before.includes(quote) && !page.before.includes("Paragraph 4"), `${why}: the note comes before the next paragraph`);
+		assert.equal(page.before.split("It goes on").length - 1, 4 * 6, `${why}: the note comes after the highlight's whole paragraph`);
+		assert.equal(await page.readAgain(), page.textBefore, `${why}: a read of the page is the same with the note in it`);
+		page.dom.window.close();
+	}
+
+	// A quote that runs over the note is saved without the note's words.
+	const across = await place(inCell(broken));
+	const over = await across.toolkit.highlightText("as essays do. Paragraph 4 opens with the sentence", { scrollIntoView: false });
+	assert.match(over.matchedText, /as essays do\.\s*Paragraph 4 opens/);
+	assert.doesNotMatch(over.matchedText, /Its title|A note about it/);
+	across.dom.window.close();
+
+	// Near the end of its block, a note stays where it was: at the end.
+	const short = await place(inCell(`${paragraph(3)}<br><br>${paragraph(4)}`));
+	assert.equal(short.note, short.document.querySelector("td").lastElementChild, "a short cell keeps its note at the end");
+	short.dom.window.close();
+	const last = await place(inCell(broken), "Paragraph 18 opens with the sentence the reader asked about.");
+	assert.equal(last.note, last.document.querySelector("td").lastElementChild, "so does a highlight close to the end");
+	last.dom.window.close();
+
+	// A floated box and a flex row inside the text are no place for a note.
+	const odd = await place(inCell(all.map((text, index) => (index === 3
+		? `<div style="display:flex"><div>${quote}</div><div>A side cell.</div></div><div style="float:left">A floated box.</div>`
+		: `<div>${text}</div>`)).join("")));
+	assert.equal(odd.note.previousElementSibling.style.display, "flex", "the note follows the whole flex row");
+	odd.dom.window.close();
+
+	// Going to the highlight goes to it, not to the top of its tall block.
+	const jump = await place(inCell(broken));
+	const { window } = jump.dom;
+	const scrolled = [];
+	const plainRect = window.HTMLElement.prototype.getBoundingClientRect;
+	window.HTMLElement.prototype.getBoundingClientRect = function getBoundingClientRect() {
+		return this.tagName === "TD" ? fixedRect({ left: 16, top: 16, width: 640, height: window.innerHeight * 5 }) : plainRect.call(this);
+	};
+	window.HTMLElement.prototype.scrollIntoView = function scrollIntoView() { scrolled.push(this); };
+	await jump.toolkit.scrollToAnnotation(jump.mark.annotationId);
+	assert.equal(scrolled.at(-1)?.getAttribute("data-onhand-annotation-id"), jump.mark.annotationId, "a jump to a mark in a tall block goes to the mark");
+	window.close();
+	console.log("Notes in a page's one long block stay by their highlight passed");
+}
+
 // GOOD TEST: fails with the caption pass or the note rule taken out, 2026-11.
 // A published article can carry contenteditable="true" on its figures and
 // captions, left there by the editor it was written in (starlust.org,
@@ -9165,6 +9243,7 @@ async function main() {
 	await assertZeroViewportTabStillHighlights();
 	await assertLooseTextOutsideProseContainersHighlights();
 	await assertStrayEditableCaptionsHighlightByBlock();
+	await assertNotesInLongBlocksStayByTheirHighlight();
 	await assertFuzzyMatchingWorksOutsideLatinScript();
 	await assertMarksWriteTheirStyleSheetOnlyWhereItIsNotWhole();
 	await assertChangedPageSaysWhatItStillHolds();
