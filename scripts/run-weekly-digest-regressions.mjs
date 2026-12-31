@@ -249,6 +249,7 @@ console.log("Weekly digest: counts, ChromeOS split, install list, test exclusion
 	assert.equal(reasonFor(calls(4, 1, "account_project_spend_limit_exceeded")), "limit");
 	assert.equal(reasonFor(calls(4, 1, "account_key_refused")), "key");
 	assert.equal(reasonFor(calls(40, 30, CREDIT), calls(4, 12)), "", "credit was added, and calls are answered again");
+	assert.equal(reasonFor(calls(60, 20, "account_project_spend_limit_exceeded"), calls(30, 12), calls(4, 10, "account_key_refused")), "key", "the reason is the latest trouble's, not an earlier one's");
 	// Rate limits pass: a few among answered calls say nothing, most calls do.
 	assert.equal(reasonFor(calls(4, 2, "upstream_429")), "");
 	assert.equal(reasonFor(calls(5, 20), calls(4, 3, "upstream_429"), calls(3, 8)), "");

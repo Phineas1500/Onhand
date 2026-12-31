@@ -59,29 +59,34 @@ export function summarizeModelCalls(rows = []) {
 		if (sum(latest) >= LATEST_CALLS && call.at !== latest.at(-1).at) break;
 		latest.push(call);
 	}
-	const codes = new Map();
-	for (const call of refused) codes.set(call.code, (codes.get(call.code) || 0) + call.events);
+	// Refusals by code: the account's first, then the most common.
+	const byCode = (list) => {
+		const codes = new Map();
+		for (const call of list) codes.set(call.code, (codes.get(call.code) || 0) + call.events);
+		return [...codes].sort((a, b) => ofAccount(b[0]) - ofAccount(a[0]) || b[1] - a[1] || a[0].localeCompare(b[0]));
+	};
+	const latestRefused = latest.filter((call) => call.refused);
 	return {
 		answered: sum(answered),
 		refused: sum(refused),
 		refusedDevices: new Set(refused.map((call) => call.device)).size,
-		codes: [...codes].sort((a, b) => ofAccount(b[0]) - ofAccount(a[0]) || b[1] - a[1] || a[0].localeCompare(b[0])),
+		codes: byCode(refused),
 		firstRefusedAt: refused.at(-1)?.at ?? null,
 		lastRefusedAt: refused[0]?.at ?? null,
 		lastAnsweredAt: answered[0]?.at ?? null,
 		latestAnswered: sum(latest.filter((call) => call.answered)),
-		latestRefused: sum(latest.filter((call) => call.refused)),
-		latestAccountRefused: sum(latest.filter((call) => call.refused && ofAccount(call.code))),
+		latestRefused: sum(latestRefused),
+		// What is wrong now: the window may hold an earlier trouble too.
+		latestCode: byCode(latestRefused)[0]?.[0] || "",
 	};
 }
 
 // Why an email is due: "credit", "limit", "key" or "refused"; "" for none.
 export function modelCallAlertReason(numbers) {
 	if (numbers.latestRefused <= numbers.latestAnswered) return "";
-	if (!numbers.latestAccountRefused) return numbers.latestRefused >= OTHER_REFUSALS ? "refused" : "";
-	const code = numbers.codes[0][0];
-	if (code === "account_key_refused") return "key";
-	return code.endsWith("_limit_exceeded") ? "limit" : "credit";
+	if (!ofAccount(numbers.latestCode)) return numbers.latestRefused >= OTHER_REFUSALS ? "refused" : "";
+	if (numbers.latestCode === "account_key_refused") return "key";
+	return numbers.latestCode.endsWith("_limit_exceeded") ? "limit" : "credit";
 }
 
 // previous: what the last email was sent for ({ at, reason }).
