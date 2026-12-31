@@ -1,6 +1,7 @@
 // Regressions for the weekly Onhand Free digest (workers/weekly-digest).
 import assert from "node:assert/strict";
 import { buildDigest } from "../workers/weekly-digest/src/digest.mjs";
+import { MODEL_CALL_ALERT_STATE_KEY, buildModelCallAlert, checkModelCalls, modelCallAlertReason, modelCallsSql, summarizeModelCalls } from "../workers/weekly-digest/src/model-call-alert.mjs";
 import { SIGN_UP_ALERT_STATE_KEY, budgetUseSql, buildSignUpAlert, checkSignUps, signUpAlertDue, signUpAlertReasons, signUpAlertThresholds, summarizeSignUps } from "../workers/weekly-digest/src/sign-up-alert.mjs";
 
 const now = new Date("2026-10-26T13:00:00Z");
@@ -221,4 +222,81 @@ console.log("Weekly digest: counts, ChromeOS split, install list, test exclusion
 	unread.args.kv.get = async () => { throw new Error("kv down"); };
 	assert.equal((await checkSignUps({ ...unread.args, now })).sent, true);
 	console.log("Sign-up alert: counts, reasons, wording, when an email is due, and a whole check passed");
+}
+
+// --- The hourly look at refused model calls (model-call-alert.mjs) ----------
+{
+	const minute = 60_000;
+	const hour = 60 * minute;
+	const start = Date.parse("2026-11-03T03:17:00Z");
+	// Rows as Analytics Engine answers them, `ago` minutes before the check.
+	const calls = (ago, events, code = "", device = "aaaaaaaa11111111") => ({ minute: new Date(start - ago * minute).toISOString().slice(0, 16).replace("T", " ") + ":00", result: code ? "error" : "ok", code, device_hash: device, events: String(events) });
+	const CREDIT = "account_credit_balance_exhausted";
+	const reasonFor = (...rows) => modelCallAlertReason(summarizeModelCalls(rows));
+
+	assert.equal(reasonFor(), "", "no calls, nothing to say");
+	assert.equal(reasonFor(calls(5, 40)), "");
+	// The credit runs out half-way through a busy hour: more calls were
+	// answered in it than refused, and the email still goes.
+	const outage = [calls(70, 90), calls(35, 60), calls(30, 2, CREDIT), calls(12, 9, CREDIT, "bbbbbbbb22222222"), calls(3, 6, CREDIT)];
+	const numbers = summarizeModelCalls(outage);
+	assert.deepEqual([numbers.answered, numbers.refused, numbers.refusedDevices, numbers.latestAnswered, numbers.latestRefused], [150, 17, 2, 0, 15]);
+	assert.equal(modelCallAlertReason(numbers), "credit");
+	// The order the rows come in does not matter.
+	assert.deepEqual(summarizeModelCalls([...outage].reverse()), numbers);
+	assert.equal(reasonFor(calls(4, 1, CREDIT)), "credit", "one reader at night is enough");
+	assert.equal(reasonFor(calls(4, 1, "account_insufficient_quota")), "credit");
+	assert.equal(reasonFor(calls(4, 1, "account_project_spend_limit_exceeded")), "limit");
+	assert.equal(reasonFor(calls(4, 1, "account_key_refused")), "key");
+	assert.equal(reasonFor(calls(40, 30, CREDIT), calls(4, 12)), "", "credit was added, and calls are answered again");
+	// Rate limits pass: a few among answered calls say nothing, most calls do.
+	assert.equal(reasonFor(calls(4, 2, "upstream_429")), "");
+	assert.equal(reasonFor(calls(5, 20), calls(4, 3, "upstream_429"), calls(3, 8)), "");
+	assert.equal(reasonFor(calls(20, 50), calls(4, 9, "upstream_429"), calls(3, 2)), "refused");
+	// Errors that are not refusals are no sign of one, nor of an answer.
+	for (const code of ["upstream_400", "upstream_500", "region_unavailable"]) assert.equal(reasonFor(calls(4, 50, code)), "", code);
+
+	const asked = modelCallsSql("onhand_events");
+	assert.match(asked, /FROM onhand_events\nWHERE timestamp >= NOW\(\) - INTERVAL '75' MINUTE\n {2}AND blob1 = 'chat_upstream_response'\n {2}AND blob5 = 'openai'/);
+
+	const email = buildModelCallAlert(numbers, "credit", { timeZone: "America/New_York" });
+	assert.equal(email.subject, "Onhand Free is down: its OpenAI account is out of credit");
+	assert.match(email.text, /Refused by OpenAI: 17 model calls from 2 devices, the first at Nov 2, 9:47\sPM EST, the last at Nov 2, 10:14\sPM EST\n {2}as recorded: account_credit_balance_exhausted 17\nAnswered: 150 model calls, the last at Nov 2, 9:42\sPM EST\n/);
+	assert.match(email.text, /Add credit: https:\/\/platform\.openai\.com\/settings\/organization\/billing\/overview/);
+	assert.doesNotMatch(email.text, /aaaaaaaa|bbbbbbbb/, "the email names no device");
+	const never = summarizeModelCalls([calls(4, 1, "account_key_refused")]);
+	assert.match(buildModelCallAlert(never, "key").text, /Refused by OpenAI: 1 model call from 1 device, .*UTC\n.*\nAnswered: 0 model calls\n/);
+
+	// Whole checks: one email, a day's rest, and a fresh start once it is over.
+	const state = { rows: outage, sent: [], notes: new Map(), failSend: false };
+	const check = (at) => checkModelCalls({
+		dataset: "onhand_events", query: async () => state.rows, now: new Date(at),
+		kv: {
+			async get(key, type) { assert.equal(type, "json"); return state.notes.has(key) ? JSON.parse(state.notes.get(key)) : null; },
+			async put(key, value, options) { assert.ok(options.expirationTtl > 86_400); state.notes.set(key, value); },
+			async delete(key) { state.notes.delete(key); },
+		},
+		send: async (message) => { if (state.failSend) throw new Error("send failed"); state.sent.push(message.subject); },
+	});
+	state.failSend = true;
+	await assert.rejects(check(start), /send failed/);
+	assert.equal(state.notes.size, 0, "an email that did not go is tried again");
+	state.failSend = false;
+	assert.equal((await check(start)).sent, true);
+	assert.deepEqual(JSON.parse(state.notes.get(MODEL_CALL_ALERT_STATE_KEY)), { at: start, reason: "credit" });
+	assert.equal((await check(start + hour)).sent, false, "the next hour says nothing new");
+	state.rows = [];
+	await check(start + 2 * hour);
+	assert.equal(state.notes.size, 1, "an hour without a question does not mean it is over");
+	state.rows = outage;
+	assert.equal((await check(start + 24 * hour)).sent, true, "still going a day later");
+	state.rows = [calls(3, 4, "account_key_refused")];
+	assert.equal((await check(start + 25 * hour)).sent, true, "another reason is news");
+	state.rows = [calls(3, 12)];
+	assert.deepEqual(await check(start + 26 * hour).then((result) => [result.sent, result.reason]), [false, ""]);
+	assert.equal(state.notes.size, 0);
+	state.rows = outage;
+	assert.equal((await check(start + 27 * hour)).sent, true, "out of credit again on the same day");
+	assert.equal(state.sent.length, 4);
+	console.log("Model call alert: which refusals count, wording, when an email is due, and whole checks passed");
 }

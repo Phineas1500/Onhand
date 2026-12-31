@@ -7,7 +7,7 @@ import { currentFixedTexts, fixedTextId, fixedTextsNotDeployed } from "./lib/fre
 import worker, { __freeTierTest } from "../workers/free-tier/src/index.mjs";
 import { FIXED_TEXTS, FIXED_TEXT_RELEASES } from "../workers/free-tier/src/fixed-texts.mjs";
 
-import { FREE_TIER_MODEL, OPENAI_CHAT_URL, OPENAI_DECISIONS_URL, MAX_OUTPUT_TOKENS, prepareOpenAIRequestBody, openAIUsageCost, prepareDecisionsRequestBody, decisionsUsageCost } from "../workers/free-tier/src/openai-upstream.mjs";
+import { FREE_TIER_MODEL, OPENAI_CHAT_URL, OPENAI_DECISIONS_URL, MAX_OUTPUT_TOKENS, SERVICE_UNAVAILABLE_MESSAGE, accountRefusal, prepareOpenAIRequestBody, openAIUsageCost, prepareDecisionsRequestBody, decisionsUsageCost } from "../workers/free-tier/src/openai-upstream.mjs";
 import { DEFAULT_REGION_FALLBACK_MODEL, OPENROUTER_CHAT_URL, REGION_FALLBACK_PROVIDERS, REGION_UNAVAILABLE_MESSAGE, prepareRegionFallbackRequestBody, regionFallbackModel, regionUnavailable } from "../workers/free-tier/src/region-fallback.mjs";
 const { MAX_BODY_BYTES, QUOTA_BYPASS_HEADER, quotaBypassAuthorized, timingSafeEqualText } = __freeTierTest;
 const FREE_TIER_TEXT_MODEL = FREE_TIER_MODEL;
@@ -569,6 +569,42 @@ try {
 		assert.equal(otherForbidden.status, 403);
 		assert.equal((await otherForbidden.json()).error.code, "other_forbidden", "other 403s pass through unchanged");
 		await refusing.flush();
+
+		// The provider refusing Onhand's own account (no credit, a spending
+		// limit, a bad key) becomes a message about Onhand Free, uncharged, and
+		// the event says why. The provider's words are for the account's owner.
+		const refusals = [
+			["US", 429, { type: "insufficient_quota", code: "credit_balance_exhausted" }, "account_credit_balance_exhausted"],
+			["US", 429, { type: "insufficient_quota", code: "insufficient_quota" }, "account_insufficient_quota"],
+			["US", 429, { type: "insufficient_quota", code: null }, "account_insufficient_quota"],
+			["US", 429, { type: "billing_error", code: "project_spend_limit_exceeded" }, "account_project_spend_limit_exceeded"],
+			["US", 401, { type: "invalid_request_error", code: "invalid_api_key" }, "account_key_refused"],
+			["HK", 402, { code: 402 }, "account_insufficient_quota"],
+		];
+		for (const [country, status, error, errorCode] of refusals) {
+			const broke = fixture();
+			globalThis.fetch = async () => Response.json({ error: { message: "Private billing words", ...error } }, { status });
+			const response = await worker.fetch(fromCountry(chatRequest(), country), broke.env, broke.ctx);
+			assert.equal(response.status, 503, errorCode);
+			assert.deepEqual(await response.json(), { error: { message: SERVICE_UNAVAILABLE_MESSAGE, code: "service_unavailable" } });
+			await broke.flush();
+			assert.equal(await broke.cost(), 0, "a refused request is not charged");
+			for (const name of ["chat_upstream_response", "chat_stream_error"]) {
+				const recorded = broke.events.filter((event) => event.indexes[0] === name);
+				assert.deepEqual(recorded.map((event) => [event.blobs[2], event.blobs[14], event.doubles[1]]), [["error", errorCode, status]], name);
+			}
+			assert.doesNotMatch(JSON.stringify(broke.events), /Private billing words/);
+		}
+		// A rate limit is a 429 too, but it passes: it goes through as it was.
+		const limited = fixture();
+		const rateLimit = { error: { message: "Rate limit reached. Please try again in 2s.", type: "tokens", param: null, code: "rate_limit_exceeded" } };
+		globalThis.fetch = async () => Response.json(rateLimit, { status: 429 });
+		const held = await worker.fetch(fromCountry(chatRequest(), "US"), limited.env, limited.ctx);
+		assert.equal(held.status, 429);
+		assert.deepEqual(await held.json(), rateLimit);
+		await limited.flush();
+		assert.ok(limited.events.some((event) => event.indexes[0] === "chat_upstream_response" && event.blobs[14] === "upstream_429"));
+		for (const [status, text] of [[429, "not json"], [429, "null"], [429, ""], [500, '{"error":{"type":"insufficient_quota"}}'], [403, "{}"]]) assert.equal(accountRefusal(status, text), "", `${status} ${text}`);
 
 		// Decisions is OpenAI-only: refuse at once so the extension falls back.
 		globalThis.fetch = async () => assert.fail("no Decisions call from a fallback region");

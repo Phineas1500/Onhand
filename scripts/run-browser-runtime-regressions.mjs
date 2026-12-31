@@ -27,6 +27,7 @@ import { runTurnLengthRegressions } from "./lib/turn-length-regressions.mjs";
 import { runModelCallTimingRegressions } from "./lib/model-call-timing-regressions.mjs";
 import { runLostConnectionRegressions } from "./lib/lost-connection-regressions.mjs";
 import { runFreeUploadRegressions } from "./lib/free-upload-regressions.mjs";
+import { runFreeRefusedAccountRegressions } from "./lib/free-refused-account-regressions.mjs";
 import { runStaleHighlightRegressions } from "./lib/stale-highlight-regressions.mjs";
 import { runChangedPageRegressions } from "./lib/changed-page-regressions.mjs";
 import { runMissedQuoteRegressions } from "./lib/missed-quote-regressions.mjs";
@@ -16605,6 +16606,7 @@ async function main() {
 	await runTurnLengthRegressions({ installChromeStorageStub });
 	await runModelCallTimingRegressions({ installChromeStorageStub });
 	await withoutTimersLeft(() => runLostConnectionRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion }));
+	await runFreeRefusedAccountRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
 	await runStalledTurnRegressions({ installChromeStorageStub });
 	await runStaleHighlightRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion, getStoredStore });
 	await runChangedPageRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion, getStoredStore });

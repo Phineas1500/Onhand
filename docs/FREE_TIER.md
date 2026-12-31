@@ -38,6 +38,14 @@ key's OpenAI project and draws from its applicable API credits.
     message that points to another provider, and the request isn't charged.
   - **History:** added 2026-10-25, after a Hong Kong user's first two
     questions failed. Turn it off with `REGION_FALLBACK_COUNTRIES = ""`.
+- **Refused account.** When the provider turns down Onhand's own account (its
+  credit or a spending limit is used up, or its key is not accepted), its
+  message is about billing the reader has no part in. The Worker answers 503
+  `service_unavailable` instead: Onhand Free is temporarily unavailable, the
+  problem is on Onhand's side, and another provider can be chosen in options.
+  The request isn't charged, and the event says why (`account_...`). An hourly
+  check emails about it; see [`FREE_TIER_OPS.md`](FREE_TIER_OPS.md). An
+  ordinary rate limit passes through, and the extension tries once more.
 - Chat Completions preserves the existing extension stream and function-call
   loop. The Worker explicitly sets `reasoning_effort: "none"`, as required for
   GPT-6 Luna function calling on that endpoint. Reasoning with tools would
