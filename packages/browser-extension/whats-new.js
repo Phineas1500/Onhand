@@ -8,6 +8,14 @@
 // releases sees the newest few lines.
 globalThis.ONHAND_WHATS_NEW = Object.freeze([
 	{
+		version: "0.5.8",
+		items: [
+			"The next question Onhand suggests is now a button under the answer. One click asks it.",
+			"Restored highlights stay on their own passage, large Google Docs take highlights, and stuck adverts or videos no longer hold Onhand up.",
+			"ChatGPT sign-in renews itself when ChatGPT refuses it early, and links in answers keep their whole address.",
+		],
+	},
+	{
 		version: "0.5.7",
 		items: [
 			"Answers start sooner, and pages stay smooth: Onhand does far less work on long pages, big PDFs and pages that are still loading.",
