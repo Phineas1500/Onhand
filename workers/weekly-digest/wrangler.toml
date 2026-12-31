@@ -10,7 +10,8 @@ routes = [{ pattern = "stats.useonhand.com", custom_domain = true }]
 
 [triggers]
 # Mondays 13:00 UTC: 9 am Eastern in summer, 8 am in winter. And every hour,
-# the look at sign-ups (src/sign-up-alert.mjs); src/index.mjs tells the two
+# the looks at sign-ups (src/sign-up-alert.mjs) and at model calls that OpenAI
+# refused (src/model-call-alert.mjs); src/index.mjs tells the two triggers
 # apart by the hourly one's text, so change it in both places.
 crons = ["0 13 * * MON", "17 * * * *"]
 
@@ -20,9 +21,9 @@ crons = ["0 13 * * MON", "17 * * * *"]
 name = "DIGEST_EMAIL"
 
 # The free-tier Worker's KV namespace, read for the week's uninstall survey
-# answers (uninstall-feedback:<ISO time>:<id>). The hourly sign-up check
-# writes one entry of its own there, "alert:sign-ups": when it last sent an
-# email and for what.
+# answers (uninstall-feedback:<ISO time>:<id>). The hourly checks each write
+# one entry of their own there, "alert:sign-ups" and "alert:model-calls": when
+# the check last sent an email and for what.
 [[kv_namespaces]]
 binding = "FREE_TIER_KV"
 id = "7b951e234331464bb18b2d62c2d80266"

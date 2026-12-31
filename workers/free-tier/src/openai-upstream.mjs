@@ -89,3 +89,34 @@ export function decisionsUsageCost(usage) {
 	if (!Number.isSafeInteger(input) || input < 0) return undefined;
 	return (input * (input > 272_000 ? 0.20 : 0.10)) / 1_000_000;
 }
+
+// The provider refusing Onhand's own account rather than this request: its
+// credit or a spending limit is used up, or its key is not accepted. Answers
+// a short code for the usage events, or "" for anything else. An ordinary rate
+// limit is also a 429, but passes by itself, so it is not one of these.
+// Codes verified 2026-12-31:
+// https://developers.openai.com/api/docs/guides/error-codes
+const ACCOUNT_LIMIT_CODES = new Set([
+	"credit_balance_exhausted",
+	"organization_spend_limit_exceeded",
+	"project_spend_limit_exceeded",
+	"api_key_spend_limit_exceeded",
+	"organization_usage_limit_exceeded",
+]);
+export function accountRefusal(status, text) {
+	if (status === 401) return "account_key_refused";
+	// OpenRouter's answer when its credit is used up (the region route).
+	if (status === 402) return "account_insufficient_quota";
+	if (status !== 429) return "";
+	let error;
+	try { error = JSON.parse(text)?.error; } catch {}
+	if (ACCOUNT_LIMIT_CODES.has(error?.code)) return `account_${error.code}`;
+	return error?.type === "insufficient_quota" || error?.code === "insufficient_quota" ? "account_insufficient_quota" : "";
+}
+
+// What a reader is told then. The provider's own message is about the billing
+// or the key of an account the reader does not have. The extension asks once
+// more after a passing failure, and "switch to your own API key" is how it
+// knows that this one will not pass (isTransientProviderError).
+export const SERVICE_UNAVAILABLE_MESSAGE =
+	"Onhand Free is temporarily unavailable. The problem is on Onhand's side, not with your browser or anything you did. Try again later. To keep going now, choose another AI provider or switch to your own API key in options.";

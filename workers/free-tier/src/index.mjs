@@ -12,7 +12,7 @@
 // Secrets/bindings: OPENAI_API_KEY, OPENROUTER_API_KEY, FREE_TIER_KV, FREE_TIER_COST_LEDGER.
 
 import { fetchOpenRouterGenerationMetadata, reportedGenerationCost } from "./generation-metadata.mjs";
-import { ALLOWED_CLIENT_MODELS, OPENAI_CHAT_URL, OPENAI_DECISIONS_URL, decisionsUsageCost, prepareDecisionsRequestBody, prepareOpenAIRequestBody, openAIUsageCost } from "./openai-upstream.mjs";
+import { ALLOWED_CLIENT_MODELS, OPENAI_CHAT_URL, OPENAI_DECISIONS_URL, SERVICE_UNAVAILABLE_MESSAGE, accountRefusal, decisionsUsageCost, prepareDecisionsRequestBody, prepareOpenAIRequestBody, openAIUsageCost } from "./openai-upstream.mjs";
 import { FIXED_TEXTS } from "./fixed-texts.mjs";
 import { OPENROUTER_CHAT_URL, REGION_UNAVAILABLE_MESSAGE, isOpenAIRegionRefusal, openRouterUsageCost, prepareRegionFallbackRequestBody, regionFallbackModel, regionUnavailable } from "./region-fallback.mjs";
 
@@ -1213,22 +1213,26 @@ async function handleChatCompletions(request, env, ctx) {
 		bodyBytes, model: upstreamBody.model, provider: upstreamProvider,
 		providerRequestId: upstream.headers.get("x-request-id") || "",
 	};
-	// OpenAI's 403 for a place it doesn't serve reads "Country, region, or
-	// territory not supported", which gives the user no next step.
-	let regionRefused = false;
-	if (upstream.status === 403 && !fallbackModel) {
+	// Two refusals get Onhand's own message, because the provider's gives the
+	// reader no next step: OpenAI's 403 for a place it doesn't serve ("Country,
+	// region, or territory not supported"), and either provider turning down
+	// Onhand's account (accountRefusal), which reads as if it were the reader's.
+	let refusal = null;
+	if ([401, 402, 403, 429].includes(upstream.status)) {
 		const text = await upstream.text().catch(() => "");
-		regionRefused = isOpenAIRegionRefusal(upstream.status, text);
+		const account = accountRefusal(upstream.status, text);
+		if (!fallbackModel && isOpenAIRegionRefusal(upstream.status, text)) refusal = { status: 403, message: REGION_UNAVAILABLE_MESSAGE, code: "region_unavailable", errorCode: "region_unavailable" };
+		else if (account) refusal = { status: 503, message: SERVICE_UNAVAILABLE_MESSAGE, code: "service_unavailable", errorCode: account };
 		upstream = new Response(text, { status: upstream.status, headers: upstream.headers });
 	}
 	writeAnalytics(ctx, env, "chat_upstream_response", {
 		...metricBase,
 		result: upstream.ok ? "ok" : "error",
-		errorCode: regionRefused ? "region_unavailable" : upstream.ok ? "" : `upstream_${upstream.status}`,
+		errorCode: refusal ? refusal.errorCode : upstream.ok ? "" : `upstream_${upstream.status}`,
 	}, request);
-	if (regionRefused) {
-		await writeCompletionAnalyticsAndAccounting(ctx, env, "chat_stream_error", { ...metricBase, result: "error", noCharge: true, errorCode: "region_unavailable" }, request);
-		return json(403, { error: { message: REGION_UNAVAILABLE_MESSAGE, code: "region_unavailable" } });
+	if (refusal) {
+		await writeCompletionAnalyticsAndAccounting(ctx, env, "chat_stream_error", { ...metricBase, result: "error", noCharge: true, errorCode: refusal.errorCode }, request);
+		return json(refusal.status, { error: { message: refusal.message, code: refusal.code } });
 	}
 
 	const headers = new Headers({ ...CORS_HEADERS, ...(sentWhole ? fixedTextsOffer(request) : {}) });

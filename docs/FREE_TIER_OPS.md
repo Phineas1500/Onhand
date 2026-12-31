@@ -93,6 +93,26 @@ Setting either number to 0 turns that reason off; a refusal for the budget is al
 3. To tighten it without a release, change a variable on the Free service and deploy it: `REGISTRATIONS_OTHER_CLIENTS_PER_DAY = "0"` lets no caller sign up that is not a browser; a lower `NEW_DEVICE_COST_SHARE` leaves new devices less; a longer `NEW_DEVICE_DAYS` keeps the program's devices new for longer. Lower `REGISTRATIONS_PER_IP_PER_DAY` only with care: a classroom shares one address.
 4. A device stops being new after `NEW_DEVICE_DAYS`. To end a program's devices for good, their tokens have to be removed from KV (`token:<token>`), which is a change to production data: decide it each time. A removed token's device is told to choose Onhand Free again in Options, so removing a real reader's costs them a step.
 
+## Model call alert
+
+At the same time each hour, the Worker looks at the last 75 minutes of model calls and emails `DIGEST_TO` when OpenAI refused most of the latest ones (at least the last 10 calls, or all there were):
+- **For Onhand's account:** one refusal is enough. The Free service records these as `account_` and the reason: `account_credit_balance_exhausted`, `account_insufficient_quota`, a spending or usage limit (`account_project_spend_limit_exceeded` and the like), or `account_key_refused`.
+- **For anything else:** three refusals (`upstream_429`, a rate limit, or `upstream_403`).
+
+While it lasts there is one email a day, and one sooner if the reason changes. Once calls are answered again the check forgets the last email, so a new failure on the same day sends another. When the last email went, and for what, is one KV entry, `alert:model-calls`. The email gives counts and times and names no device. It does not cover OpenAI's own failures (5xx), calls that got no reply, or the region route's OpenRouter account.
+
+- **Code:** `workers/weekly-digest/src/model-call-alert.mjs`; `npm run test:weekly-digest` covers it.
+- **Run the check now:** as for the sign-ups, with `/check-model-calls` at the end of the address.
+
+### OpenAI refuses the service
+
+Every reader on Onhand Free is told that it is temporarily unavailable, and why the account was refused is not shown to them.
+
+1. `account_credit_balance_exhausted` or `account_insufficient_quota`: add credit in the OpenAI account's billing page. Calls are answered again without a deploy.
+2. `account_..._limit_exceeded`: raise that limit in the OpenAI account, or wait for its reset.
+3. `account_key_refused`: the key was removed or replaced. Set a working one with `npx wrangler secret put OPENAI_API_KEY` in `workers/free-tier`.
+4. `upstream_429`: requests come faster than the account's rate limit allows. It passes by itself; if it returns, ask OpenAI for a higher limit or lower `CONCURRENT_REQUEST_CAP`.
+
 ## Usage dashboard
 
 The same Worker serves a private page with the day-to-day picture, read live from Analytics Engine each time it loads:
@@ -135,6 +155,9 @@ Ranges are today, 3, 7, 14 or 30 days, counted midnight to midnight in `DASHBOAR
   network is at its daily limit; `other_clients_cap`: a caller that is not a
   browser, past the day's few): the "Sign-ups By Day" table. See "A jump in
   sign-ups" above.
+- `chat_upstream_response` and `chat_stream_error` with an `account_` code:
+  OpenAI refuses Onhand's account, so nobody is answered. See "OpenAI refuses
+  the service" above.
 - `chat_cost_quota_denied` with `new_device_cost_cap`: new devices have used
   their part of the day's budget. Devices from before and signed-in ones are
   still answered; with `daily_cost_cap`, nobody is.
