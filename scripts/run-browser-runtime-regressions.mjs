@@ -15,6 +15,7 @@ import { runFeatureUsageRegressions } from "./lib/feature-usage-regressions.mjs"
 import { runDiagnosticsDeliveryRegressions } from "./lib/diagnostics-delivery-regressions.mjs";
 import { runSessionStorageRegressions } from "./lib/session-storage-regressions.mjs";
 import { createSessionSaveCheck, runSessionSummaryRegressions } from "./lib/session-summary-regressions.mjs";
+import { runSavedMarksBadgeRegressions } from "./lib/saved-marks-badge-regressions.mjs";
 import { runContextMenuRegressions } from "./lib/context-menu-regressions.mjs";
 import { runSessionNotesRegressions } from "./lib/session-notes-regressions.mjs";
 import { runCodexSpeedRegressions } from "./lib/codex-speed-regressions.mjs";
@@ -16569,6 +16570,7 @@ async function main() {
 	await runFollowUpPageRegressions({ installChromeStorageStub, createReplayHost, replaySmokeTab, waitForRuntimeCompletion });
 	await runStayAwakeRegressions({ installChromeStorageStub, createReplayHost, waitForRuntimeCompletion });
 	await runFirefoxSleepRegressions();
+	await runSavedMarksBadgeRegressions({ installChromeStorageStub, createReplayHost });
 	await assertPdfScrollRestoreUsesViewerCoordinates();
 	await assertMarkupWithMarginNotesBypassesOptionalNoteBudget();
 	await assertPdfMarkupRequestDoesNotRequireExistingSelection();

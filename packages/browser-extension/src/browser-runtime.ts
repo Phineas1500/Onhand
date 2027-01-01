@@ -122,7 +122,7 @@ interface SessionSummary {
 	listItem: ReturnType<typeof buildSessionListItem>;
 	// Every saved page the session refers to.
 	artifactIds: string[];
-	// The ids and page addresses of its marks, for jumpToLearnerSource.
+	// The ids and page addresses of its marks, for jumpToLearnerSource and hasSavedMarks.
 	markIds: string[];
 	markUrls: string[];
 }
@@ -10224,6 +10224,15 @@ function turnIsAboutPage(turn: UiTurn, askedOnUrl: string, url: unknown) {
 		}),
 	];
 	return used.some((usedUrl) => restorablePageUrlsMatchRelaxed(usedUrl, url));
+}
+
+// A page as the reader sees it, for telling whether it has saved marks. What
+// follows "#" is part of it where a site keeps its place there (one mail of a
+// mailbox, "#inbox/FMfc"), and not where it only names a spot on the page.
+function savedMarksPageKey(url: unknown) {
+	const key = relaxedRestorableUrlMatchKey(url);
+	const place = String(url || "").split("#").slice(1).join("#").split(":~:")[0];
+	return key && /^!|\//.test(place) ? `${key}#${place}` : key;
 }
 
 function tabMatchesSavedTarget(tab: any, url: string, title: string) {
@@ -22391,6 +22400,19 @@ function findPairedHighlightAction(action: PageAction, actions: PageAction[] = [
 		// the background starts, it is there before the panel is opened.
 		async prepareSessions() {
 			await loadStore();
+		},
+
+		// Whether the reader has highlights or notes saved from this page, in any
+		// session. Only compares addresses: the page itself is not read.
+		async hasSavedMarks(url: unknown) {
+			const page = savedMarksPageKey(url);
+			if (!page) return false;
+			const address = relaxedRestorableUrlMatchKey(url);
+			const store = await loadStore();
+			for await (const session of readMatchingSessions(store, (summary) => summary.markUrls.some((markUrl) => relaxedRestorableUrlMatchKey(markUrl) === address))) {
+				if (collectSessionPageActions(session).some((action) => (action?.type === "annotation" || action?.type === "note") && savedMarksPageKey(action.url) === page)) return true;
+			}
+			return false;
 		},
 
 		async startErrorReporting() {
