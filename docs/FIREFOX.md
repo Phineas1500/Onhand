@@ -38,6 +38,7 @@ The runtime bundle is minified (`ONHAND_RUNTIME_MINIFY=1`) because AMO won't par
 
 - **Lost to the debugger:** features that only work through it, such as reading a selection from Chrome's own PDF viewer or Google Scholar's reader, and copying a Google Docs selection.
 - **Clipboard probe:** the offscreen-document clipboard probe is skipped.
+- **Mark on the toolbar icon:** Chrome and Edge mark Onhand's icon on a page the reader has saved highlights from (`showSavedMarksBadge`). Firefox does not: hearing of every page would start the sleeping background with each one.
 - **Local HTML pages:** `file://` pages other than PDFs can't be read.
 - **Page scripts:** questions about a page's live JavaScript state (what `browser_run_js` answers in Chrome) fall back to the page's text and HTML.
 - **Form output text:** highlighting text inside some form elements fails. In the fixture, "Network idle" in an `<output>` element gave "No visible text matched"; Chrome's debugger fallback finds it.

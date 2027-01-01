@@ -95460,6 +95460,11 @@ function turnIsAboutPage(turn, askedOnUrl, url) {
   ];
   return used.some((usedUrl) => restorablePageUrlsMatchRelaxed(usedUrl, url));
 }
+function savedMarksPageKey(url) {
+  const key = relaxedRestorableUrlMatchKey(url);
+  const place = String(url || "").split("#").slice(1).join("#").split(":~:")[0];
+  return key && /^!|\//.test(place) ? `${key}#${place}` : key;
+}
 function tabMatchesSavedTarget(tab, url, title) {
   if (!isRestorablePageTab(tab)) return false;
   const tabTitle = String(tab.title || "").trim().toLowerCase();
@@ -105475,6 +105480,18 @@ Available actions now: ${actions.join(", ")}, ask_onhand.`,
     // the background starts, it is there before the panel is opened.
     async prepareSessions() {
       await loadStore();
+    },
+    // Whether the reader has highlights or notes saved from this page, in any
+    // session. Only compares addresses: the page itself is not read.
+    async hasSavedMarks(url) {
+      const page = savedMarksPageKey(url);
+      if (!page) return false;
+      const address = relaxedRestorableUrlMatchKey(url);
+      const store2 = await loadStore();
+      for await (const session of readMatchingSessions(store2, (summary) => summary.markUrls.some((markUrl) => relaxedRestorableUrlMatchKey(markUrl) === address))) {
+        if (collectSessionPageActions(session).some((action) => (action?.type === "annotation" || action?.type === "note") && savedMarksPageKey(action.url) === page)) return true;
+      }
+      return false;
     },
     async startErrorReporting() {
       await firefoxTechnicalDataConsentReady;

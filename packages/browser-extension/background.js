@@ -19896,6 +19896,37 @@ chrome.action.onClicked.addListener(() => {
 	}
 });
 
+// A page the reader has highlights from gets a small mark on the toolbar icon
+// when it is opened again, as a reminder that they are there. The address is
+// compared with those of the saved sessions on this device and goes nowhere
+// else. Not in Firefox, where hearing of every page would start a sleeping
+// background each time (tidyOnTabEvent), nor in Opera, whose toolbar icon only
+// points to the sidebar.
+const SAVED_MARKS_BADGE_COLOR = "#ea9d34";
+const SAVED_MARKS_TITLE = "Onhand: you have highlights saved from this page";
+
+async function showSavedMarksBadge(tabId, url) {
+	const marked = await getOnhandBrowserRuntime().hasSavedMarks(url);
+	// The tab can have gone on to another page meanwhile, which has its own turn.
+	if ((await chrome.tabs.get(tabId)).url !== url) return;
+	await Promise.all([
+		marked && chrome.action.setBadgeBackgroundColor({ tabId, color: SAVED_MARKS_BADGE_COLOR }),
+		// A space draws the mark with nothing in it.
+		chrome.action.setBadgeText({ tabId, text: marked ? " " : "" }),
+		chrome.action.setTitle({ tabId, title: marked ? SAVED_MARKS_TITLE : chrome.runtime.getManifest().action.default_title }),
+	]);
+}
+
+if (!IS_FIREFOX && !getOperaSidebarAction()) {
+	chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+		// "loading" alone is a reload. The browser clears a tab's mark with each
+		// page it loads, but not when a page only changes its own address.
+		if (!changeInfo?.url && changeInfo?.status !== "loading") return;
+		// Also refused when the tab was closed meanwhile.
+		showSavedMarksBadge(tabId, tab?.url || "").catch((error) => log("Could not mark the toolbar icon", error?.message || String(error)));
+	});
+}
+
 // The welcome page on useonhand.com has an "Open Onhand" button, so a new
 // user doesn't first have to find the extension in the puzzle-piece menu. The
 // click's user gesture carries through the message, which opening the side

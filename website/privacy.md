@@ -8,7 +8,7 @@ url: https://useonhand.com/privacy.html
 
 Onhand is a browser extension that helps you ask questions about the page you are reading. Sessions stay on your device, and content only goes to an AI provider when you ask Onhand to help.
 
-Last updated: December 11, 2026
+Last updated: January 1, 2027
 
 [Summary](https://useonhand.com/privacy.html#summary) [Analytics and diagnostics](https://useonhand.com/privacy.html#analytics) [Data Onhand handles](https://useonhand.com/privacy.html#data) [Local storage](https://useonhand.com/privacy.html#storage) [AI providers](https://useonhand.com/privacy.html#providers) [Other AI apps](https://useonhand.com/privacy.html#connector) [Retention and security](https://useonhand.com/privacy.html#retention) [Permissions](https://useonhand.com/privacy.html#permissions) [Your choices](https://useonhand.com/privacy.html#choices) [Contact](https://useonhand.com/privacy.html#contact)
 
@@ -64,6 +64,8 @@ The survey also has an optional box for your email address, for when you would l
 ## Local storage
 
 Onhand saves extension settings, provider configuration, sessions, highlights, notes, transcripts, and captured artifacts locally in browser extension storage. Removing the extension or clearing its extension storage removes this local data.
+
+When a page opens, Onhand compares its address with the addresses of the pages in your saved sessions, so that its toolbar icon can show a small mark on a page you have highlights from. This happens on your device. The addresses of the other pages you open are not saved or sent anywhere for this. Onhand for Firefox does not do it.
 
 Onhand also keeps a count of the questions it has answered, which it uses to ask once for a store rating, for the survey and for the daily diagnostics event described above. The count itself stays in extension storage; the survey and the daily event carry only which of four ranges it falls in.
 

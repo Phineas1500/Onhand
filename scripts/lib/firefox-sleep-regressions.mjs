@@ -78,12 +78,13 @@ export async function runFirefoxSleepRegressions() {
 	};
 	const takes = (filter, change, address) => !filter || (Object.keys(change).some((name) => !filter.properties || filter.properties.includes(name)) && (!filter.urls || filter.urls.some((pattern) => matches(pattern, address))));
 
-	// Chrome refuses a filter: it gets the four listeners as they are, at once.
+	// Chrome refuses a filter: it gets the same four listeners as they are, at
+	// once, and the one for the mark on the toolbar icon, which Firefox goes without.
 	const chromium = start({ firefox: false });
 	const inChrome = chromium.tabListeners();
-	assert.deepEqual(inChrome.map(({ event, args }) => [event, args.length]).sort(), [["tabs.onRemoved", 1], ["tabs.onUpdated", 1], ["tabs.onUpdated", 1], ["tabs.onUpdated", 1]]);
+	assert.deepEqual(inChrome.map(({ event, args }) => [event, args.length]).sort(), [["tabs.onRemoved", 1], ["tabs.onUpdated", 1], ["tabs.onUpdated", 1], ["tabs.onUpdated", 1], ["tabs.onUpdated", 1]]);
 	await chromium.command();
-	assert.equal(chromium.tabListeners().length, 4, "a command adds none there");
+	assert.equal(chromium.tabListeners().length, 5, "a command adds none there");
 
 	// Firefox: nothing that ordinary browsing does is asked for at the start.
 	const firefox = start({ firefox: true, tabs: [{ id: 5, windowId: 1, url: "https://example.org/" }] });
